@@ -63,10 +63,10 @@ jobs:
             echo "conflicts:"; echo "$CONFLICTS"
             git push -f origin HEAD:refs/heads/sync/upstream
             BODY=$(printf 'Merge of `%s@%s` has conflicts (markers committed on this branch). Resolve, then merge into main.\n\nFiles:\n%s\n' "$UP" "$DEF" "$(echo "$CONFLICTS" | sed 's/^/- `/; s/$/`/')")
-            if gh pr view sync/upstream --json state -q .state 2>/dev/null | grep -q OPEN; then
-              gh pr edit sync/upstream --body "$BODY"
+            if gh pr view sync/upstream -R "$GITHUB_REPOSITORY" --json state -q .state 2>/dev/null | grep -q OPEN; then
+              gh pr edit sync/upstream -R "$GITHUB_REPOSITORY" --body "$BODY"
             else
-              gh pr create --base main --head sync/upstream --title "Sync upstream (conflicts)" --body "$BODY"
+              gh pr create -R "$GITHUB_REPOSITORY" --base main --head sync/upstream --title "Sync upstream (conflicts)" --body "$BODY"
             fi
             exit 1
           fi
