@@ -37,6 +37,8 @@ finish-args:
   - --talk-name=org.freedesktop.secrets
   # Desktop alerts (reminders, new mail) go to the notification service of the desktop.
   - --talk-name=org.freedesktop.Notifications
+  # Optional import and mail credentials for accounts explicitly linked to GNOME.
+  - --talk-name=org.gnome.OnlineAccounts
   # Deliberately not granted: network (the optional --control server listens on 127.0.0.1 in
   # the sandbox; `flatpak override --user --share=network io.github.billsecond.mailcraft` exposes it to
   # host agents) and home/host filesystem access.
@@ -50,7 +52,8 @@ modules:
       - install -Dm644 share/mime/packages/io.github.billsecond.mailcraft.xml /app/share/mime/packages/io.github.billsecond.mailcraft.xml
       # Already has the release's version and date substituted by package.sh.
       - install -Dm644 share/metainfo/io.github.billsecond.mailcraft.metainfo.xml /app/share/metainfo/io.github.billsecond.mailcraft.metainfo.xml
-      # Docs include the licences of the embedded craft-fonts (OFL-*.txt).
+      # Docs include NOTICE, the dictionary copyright (LICENSE-en_US-dictionary.txt)
+      # and the licences of the embedded craft-fonts (OFL-*.txt).
       - mkdir -p /app/share/icons /app/share/doc && cp -R share/icons/hicolor /app/share/icons/ && cp -R share/doc/mailcraft /app/share/doc/
     sources:
       - type: dir

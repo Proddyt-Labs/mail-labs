@@ -6,7 +6,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Stops a fake server's listening thread when the fake is dropped, so a test run doesn't keep
@@ -293,6 +293,12 @@ type StartTls = Arc<dyn Fn(Box<dyn MailIo>) -> Box<dyn MailIo> + Send + Sync>;
 pub(crate) struct ImapWorld {
     pub(crate) user: String,
     pub(crate) password: String,
+    /// Scripted password-authentication verdicts; DROP closes the connection.
+    pub(crate) password_replies: Vec<String>,
+    /// Release later greetings explicitly, so cancellation tests need no timing assumption.
+    pub(crate) greeting_barrier_after_first: Option<Arc<Barrier>>,
+    /// PLAIN availability and LOGINDISABLED for the connection after a scripted password reply.
+    pub(crate) password_methods_after_reply: Option<(bool, bool)>,
     /// The access token that signs `user` in (XOAUTH2); empty for a server that takes none.
     pub(crate) token: String,
     /// Say the token may come with the command (SASL-IR).
@@ -347,8 +353,39 @@ pub(crate) struct ImapWorld {
     pub(crate) gmail_categories: Vec<(String, u32, String)>,
     /// Gmail's search finds messages marked as deleted too, `UNDELETED` or not.
     pub(crate) gmail_finds_deleted: bool,
+    /// For a server that behaves as Gmail does: the mailbox, the UID and what goes between the
+    /// parentheses of `X-GM-LABELS (…)` for each message that has labels (#1153), as it stands, so
+    /// that a test can write anything there; a message not named has `X-GM-LABELS ()`.
+    pub(crate) gmail_labels: Vec<(String, u32, String)>,
+    /// Don't know STATUS: answer BAD to it, as a very old server would.
+    pub(crate) no_status: bool,
+    /// Say nothing more, and keep the connection open, when more than this many STATUS commands
+    /// come at once (#2160).
+    pub(crate) stall_on_status_over: Option<usize>,
+    /// Most connections open at once; one more is told BYE.
+    pub(crate) max_sessions: Option<usize>,
+    pub(crate) open_sessions: usize,
+    /// The most STATUS commands that came at once (the one read and those waiting behind it).
+    pub(crate) status_at_once: usize,
+    /// Know IDLE (RFC 2177), and say so. While a client idles, every line in `idle_events` is
+    /// sent to it, once, as the server's own news (`* 3 EXISTS`).
+    pub(crate) idle: bool,
+    pub(crate) idle_events: Vec<String>,
+    /// End the next IDLE the way a server may on its own (the tagged OK), after this many polls
+    /// of 20 ms; `None` for never.
+    pub(crate) idle_ends_after: Option<usize>,
+    /// Hang up on an idling client, once, after this many polls of 20 ms.
+    pub(crate) idle_hangs_up_after: Option<usize>,
+    /// How many clients are idling now, and how many IDLE commands have been taken in all.
+    pub(crate) idling: usize,
+    pub(crate) idles: usize,
     /// The mailboxes subscribed to.
     pub(crate) subscribed: Vec<String>,
+    /// Personal IMAP namespace `(prefix, delimiter)` to advertise via `NAMESPACE`.
+    pub(crate) namespace: Option<(String, String)>,
+    /// What follows the personal namespace in the `NAMESPACE` answer: the other users' and the
+    /// shared namespaces as they stand (`(("shared/" "/")) NIL`); empty for `NIL NIL`.
+    pub(crate) namespace_others: String,
     /// Every line received.
     pub(crate) log: Vec<String>,
     pub(crate) connections: usize,
@@ -364,8 +401,10 @@ impl ImapWorld {
         let can_move = if self.can_move { " MOVE" } else { "" };
         let uidplus = if self.uidplus { " UIDPLUS" } else { "" };
         let gmail = if self.gmail { " X-GM-EXT-1" } else { "" };
+        let idle = if self.idle { " IDLE" } else { "" };
+        let namespace = if self.namespace.is_some() { " NAMESPACE" } else { "" };
         let no_login = if self.login_disabled { " LOGINDISABLED" } else { "" };
-        format!("IMAP4rev1 SPECIAL-USE{xoauth2}{plain}{sasl_ir}{starttls}{can_move}{uidplus}{gmail}{no_login}")
+        format!("IMAP4rev1 SPECIAL-USE{xoauth2}{plain}{sasl_ir}{starttls}{can_move}{uidplus}{gmail}{idle}{namespace}{no_login}")
     }
 
     pub(crate) fn mailbox(&mut self, raw: &str) -> &mut FakeMailbox {
@@ -392,12 +431,19 @@ pub(crate) struct SmtpWorld {
     pub(crate) password: String,
     /// Offer AUTH PLAIN and LOGIN, and insist on a sign-in before taking mail.
     pub(crate) auth: bool,
+    /// With `auth`: offer a sign-in and take mail without one all the same (a relay).
+    pub(crate) auth_optional: bool,
     /// The access token that signs `user` in (XOAUTH2, insisted on likewise); empty for a server that takes none.
     pub(crate) token: String,
     /// Say STARTTLS is on offer (it isn't: what follows the go-ahead is no handshake).
     pub(crate) offer_starttls: bool,
     /// Recipients to answer 550 for.
     pub(crate) refuse: Vec<String>,
+    /// With `auth` and `auth_optional`: take MAIL FROM, then refuse every recipient of a connection that hasn't
+    /// signed in as a relay does ("Relay access denied").
+    pub(crate) deny_relay: bool,
+    /// What to answer once a message is in, instead of taking it: a refusal of it (`550 …`, `451 …`).
+    pub(crate) after_data: String,
     pub(crate) delivered: Vec<Delivery>,
     /// Every line received (not the messages).
     pub(crate) log: Vec<String>,
@@ -433,6 +479,11 @@ impl<W: Send + 'static> Fake<W> {
             }
         });
         Fake { port, _stop: stop, world }
+    }
+
+    /// The state itself, for a thread of the test's own to change.
+    pub(crate) fn world_handle(&self) -> Arc<Mutex<W>> {
+        self.world.clone()
     }
 
     /// The server's state, to set up or to look at.
@@ -539,15 +590,39 @@ fn quote(name: &str) -> String {
 /// What a server that behaves as Gmail does adds to a message's UID for its `X-GM-MSGID`.
 pub(crate) const GMAIL_IDS: u64 = 1_500_000_000_000_000_000;
 
+/// Frees the session's place (see `max_sessions`) however the connection ends.
+struct SessionEnd(Arc<Mutex<ImapWorld>>);
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        if let Ok(mut world) = self.0.lock() {
+            world.open_sessions = world.open_sessions.saturating_sub(1);
+        }
+    }
+}
+
 fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
-    let mut reader: BufReader<Box<dyn MailIo>> = BufReader::new(Box::new(stream));
+    let socket = stream.try_clone().ok();
+    // Big enough to hold a whole pipelined batch the client wrote at once (see the STATUS count below).
+    let mut reader: BufReader<Box<dyn MailIo>> = BufReader::with_capacity(1 << 20, Box::new(stream));
     let mut secured = false;
-    let greeting = {
+    let (greeting, barrier) = {
         let mut world = shared.lock().unwrap();
         world.connections += 1;
+        if world.max_sessions.is_some_and(|most| world.open_sessions >= most) {
+            drop(world);
+            let _ = reader.get_mut().write_all(b"* BYE too many sessions\r\n");
+            return;
+        }
+        world.open_sessions += 1;
         // STARTTLS is only told to those who ask.
-        format!("* OK [CAPABILITY {}] fake ready\r\n", world.capabilities(false).replace(" STARTTLS", ""))
+        let barrier = (world.connections > 1).then(|| world.greeting_barrier_after_first.clone()).flatten();
+        (format!("* OK [CAPABILITY {}] fake ready\r\n", world.capabilities(false).replace(" STARTTLS", "")), barrier)
     };
+    if let Some(barrier) = barrier {
+        barrier.wait();
+    }
+    let _session = SessionEnd(shared.clone());
     let _ = reader.get_mut().write_all(greeting.as_bytes());
     let mut signed_in = false;
     let mut open: Option<usize> = None;
@@ -561,6 +636,21 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
         let mut reply = Vec::new();
         if world.hang_up_on.as_ref().is_some_and(|text| line.contains(text.as_str())) {
             return;
+        }
+        if verb.eq_ignore_ascii_case("STATUS") {
+            // The client writes a batch in one piece and the buffer (see its size above) holds it
+            // whole. No read timeouts to wait for the rest: a socket that timed out is not safe to
+            // read on Windows.
+            let waiting = String::from_utf8_lossy(reader.buffer())
+                .lines()
+                .filter(|l| l.split(' ').nth(1).is_some_and(|v| v.eq_ignore_ascii_case("STATUS")))
+                .count();
+            world.status_at_once = world.status_at_once.max(waiting + 1);
+            if world.stall_on_status_over.is_some_and(|most| waiting + 1 > most) {
+                drop(world);
+                while read_line(&mut reader).is_some() {}
+                return;
+            }
         }
         if world.stall_on.as_ref().is_some_and(|text| line.contains(text.as_str())) {
             drop(world);
@@ -587,6 +677,14 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
         }
         match verb.to_ascii_uppercase().as_str() {
             "CAPABILITY" => reply.extend(format!("* CAPABILITY {}\r\n{tag} OK done\r\n", world.capabilities(secured)).bytes()),
+            "NAMESPACE" => {
+                if let Some((prefix, delimiter)) = &world.namespace {
+                    let others = if world.namespace_others.is_empty() { "NIL NIL" } else { world.namespace_others.as_str() };
+                    reply.extend(format!("* NAMESPACE ((\"{prefix}\" \"{delimiter}\")) {others}\r\n{tag} OK done\r\n").bytes());
+                } else {
+                    reply.extend(format!("{tag} BAD not offered\r\n").bytes());
+                }
+            }
             "STARTTLS" if world.offer_starttls => {
                 let upgrade = world.starttls_upgrade.clone();
                 drop(world);
@@ -601,10 +699,25 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                 return;
             }
             "LOGIN" => {
+                if !world.password_replies.is_empty() {
+                    let answer = world.password_replies.remove(0);
+                    if let Some((plain, disabled)) = world.password_methods_after_reply.take() {
+                        (world.plain, world.login_disabled) = (plain, disabled);
+                    }
+                    if answer == "DROP" {
+                        return;
+                    }
+                    reply.extend(format!("{tag} {answer}\r\n").bytes());
+                    drop(world);
+                    let _ = reader.get_mut().write_all(&reply);
+                    continue;
+                }
                 let given = words(args);
                 if given == [world.user.clone(), world.password.clone()] {
                     signed_in = true;
-                    reply.extend(format!("{tag} OK welcome\r\n").bytes());
+                    // The list restated in the OK, as a server whose list doesn't change may: the
+                    // client need not ask again to know what is offered once signed in.
+                    reply.extend(format!("{tag} OK [CAPABILITY {}] welcome\r\n", world.capabilities(secured)).bytes());
                 } else {
                     // A careless server: it repeats the password it was sent.
                     let password = given.get(1).cloned().unwrap_or_default();
@@ -615,6 +728,8 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                 let (mechanism, with_command) = args.split_once(' ').unwrap_or((args, ""));
                 if world.plain && mechanism.eq_ignore_ascii_case("PLAIN") {
                     let (user, password) = (world.user.clone(), world.password.clone());
+                    let scripted = (!world.password_replies.is_empty()).then(|| world.password_replies.remove(0));
+                    let caps = world.capabilities(secured);
                     drop(world);
                     let payload = if with_command.is_empty() {
                         let _ = reader.get_mut().write_all(b"+ \r\n");
@@ -625,8 +740,21 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                         with_command.to_string()
                     };
                     let expected = mailcraft_charset::base64::STANDARD.encode(format!("\0{user}\0{password}").as_bytes());
+                    if let Some(answer) = scripted {
+                        {
+                            let mut world = shared.lock().unwrap();
+                            if let Some((plain, disabled)) = world.password_methods_after_reply.take() {
+                                (world.plain, world.login_disabled) = (plain, disabled);
+                            }
+                        }
+                        if answer == "DROP" {
+                            return;
+                        }
+                        let _ = reader.get_mut().write_all(format!("{tag} {answer}\r\n").as_bytes());
+                        continue;
+                    }
                     signed_in = payload == expected;
-                    let verdict = if signed_in { "OK welcome" } else { "NO [AUTHENTICATIONFAILED] refused" };
+                    let verdict = if signed_in { format!("OK [CAPABILITY {caps}] welcome") } else { "NO [AUTHENTICATIONFAILED] refused".to_string() };
                     let _ = reader.get_mut().write_all(format!("{tag} {verdict}\r\n").as_bytes());
                     continue;
                 }
@@ -634,6 +762,7 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                     reply.extend(format!("{tag} NO [CANNOT] no such way to sign in\r\n").bytes());
                 } else {
                     let (user, token) = (world.user.clone(), world.token.clone());
+                    let caps = world.capabilities(secured);
                     // The rest of the exchange is read without holding the state.
                     drop(world);
                     let payload = if with_command.is_empty() {
@@ -647,7 +776,7 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                     let (given_user, given_token) = bearer(&payload);
                     if (given_user, &given_token) == (user, &token) {
                         signed_in = true;
-                        let _ = reader.get_mut().write_all(format!("{tag} OK welcome\r\n").as_bytes());
+                        let _ = reader.get_mut().write_all(format!("{tag} OK [CAPABILITY {caps}] welcome\r\n").as_bytes());
                     } else {
                         // The reasons, and after the client's empty line the verdict. A careless
                         // server: it repeats the token it was sent.
@@ -689,6 +818,86 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                         );
                         reply.extend(format!("* OK [UIDVALIDITY {}] UIDs valid\r\n* OK [UIDNEXT {next}] next\r\n", mailbox.uid_validity).bytes());
                         reply.extend(format!("{tag} OK [{}] done\r\n", if read_only { "READ-ONLY" } else { "READ-WRITE" }).bytes());
+                    }
+                    None => reply.extend(format!("{tag} NO [NONEXISTENT] no such mailbox\r\n").bytes()),
+                }
+            }
+            // The server tells of changes until the client says DONE (RFC 2177).
+            "IDLE" if world.idle && open.is_some() => {
+                world.idles += 1;
+                world.idling += 1;
+                drop(world);
+                if reader.get_mut().write_all(b"+ idling\r\n").is_err() {
+                    return;
+                }
+                if let Some(socket) = &socket {
+                    let _ = socket.set_read_timeout(Some(Duration::from_millis(20)));
+                }
+                let mut polls = 0usize;
+                let ended = loop {
+                    let news: Vec<String> = std::mem::take(&mut shared.lock().unwrap().idle_events);
+                    for line in news {
+                        if reader.get_mut().write_all(format!("{line}\r\n").as_bytes()).is_err() {
+                            shared.lock().unwrap().idling -= 1;
+                            return;
+                        }
+                    }
+                    polls += 1;
+                    if shared.lock().unwrap().idle_hangs_up_after.is_some_and(|after| polls > after) {
+                        let mut world = shared.lock().unwrap();
+                        world.idle_hangs_up_after = None;
+                        world.idling -= 1;
+                        return;
+                    }
+                    if shared.lock().unwrap().idle_ends_after.is_some_and(|after| polls > after) {
+                        shared.lock().unwrap().idle_ends_after = None;
+                        break "by itself";
+                    }
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            shared.lock().unwrap().idling -= 1;
+                            return;
+                        }
+                        Ok(_) => {
+                            shared.lock().unwrap().log.push(line.trim_end().to_string());
+                            if line.trim().eq_ignore_ascii_case("DONE") {
+                                break "by the client";
+                            }
+                        }
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                        Err(_) => {
+                            shared.lock().unwrap().idling -= 1;
+                            return;
+                        }
+                    }
+                };
+                if let Some(socket) = &socket {
+                    let _ = socket.set_read_timeout(None);
+                }
+                shared.lock().unwrap().idling -= 1;
+                let _ = ended;
+                if reader.get_mut().write_all(format!("{tag} OK IDLE terminated\r\n").as_bytes()).is_err() {
+                    return;
+                }
+                continue;
+            }
+            // What a mailbox holds, without opening it (RFC 3501 §6.3.10).
+            "STATUS" if !world.no_status => {
+                let name = words(args).into_iter().next().unwrap_or_default();
+                match world.mailboxes.iter().find(|m| m.raw == name && !m.flags.contains("\\Noselect")) {
+                    Some(mailbox) => {
+                        let next = mailbox.next_uid.max(mailbox.messages.iter().map(|m| m.uid).max().unwrap_or(0) + 1);
+                        let unseen = mailbox.messages.iter().filter(|m| !m.has("\\Seen")).count();
+                        reply.extend(
+                            format!(
+                                "* STATUS {} (MESSAGES {} UIDNEXT {next} UIDVALIDITY {} UNSEEN {unseen})\r\n{tag} OK done\r\n",
+                                quote(&mailbox.raw),
+                                mailbox.messages.len(),
+                                mailbox.uid_validity
+                            )
+                            .bytes(),
+                        );
                     }
                     None => reply.extend(format!("{tag} NO [NONEXISTENT] no such mailbox\r\n").bytes()),
                 }
@@ -878,6 +1087,7 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                 let (whole, header) = (items.contains("BODY.PEEK[]"), items.contains("BODY.PEEK[HEADER]"));
                 let mut refused = !fetch.eq_ignore_ascii_case("FETCH");
                 let messages = open.and_then(|i| world.mailboxes.get(i)).map_or(&[][..], |m| &m.messages[..]);
+                let open_raw = open.and_then(|i| world.mailboxes.get(i)).map_or("", |m| m.raw.as_str());
                 for (index, message) in messages.iter().enumerate().filter(|(_, m)| in_set(set, m.uid)) {
                     let (seq, uid, flags) = (index + 1, message.uid, &message.flags);
                     if whole && world.hang_up_at_uid == Some(uid) {
@@ -908,9 +1118,15 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                     } else if items.contains("RFC822.SIZE") {
                         let size = message.claimed_size.unwrap_or(message.body.len() as u64);
                         reply.extend(format!("* {seq} FETCH (UID {uid} RFC822.SIZE {size})\r\n").bytes());
-                    } else if world.gmail && items.contains("X-GM-MSGID") {
-                        let id = GMAIL_IDS + u64::from(uid);
-                        reply.extend(format!("* {seq} FETCH (FLAGS ({flags}) UID {uid} X-GM-MSGID {id})\r\n").bytes());
+                    } else if world.gmail && (items.contains("X-GM-MSGID") || items.contains("X-GM-LABELS")) {
+                        let id = if items.contains("X-GM-MSGID") { format!(" X-GM-MSGID {}", GMAIL_IDS + u64::from(uid)) } else { String::new() };
+                        let labels = if items.contains("X-GM-LABELS") {
+                            let said = world.gmail_labels.iter().find(|(at, u, _)| at == open_raw && *u == uid).map_or("", |(_, _, l)| l.as_str());
+                            format!(" X-GM-LABELS ({said})")
+                        } else {
+                            String::new()
+                        };
+                        reply.extend(format!("* {seq} FETCH (FLAGS ({flags}) UID {uid}{id}{labels})\r\n").bytes());
                     } else {
                         reply.extend(format!("* {seq} FETCH (FLAGS ({flags}) UID {uid})\r\n").bytes());
                     }
@@ -1020,7 +1236,7 @@ fn serve_smtp(stream: TcpStream, shared: Arc<Mutex<SmtpWorld>>) {
                 continue;
             }
         } else if upper.starts_with("MAIL FROM:") {
-            if (world.auth || !world.token.is_empty()) && !signed_in {
+            if ((world.auth && !world.auth_optional) || !world.token.is_empty()) && !signed_in {
                 "530 5.7.0 sign in first".to_string()
             } else {
                 from = path(&line);
@@ -1029,7 +1245,9 @@ fn serve_smtp(stream: TcpStream, shared: Arc<Mutex<SmtpWorld>>) {
             }
         } else if upper.starts_with("RCPT TO:") {
             let address = path(&line);
-            if world.refuse.contains(&address) {
+            if world.deny_relay && !signed_in {
+                "554 5.7.1 <Relay access denied>".to_string()
+            } else if world.refuse.contains(&address) {
                 "550 5.1.1 no such user".to_string()
             } else {
                 recipients.push(address);
@@ -1043,8 +1261,16 @@ fn serve_smtp(stream: TcpStream, shared: Arc<Mutex<SmtpWorld>>) {
             let _ = out.write_all(b"354 go ahead\r\n");
             let Some(data) = read_data(&mut reader) else { return };
             let delivery = Delivery { from: std::mem::take(&mut from), recipients: std::mem::take(&mut recipients), data };
-            shared.lock().unwrap().delivered.push(delivery);
-            let _ = out.write_all(b"250 2.0.0 queued\r\n");
+            let mut world = shared.lock().unwrap();
+            if world.after_data.is_empty() {
+                world.delivered.push(delivery);
+                drop(world);
+                let _ = out.write_all(b"250 2.0.0 queued\r\n");
+            } else {
+                let refusal = format!("{}\r\n", world.after_data);
+                drop(world);
+                let _ = out.write_all(refusal.as_bytes());
+            }
             continue;
         } else if upper == "RSET" {
             from.clear();

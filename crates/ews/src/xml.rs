@@ -44,10 +44,19 @@ pub const MAX_TEXT: usize = 8_192;
 /// Longest text kept of a `MimeContent` (bytes): a whole message in base64, which the answer to
 /// `GetItem` carries in one element. (Charged at its real size, like any text.)
 pub const MAX_MIME_TEXT: usize = 16 * 1024 * 1024;
+/// Longest text kept of an item's `Body` or `TextBody` (bytes): the notes of an appointment, which
+/// the mailbox keeps up to 100,000 characters of. A longer one is empty and [`Node::text_cut`].
+pub const MAX_BODY_TEXT: usize = 512 * 1024;
 /// Longest text kept of a `SyncState` (bytes): the server's own record of what a folder's client
 /// has, which grows with the folder (a compressed list of the items it has told of): a large
 /// folder's runs to some tens of kilobytes.
 pub const MAX_SYNC_STATE: usize = 1024 * 1024;
+/// Longest text kept of a `Value` inside a `DictionaryValue` (bytes, counted as it reads once its
+/// references are resolved, like any text): a user configuration's entry, among them the HTML
+/// signature of Outlook on the web. That reader holds it to a smaller size of its own
+/// ([`mailcraft_model::sync::MAX_SIGNATURE_HTML`]), so a signature somewhat past that is still
+/// read whole and refused by it; a text past this one is empty and [`Node::text_cut`].
+pub const MAX_DICTIONARY_TEXT: usize = 96 * 1024;
 /// What an element costs besides its name, attributes and text: the size of a node and the
 /// allocator's share of the block that holds it in its parent's `children`. (The vectors of a
 /// node are shrunk to fit when it is closed, so that a vector's spare room is no further cost.)
@@ -92,6 +101,9 @@ pub struct Node {
     /// The text directly inside it; empty when there is none, or it is longer than is kept, or
     /// it holds a reference to who knows what.
     pub text: String,
+    /// Its text was left out for being longer than is kept, or for a reference in it: `text` is
+    /// empty then, and a reader that must not take that for an empty value can tell (#566).
+    pub text_cut: bool,
     /// The elements inside it.
     pub children: Vec<Node>,
 }
@@ -272,6 +284,7 @@ impl Walk {
         let Some(mut done) = self.stack.pop() else { return Err(Malformed) };
         if done.spoiled {
             done.node.text.clear();
+            done.node.text_cut = true;
         }
         // (The room a vector grew by is not kept: a node is what it holds.)
         done.node.children.shrink_to_fit();
@@ -287,10 +300,13 @@ impl Walk {
 
     fn text(&mut self, text: &str) -> Result<(), Malformed> {
         let text = clean(text);
+        let in_dictionary = self.stack.iter().rev().nth(1).is_some_and(|parent| parent.node.name == "DictionaryValue");
         let Some(open) = self.stack.last_mut() else { return Ok(()) };
         let cap = match open.node.name.as_str() {
             "MimeContent" => MAX_MIME_TEXT,
             "SyncState" => MAX_SYNC_STATE,
+            "Value" if in_dictionary => MAX_DICTIONARY_TEXT,
+            "Body" | "TextBody" => MAX_BODY_TEXT,
             _ => MAX_TEXT,
         };
         if open.node.text.len().saturating_add(text.len()) > cap {

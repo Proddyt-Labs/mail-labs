@@ -1287,43 +1287,52 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mailcraft-assuan"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
+name = "mailcraft-ber"
+version = "0.16.0"
+
+[[package]]
 name = "mailcraft-charset"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "encoding_rs",
 ]
 
 [[package]]
 name = "mailcraft-dav"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
+ "mailcraft-link",
  "mailcraft-model",
+ "mailcraft-names",
  "quick-xml",
 ]
 
 [[package]]
 name = "mailcraft-engine"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "image",
  "libc",
  "log",
+ "mailcraft-ber",
  "mailcraft-charset",
  "mailcraft-html",
  "mailcraft-i18n",
  "mailcraft-ical",
  "mailcraft-mime",
+ "mailcraft-mime-model",
  "mailcraft-model",
  "mailcraft-names",
  "mailcraft-openpgp",
  "mailcraft-pst",
  "mailcraft-smime",
+ "mailcraft-spell",
  "mailcraft-time",
  "mailcraft-vcard",
  "ring",
@@ -1331,17 +1340,21 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "thiserror",
+ "unicode-general-category",
  "unicode-segmentation",
+ "zeroize",
 ]
 
 [[package]]
 name = "mailcraft-ews"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "hmac 0.13.0",
  "log",
- "mailcraft-mime",
+ "mailcraft-mime-model",
  "mailcraft-model",
+ "mailcraft-oab",
+ "mailcraft-smime",
  "mailcraft-time",
  "md-5 0.11.0",
  "md4",
@@ -1364,17 +1377,24 @@ dependencies = [
  "mailcraft-jmap",
  "mailcraft-link",
  "mailcraft-mime",
+ "mailcraft-mime-model",
  "mailcraft-model",
+ "mailcraft-oab",
  "mailcraft-openpgp",
  "mailcraft-proto",
  "mailcraft-pst",
  "mailcraft-smime",
+ "mailcraft-spell",
+ "mailcraft-tnef",
  "mailcraft-vcard",
+ "mailcraft-zimbra",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]
 name = "mailcraft-html"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "mailcraft-link",
  "mailcraft-names",
@@ -1383,11 +1403,11 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-i18n"
-version = "0.12.0"
+version = "0.16.0"
 
 [[package]]
 name = "mailcraft-ical"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "mailcraft-model",
  "mailcraft-time",
@@ -1395,38 +1415,60 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-jmap"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "log",
- "mailcraft-mime",
+ "mailcraft-jmap-types",
+ "mailcraft-mime-model",
  "mailcraft-model",
  "mailcraft-time",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mailcraft-jmap-types"
+version = "0.16.0"
+dependencies = [
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "mailcraft-link"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "mailcraft-names",
 ]
 
 [[package]]
 name = "mailcraft-mime"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
+ "mailcraft-ber",
  "mailcraft-charset",
  "mailcraft-html",
- "mailcraft-model",
  "mailcraft-time",
+ "mailcraft-tnef",
  "thiserror",
 ]
 
 [[package]]
+name = "mailcraft-mime-model"
+version = "0.16.0"
+dependencies = [
+ "mailcraft-html",
+ "mailcraft-mime",
+ "mailcraft-model",
+ "mailcraft-time",
+]
+
+[[package]]
 name = "mailcraft-model"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "mailcraft-charset",
+ "mailcraft-html",
  "mailcraft-i18n",
  "mailcraft-link",
  "mailcraft-names",
@@ -1438,22 +1480,30 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-names"
-version = "0.12.0"
+version = "0.16.0"
+
+[[package]]
+name = "mailcraft-oab"
+version = "0.16.0"
 
 [[package]]
 name = "mailcraft-openpgp"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
+ "aes-kw",
+ "hkdf",
  "mailcraft-names",
  "pgp",
+ "rand_core 0.6.4",
  "sha2 0.10.9",
  "sha3",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
 name = "mailcraft-proto"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "log",
  "mailcraft-charset",
@@ -1462,22 +1512,24 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-pst"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "mailcraft-charset",
 ]
 
 [[package]]
 name = "mailcraft-smime"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "aes 0.9.4",
+ "aes-gcm",
  "cbc",
  "cms",
  "const-oid 0.10.2",
  "der 0.8.3",
  "des 0.9.0",
  "hmac 0.13.0",
+ "mailcraft-ber",
  "mailcraft-charset",
  "mailcraft-model",
  "mailcraft-time",
@@ -1495,8 +1547,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "mailcraft-spell"
+version = "0.16.0"
+
+[[package]]
 name = "mailcraft-time"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "jiff",
  "js-sys",
@@ -1504,13 +1560,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "mailcraft-tnef"
+version = "0.16.0"
+dependencies = [
+ "mailcraft-charset",
+ "mailcraft-pst",
+]
+
+[[package]]
 name = "mailcraft-vcard"
-version = "0.12.0"
+version = "0.16.0"
 dependencies = [
  "mailcraft-charset",
  "mailcraft-model",
  "mailcraft-names",
  "mailcraft-time",
+]
+
+[[package]]
+name = "mailcraft-zimbra"
+version = "0.16.0"
+dependencies = [
+ "mailcraft-ews",
+ "mailcraft-model",
+ "serde_json",
 ]
 
 [[package]]
@@ -1818,9 +1891,9 @@ dependencies = [
 
 [[package]]
 name = "pgp"
-version = "0.21.0"
+version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae70f4d9325a391db30d115d6191a7bb67cec856aa0bba131290f0c4e09a532a"
+checksum = "c7275cbf21850789239e1be05d9a887e6bba6aa8085a81be09ca021c8379baef"
 dependencies = [
  "aead",
  "aes 0.8.4",
@@ -2589,6 +2662,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
 
 [[package]]
 name = "unicode-ident"

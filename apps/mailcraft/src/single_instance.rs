@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mailcraft_engine::io::Format;
+use mailcraft_engine::mailbox_lock::{Taken, beside, lock};
 use serde_json::{Value, json};
 
 use crate::control_server::{keys_match, random_key, write_key_file};
@@ -127,33 +128,9 @@ impl Claimer {
     }
 }
 
-/// Another MailCraft holds the lock.
-struct Taken;
-
 /// `path` whole, as two spellings of one file are compared.
 fn whole_path(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// The lock beside `mailbox`: `Ok(None)` when there is no lock to be had (no lock file, a file
-/// system without locks).
-fn lock(mailbox: &Path) -> Result<Option<File>, Taken> {
-    let lock_path = beside(mailbox, "lock");
-    let file = match OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) {
-        Ok(f) => f,
-        Err(e) => {
-            log::warn!("no lock file {} ({e}): not guarding against a second window", lock_path.display());
-            return Ok(None);
-        }
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Err(Taken),
-        Err(TryLockError::Error(e)) => {
-            log::warn!("{} can't be locked ({e}): not guarding against a second window", lock_path.display());
-            Ok(None)
-        }
-    }
 }
 
 impl Guard {
@@ -220,7 +197,7 @@ impl Guard {
         // Later starts on the new one reach this window, and on the old one nobody.
         let info = match (&taken, &held.told) {
             (Some((path, _)), Some(told)) => {
-                let info = beside(path, "instance");
+                let info = beside(&mailcraft_engine::mailbox_lock::resolved(path), "instance");
                 match write_key_file(&info, told) {
                     Ok(()) => Some(info),
                     Err(e) => {
@@ -245,21 +222,14 @@ pub fn none() -> Guard {
     unguarded(None)
 }
 
-/// `<mailbox>.<what>`, beside the mailbox.
-pub(crate) fn beside(mailbox: &Path, what: &str) -> PathBuf {
-    let mut name = mailbox.file_name().unwrap_or_default().to_os_string();
-    name.push(".");
-    name.push(what);
-    mailbox.with_file_name(name)
-}
-
 /// Take the mailbox, or hand `args` (files, `mailto:` links) to the MailCraft that has it.
 pub fn start(mailbox: &Path, args: &[String]) -> Start {
     start_within(mailbox, args, REACH)
 }
 
 pub(crate) fn start_within(mailbox: &Path, args: &[String], reach: Duration) -> Start {
-    let (lock_path, info_path) = (beside(mailbox, "lock"), beside(mailbox, "instance"));
+    let (lock_path, info_path) =
+        (mailcraft_engine::mailbox_lock::lock_path(mailbox), beside(&mailcraft_engine::mailbox_lock::resolved(mailbox), "instance"));
     if let Some(dir) = lock_path.parent() {
         let _ = mailcraft_engine::store::create_private_dir_all(dir);
     }

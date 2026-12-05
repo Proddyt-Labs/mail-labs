@@ -14,7 +14,7 @@ section: mail
 priority: optional
 maintainer: ${MAILCRAFT_MAINTAINER}
 vendor: MailCraft contributors
-homepage: https://github.com/UCS-Care-Group/mailcraft
+homepage: https://github.com/UCSLabs/mailcraft
 license: MIT OR Apache-2.0
 description: |-
   Open-source, native mail, calendar, contacts and tasks program that works the way Outlook users expect.
@@ -77,6 +77,8 @@ contents:
   - src: ${STAGE}/usr/bin/mailcraft-cli
     dst: /usr/bin/mailcraft-cli
     file_info: { mode: 0755 }
+  # The tree includes usr/share/doc/mailcraft: NOTICE and LICENSE-en_US-dictionary.txt
+  # (the SCOWL copyright notice), staged by package.sh next to the other licence files.
   - src: ${STAGE}/usr/share/
     dst: /usr/share/
     type: tree

@@ -380,6 +380,40 @@ mod in_step {
         found(guard.as_ref().unwrap(), query, words::ALL)
     }
 
+    /// Mail that came reads into the index at once only as much HTML as [`READ_NOW_WORK`] holds
+    /// (seventh review, GHSA-xh67-66vf-wmp6): the rest goes to the background, and a search made
+    /// meanwhile counts what it couldn't read of it, never takes it for no match.
+    #[test]
+    fn mail_that_came_is_read_into_the_index_within_a_budget() {
+        let tmp = Temp::new("read-now-budget");
+        let (path, first, _) = kept(&tmp);
+        let mut s = session(&path);
+        s.wait_for_word_index();
+        let folder = s.mailbox.folders.iter().find(|f| f.account == first && f.kind == FolderKind::Inbox).unwrap().id;
+        let sheet = "<style>@media (max-width:600px){.c{color:#123}} @media (prefers-color-scheme: dark){.c{color:#eee}}</style>";
+        let para = "<p class=c>Autumn offers on everything in store, this week only.</p>";
+        let filler = para.repeat((1 << 20) / para.len());
+        for i in 0..12 {
+            let mut m = message(0, &format!("Offer {i}"), "Shop", "");
+            (m.folder, m.account) = (folder, first);
+            m.body.html = Some(format!("{sheet}<p>Quokkaoffer {i}</p>{filler}"));
+            s.mailbox.add_message(m).unwrap();
+        }
+        s.search_work = 0;
+        s.view.search = "zebrafish".into();
+        s.view.scope = crate::Scope::Everywhere;
+        let before = mailcraft_model::shown::remembered::worked();
+        let _ = s.rows();
+        let worked = mailcraft_model::shown::remembered::worked() - before;
+        // Four looks of a megabyte each: four bodies' worth, the fifth begun within it.
+        assert!((1..=5).contains(&worked), "{worked} bodies read at once");
+        // What wasn't read is said to be unsearched (unless the background has read it already).
+        assert!(s.unsearched <= 12 - worked, "{} unsearched", s.unsearched);
+        s.wait_for_word_index();
+        s.view.search = "quokkaoffer".into();
+        assert_eq!((s.rows().len(), s.unsearched), (12, 0), "the background read the rest");
+    }
+
     /// #301: a whole address after `from:` finds that sender's mail alone, answered from the word
     /// index: its words narrow the messages, and the address is looked at on each.
     #[test]
@@ -512,6 +546,32 @@ mod in_step {
         let _ = third.rows();
         assert!(third.words().is_none());
         assert!(super::super::remove(&path).is_ok() && !file.exists());
+    }
+
+    /// The mail of an online archive is kept on this computer in no form, its words neither: the
+    /// index on the disk leaves it out, and a search finds it in memory (#1834 review).
+    #[test]
+    fn an_online_archives_mail_keeps_its_words_off_the_disk() {
+        let tmp = Temp::new("archive");
+        let (path, _, _) = kept(&tmp);
+        let mut s = session(&path);
+        let ews = mailcraft_model::EwsServer { url: "https://mail.example.org/EWS/Exchange.asmx".into(), ..Default::default() };
+        let owner = s.mailbox.add_account(Account {
+            name: "Exchange".into(),
+            email: "avery@corp.example".into(),
+            kind: mailcraft_model::AccountKind::Exchange,
+            ews: Some(ews),
+            ..Default::default()
+        });
+        let archive = s.mailbox.add_archive(owner).unwrap();
+        let folder = s.mailbox.add_folder(archive, None, "2019").unwrap();
+        let budget = s.mailbox.add_message(Message { folder, account: archive, ..message(0, "Budget", "Kit", "The quetzal figures.") }).unwrap();
+        s.mailbox_changed();
+        assert_eq!(finds(&mut s, "quetzal"), Vec::<Id>::new(), "not in the index");
+        assert!(s.words().unwrap().complete(), "and not waiting for it either");
+        let file = crate::store::words_file(&path);
+        assert!(!std::fs::read(&file).unwrap().windows(7).any(|w| w == b"quetzal"), "nor in its file");
+        assert!(s.rows().iter().any(|r| r.members.contains(&budget)), "found all the same");
     }
 
     #[test]
@@ -828,4 +888,30 @@ fn the_fingerprint_follows_what_the_sender_hid() {
     assert_ne!(fingerprint(&plain), fingerprint(&hiding));
     assert_ne!(fingerprint(&hiding), fingerprint(&other));
     assert_eq!(fingerprint(&plain), fingerprint(&Message { hidden_text: String::new(), ..plain.clone() }));
+}
+
+#[test]
+fn the_index_reads_what_the_pane_shows_its_html_kept_on_disk_or_not() {
+    let mut m = message(5, "Friday", "Ada", "Wire the money today.");
+    let html = "<p>Lunch on Friday?</p>";
+    m.body.html = Some(html.into());
+    let doc = |text: &str| Doc::of(&m, text).words.into_iter().map(|(w, _)| w).collect::<Vec<_>>();
+    let shown = body_in_memory(&m).unwrap().into_owned();
+    assert_eq!(shown, "Lunch on Friday?");
+    let words = doc(&shown);
+    assert!(words.contains(&"lunch".to_string()) && !words.contains(&"money".to_string()), "{words:?}");
+    // Its HTML kept on disk, its short text in memory: read from there, the same fingerprint.
+    let r = mailcraft_model::ContentRef { sha256: sha256(html.as_bytes()), len: html.len() as u64 };
+    let mut lean = m.clone();
+    lean.body.html = None;
+    lean.kept = Some(Box::new(mailcraft_model::KeptBody { html: Some(r), ..Default::default() }));
+    assert_eq!(fingerprint(&lean), fingerprint(&m));
+    assert!(body_in_memory(&lean).is_none() && body_on_disk(&lean));
+    assert_eq!(body_text(&lean, &|asked| (*asked == r).then(|| html.as_bytes().to_vec())), "Lunch on Friday?");
+    // HTML that can't be read leaves nothing to read, never the text part beside it.
+    assert_eq!(body_text(&lean, &|_| None), "");
+    // Another HTML is another fingerprint: read again.
+    let mut other = m.clone();
+    other.body.html = Some("<p>Dinner?</p>".into());
+    assert_ne!(fingerprint(&other), fingerprint(&m));
 }

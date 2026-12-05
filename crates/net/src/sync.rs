@@ -14,26 +14,32 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use mailcraft_mime_model::WriteOptions;
+use mailcraft_model::gmail::tidy_labels;
 use mailcraft_model::sync::{
-    FolderDelta, FolderState, GmailSorted, MAX_GMAIL_MOVES, RemoteFlags, SyncPhase, SyncRequest, SyncResult, SyncStage, SyncStep,
+    FolderDelta, FolderState, GmailLabels, GmailSorted, MAX_GMAIL_MOVES, MAX_TRIES, RemoteFlags, RemoteOp, SyncPhase, SyncRequest, SyncResult,
+    SyncStage, SyncStep,
 };
 use mailcraft_model::{Account, Body, FlagStatus, FolderKind, GmailCategory, Id, Message, OAuthProvider, Security, Server};
 use mailcraft_proto::ProtoError;
-use mailcraft_proto::imap::{Fetched, Imap, Mailbox, uid_sets};
+use mailcraft_proto::imap::{Fetched, FolderStatus, Imap, MAX_STATUS_BATCH, Mailbox, uid_sets};
 use mailcraft_time::{Date, DateTime, Timestamp};
 
+use crate::kinds::Others;
 use crate::push::push;
-use crate::send::{Envelope, dated, deliver, open_smtp_with};
+use crate::send::{dated, deliver_all, open_smtp_configured, relay_hint};
 use crate::transport::{self, Patience, Service, Stream};
-use crate::{NetError, kinds, not_signed_in, scrub};
+use crate::{NetError, blank_all, kinds, not_signed_in, scrub};
 use mailcraft_i18n::{Arg, Text, said};
 
 /// Most mailboxes read in one run (#991): as many as a listing of a Microsoft account's folders
 /// holds.
 const MAX_FOLDERS: usize = mailcraft_model::sync::MAX_LISTED_FOLDERS;
+/// Most folders made above one of others' folders to hold it ([`hold`]).
+const MAX_HOLDER_LEVELS: usize = 16;
 /// Most message bytes downloaded in one run whose answer is kept whole ([`sync`]); the rest
 /// comes with the next one.
 const MAX_RUN_BYTES: usize = 256 * 1024 * 1024;
@@ -49,6 +55,10 @@ const MAX_GMAIL_SORTED: usize = 200_000;
 const MAX_GMAIL_FOUND: usize = mailcraft_proto::imap::MAX_GMAIL_FOUND;
 /// Most messages of one mailbox downloaded again in one run (#650).
 const MAX_AGAIN: usize = 100;
+/// How many times a run replaces a broken connection to carry on with the next message (#1581).
+const MAX_RECONNECTS: usize = 5;
+/// One desktop-only authentication retry, with a bounded quiet interval.
+const PASSWORD_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Most new messages handed over in one piece, and most bytes of them...
 const BATCH_MESSAGES: usize = 50;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -75,6 +85,8 @@ pub(crate) struct Limits {
     pub(crate) batch_wait: Duration,
     /// How long the servers are waited for.
     pub(crate) patience: Patience,
+    /// Opt-in initial password authentication retry; never a replay of the run.
+    pub(crate) password_retry_delay: Option<Duration>,
 }
 
 impl Limits {
@@ -89,6 +101,7 @@ impl Limits {
             batch_bytes: BATCH_BYTES,
             batch_wait: BATCH_WAIT,
             patience: Patience::default(),
+            password_retry_delay: None,
         }
     }
 
@@ -139,6 +152,14 @@ pub fn sync_with(request: &SyncRequest, cancel: &AtomicBool, emit: &mut dyn FnMu
     sync_as(request, Limits::in_pieces(), Host::of(&request.account), cancel, emit);
 }
 
+/// Desktop Send/Receive: one fresh IMAP password connection after a first explicit
+/// authentication refusal, after a two-second cancellable delay. SMTP and all mailbox
+/// work are outside this retry. OAuth and mid-run reconnections retain their own policy.
+pub fn sync_with_password_retry(request: &SyncRequest, cancel: &AtomicBool, emit: &mut dyn FnMut(SyncResult)) {
+    let limits = Limits { password_retry_delay: Some(PASSWORD_RETRY_DELAY), ..Limits::in_pieces() };
+    sync_as(request, limits, Host::of(&request.account), cancel, emit);
+}
+
 /// [`sync`], going only as far as `limits` allow.
 pub(crate) fn sync_within(request: &SyncRequest, limits: Limits) -> SyncResult {
     let mut whole = SyncResult::default();
@@ -153,6 +174,12 @@ pub(crate) fn sync_within(request: &SyncRequest, limits: Limits) -> SyncResult {
 /// [`sync_with`], told how far to go and what is known of the server from its name (the tests'
 /// servers are all on this machine).
 pub(crate) fn sync_as(request: &SyncRequest, limits: Limits, host: Host, cancel: &AtomicBool, emit: &mut dyn FnMut(SyncResult)) {
+    if request.account.goa.is_some() {
+        let mut result = blank(request);
+        result.problem(said!("This account is managed by GNOME Online Accounts. Use a GOA-capable MailCraft desktop on Linux."));
+        emit(result);
+        return;
+    }
     let mut run = Run {
         request,
         limits,
@@ -164,6 +191,7 @@ pub(crate) fn sync_as(request: &SyncRequest, limits: Limits, host: Host, cancel:
         phase: SyncPhase::Sending,
         asked: 0,
         counted: 0,
+        reconnects: 0,
     };
     let sent = send_outbox(&mut run);
     let imap = exchange(&mut run, &sent, host);
@@ -180,7 +208,12 @@ pub(crate) fn sync_as(request: &SyncRequest, limits: Limits, host: Host, cancel:
 
 /// A piece of the answer with nothing in it yet.
 fn blank(request: &SyncRequest) -> SyncResult {
-    SyncResult { account: request.account.id, email: request.account.email.clone(), ..Default::default() }
+    SyncResult {
+        account: request.account.id,
+        email: request.account.email.clone(),
+        auth_refused: request.account.oauth.is_none().then_some(false),
+        ..Default::default()
+    }
 }
 
 /// A run under way: what it was asked, how far it may go, and where its pieces go.
@@ -201,6 +234,8 @@ pub(crate) struct Run<'a> {
     asked: u32,
     /// How many of the connection's commands `asked` has taken in.
     counted: u32,
+    /// How many times the run replaced a broken connection (#1581).
+    reconnects: usize,
 }
 
 impl Run<'_> {
@@ -253,13 +288,42 @@ impl Run<'_> {
         // Whatever a server wrote back, the password or the token doesn't leave in an error line,
         // in English or in the texts the window says it with.
         let (password, token) = (&self.request.password, &self.request.access_token);
-        for line in &mut piece.errors {
-            *line = scrub(&scrub(line, password), token);
+        match self.request.smtp_password.as_deref() {
+            // A GNOME account's outgoing password is hidden as well, all of them at once.
+            Some(outgoing) => {
+                let hidden = [password.as_str(), token.as_str(), outgoing];
+                for line in &mut piece.errors {
+                    *line = blank_all(line, &hidden);
+                }
+                for (_, why) in &mut piece.refused {
+                    *why = blank_all(why, &hidden);
+                }
+                piece.said =
+                    std::mem::take(&mut piece.said).into_iter().map(|said| said.map_plain(&|text: String| blank_all(&text, &hidden))).collect();
+            }
+            None => {
+                for line in &mut piece.errors {
+                    *line = scrub(&scrub(line, password), token);
+                }
+                for (_, why) in &mut piece.refused {
+                    *why = scrub(&scrub(why, password), token);
+                }
+                piece.said = std::mem::take(&mut piece.said)
+                    .into_iter()
+                    .map(|said| said.map_plain(&|text: String| scrub(&scrub(&text, password), token)))
+                    .collect();
+            }
         }
-        piece.said =
-            std::mem::take(&mut piece.said).into_iter().map(|said| said.map_plain(&|text: String| scrub(&scrub(&text, password), token))).collect();
         (self.emit)(piece);
         self.handed_over = Instant::now();
+    }
+
+    /// Definitive refusals are monotonic. OAuth otherwise keeps its existing provider
+    /// token-expiry classification; only password runs start with a known false verdict.
+    fn note_auth_error(&mut self, error: &NetError) {
+        if error.is_refused_sign_in() {
+            self.out.auth_refused = Some(true);
+        }
     }
 
     /// Note that something went wrong: `what`, and why. A command cut short because the run was
@@ -268,6 +332,7 @@ impl Run<'_> {
         if matches!(error, NetError::Proto(ProtoError::Io(why)) if why.to_string() == transport::STOPPED) {
             self.stopped = true;
         } else {
+            self.note_auth_error(error);
             self.out.problem(because(what, error));
         }
         !error.is_fatal()
@@ -331,7 +396,12 @@ fn send_outbox(run: &mut Run) -> Vec<Message> {
     }
     let waiting = request.outbox.len();
     run.hand_over(SyncStep::new(SyncStage::Sending, "", 0, waiting));
-    let mut smtp = match open_smtp_with(&request.account, request.secret(), &run.limits.patience, Some(run.cancel)) {
+    let mut smtp_account = request.account.clone();
+    if let Some(username) = &request.smtp_username {
+        smtp_account.username = username.clone();
+    }
+    let smtp_secret = request.smtp_password.as_deref().unwrap_or_else(|| request.secret());
+    let mut smtp = match open_smtp_configured(&smtp_account, smtp_secret, &run.limits.patience, Some(run.cancel), request.smtp_password.is_some()) {
         Ok(smtp) => smtp,
         Err(e) => {
             run.failed(said!("Couldn't send mail"), &e);
@@ -350,8 +420,23 @@ fn send_outbox(run: &mut Run) -> Vec<Message> {
         }
         // Dated once, so that the copy kept on the server says what the one that went says.
         let message = dated(message);
+        // To be Digitally signed and not (the host couldn't): held, never sent unsigned (#30).
+        if mailcraft_mime_model::signature_missing(&message) {
+            run.out.unsigned.push(mailcraft_model::signing::Unsigned {
+                message: message.id,
+                why: "the signature wasn't made".into(),
+                encrypting: false,
+            });
+            continue;
+        }
+        // To be Encrypted and not: held, never sent in the clear (#30 part 7).
+        if mailcraft_mime_model::encryption_missing(&message) {
+            run.out.unsigned.push(mailcraft_model::signing::Unsigned { message: message.id, why: "it wasn't encrypted".into(), encrypting: true });
+            continue;
+        }
         run.asked = run.asked.saturating_add(1);
-        let outcome = Envelope::of(&request.account, &message).and_then(|envelope| deliver(&mut smtp, &envelope, &message));
+        let mut went = Vec::new();
+        let outcome = deliver_all(&mut smtp, &request.account, &message, &mut went).map_err(|e| relay_hint(&request.account, e));
         match outcome {
             Ok(()) => {
                 run.out.sent.push(message.id);
@@ -362,6 +447,22 @@ fn send_outbox(run: &mut Run) -> Vec<Message> {
                 run.hand_over(SyncStep::new(SyncStage::Sending, "", at + 1, waiting));
             }
             Err(e) => {
+                // The Bcc recipients whose message went stay told: the next try sends only the rest.
+                if !went.is_empty() {
+                    run.out.blind_sent.push((message.id, went));
+                }
+                run.note_auth_error(&e);
+                // Refused for good (5xx): held in the Outbox with why, never tried again by itself,
+                // so that it is said once (#2347). A refusal to try again later (4xx) is retried.
+                if crate::send::refused_for_good(&smtp, &request.account, &e) {
+                    run.out.refused.push((message.id, e.said().to_string()));
+                    run.out.problem(said!(
+                        "Couldn't send '{subject}': {why}. It is held in the Outbox.",
+                        subject = subject_said(&message),
+                        why = Arg::said(e.said())
+                    ));
+                    continue;
+                }
                 run.out.problem(said!("Couldn't send \"{subject}\": {error}", subject = subject_said(&message), error = Arg::said(e.said())));
                 // Cut off once it was handed over: whether it went is not known (AU3-26). A
                 // refusal the server answered with is known not to have gone.
@@ -418,6 +519,9 @@ pub(crate) fn is_microsoft_host(host: &str) -> bool {
 /// and no build but a test's sends one to this computer (AU3-19): a loopback address is not
 /// Microsoft's, whatever listens there.
 pub fn token_may_go_to(account: &Account, server: &Server, google_host: &str) -> Result<(), NetError> {
+    if account.goa.is_some() {
+        return Err(NetError::Config(said!("Resolve this account through GNOME Online Accounts before connecting.")));
+    }
     match account.oauth.as_ref().map(|oauth| oauth.provider) {
         None => Ok(()),
         Some(OAuthProvider::Google) => crate::google_destination(account, &server.host, google_host),
@@ -487,6 +591,17 @@ pub(crate) fn open_imap_with<'a>(
     patience: &Patience,
     cancel: Option<&'a AtomicBool>,
 ) -> Result<Imap<Stream<'a>>, NetError> {
+    open_imap_attempt(account, secret, patience, cancel, None, &mut None)
+}
+
+fn open_imap_attempt<'a>(
+    account: &Account,
+    secret: &str,
+    patience: &Patience,
+    cancel: Option<&'a AtomicBool>,
+    expected_plain: Option<bool>,
+    password_refused: &mut Option<bool>,
+) -> Result<Imap<Stream<'a>>, NetError> {
     let server = account.incoming.as_ref().ok_or_else(|| NetError::Config(said!("the account has no incoming server")))?;
     token_may_go_to(account, server, "imap.gmail.com")?;
     let user = account.login();
@@ -517,9 +632,62 @@ pub(crate) fn open_imap_with<'a>(
     if account.oauth.is_some() {
         imap.authenticate_xoauth2(user, secret)?;
     } else {
-        imap.authenticate_password(user, secret)?;
+        let plain = imap.password_uses_plain()?;
+        if expected_plain.is_some_and(|expected| expected != plain) {
+            return Err(NetError::Config(said!("the server changed its password authentication methods; try again later")));
+        }
+        let result = imap.authenticate_password(user, secret);
+        *password_refused = imap.password_was_refused().then_some(plain);
+        result?;
     }
     Ok(imap)
+}
+
+/// Retry authentication only, never SMTP or a mailbox operation. The failed stream is
+/// dropped before waiting; the fresh stream repeats the same TLS and mechanism checks.
+fn open_initial_imap<'a>(
+    request: &SyncRequest,
+    limits: &Limits,
+    cancel: Option<&'a AtomicBool>,
+    stop_retry: &'a AtomicBool,
+) -> Result<Imap<Stream<'a>>, NetError> {
+    let mut refused = None;
+    match open_imap_attempt(&request.account, request.secret(), &limits.patience, cancel, None, &mut refused) {
+        Err(first_refusal) if refused.is_some() && request.account.oauth.is_none() && limits.password_retry_delay.is_some() => {
+            let start = Instant::now();
+            let delay = limits.password_retry_delay.unwrap_or_default().min(PASSWORD_RETRY_DELAY);
+            loop {
+                if stop_retry.load(Ordering::Relaxed) {
+                    return Err(NetError::Proto(ProtoError::Io(transport::STOPPED.into())));
+                }
+                let remaining = delay.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+            let result = open_imap_attempt(&request.account, request.secret(), &limits.patience, Some(stop_retry), refused, &mut None);
+            // Connection and TLS setup use their existing bounded network waits, before
+            // a Stream can watch cancellation. A canceled retry is still stopped when
+            // setup finishes or fails, rather than surfacing its connection error.
+            if stop_retry.load(Ordering::Relaxed) {
+                return Err(NetError::Proto(ProtoError::Io(transport::STOPPED.into())));
+            }
+            match result {
+                Ok(mut imap) => {
+                    // Authentication obeys cancellation even while a sent copy is owed.
+                    // Once authenticated, restore the existing copy-filing policy.
+                    imap.get_mut().watch(cancel);
+                    Ok(imap)
+                }
+                // Only an authenticated replacement supersedes the explicit refusal.
+                // Otherwise the desktop must ask before another round can submit this
+                // password again, including when a throttled server drops the retry.
+                Err(_) => Err(first_refusal),
+            }
+        }
+        result => result,
+    }
 }
 
 /// What Exchange calls, in English, the folders of a mailbox that are no folders of mail to
@@ -575,8 +743,8 @@ fn turn(kind: FolderKind) -> u8 {
 /// server's order within that). An Exchange mailbox's folders for other things than mail are
 /// left out, unless a folder here follows one already (`tied`): what the owner has been shown
 /// doesn't stop being looked after.
-fn planned<'a>(mailboxes: &'a [Mailbox], tied: &[(&str, FolderKind)], microsoft: bool) -> Vec<(&'a Mailbox, FolderKind)> {
-    let mut plan = kinds::plan(mailboxes, tied);
+fn planned<'a>(mailboxes: &'a [Mailbox], tied: &[(&str, FolderKind)], microsoft: bool, others: &Others) -> Vec<(&'a Mailbox, FolderKind)> {
+    let mut plan = kinds::plan_for(mailboxes, tied, others);
     if is_exchange(mailboxes, microsoft) {
         let followed: HashSet<&str> = tied.iter().map(|(remote, _)| *remote).collect();
         plan.retain(|(mailbox, _)| {
@@ -591,46 +759,157 @@ fn planned<'a>(mailboxes: &'a [Mailbox], tied: &[(&str, FolderKind)], microsoft:
     plan
 }
 
-/// The folders of mail a run will read, as a tree: each with the path of the folder it lies in
-/// (where the server names its parts apart and that folder is one of them).
+/// The folders of mail a run will read, each with its leaf name and the path of its parent
+/// when the server gives a hierarchy delimiter. The parent may be missing from the list.
 ///
 /// Each folder's parent is found by its name in an index made in one pass over the folders read
 /// (#991), the first of a name being the one: searching them all for each folder would be a
 /// hundred million comparisons at 10,000 folders.
-fn listed(plan: &[(&Mailbox, FolderKind)]) -> Vec<mailcraft_model::sync::ListedFolder> {
+///
+/// A folder of `others` (another user's, or one everyone shares) keeps the server's tree even
+/// where the folders above it can't be opened, or aren't listed at all (Dovecot's `shared` and
+/// `shared/alice` above `shared/alice/INBOX`): those come too, before it, as folders that only
+/// hold others, so that another's `INBOX` is not one more `INBOX` at the top of the account.
+/// Those folders find the folder above them by the server's exact path, spaces and all, so that
+/// `shared/u/Team /x` lies in `shared/u/Team ` and never in a listed `shared/u/Team` beside it.
+fn listed(plan: &[(&Mailbox, FolderKind)], others: &Others) -> Vec<mailcraft_model::sync::ListedFolder> {
     let read = plan.get(..plan.len().min(MAX_FOLDERS)).unwrap_or_default();
-    // Where each name first comes, and where the first Inbox under any spelling does.
+    // Where each name first comes, trimmed and as the server spells it, and where the first
+    // Inbox under any spelling does.
     let mut by_name: HashMap<&str, usize> = HashMap::with_capacity(read.len());
+    let mut by_path: HashMap<&str, usize> = HashMap::with_capacity(read.len());
     let mut first_inbox = None;
     for (at, (mailbox, _)) in read.iter().enumerate() {
         let name = mailbox.name.trim();
         by_name.entry(name).or_insert(at);
+        by_path.entry(mailbox.name.as_str()).or_insert(at);
         if first_inbox.is_none() && name.eq_ignore_ascii_case("inbox") {
             first_inbox = Some(at);
         }
     }
     let mut out = Vec::with_capacity(read.len());
+    // The folders made to hold others' folders, by path.
+    let mut holders: HashSet<String> = HashSet::new();
     for (mailbox, kind) in read {
         let remote = kinds::remote_name(mailbox);
         if remote.is_empty() {
             continue;
         }
         let name = mailbox.name.trim();
-        let (above, leaf) = mailbox.delimiter.and_then(|d| name.rsplit_once(d)).map_or(("", name), |(above, leaf)| (above.trim(), leaf.trim()));
+        // The path above is the server's own, spaces and all: it is what a folder made to hold
+        // this one is called on the server. Another's folder looks it up as it is; the
+        // account's own looks it up trimmed, as the names in `by_name` are.
+        let (path, leaf) = mailbox.delimiter.and_then(|d| mailbox.name.rsplit_once(d)).unwrap_or(("", name));
+        let above = path.trim();
+        let theirs = others.has(mailbox);
         // The folder it lies in, when that is one of those read too (the Inbox under any
         // spelling: the first so spelt comes no later than one named exactly as `above`).
         let at = if above.is_empty() {
             None
         } else if above.eq_ignore_ascii_case("inbox") {
             first_inbox
+        } else if theirs {
+            by_path.get(path).copied()
         } else {
             by_name.get(above).copied()
         };
-        let parent = at.and_then(|at| read.get(at)).map(|(other, _)| kinds::remote_name(other)).unwrap_or_default();
-        let name = if leaf.is_empty() || (parent.is_empty() && !above.is_empty()) { name } else { leaf };
-        out.push(mailcraft_model::sync::ListedFolder { remote, kind: *kind, parent, name: name.to_string() });
+        let mut parent = at.and_then(|at| read.get(at)).map(|(other, _)| kinds::remote_name(other)).unwrap_or_default();
+        if parent.is_empty()
+            && !above.is_empty()
+            && let Some(delimiter) = mailbox.delimiter
+            && theirs
+        {
+            // The holders count against the folders a listing may have, so that none read is
+            // left out for them: past that, the folder's parent is a path nothing here has, and
+            // it is shown at the top with its path for a name, as any folder whose parent isn't
+            // read.
+            let room = MAX_FOLDERS.saturating_sub(read.len()).saturating_sub(holders.len());
+            if hold(path, delimiter, room, read, &by_path, &mut holders, &mut out) {
+                parent = path.to_string();
+            }
+        }
+        // A parent that isn't read is still named, by the server's path (the Inbox as `INBOX`):
+        // the folder is put under it when it is here, else shown at the top under its path.
+        if parent.is_empty() && !above.is_empty() {
+            parent = if above.eq_ignore_ascii_case("inbox") {
+                "INBOX".to_string()
+            } else if theirs {
+                path.to_string()
+            } else {
+                above.to_string()
+            };
+        }
+        let name = part_shown(leaf, name);
+        out.push(mailcraft_model::sync::ListedFolder { remote, kind: *kind, parent, name: name.to_string(), holds_only: false });
     }
     out
+}
+
+/// The folders above one of others' folders, from `path` up, that are not read themselves: each
+/// one that isn't in `out` yet goes there, highest first, as an ordinary folder named by the last
+/// part of its path. No more than [`MAX_HOLDER_LEVELS`] of them: of a path deeper than that, the
+/// highest made is at the top of the account. None at all when more would be needed than `room`;
+/// returns whether `path` holds now.
+///
+/// Paths are the server's, untrimmed, so that each folder made is the one its folders name as
+/// theirs (`shared/u/Team ` above `shared/u/Team /x`); only the name shown is trimmed. A folder
+/// read is found by its exact path in `by_path`, so a listed `shared/u/Team` beside it is not
+/// taken for it.
+fn hold(
+    path: &str,
+    delimiter: char,
+    room: usize,
+    read: &[(&Mailbox, FolderKind)],
+    by_path: &HashMap<&str, usize>,
+    holders: &mut HashSet<String>,
+    out: &mut Vec<mailcraft_model::sync::ListedFolder>,
+) -> bool {
+    let mut above = Vec::new();
+    let mut at = path;
+    // The folder the highest one made lies in: one read, one made before, or none.
+    let mut top = String::new();
+    while !at.is_empty() {
+        if let Some(listed) = by_path.get(at) {
+            top = read.get(*listed).map(|(mailbox, _)| kinds::remote_name(mailbox)).unwrap_or_default();
+            break;
+        }
+        if holders.contains(at) {
+            top = at.to_string();
+            break;
+        }
+        if above.len() >= MAX_HOLDER_LEVELS {
+            break;
+        }
+        let (up, leaf) = at.rsplit_once(delimiter).unwrap_or(("", at));
+        above.push((at, leaf));
+        at = up;
+    }
+    if above.len() > room {
+        return false;
+    }
+    let mut parent = top;
+    for (path, leaf) in above.into_iter().rev() {
+        holders.insert(path.to_string());
+        out.push(mailcraft_model::sync::ListedFolder {
+            remote: path.to_string(),
+            kind: FolderKind::Custom,
+            parent: std::mem::replace(&mut parent, path.to_string()),
+            name: part_shown(leaf, path).to_string(),
+            holds_only: true,
+        });
+    }
+    true
+}
+
+/// The name a folder is shown by in its parent: the last part of its path trimmed; a part
+/// that is only spaces as it is (a name made of nothing would be no name at all); and the whole
+/// path when the part is empty (`a/` with `/`).
+fn part_shown<'a>(leaf: &'a str, path: &'a str) -> &'a str {
+    match leaf.trim() {
+        "" if leaf.is_empty() => path,
+        "" => leaf,
+        trimmed => trimmed,
+    }
 }
 
 /// What is done on the incoming server: copies of what was `sent` are filed, the changes made
@@ -647,7 +926,7 @@ fn exchange<'a>(run: &mut Run<'a>, sent: &[Message], host: Host) -> Option<Imap<
     }
     run.hand_over(SyncStep::new(SyncStage::Connecting, "", 0, 0));
     let watched = owed.is_empty().then_some(run.cancel);
-    let mut imap = match open_imap_with(&request.account, request.secret(), &run.limits.patience, watched) {
+    let mut imap = match open_initial_imap(request, &run.limits, watched, run.cancel) {
         Ok(imap) => imap,
         Err(e) => {
             run.failed(said!("Couldn't check for new mail"), &e);
@@ -656,22 +935,56 @@ fn exchange<'a>(run: &mut Run<'a>, sent: &[Message], host: Host) -> Option<Imap<
             return None;
         }
     };
+    // The Inbox before anything else, as a Graph account's is: its new mail is on screen before
+    // the folders are listed, and before the rest of the account is looked at (#276).
+    let states = States::of(request);
+    // A local folder takes the news of one server mailbox only.
+    let mut claimed: HashSet<Id> = HashSet::new();
+    let inbox_read = match inbox_first(run, &mut imap, &states, &owed, host) {
+        Ok(read) => {
+            if let Some(read) = read {
+                claimed.insert(read);
+            }
+            read.is_some()
+        }
+        Err(()) => return None,
+    };
     let (mailboxes, dropped) = match imap.list_counted() {
-        Ok(list) => list,
+        // A mailbox listed twice is one already ([`Imap::list_counted`]).
+        Ok(listed) => listed,
         Err(e) => {
             let alive = run.failed(said!("Couldn't read the list of folders"), &e.into());
             run.out.unfiled.extend(owed);
             return alive.then_some(imap);
         }
     };
+    // Which of them are others' (RFC 2342): another user's Inbox is not this account's.
+    let (others, personal) = match imap.namespaces() {
+        Ok(namespaces) => (Others::of(&namespaces), namespaces.personal.into_iter().next()),
+        // As a server without NAMESPACE: every folder listed is taken for the account's own.
+        Err(ProtoError::Rejected(_)) => {
+            log::debug!("NAMESPACE refused: without the server's namespaces, every folder listed is taken as the account's own, as before");
+            (Others::default(), None)
+        }
+        Err(e) => {
+            let alive = run.failed(said!("Couldn't ask the server which folders are other people's"), &e.into());
+            run.out.unfiled.extend(owed);
+            return alive.then_some(imap);
+        }
+    };
     // Folders that already follow a server mailbox keep their job.
     let tied: Vec<(&str, FolderKind)> = request.folders.iter().filter(|f| !f.remote.is_empty()).map(|f| (f.remote.as_str(), f.kind)).collect();
-    let plan = planned(&mailboxes, &tied, host.microsoft);
+    let plan = planned(&mailboxes, &tied, host.microsoft, &others);
     if let Some(said) = left_out(&plan, dropped > 0) {
         run.out.problem(said);
     }
     // The whole tree first: the folders are there to see before their mail is.
-    run.out.listed = listed(&plan);
+    run.out.listed = listed(&plan, &others);
+    // And, in the same piece, the folders here that wait for a mailbox it lists (made by a run
+    // whose answer was never kept, #2036): taken in before the list, so that the list doesn't
+    // give that mailbox a new folder of its own.
+    let made = crate::push::already_made(request, &mailboxes, personal.as_ref());
+    run.out.created.extend(made.created.iter().cloned());
     if !run.out.listed.is_empty() {
         let found = if run.out.listed.len() == 1 { 1 } else { plan.len().min(MAX_FOLDERS) };
         run.hand_over_in(&imap, SyncStep::new(SyncStage::Listed, "", 0, found));
@@ -689,7 +1002,7 @@ fn exchange<'a>(run: &mut Run<'a>, sent: &[Message], host: Host) -> Option<Imap<
     if run.cancelled() {
         return Some(imap);
     }
-    let arrived = push(run, &mut imap, &mailboxes)?;
+    let arrived = push(run, &mut imap, &mailboxes, made)?;
     // Moves between Gmail's categories made here (#911), through Gmail's API: before anything is
     // read, so that what the Inbox's reading says of them agrees.
     gmail_moves(run, host);
@@ -699,29 +1012,205 @@ fn exchange<'a>(run: &mut Run<'a>, sent: &[Message], host: Host) -> Option<Imap<
     }
     // From here on the server is only read: the run can be called off in the middle of a command.
     imap.get_mut().watch(Some(run.cancel));
-    // A local folder takes the news of one server mailbox only.
-    let mut claimed: HashSet<Id> = HashSet::new();
-    let states = States::of(request);
     let count = plan.len().min(MAX_FOLDERS);
+    // A folder this run changed on the server is read: a message it moved away or deleted is
+    // marked, not gone, and no count shows that (#276).
+    let touched: HashSet<&str> = request
+        .ops
+        .iter()
+        .flat_map(|op| match op {
+            RemoteOp::Move { from, to, .. } => vec![from.as_str(), to.as_str()],
+            op => vec![op.mailbox()],
+        })
+        .chain(request.places.iter().map(|place| place.to.as_str()))
+        .collect();
+    // What the server says of every folder but the Inbox, asked of all in a few round trips, so
+    // that a folder that hasn't changed isn't opened (#276).
+    let statuses = match folder_statuses(run, &mut imap, &plan) {
+        Ok(statuses) => statuses,
+        Err(()) => return None,
+    };
     for (at, (mailbox, kind)) in plan.into_iter().take(MAX_FOLDERS).enumerate() {
         if run.cancelled() {
             break;
         }
         let remote = kinds::remote_name(mailbox);
         // A folder without a name couldn't be told from one that only exists here.
-        if remote.is_empty() {
+        if remote.is_empty() || (inbox_read && kind == FolderKind::Inbox) {
             continue;
         }
         let state = states.get(&remote, kind).filter(|state| claimed.insert(state.id));
         let arrived = arrived.get(&remote).map_or(&[][..], Vec::as_slice);
         let gmail = host.gmail && kind == FolderKind::Inbox;
-        let folder = FolderSync { mailbox, remote, kind, state, max_new: request.max_per_folder as usize, arrived, place: (at + 1, count), gmail };
+        let status = statuses.get(&remote).copied();
+        if let (Some(state), Some(status)) = (state, status)
+            && unchanged(state, status, request.max_per_folder)
+            && !state.failing.values().any(|tries| *tries < MAX_TRIES)
+            && arrived.is_empty()
+            && !touched.contains(remote.as_str())
+        {
+            log::debug!("a folder is passed over: its counts are the same");
+            run.out.timings.skipped = run.out.timings.skipped.saturating_add(1);
+            continue;
+        }
+        let folder = FolderSync {
+            mailbox,
+            remote,
+            kind,
+            state,
+            max_new: request.max_per_folder as usize,
+            arrived,
+            place: (at + 1, count),
+            gmail,
+            labels: host.gmail,
+            status,
+        };
         if !folder.run(&mut imap, run) {
             // The connection is gone: the other mailboxes wait for the next run.
             return None;
         }
     }
     Some(imap)
+}
+
+/// The Inbox, read before the folders are listed (#276): `Ok(Some(id))` with the local folder
+/// that took its news, `Ok(None)` when it was left to the run's own turn, `Err` when the connection
+/// is gone (said in the run). Only for an account the mailbox has an Inbox of, and only when
+/// nothing is to be sent or pushed first: what the Inbox says is read after what was changed here
+/// has gone up, so that it shows it; a run that has such changes goes in its own order, and so
+/// does one called off or one that only tells the server what changed.
+fn inbox_first<'r>(run: &mut Run<'r>, imap: &mut Imap<Stream<'r>>, states: &States<'_>, owed: &[Id], host: Host) -> Result<Option<Id>, ()> {
+    let request = run.request;
+    if !owed.is_empty() || !request.ops.is_empty() || !request.places.is_empty() || !request.gmail_moves.is_empty() || request.push_only {
+        return Ok(None);
+    }
+    // One that follows the server's INBOX already: what is known of it is what the server said.
+    let Some(state) = states.following("INBOX") else { return Ok(None) };
+    if run.cancelled() {
+        return Ok(None);
+    }
+    let mailbox = Mailbox { name: "INBOX".into(), raw: "INBOX".into(), delimiter: None, flags: Vec::new() };
+    let folder = FolderSync {
+        mailbox: &mailbox,
+        remote: "INBOX".into(),
+        kind: FolderKind::Inbox,
+        state: Some(state),
+        max_new: request.max_per_folder as usize,
+        arrived: &[],
+        place: (1, 1),
+        gmail: host.gmail,
+        labels: host.gmail,
+        status: None,
+    };
+    if !folder.run(imap, run) {
+        return Err(());
+    }
+    // Its mail goes to the window now, not with the listing that comes next.
+    run.hand_over_in(imap, SyncStep::new(SyncStage::Checking, &label("INBOX"), 1, 1));
+    Ok(Some(state.id))
+}
+
+/// What the server's STATUS says of each folder of the plan that may be passed over, by the name
+/// it is read as (#276). The Inbox is never asked (it is read every run, and is where mail
+/// comes), nor is a folder that can't be opened. A folder the server doesn't answer for is
+/// absent, and is read. `Err` when the connection is gone (said in the run).
+///
+/// A server that stalls or breaks off when many are asked at once (#2160) is asked again on a
+/// fresh connection, one folder at a time, and so from then on ([`one_at_a_time`]).
+/// How often the new sign-in is tried again when the server hasn't let the old session go yet (#2160).
+const SESSION_RETRIES: usize = 3;
+
+fn folder_statuses<'r>(run: &mut Run<'r>, imap: &mut Imap<Stream<'r>>, plan: &[(&Mailbox, FolderKind)]) -> Result<HashMap<String, FolderStatus>, ()> {
+    let asked: Vec<(String, &str)> = plan
+        .iter()
+        .take(MAX_FOLDERS)
+        .filter(|(mailbox, kind)| *kind != FolderKind::Inbox && !mailbox.has_flag("\\Noselect"))
+        .map(|(mailbox, _)| (kinds::remote_name(mailbox), mailbox.raw.as_str()))
+        .filter(|(remote, _)| !remote.is_empty())
+        .collect();
+    if asked.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let raws: Vec<&str> = asked.iter().map(|(_, raw)| *raw).collect();
+    let account = &run.request.account;
+    let server = account.incoming.as_ref().map(|server| format!("{}:{}:{}", server.host.trim().to_ascii_lowercase(), server.port, account.login()));
+    let server = server.unwrap_or_default();
+    let alone = one_at_a_time(&server, false);
+    let answers = match imap.status_in_batches(&raws, if alone { 1 } else { MAX_STATUS_BATCH }) {
+        Ok(answers) => answers,
+        Err(e) if !alone && raws.len() > 1 && !run.cancelled() && run.reconnects < MAX_RECONNECTS => {
+            log::info!("STATUS of {} folders at once failed ({e}); asked again one at a time on a fresh connection", raws.len());
+            run.reconnects += 1;
+            run.note(imap);
+            // Closed first, so a server that allows one session at a time takes the new one; a
+            // server slow to let the old one go is tried again, a few times (and not once stopped).
+            imap.get_mut().close();
+            let mut fresh = open_imap_with(&run.request.account, run.request.secret(), &run.limits.patience, Some(run.cancel));
+            for _ in 0..SESSION_RETRIES {
+                if fresh.is_ok() || run.cancelled() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                fresh = open_imap_with(&run.request.account, run.request.secret(), &run.limits.patience, Some(run.cancel));
+            }
+            match fresh {
+                // The broken one is dropped, not said goodbye to: answers may still be on their way.
+                Ok(fresh) => drop(std::mem::replace(imap, fresh)),
+                Err(why) => {
+                    run.failed(said!("Couldn't read the list of folders"), &why);
+                    return Err(());
+                }
+            }
+            run.counted = 0;
+            match imap.status_in_batches(&raws, 1) {
+                Ok(answers) => {
+                    one_at_a_time(&server, true);
+                    answers
+                }
+                Err(e) => {
+                    run.failed(said!("Couldn't read the list of folders"), &e.into());
+                    return Err(());
+                }
+            }
+        }
+        Err(e) => {
+            run.failed(said!("Couldn't read the list of folders"), &e.into());
+            return Err(());
+        }
+    };
+    run.note(imap);
+    Ok(asked.into_iter().zip(answers).filter_map(|((remote, _), status)| Some((remote, status?))).collect())
+}
+
+/// Whether the IMAP server at `server` (`host:port:user`) is asked STATUS one folder at a time
+/// (#2160); `learnt` makes it so for as long as this program runs.
+// lean: in memory only, so the first run after a restart pays one timeout again; keep it with
+// the account if that proves too slow.
+fn one_at_a_time(server: &str, learnt: bool) -> bool {
+    /// Most servers remembered; past that the list starts again.
+    const MAX_REMEMBERED: usize = 256;
+    static ALONE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut alone = ALONE.get_or_init(Mutex::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if learnt && !server.is_empty() {
+        if alone.len() >= MAX_REMEMBERED {
+            alone.clear();
+        }
+        alone.insert(server.to_owned());
+    }
+    alone.contains(server)
+}
+
+/// Whether a folder, last read whole when the server said `state.status` of it, is as it was
+/// when `now` is what it says (#276): the same numbering and the same counts, no message of it
+/// waiting to be read again, and the same limit on how many to have here. A flag changed from
+/// another program that no count shows is not seen until the reading in full that is due now and
+/// then ([`FolderState::status`]).
+fn unchanged(state: &FolderState, now: FolderStatus, limit: u32) -> bool {
+    let Some(was) = state.status else { return false };
+    state.again.is_empty()
+        && state.uid_validity != 0
+        && state.uid_validity == now.uid_validity
+        && (was.messages, was.uid_next, was.unseen, was.limit) == (now.messages, now.uid_next, now.unseen, limit)
 }
 
 /// Tell Gmail's API of the moves between Gmail's categories made here ([`SyncRequest::gmail_moves`],
@@ -841,6 +1330,11 @@ impl<'a> States<'a> {
         states
     }
 
+    /// The folder that follows the mailbox `remote` already.
+    fn following(&self, remote: &str) -> Option<&'a FolderState> {
+        self.by_remote.get(remote).copied()
+    }
+
     /// The folder that follows `remote` already, else a standard one of `kind` that follows none.
     fn get(&self, remote: &str, kind: FolderKind) -> Option<&'a FolderState> {
         let by_name = self.by_remote.get(remote).copied();
@@ -896,12 +1390,14 @@ pub(crate) fn remote_flags(message: &Fetched) -> RemoteFlags {
 /// The message a server handed over, with what the server knows about it.
 fn message_from(fetched: Fetched) -> Message {
     let flags = remote_flags(&fetched);
-    let mut message = mailcraft_mime_model::parse_fetched(fetched.body.as_deref().unwrap_or_default());
+    let mut message = mailcraft_mime_model::parse_fetched_unmarked(fetched.body.as_deref().unwrap_or_default());
     message.uid = fetched.uid;
     message.read = flags.read;
     message.flag = if flags.flagged { FlagStatus::Flagged } else { FlagStatus::None };
     message.answered = flags.answered;
     message.draft = flags.draft;
+    // The pictures its body draws, now that it is known whether it is a draft (left as it is).
+    mailcraft_mime_model::mark_drawn(&mut message);
     message.forwarded |= has(&fetched.flags, "$Forwarded");
     message.received = fetched.internal_date.as_deref().and_then(internal_date).unwrap_or(message.date);
     message
@@ -928,7 +1424,7 @@ fn too_large(header: Fetched, size: u64, largest: u64) -> Message {
         ),
         html: None,
     };
-    message.headers.retain(|(name, _)| !name.eq_ignore_ascii_case(NOT_DOWNLOADED));
+    message.remove_header(NOT_DOWNLOADED);
     message.headers.push((NOT_DOWNLOADED.into(), size.to_string()));
     message.not_downloaded = size;
     message
@@ -950,6 +1446,12 @@ struct FolderSync<'a> {
     place: (usize, usize),
     /// It is a Gmail account's Inbox: Gmail's categories and ids of its messages are read too (#911).
     gmail: bool,
+    /// It is a folder of a Gmail account: Gmail's labels of its messages are read with their
+    /// flags (`X-GM-LABELS`, #1153), in the same command.
+    labels: bool,
+    /// What the server said of the mailbox just before it is read, for what a reading in whole
+    /// is kept with (#276).
+    status: Option<FolderStatus>,
 }
 
 impl FolderSync<'_> {
@@ -966,7 +1468,7 @@ impl FolderSync<'_> {
     /// from the first piece on, as they are when the run goes through, and below how far down
     /// the mailbox is read (`uid_from`), which only the last piece moves: when the limit grows
     /// to take them in, they are asked for.
-    fn run(&self, imap: &mut Imap<Stream<'_>>, run: &mut Run) -> bool {
+    fn run<'r>(&self, imap: &mut Imap<Stream<'r>>, run: &mut Run<'r>) -> bool {
         let name = shown(&self.remote);
         let label = label(&self.remote);
         run.hand_over_in(imap, SyncStep::new(SyncStage::Checking, &label, self.place.0, self.place.1));
@@ -987,7 +1489,15 @@ impl FolderSync<'_> {
         let uid_seen = self.state.filter(|_| !reset).map_or(0, |s| s.uid_seen);
         let uid_from = self.state.filter(|_| !reset).map_or(0, |s| s.uid_from);
 
-        let listed = match if self.gmail { imap.uid_fetch_flags_gmail("1:*") } else { imap.uid_fetch_flags("1:*") } {
+        // Gmail's ids for its Inbox alone (#911); its labels for every folder of it (#1153).
+        let listing = if self.gmail {
+            imap.uid_fetch_flags_gmail("1:*")
+        } else if self.labels {
+            imap.uid_fetch_flags_labels("1:*")
+        } else {
+            imap.uid_fetch_flags("1:*")
+        };
+        let listed = match listing {
             Ok(listed) => listed,
             // Some servers refuse `1:*` in an empty mailbox rather than answer with nothing.
             Err(ProtoError::Rejected(_)) if selected.exists == 0 => Vec::new(),
@@ -1011,8 +1521,16 @@ impl FolderSync<'_> {
         // without a word to the server (moved to another account) doesn't come back.
         let older = if self.max_new > 0 { present.len().saturating_sub(self.max_new) } else { 0 };
         let oldest = present.keys().nth(older).copied();
-        let wanted: Vec<u32> =
-            present.keys().skip(older).copied().filter(|uid| (*uid > uid_seen || *uid < uid_from) && !known.contains(uid)).collect();
+        let wanted: Vec<u32> = present
+            .keys()
+            .skip(older)
+            .copied()
+            .filter(|uid| {
+                // Numbered anew, what was counted of the old numbers means nothing (#1581).
+                let counted = !reset && self.failing(*uid);
+                (*uid > uid_seen || *uid < uid_from || counted) && !known.contains(uid) && (reset || !self.given_up(*uid))
+            })
+            .collect();
         // How far the mailbox is read while messages are still to come.
         let below = wanted.first().map_or(uid_seen, |lowest| lowest.saturating_sub(1).max(uid_seen));
         // What is said once, with the first piece: the flags of the messages already here, and
@@ -1031,16 +1549,47 @@ impl FolderSync<'_> {
                 _ => known.iter().copied().filter(|uid| !present.contains_key(uid)).collect(),
             },
             complete: false,
+            status: None,
             refetched: Vec::new(),
             refetch_done: Vec::new(),
             refetch_too_large: Vec::new(),
             refetch_refused: Vec::new(),
+            failed: Vec::new(),
+            // What failed before and is not to be asked for any more: gone from the server, or
+            // out of the window the limit leaves (the cursors bring it back when that grows).
+            failing_gone: match self.state {
+                Some(state) if !reset => state
+                    .failing
+                    .keys()
+                    .copied()
+                    .filter(|uid| !known.contains(uid) && (!present.contains_key(uid) || oldest.is_some_and(|oldest| *uid < oldest)))
+                    .collect(),
+                _ => Vec::new(),
+            },
             gmail: Vec::new(),
+            // Gmail's labels of the messages already here, said once with their flags.
+            gmail_labels: if self.labels {
+                known
+                    .iter()
+                    .filter_map(|uid| present.get(uid))
+                    .filter_map(|m| m.gmail_labels.as_ref().map(|labels| GmailLabels { uid: m.uid, labels: tidy_labels(labels) }))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         };
         // The lowest UID that is wanted but didn't arrive: the next run starts again from there.
         let mut missed: Option<u32> = None;
         // Messages that were asked for and not handed over, without a word why.
         let mut silent: Vec<u32> = Vec::new();
+        // Messages that failed to download this run (#1581): those the server said no to, held
+        // against the messages only if it handed over others of this folder (else it may be
+        // refusing everything for a while); and those a lost connection is blamed on once a fresh
+        // connection has shown it was a message and not the line.
+        let mut blamed: Vec<u32> = Vec::new();
+        let mut refused: Vec<u32> = Vec::new();
+        let mut suspects: Vec<u32> = Vec::new();
+        let mut handed = false;
         let sizes = if alive { self.sizes(imap, &wanted, run, &mut alive) } else { BTreeMap::new() };
         let total = wanted.len();
         // The bytes of the messages waiting to be handed over.
@@ -1062,13 +1611,21 @@ impl FolderSync<'_> {
                 continue;
             }
             let fetched = if large { imap.uid_fetch_header(uid) } else { imap.uid_fetch_message(uid) };
+            if fetched.is_ok() {
+                // The fresh connection works: the messages before it were the trouble.
+                blamed.append(&mut suspects);
+            }
             match fetched {
                 Ok(Some(fetched)) => {
+                    handed = true;
                     let bytes = fetched.body.as_ref().map_or(0, Vec::len);
                     run.limits.messages = run.limits.messages.saturating_sub(1);
                     run.limits.bytes = run.limits.bytes.saturating_sub(bytes);
                     waiting = waiting.saturating_add(bytes);
                     let mut message = if large { too_large(fetched, size, run.limits.largest) } else { message_from(fetched) };
+                    if self.labels {
+                        message.gmail_labels = present.get(&uid).and_then(|m| m.gmail_labels.as_deref()).map(tidy_labels).unwrap_or_default();
+                    }
                     if let Some(sorted) = &sorted {
                         message.gmail_category = sorted.get(&uid).copied();
                         message.gmail_id = present.get(&uid).and_then(|m| m.gmail_id).unwrap_or(0);
@@ -1078,8 +1635,32 @@ impl FolderSync<'_> {
                 // Gone between the listing and now, as a rule (looked into below).
                 Ok(None) => silent.push(uid),
                 Err(e) => {
-                    alive = run.failed(said!("Couldn't download a message from \"{name}\"", name), &e.into());
+                    let e = NetError::from(e);
+                    alive = run.failed(said!("Couldn't download a message from \"{name}\"", name), &e);
                     missed = Some(uid);
+                    if run.cancelled() {
+                        continue;
+                    }
+                    if alive {
+                        // The server refused this one message: the others are not its business,
+                        // if it serves them (settled below).
+                        refused.push(uid);
+                    } else if run.reconnects < MAX_RECONNECTS {
+                        // One message that breaks the connection (a scanner in the way, a server
+                        // that chokes on it) must not stop the rest (#1581): a fresh connection,
+                        // and on with the next one. If that breaks too it may be the next
+                        // message, and again; all are blamed once a fetch gets through.
+                        run.reconnects += 1;
+                        suspects.push(uid);
+                        match self.reconnect(imap, run, selected.uid_validity) {
+                            Ok(()) => alive = true,
+                            Err(why) => {
+                                run.failed(said!("Couldn't reconnect to carry on with \"{name}\"", name), &why);
+                            }
+                        }
+                    }
+                    // Else no fresh connection could be had, or the run's replacements are used
+                    // up: the line is bad, not a message, and nothing is held against any.
                     continue;
                 }
             }
@@ -1100,6 +1681,21 @@ impl FolderSync<'_> {
                 run.out.folders.push(batch);
                 run.hand_over_in(imap, SyncStep::new(SyncStage::Reading, &label, at + 1, total));
                 waiting = 0;
+            }
+        }
+        if alive {
+            // Of the connection-breakers at the end, with no fetch after them to show it: one
+            // alone is the message; several, with nothing handed over, may be the line, and a
+            // message the mailbox has says which. (lean: with none to ask for, none is blamed.)
+            if !handed && suspects.len() > 1 {
+                let probe = known.iter().rev().copied().find(|uid| present.contains_key(uid));
+                if !probe.is_some_and(|uid| self.serves(imap, uid, run, &mut alive)) {
+                    suspects.clear();
+                }
+            }
+            blamed.append(&mut suspects);
+            if handed {
+                blamed.append(&mut refused);
             }
         }
         if alive && !silent.is_empty() && !run.cancelled() {
@@ -1128,6 +1724,16 @@ impl FolderSync<'_> {
         };
         // Everything wanted came: the folder is read whole (an empty one at its first reading).
         delta.complete = alive && missed.is_none();
+        // What the server said of it is kept with a reading that came to the end, if the folder
+        // was the one that was asked about.
+        delta.status =
+            self.status.filter(|status| delta.complete && status.uid_validity == selected.uid_validity).map(|status| mailcraft_model::ImapStatus {
+                messages: status.messages,
+                uid_next: status.uid_next,
+                unseen: status.unseen,
+                limit: u32::try_from(self.max_new).unwrap_or(u32::MAX),
+                at: 0,
+            });
         if let Some(sorted) = sorted {
             delta.gmail = sorted
                 .into_iter()
@@ -1135,10 +1741,78 @@ impl FolderSync<'_> {
                 .collect();
         }
         delta.new.sort_by_key(|m| m.uid);
+        blamed.sort_unstable();
+        blamed.dedup();
+        self.leave_out(&blamed, run);
+        delta.failed = blamed;
         log::debug!("a folder: {total} wanted, {} gone, read up to {}", delta.removed.len(), delta.uid_seen);
         // It goes with the next piece: the next mailbox's first line, or the end of the run.
         run.out.folders.push(delta);
         alive
+    }
+
+    /// Whether the mailbox names the message as one that failed to download and is to be tried
+    /// again, wherever the folder has been read up to (#1581).
+    fn failing(&self, uid: u32) -> bool {
+        self.state.is_some_and(|s| s.failing.get(&uid).is_some_and(|tries| *tries < MAX_TRIES))
+    }
+
+    /// Whether the message failed in [`MAX_TRIES`] runs already: it is left out until the owner
+    /// asks for it again (#1581).
+    fn given_up(&self, uid: u32) -> bool {
+        self.state.is_some_and(|s| s.failing.get(&uid).is_some_and(|tries| *tries >= MAX_TRIES))
+    }
+
+    /// Whether the server hands over a message the mailbox has (#1581): a small one, or no word.
+    fn serves(&self, imap: &mut Imap<Stream<'_>>, uid: u32, run: &mut Run, alive: &mut bool) -> bool {
+        const SMALL: u64 = 256 * 1024;
+        if !self.sizes(imap, &[uid], run, alive).get(&uid).is_some_and(|size| *size <= SMALL) || !*alive {
+            return false;
+        }
+        match imap.uid_fetch_message(uid) {
+            Ok(got) => got.is_some(),
+            Err(e) => {
+                *alive = run.failed(said!("Couldn't download a message from \"{name}\"", name = shown(&self.remote)), &NetError::from(e));
+                false
+            }
+        }
+    }
+
+    /// Say it, once, of the messages whose failing in this run is their last try (#1581).
+    fn leave_out(&self, blamed: &[u32], run: &mut Run) {
+        let last = blamed.iter().filter(|uid| self.state.is_some_and(|s| s.failing.get(uid).copied().unwrap_or(0).saturating_add(1) == MAX_TRIES));
+        let count = last.count();
+        if count > 0 {
+            let name = shown(&self.remote);
+            let tries = u32::from(MAX_TRIES);
+            run.out.problem(match count {
+                1 => said!(
+                    "Leaving out 1 message of \"{name}\" that failed to download in {tries} runs; Retry Skipped Messages tries it again",
+                    name,
+                    tries
+                ),
+                count => said!(
+                    "Leaving out {count} messages of \"{name}\" that failed to download in {tries} runs; Retry Skipped Messages tries them again",
+                    count,
+                    name,
+                    tries
+                ),
+            });
+        }
+    }
+
+    /// A fresh connection in place of one that broke, the mailbox opened again as it was (#1581).
+    fn reconnect<'r>(&self, imap: &mut Imap<Stream<'r>>, run: &mut Run<'r>, validity: u32) -> Result<(), NetError> {
+        run.note(imap);
+        let fresh = open_imap_with(&run.request.account, run.request.secret(), &run.limits.patience, Some(run.cancel))?;
+        // The broken one is dropped, not said goodbye to: nothing there is worth waiting for.
+        drop(std::mem::replace(imap, fresh));
+        run.counted = 0;
+        let selected = imap.select(&self.mailbox.raw, true)?;
+        if selected.uid_validity != validity {
+            return Err(NetError::Config(said!("the folder was numbered anew while it was being read")));
+        }
+        Ok(())
     }
 
     /// Download again, whole, the messages the mailbox asks to read anew (#650: kept with U+FFFD
@@ -1342,8 +2016,32 @@ mod quote_tests;
 mod size_tests;
 
 #[cfg(test)]
+#[path = "sync_drawn_tests.rs"]
+mod drawn_tests;
+
+#[cfg(test)]
 #[path = "sync_many_folders_tests.rs"]
 mod many_folders_tests;
+
+#[cfg(test)]
+#[path = "sync_skip_tests.rs"]
+mod skip_tests;
+
+#[cfg(test)]
+#[path = "sync_status_batch_tests.rs"]
+mod status_batch_tests;
+
+#[cfg(test)]
+#[path = "sync_bad_message_tests.rs"]
+mod bad_message_tests;
+
+#[cfg(test)]
+#[path = "sync_inbox_first_tests.rs"]
+mod inbox_first_tests;
+
+#[cfg(test)]
+#[path = "sync_shared_namespace_tests.rs"]
+mod shared_namespace_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1522,22 +2220,25 @@ mod tests {
             "Tasks",
         ]);
         let mail = "INBOX (inbox), Sent Items (sent), Drafts (drafts), Archive (archive), Deleted Items (deleted), Junk Email (junk)";
-        assert_eq!(names(planned(&exchange, &[], false)), format!("{mail}, Receipts (custom)"));
-        assert_eq!(names(planned(&exchange, &[], true)), format!("{mail}, Receipts (custom)"));
+        assert_eq!(names(planned(&exchange, &[], false, &Others::default())), format!("{mail}, Receipts (custom)"));
+        assert_eq!(names(planned(&exchange, &[], true, &Others::default())), format!("{mail}, Receipts (custom)"));
         // A folder here that follows one of the others already keeps being read.
         let tied = [("Notes", FolderKind::Custom), ("INBOX", FolderKind::Inbox), ("Gone", FolderKind::Custom)];
-        assert_eq!(names(planned(&exchange, &tied, false)), format!("{mail}, Notes (custom), Receipts (custom)"));
+        assert_eq!(names(planned(&exchange, &tied, false, &Others::default())), format!("{mail}, Notes (custom), Receipts (custom)"));
         // On another kind of server every folder is one of mail, whatever it is called. Nor is
         // the same listing an English Exchange mailbox's when it comes from a server of Microsoft's.
         let other = listed(&["Notes", "Junk", "INBOX", "Trash", "Sent", "Tasks", "Sent Items"]);
         let all = "INBOX (inbox), Sent (sent), Trash (deleted), Junk (junk), Notes (custom), Tasks (custom), Sent Items (custom)";
-        assert_eq!((names(planned(&other, &[], false)), names(planned(&other, &[], true))), (all.to_string(), all.to_string()));
+        assert_eq!(
+            (names(planned(&other, &[], false, &Others::default())), names(planned(&other, &[], true, &Others::default()))),
+            (all.to_string(), all.to_string())
+        );
         // A mailbox at Outlook.com that was never opened in Outlook: its "Notes" and "Outbox" are
         // Exchange's own, which only the server's name tells.
         let plain = listed(&["Archive", "Deleted Items", "Drafts", "INBOX", "Junk Email", "Notes", "Outbox", "Sent Items"]);
-        assert_eq!(names(planned(&plain, &[], true)), mail);
-        assert_eq!(names(planned(&plain, &[], false)), format!("{mail}, Notes (custom), Outbox (custom)"));
-        assert!(planned(&[], &[], true).is_empty());
+        assert_eq!(names(planned(&plain, &[], true, &Others::default())), mail);
+        assert_eq!(names(planned(&plain, &[], false, &Others::default())), format!("{mail}, Notes (custom), Outbox (custom)"));
+        assert!(planned(&[], &[], true, &Others::default()).is_empty());
     }
 
     #[test]
@@ -1551,6 +2252,7 @@ mod tests {
             internal_date: Some(" 1-Jul-2003 09:52:37 +0000".into()),
             body: Some(header.to_vec()),
             gmail_id: None,
+            gmail_labels: None,
         };
         let m = too_large(fetched, 60 * 1024 * 1024 + 1, MAX_MESSAGE);
         assert_eq!(
@@ -1566,7 +2268,7 @@ mod tests {
         let marks: Vec<&str> =
             m.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(NOT_DOWNLOADED)).map(|(_, size)| size.as_str()).collect();
         assert_eq!(marks, ["62914561"]);
-        assert!(m.headers.iter().any(|(name, value)| name == "X-Other" && value == "kept"));
+        assert!(m.all_headers().iter().any(|(name, value)| name == "X-Other" && value == "kept"));
         // A header that is none still makes a message that says what it is.
         let m = too_large(Fetched { uid: 8, body: Some(vec![0xFF, 0x00, b'x']), ..Default::default() }, u64::MAX, 0);
         assert!(m.uid == 8 && m.body.text.contains("too large to download") && m.body.text.contains("up to 0 MB"));
@@ -1591,7 +2293,7 @@ mod tests {
         ) {
             let mailboxes = listed(&names.iter().map(String::as_str).collect::<Vec<_>>());
             let tied: Vec<(&str, FolderKind)> = tied.iter().map(|name| (name.as_str(), FolderKind::Custom)).collect();
-            let plan = planned(&mailboxes, &tied, microsoft);
+            let plan = planned(&mailboxes, &tied, microsoft, &Others::default());
             proptest::prop_assert!(plan.len() <= mailboxes.len());
             // In turn, and nothing that is no mail unless a folder here follows it.
             proptest::prop_assert!(plan.windows(2).all(|pair| turn(pair[0].1) <= turn(pair[1].1)));

@@ -131,6 +131,10 @@ pub struct ServerDraft {
     /// (#611), wherever it lies.
     #[serde(skip_serializing_if = "is_false")]
     pub theirs: bool,
+    /// A clear copy of it in the server's Drafts, made by a save whose answer never came back, was
+    /// looked for once, after it was sent or queued Encrypted (#30 part 7): not looked for again.
+    #[serde(skip_serializing_if = "is_false")]
+    pub clear_looked: bool,
 }
 
 impl ServerDraft {
@@ -256,6 +260,14 @@ pub struct DraftUp {
     pub read_receipt: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<AttachmentsUp>,
+    /// For a draft that is made by itself (not with create-reply): the `Message-ID` it answers
+    /// and the `References` chain, oldest first, without angle brackets, as the draft has them
+    /// here (#1814). Empty for one the server has already, and for an answer made with
+    /// create-reply, which has its own.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub in_reply_to: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
 }
 
 impl DraftUp {
@@ -331,6 +343,11 @@ pub struct SendUp {
     pub draft: Option<DraftUp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mime: Option<Box<Message>>,
+    /// A Microsoft account's draft on the server that a Digitally signed message saved as one
+    /// was (#30 R19): the message goes as MIME, its own bytes (sending the draft would have the
+    /// server build it again), and the draft is taken away once it has gone. Empty otherwise.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub discard: String,
 }
 
 /// What became of a message sent.
@@ -381,4 +398,8 @@ pub struct SendDone {
     /// takeaway is queued as an ordinary delete; the send is not made again.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub draft_left: String,
+    /// The Bcc recipients of an Encrypted message whose message of their own went in this run
+    /// (#30 part 7), whatever became of the rest: a send again gives them nothing more.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blind_sent: Vec<String>,
 }

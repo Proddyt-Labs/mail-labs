@@ -38,6 +38,9 @@ pub enum KeySource {
     Collected,
     /// Imported by the owner from a file (`keys.import`).
     Imported,
+    /// One of several keys that arrived for an address, which the owner said to use (#30 part 7):
+    /// by their word in the window, never a command's.
+    Chosen,
 }
 
 impl KeySource {
@@ -46,6 +49,7 @@ impl KeySource {
         match self {
             KeySource::Collected => "collected",
             KeySource::Imported => "imported",
+            KeySource::Chosen => "chosen",
         }
     }
 
@@ -88,7 +92,7 @@ impl PublicKey {
     /// Whether it is the owner's to keep: Verified or imported. Such a key never goes to make
     /// room before one that was only collected.
     pub fn is_owners(&self) -> bool {
-        self.verified || self.source == KeySource::Imported
+        self.verified || matches!(self.source, KeySource::Imported | KeySource::Chosen)
     }
 
     fn is(&self, format: SignatureFormat, fingerprint: &str) -> bool {
@@ -228,6 +232,32 @@ impl PublicKeys {
         removed
     }
 
+    /// Say that the key `fingerprint` of `format` kept for `address` is the one to use (#30 part 7):
+    /// the owner's word in the window, when several keys arrived for the address and nothing said
+    /// which is theirs. Whether it changed.
+    ///
+    /// The latest choice stands: a key chosen before for the address and format is one among the
+    /// others again. A key the owner imported or marked Verified for it stays theirs, and no other
+    /// is chosen over it (a choice asked before it came: CodeRabbit on #1116).
+    pub fn choose(&mut self, address: &str, format: SignatureFormat, fingerprint: &str) -> bool {
+        let Some(keys) = self.keys.get_mut(&key_of(address)) else { return false };
+        if !keys.iter().any(|k| k.is(format, fingerprint) && !k.is_owners()) {
+            return false;
+        }
+        if keys.iter().any(|k| k.format == format && (k.verified || k.source == KeySource::Imported)) {
+            return false;
+        }
+        for k in keys.iter_mut().filter(|k| k.format == format) {
+            if k.is(format, fingerprint) {
+                k.source = KeySource::Chosen;
+            } else if k.source == KeySource::Chosen {
+                k.source = KeySource::Collected;
+            }
+        }
+        self.revision = fresh_revision();
+        true
+    }
+
     /// Mark the OpenPGP key `fingerprint` kept for `address` Verified, or not (#30 R6): for the
     /// owner's own word in the window only. Whether it changed; never for an S/MIME key.
     pub fn set_verified(&mut self, address: &str, fingerprint: &str, verified: bool) -> bool {
@@ -298,6 +328,25 @@ impl PublicKeys {
                     changed = true;
                 }
                 (None, None) => {}
+            }
+        }
+        // At most one key chosen for an address and form, and the latest choice stands: one put back
+        // as chosen gives way to another chosen since that isn't put back (CodeRabbit on #1116),
+        // and to one imported or marked Verified, as `choose` has it (#2222).
+        for (address, format, fingerprint) in names {
+            let Some(keys) = self.keys.get_mut(address) else { continue };
+            let other = keys.iter().any(|k| {
+                k.format == *format
+                    && !k.is(*format, fingerprint)
+                    && (k.verified
+                        || k.source == KeySource::Imported
+                        || (k.source == KeySource::Chosen && !names.iter().any(|(a, f, fp)| a == address && f == format && k.is(*f, fp))))
+            });
+            if let Some(k) = keys.iter_mut().find(|k| k.is(*format, fingerprint) && k.source == KeySource::Chosen)
+                && other
+            {
+                k.source = KeySource::Collected;
+                changed = true;
             }
         }
         if changed {

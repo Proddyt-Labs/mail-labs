@@ -92,6 +92,27 @@ impl Reply {
         all.children.iter().find_map(|child| Message::read(child).ok()?.ok().err().filter(|error| matches!(error, Error::Busy { .. })))
     }
 
+    /// [`Reply::busy`] for a batch of changes (moves, deletes), which a server answers item by
+    /// item: a busy message beside one that says an item was done is that item's alone, and
+    /// the operation's own reader says so ([`crate::changes`]), so that what was done is not asked
+    /// for again. The whole request is busy when no message says anything was done.
+    pub fn busy_with_nothing_done(&self) -> Option<Error> {
+        let response = self.body.children.first()?;
+        let all = response.child_in(MESSAGES, "ResponseMessages")?;
+        let mut busy = None;
+        for child in &all.children {
+            match Message::read(child).map(|message| message.ok().map(|_| ())) {
+                // (An item was done: what is busy is for the reader to say.)
+                Ok(Ok(())) => return None,
+                Ok(Err(error @ Error::Busy { .. })) => {
+                    busy.get_or_insert(error);
+                }
+                _ => {}
+            }
+        }
+        busy
+    }
+
     /// The response messages of the answer to `operation` (`GetFolder`: the
     /// `GetFolderResponseMessage`s inside `GetFolderResponse`), in order.
     pub fn messages(&self, operation: &str) -> Result<Vec<Message<'_>>, Error> {

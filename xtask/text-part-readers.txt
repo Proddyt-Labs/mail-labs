@@ -1,0 +1,140 @@
+# Code that reads a message's text part as it is (`body.text`), outside the tests: `cargo xtask text-part`.
+# The ways around it count with it: `Body {` (taken apart or made), the type by its name or a path
+# of modules (`: Body`, `&Body`, `-> Body`, `&mailcraft_model::Body`), another name given it
+# (`type B = Body;`, `use …::Body as B;`), a whole body used as a value
+# whatever owns it (`.body` then `;` `,` `)` `]` `}` `{` `as`, or `.clone()`, `.to_owned()`,
+# `.into()`, `.as_ref()`, `.borrow()`), a `body` taken from or given to a `Message { … }` (`body: b`
+# or the shorthand `body`), a raw `r#text`, and the stored text part read back (`Part::Text`). It
+# reads text, not types: a body reached another way (a method that hands it out, a macro that
+# builds the access) is not seen; review keeps those to `Message::shown_text`.
+# What a message says (to an agent, search, a rule, a list, an item made from it) is
+# `Message::shown_text()`: what the reading pane shows. A text part beside HTML can say something
+# else, which the owner never sees (GHSA-xh67-66vf-wmp6). Read `body.text` only for what is listed
+# here, and add a file (or raise its count) only with the reason beside it.
+#
+# <path> <reads>  # why
+
+# Storage: the body kept outside memory, brought in, let go of, hashed, written whole.
+crates/engine/src/session.rs 20  # kept body in and out (text_hash, Part::Text), body sizes; a draft's or signature's rich body lent; a draft's rich body lent to the editor
+crates/engine/src/store.rs 13  # mailbox file: what is kept on disk, placeholders, text_hash
+crates/engine/src/store_stream.rs 3  # long texts kept on disk
+crates/engine/src/words.rs 4  # fingerprint by the text's SHA-256; the text given to shown_text_of
+crates/model/src/message.rs 9  # sizes, looks_hollow, body_is_kept, PGP armour test; the type and bodies made; the field's type
+crates/model/src/shown.rs 3  # shown itself: the text part given to shown_of / shown_html (and shown_within) when the pane shows it
+crates/model/src/sync/drafts.rs 1  # a draft's own body, fingerprinted to send it up
+crates/mime/src/mbox.rs 5  # writing a message out whole
+crates/mime/src/write.rs 8  # writing a message out whole (send, save, export)
+crates/mime-model/src/lib.rs 5  # the mailbox's message to and from mime's, as it is; mime's message taken apart
+crates/ews/src/standin_write.rs 2  # the EWS stand-in server's own XML (a test server)
+crates/ews/src/directory.rs 3  # an EWS calendar item's Body element (an XML node, not a mail Message): the appointment's notes as plain text, and whether they were cut
+crates/engine/src/import_pst.rs 1  # size of what was imported
+crates/engine/src/import_pst/item.rs 2  # import: hashing a copy, an empty body
+crates/engine/src/cmd/account.rs 2  # bytes in memory; the note an Encrypted Sent copy is given as its text (#30 part 7)
+crates/engine/src/cmd/file.rs 1  # bytes in memory
+crates/engine/src/cmd/offline.rs 1  # bytes in memory
+crates/engine/src/digital_signature.rs 3  # PGP armour and empty-body tests of a signed message
+crates/engine/src/decrypt.rs 7  # an Encrypted message told and opened from its stored parts: the empty text part of S/MIME, the PGP armour of an inline block and the text around it, the opened body kept in memory and counted
+crates/engine/src/cmd/graph_down.rs 10  # a character that couldn't be read (repair); inline tests
+crates/engine/src/cmd/imap_again.rs 2  # a character that couldn't be read (repair)
+
+# The text part once it is what the reading pane shows (decided by shows_html / as_shown).
+crates/engine/src/cmd/compose.rs 12  # quote as text when the pane showed the text part; stricter HTML choice; own drafts; a draft's body made; a mailto link's body
+crates/engine/src/cmd/item_from_message.rs 1  # the text part when as_shown says the pane showed it
+crates/engine/src/list.rs 2  # preview: no HTML, or the text part that shows_html chose
+crates/ui-egui/src/reading.rs 3  # the MARK check when the text part is shown; a layout key (length)
+crates/ui-egui/src/reading/view.rs 2  # the pane: shows_html's input, and the text part it chose
+crates/mobile/src/message.rs 2  # the phone's pane, as the desktop's
+crates/engine/src/print.rs 2  # printing: shows_html's input, and the text part it chose, as the pane
+
+# Tests in files that are not named as tests (modules under #[cfg(test)], examples).
+apps/mailcraft-cli/src/main.rs 1  # a test in the file
+apps/mailcraft/src/ews_mail_flow.rs 2  # #[cfg(test)] module
+apps/mailcraft/src/graph_mail_flow.rs 5  # #[cfg(test)] module
+apps/mailcraft/src/jmap_mail_flow.rs 2  # #[cfg(test)] module
+crates/engine/examples/mailbox_bench.rs 1  # a benchmark
+crates/engine/src/cmd/calendar/invitation.rs 6  # inline tests
+crates/net/src/sync.rs 7  # inline tests (a too-large note) and the note; fetched bytes
+crates/ui-egui/src/keep_offline.rs 3  # inline test; test messages made
+
+
+# Not a message's text part read: other things named body, bodies made here, tests (found by the forms around a field read).
+apps/mailcraft/src/alerts.rs 3  # an alert's own body (not a message's); an alert's own body
+crates/dav/src/standin.rs 6  # the DAV stand-in server's bodies (a test server); the fake DAV server's items
+crates/engine/src/cmd/calendar/share.rs 1  # a sharing message made here
+crates/engine/src/cmd/mail_source.rs 1  # View Source: the stored text only when there is no HTML
+crates/engine/src/cmd/react.rs 1  # a reaction made here
+crates/engine/src/cmd/rules_remote.rs 1  # a server rule's change as sent (not a message's)
+crates/engine/src/cmd/unsubscribe.rs 1  # an unsubscribe message made here
+crates/engine/src/sample.rs 1  # the sample mailbox
+crates/engine/src/undo.rs 1  # undo puts a body back whole
+crates/html/src/text.rs 1  # a quote piece's own text (not a message's)
+crates/mime/src/message.rs 2  # the type itself; the field's type
+crates/mobile/src/platform.rs 1  # a notification's body (not a message's)
+crates/model/src/search.rs 3  # inline test; a search term's body
+crates/model/src/signature.rs 6  # a signature's rich body; a signature's own body; a signature's text hashed and compared
+crates/net/src/graph/rules.rs 6  # a Graph rule's request body; a request's body; replies read; a rule's change as sent, echoed back
+crates/net/src/graph/standin.rs 3  # the Graph stand-in server (a test server); the fake Graph server's bodies; its events' bodies
+crates/net/src/graph/standin/messages.rs 1  # the Graph stand-in server (a test server)
+crates/openpgp/src/armour.rs 5  # an armour reader's own Body type (and an Option of it)
+crates/proto/src/imap/mod.rs 6  # IMAP command parts (Part::Text of a command line); a fetched message's bytes
+crates/proto/src/imap/status.rs 1  # IMAP command parts
+crates/ui-egui/src/mail_view.rs 8  # inline tests making bodies; test messages made
+crates/ui-egui/src/platform.rs 1  # a notification's body (not a message's)
+crates/ui-egui/src/reading/select.rs 1  # a selection zone named Body (not a message body)
+crates/ui-egui/src/signatures.rs 1  # a signature's body
+crates/net/src/fake.rs 4  # the fake IMAP server's stored bytes; its messages compared and sent
+crates/net/src/gmail/standin.rs 2  # the fake Gmail server's request body; its error reply
+crates/net/src/graph/standin/drafts.rs 5  # the fake Graph server's draft; its drafts made and quoted
+crates/ui-egui/src/compose/editor.rs 2  # a draft's or signature's rich body lent
+crates/engine/src/cmd/format.rs 3  # a draft's rich body
+crates/ews/src/up.rs 2  # an EWS change's body
+crates/mime/src/mailto.rs 1  # a mailto link's body
+crates/ui-egui/src/spelling.rs 1  # a spelling scan's text
+
+# Another type's body, by the forms around a whole body (`.body,` `.body)` …): HTTP replies and
+# requests, stand-in servers, forms, alerts. Listed so that a new read in these files is looked at.
+apps/mailcraft/src/ews_runner.rs 1  # an HTTP request's or reply's bytes, not a message's
+apps/mailcraft/src/jmap_runner.rs 1  # an HTTP request's or reply's bytes, not a message's
+crates/dav/src/http.rs 2  # an HTTP request's or reply's bytes, not a message's
+crates/engine/src/cmd/encrypting.rs 1  # a draft kept Encrypted is given a note as its text, never its own (#30 part 7)
+crates/engine/src/cmd/graph_drafts.rs 2  # a draft's body compared to send its change up; a Graph change's body
+crates/ews/src/changes.rs 1  # an EWS change's body, not a message's
+crates/ews/src/http.rs 2  # an HTTP request's or reply's bytes, not a message's
+crates/html/src/quote.rs 1  # a quote's own flag named body
+crates/jmap/src/http.rs 3  # an HTTP request's or reply's bytes, not a message's
+crates/model/src/search/advanced.rs 2  # the Advanced Find form's body field (the words asked for)
+crates/net/src/autoconfig.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
+crates/net/src/dns.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
+crates/net/src/dns_srv.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
+crates/net/src/graph.rs 10  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/auto_replies.rs 1  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/categories.rs 1  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/check.rs 2  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/favorites.rs 3  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/mail.rs 8  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/mail/down.rs 4  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/mail/drafts.rs 11  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/mail/fetch.rs 1  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/mail/place.rs 5  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/mail/search.rs 1  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/mail/send.rs 3  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/mail/threads.rs 1  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/mail/up.rs 2  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/people.rs 1  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/recategorize.rs 3  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/settings.rs 2  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/standin/todo.rs 1  # a stand-in server's own bodies (a test server)
+crates/net/src/graph/tasks.rs 2  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/http.rs 4  # an HTTP request's or reply's bytes, not a message's
+crates/net/src/https.rs 3  # an HTTP request's or reply's bytes, not a message's
+crates/net/src/oauth.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
+crates/net/src/oauth/google.rs 2  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
+crates/net/src/pictures.rs 3  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
+crates/net/src/report.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
+crates/net/src/subscription.rs 2  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
+crates/net/src/update.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
+crates/ui-egui/src/advanced_search.rs 1  # the Advanced Find form's body field (the words asked for)
+crates/ui-egui/src/alerts.rs 1  # a desktop alert's body text
+crates/net/src/dav.rs 1  # an HTTP request's or reply's bytes, not a message's
+crates/net/src/graph/contacts.rs 4  # a Graph request's or reply's body (JSON), not a message's
+crates/ui-egui/src/spelling_dialog.rs 1  # the owner's own draft being checked for spelling (not a received message)

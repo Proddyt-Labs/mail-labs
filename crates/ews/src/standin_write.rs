@@ -131,6 +131,13 @@ impl State {
                 }
                 continue;
             };
+            if self.exchange2010 && id.attribute("ChangeKey").is_none_or(str::is_empty) {
+                messages.push_str(&error_message("UpdateItem", "ErrorChangeKeyRequiredForWriteOperations"));
+                if first.is_empty() {
+                    first = "ErrorChangeKeyRequiredForWriteOperations".into();
+                }
+                continue;
+            }
             if resolution == "NeverOverwrite"
                 && let Some(key) = id.attribute("ChangeKey")
                 && self.items.get(at).is_some_and(|i| i.change_key != key)
@@ -180,6 +187,9 @@ impl State {
                         item.importance = v;
                     }
                     "item:Flag" => {
+                        if self.exchange2010 {
+                            return Err(invalid("the schema has no item:Flag"));
+                        }
                         if self.lacks_flag {
                             messages.push_str(&error_message("UpdateItem", "ErrorInvalidPropertyForOperation"));
                             if first.is_empty() {
@@ -254,6 +264,20 @@ impl State {
         Ok((200, first, response("UpdateItem", &messages)))
     }
 
+    /// Whether the folder `id` is in the mailbox's archive (#1818): under its `archiveroot`.
+    fn in_archive(&self, id: &str) -> bool {
+        let mut at = id.to_owned();
+        // (Bounded: a stand-in's folders could be made to loop.)
+        for _ in 0..64 {
+            let Some(folder) = self.folders.iter().find(|f| f.id == at) else { return false };
+            if folder.distinguished == "archiveroot" {
+                return true;
+            }
+            at.clone_from(&folder.parent);
+        }
+        false
+    }
+
     /// Moves the item at `at` into `folder` under a new id, as the service does.
     fn relocate(&mut self, at: usize, folder: &Folder, copy: bool) -> Option<Item> {
         let mut item = self.items.get(at)?.clone();
@@ -283,10 +307,14 @@ impl State {
             Check::is(r, MESSAGES, "ReturnNewItemIds", &[])?;
         }
         let Some(folder) = self.folder_of(to)? else { return no(name, "ErrorFolderNotFound") };
+        let into_archive = self.in_archive(&folder.id);
         let mut messages = String::new();
         let mut first = String::new();
         for (id, _) in ids {
+            // (Into another mailbox, between the mailbox and its archive, Exchange says no new id.)
+            let across = self.at(&id).and_then(|at| self.items.get(at)).is_some_and(|item| self.in_archive(&item.folder) != into_archive);
             let (code, inner) = match self.at(&id).and_then(|at| self.relocate(at, &folder, name == "CopyItem")) {
+                Some(_) if across => ("NoError", ok_message(name, "<m:Items/>")),
                 Some(item) => ("NoError", ok_message(name, &format!("<m:Items><t:Message>{}</t:Message></m:Items>", item_id_xml(&item)))),
                 None => ("ErrorItemNotFound", error_message(name, "ErrorItemNotFound")),
             };
@@ -393,6 +421,7 @@ impl State {
             files: Vec::new(),
             mime: Vec::new(),
             conversation: String::new(),
+            element: "Message".into(),
         };
         if let Some(mime) = message.child_in(TYPES, "MimeContent") {
             let bytes = crate::b64::decode(&mime.text, 64 << 20).ok_or_else(|| invalid("MimeContent is Base64"))?;
@@ -466,6 +495,10 @@ impl State {
             let out = if item.mime.is_empty() { format!("Subject: {}\r\n\r\n{}", item.subject, item.body.1).into_bytes() } else { item.mime.clone() };
             self.outgoing.push(out);
             item.draft = false;
+        }
+        if disposition == "SendOnly" {
+            // Sent and not kept: no copy in Sent Items.
+            return yes("CreateItem", "<m:Items/>");
         }
         let xml = item_id_xml(&item);
         self.item_log.push(ItemLog { rev: self.rev, folder: folder.id, id: item.id.clone(), kind: ItemChange::Create });

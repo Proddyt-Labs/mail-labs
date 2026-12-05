@@ -754,7 +754,7 @@ fn another_mailbox_starts_with_every_conversation_closed() {
     run(&mut s, "mail.expandConversation", json!({"id": newer}));
     let folder = s.view.folder;
     // File › Open of a mailbox with the same folder and the same conversation.
-    s.replace_mailbox(s.mailbox.clone());
+    s.replace_mailbox(s.mailbox.clone(), s.path.clone());
     run(&mut s, "folder.select", json!({"id": folder}));
     assert!(s.rows().iter().all(|r| !r.open && r.under.is_none()));
 }
@@ -993,4 +993,18 @@ fn another_folder_listed_for_an_agent_shows_every_conversation_closed() {
     assert!(items.iter().all(|m| m["open"].is_null() && m["under"].is_null()), "{listed}");
     // The Inbox's stays open in the window.
     assert!(s.rows().iter().any(|r| r.id == newer && r.open));
+}
+
+#[test]
+fn opening_its_own_row_in_a_window_keeps_the_conversation_out_of_the_selection() {
+    // The newest message's own row under the open conversation, opened in a window (#1734's
+    // `open`): the selection stays that one row, so Delete takes only it.
+    let (mut s, newer, older, _) = release_checklist();
+    run(&mut s, "mail.expandConversation", json!({"id": newer}));
+    run(&mut s, "mail.select", json!({"id": newer, "copy": 1}));
+    let (whole, focus) = (s.sel.whole.clone(), s.sel.focus_row);
+    run(&mut s, "mail.select", json!({"id": newer, "open": true}));
+    assert_eq!((s.sel.whole.clone(), s.sel.focus_row), (whole, focus));
+    run(&mut s, "mail.delete", json!({}));
+    assert_eq!(folder_of(&s, older), folder(&s, FolderKind::Inbox));
 }

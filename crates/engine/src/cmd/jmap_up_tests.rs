@@ -288,7 +288,7 @@ fn what_a_host_says_became_of_changes_is_held_to_sizes_and_to_ids() {
     let many = (0..2_000).map(|n| (JmapChange::Destroy { id: format!("X{n}") }, refused("no"))).collect();
     assert!(lines(&answered(&mut s, account, many)).is_empty());
     // What a host says of a draft a send left behind queues no deletion: none went up.
-    let sent = vec![SendDone { message: plan, outcome: SendOutcome::Waits, draft: None, draft_left: "P1".into() }];
+    let sent = vec![SendDone { message: plan, outcome: SendOutcome::Waits, draft: None, draft_left: "P1".into(), blind_sent: Vec::new() }];
     apply_jmap_mail(&mut s, JmapMailResult { sent, ..piece(account) }).unwrap();
     assert!(s.mailbox.queued.iter().all(|q| !matches!(q, Queued::DeleteMessage { .. })));
 }

@@ -14,11 +14,53 @@
 use mailcraft_model::sync::FlagUp;
 use mailcraft_model::{Address, FlagStatus, Importance};
 
-use crate::error::Error;
-use crate::folder::valid_id;
-use crate::reply::Reply;
+use crate::error::{Error, ResponseCode};
+use crate::folder::{Store, valid_id};
+use crate::reply::{Message, Reply};
 use crate::soap::{Element, MESSAGES, TYPES};
 use crate::xml::Node;
+
+/// One refusal that answers a request made for several items (the target folder is gone, say): it
+/// is each item's, as it would have been had they gone one by one. A busy server is the whole
+/// request's. Nothing else is told by this: an answer with a message short of one for each, that
+/// isn't a refusal, is a truncated one.
+fn refusal_for_all(messages: &[Message<'_>], items: usize) -> Option<Result<ResponseCode, Error>> {
+    let [message] = messages else { return None };
+    if items < 2 {
+        return None;
+    }
+    match message.ok() {
+        Ok(_) => None,
+        Err(Error::Server(code)) => Some(Ok(code)),
+        Err(other) => Some(Err(other)),
+    }
+}
+
+/// What each message of a batch's answer came to, item by item: done, or the code the server
+/// refused it with. A busy message is the whole request's ([`Error::Busy`]: asked again after the
+/// wait) when nothing was done beside it. When something was, it is that item's alone
+/// ([`ResponseCode::ServerBusy`]), so that what was done is not asked for again: an item moved
+/// is no longer where the request names it, and would come back as gone. Any other error is the
+/// whole request's.
+fn each_answer<T>(messages: impl Iterator<Item = Result<T, Error>>) -> Result<Vec<Result<T, ResponseCode>>, Error> {
+    let mut items = Vec::new();
+    let mut busy = None;
+    for message in messages {
+        match message {
+            Ok(done) => items.push(Ok(done)),
+            Err(Error::Server(code)) => items.push(Err(code)),
+            Err(error @ Error::Busy { .. }) => {
+                busy.get_or_insert(error);
+                items.push(Err(ResponseCode::ServerBusy));
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    match busy {
+        Some(error) if items.iter().all(Result::is_err) => Err(error),
+        _ => Ok(items),
+    }
+}
 
 /// What a delete does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +287,17 @@ impl UpdateItem {
         Self { id: id.to_owned(), change_key: None, updates, overwrite: true }
     }
 
+    /// The same, naming the item with its change key: a server that changes an item only when it
+    /// is named with one (Exchange 2010, `ErrorChangeKeyRequiredForWriteOperations`, #1349) is
+    /// given it. It is still written over whatever the server has: the key only names the item.
+    #[must_use]
+    pub fn keyed(mut self, change_key: &str) -> Self {
+        if !change_key.is_empty() {
+            self.change_key = Some(change_key.to_owned());
+        }
+        self
+    }
+
     /// Sets `updates` on the draft `id` as it was at `change_key`: if it was changed since, the
     /// server says `ErrorIrresolvableConflict` and nothing is written.
     pub fn draft(id: &str, change_key: &str, updates: ItemUpdate) -> Self {
@@ -280,7 +333,7 @@ impl UpdateItem {
 /// `MoveItem` of one message into a folder.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MoveItem {
-    id: String,
+    ids: Vec<String>,
     to: String,
     copy: bool,
 }
@@ -294,19 +347,25 @@ impl std::fmt::Debug for MoveItem {
 impl MoveItem {
     /// Moves item `id` into the folder `to` (a server id).
     pub fn new(id: &str, to: &str) -> Self {
-        Self { id: id.to_owned(), to: to.to_owned(), copy: false }
+        Self { ids: vec![id.to_owned()], to: to.to_owned(), copy: false }
+    }
+
+    /// Moves all of `ids` into the folder `to` in one request: a server answers once for each.
+    pub fn many(ids: &[&str], to: &str) -> Self {
+        Self { ids: ids.iter().map(|id| (*id).to_owned()).collect(), to: to.to_owned(), copy: false }
     }
 
     /// Copies item `id` into the folder `to` instead (`CopyItem`: the same shape and answer).
     pub fn copy(id: &str, to: &str) -> Self {
-        Self { id: id.to_owned(), to: to.to_owned(), copy: true }
+        Self { ids: vec![id.to_owned()], to: to.to_owned(), copy: true }
     }
 
     /// The operation: `ToFolderId`, `ItemIds`, `ReturnNewItemIds`.
     pub fn element(&self) -> Element {
+        let ids = self.ids.iter().fold(Element::new("m:ItemIds"), |list, id| list.child(id_element("t:ItemId", id, None)));
         Element::new(if self.copy { "m:CopyItem" } else { "m:MoveItem" })
             .child(Element::new("m:ToFolderId").child(id_element("t:FolderId", &self.to, None)))
-            .child(Element::new("m:ItemIds").child(id_element("t:ItemId", &self.id, None)))
+            .child(ids)
             .child(Element::new("m:ReturnNewItemIds").text("true"))
     }
 
@@ -316,14 +375,34 @@ impl MoveItem {
         let [message] = messages.as_slice() else { return Err(Error::Unexpected) };
         // (A server that doesn't say the new id leaves the old one: it is found again by the next read.)
         let node = message.ok()?;
-        Ok(first_item(node).unwrap_or_else(|| Saved { id: self.id.clone(), change_key: String::new() }))
+        Ok(first_item(node).unwrap_or_else(|| Saved { id: self.ids.first().cloned().unwrap_or_default(), change_key: String::new() }))
+    }
+
+    /// What became of each item asked for, in the order asked: where it went, or the code the
+    /// server refused it with. A busy server, or an answer that isn't one for each, is the whole
+    /// request's; but a busy item beside items that were done is its own
+    /// ([`ResponseCode::ServerBusy`]): the others must not be asked for again.
+    pub fn answers(&self, reply: &Reply) -> Result<Vec<Result<Saved, ResponseCode>>, Error> {
+        let messages = reply.messages(if self.copy { "CopyItem" } else { "MoveItem" })?;
+        if let Some(refusal) = refusal_for_all(&messages, self.ids.len()) {
+            let code = refusal?;
+            return Ok(self.ids.iter().map(|_| Err(code.clone())).collect());
+        }
+        if messages.len() != self.ids.len() {
+            return Err(Error::Unexpected);
+        }
+        each_answer(
+            messages.iter().zip(&self.ids).map(|(message, id)| {
+                message.ok().map(|node| first_item(node).unwrap_or_else(|| Saved { id: id.clone(), change_key: String::new() }))
+            }),
+        )
     }
 }
 
 /// `DeleteItem` of one message.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeleteItem {
-    id: String,
+    ids: Vec<String>,
     mode: DeleteMode,
 }
 
@@ -336,14 +415,34 @@ impl std::fmt::Debug for DeleteItem {
 impl DeleteItem {
     /// Deletes item `id` the way `mode` says.
     pub fn new(id: &str, mode: DeleteMode) -> Self {
-        Self { id: id.to_owned(), mode }
+        Self { ids: vec![id.to_owned()], mode }
+    }
+
+    /// Deletes all of `ids` in one request: a server answers once for each.
+    pub fn many(ids: &[&str], mode: DeleteMode) -> Self {
+        Self { ids: ids.iter().map(|id| (*id).to_owned()).collect(), mode }
     }
 
     /// The operation: `DeleteType` and `ItemIds`.
     pub fn element(&self) -> Element {
-        Element::new("m:DeleteItem")
-            .attr("DeleteType", self.mode.name())
-            .child(Element::new("m:ItemIds").child(id_element("t:ItemId", &self.id, None)))
+        let ids = self.ids.iter().fold(Element::new("m:ItemIds"), |list, id| list.child(id_element("t:ItemId", id, None)));
+        Element::new("m:DeleteItem").attr("DeleteType", self.mode.name()).child(ids)
+    }
+
+    /// What became of each item asked for, in the order asked: done, or the code the server
+    /// refused it with. A busy server, or an answer that isn't one for each, is the whole
+    /// request's; but a busy item beside items that were done is its own
+    /// ([`ResponseCode::ServerBusy`]): the others must not be asked for again.
+    pub fn answers(&self, reply: &Reply) -> Result<Vec<Result<(), ResponseCode>>, Error> {
+        let messages = reply.messages("DeleteItem")?;
+        if let Some(refusal) = refusal_for_all(&messages, self.ids.len()) {
+            let code = refusal?;
+            return Ok(self.ids.iter().map(|_| Err(code.clone())).collect());
+        }
+        if messages.len() != self.ids.len() {
+            return Err(Error::Unexpected);
+        }
+        each_answer(messages.iter().map(|message| message.ok().map(|_| ())))
     }
 
     /// Whether it was done.
@@ -361,11 +460,11 @@ fn first_folder_id(node: &Node) -> Option<String> {
     folder.child_in(TYPES, "FolderId")?.attribute("Id").filter(|id| valid_id(id)).map(str::to_owned)
 }
 
-/// Where a folder is made or moved to: the top of the mail, or a folder by id.
-fn folder_target(name: &str, parent: &str) -> Element {
+/// Where a folder is made or moved to: the top of `store`'s mail, or a folder by id.
+fn folder_target(name: &str, parent: &str, store: Store) -> Element {
     let holder = Element::new(name);
     if parent.is_empty() {
-        holder.child(Element::new("t:DistinguishedFolderId").attr("Id", "msgfolderroot"))
+        holder.child(Element::new("t:DistinguishedFolderId").attr("Id", store.message_root().as_str()))
     } else {
         holder.child(id_element("t:FolderId", parent, None))
     }
@@ -376,6 +475,7 @@ fn folder_target(name: &str, parent: &str) -> Element {
 pub struct CreateFolder {
     parent: String,
     name: String,
+    store: Store,
 }
 
 impl std::fmt::Debug for CreateFolder {
@@ -387,7 +487,14 @@ impl std::fmt::Debug for CreateFolder {
 impl CreateFolder {
     /// Makes a folder called `name` under `parent` (a server id; empty: the top of the mail).
     pub fn new(parent: &str, name: &str) -> Self {
-        Self { parent: parent.to_owned(), name: name.to_owned() }
+        Self { parent: parent.to_owned(), name: name.to_owned(), store: Store::Primary }
+    }
+
+    /// With an empty parent meaning the top of `store`'s mail (the mailbox's, unless told).
+    #[must_use]
+    pub fn in_store(mut self, store: Store) -> Self {
+        self.store = store;
+        self
     }
 
     /// The operation: `ParentFolderId` and `Folders`.
@@ -395,7 +502,9 @@ impl CreateFolder {
         let folder = Element::new("t:Folder")
             .child(Element::new("t:FolderClass").text("IPF.Note"))
             .child(Element::new("t:DisplayName").text(&line(&self.name)));
-        Element::new("m:CreateFolder").child(folder_target("m:ParentFolderId", &self.parent)).child(Element::new("m:Folders").child(folder))
+        Element::new("m:CreateFolder")
+            .child(folder_target("m:ParentFolderId", &self.parent, self.store))
+            .child(Element::new("m:Folders").child(folder))
     }
 
     /// The new folder's id.
@@ -447,6 +556,7 @@ impl RenameFolder {
 pub struct MoveFolder {
     id: String,
     to: String,
+    store: Store,
 }
 
 impl std::fmt::Debug for MoveFolder {
@@ -458,12 +568,19 @@ impl std::fmt::Debug for MoveFolder {
 impl MoveFolder {
     /// Moves folder `id` under `to` (a server id; empty: the top of the mail).
     pub fn new(id: &str, to: &str) -> Self {
-        Self { id: id.to_owned(), to: to.to_owned() }
+        Self { id: id.to_owned(), to: to.to_owned(), store: Store::Primary }
+    }
+
+    /// With an empty `to` meaning the top of `store`'s mail (the mailbox's, unless told).
+    #[must_use]
+    pub fn in_store(mut self, store: Store) -> Self {
+        self.store = store;
+        self
     }
 
     /// The operation: `ToFolderId` and `FolderIds`.
     pub fn element(&self) -> Element {
-        Element::new("m:MoveFolder").child(folder_target("m:ToFolderId", &self.to)).child(Element::new("m:FolderIds").child(id_element(
+        Element::new("m:MoveFolder").child(folder_target("m:ToFolderId", &self.to, self.store)).child(Element::new("m:FolderIds").child(id_element(
             "t:FolderId",
             &self.id,
             None,
@@ -549,6 +666,8 @@ impl std::fmt::Debug for ItemNow {
 #[derive(Clone, PartialEq, Eq)]
 pub struct GetItemNow {
     id: String,
+    /// The change key alone (the categories and the attachments are not asked for).
+    key_only: bool,
 }
 
 impl std::fmt::Debug for GetItemNow {
@@ -563,15 +682,22 @@ const MAX_NOW_ATTACHMENTS: usize = 500;
 impl GetItemNow {
     /// Reads item `id`.
     pub fn new(id: &str) -> Self {
-        Self { id: id.to_owned() }
+        Self { id: id.to_owned(), key_only: false }
     }
 
-    /// The operation: an `IdOnly` shape with the categories and the attachments.
+    /// Reads the change key of item `id` alone (its [`ItemNow`] has no categories nor attachments).
+    pub fn key_only(id: &str) -> Self {
+        Self { id: id.to_owned(), key_only: true }
+    }
+
+    /// The operation: an `IdOnly` shape with the categories and the attachments (or nothing more,
+    /// for the key alone).
     pub fn element(&self) -> Element {
         let uri = |name: &str| Element::new("t:FieldURI").attr("FieldURI", name);
-        let shape = Element::new("m:ItemShape")
-            .child(Element::new("t:BaseShape").text("IdOnly"))
-            .child(Element::new("t:AdditionalProperties").child(uri("item:Categories")).child(uri("item:Attachments")));
+        let mut shape = Element::new("m:ItemShape").child(Element::new("t:BaseShape").text("IdOnly"));
+        if !self.key_only {
+            shape = shape.child(Element::new("t:AdditionalProperties").child(uri("item:Categories")).child(uri("item:Attachments")));
+        }
         Element::new("m:GetItem").child(shape).child(Element::new("m:ItemIds").child(id_element("t:ItemId", &self.id, None)))
     }
 

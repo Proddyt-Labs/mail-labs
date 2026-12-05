@@ -174,6 +174,42 @@ fn a_move_gives_the_message_its_new_id_and_a_copy_makes_one() {
 }
 
 #[test]
+fn moves_into_one_folder_go_up_in_one_request_and_each_is_answered() {
+    let standin = StandIn::new();
+    let ids: Vec<String> = ["One", "Two", "Three"].iter().map(|subject| mail(&standin, subject)).collect();
+    let archive = standin.state().add_folder("Archive");
+    // The third is gone from the server already: only it is told so.
+    standin.state().items.retain(|item| item.id != ids[2]);
+    let changes: Vec<MessageChange> =
+        ids.iter().zip(1..).map(|(id, message)| MessageChange::Move { message, id: id.clone(), to: archive.clone(), to_folder: None }).collect();
+    let result = run(&standin, &EwsMailRequest { messages: changes, ..base() });
+    let (MessageOutcome::Done { folder: a, id: first, .. }, MessageOutcome::Done { id: second, .. }) = (done(&result, 0), done(&result, 1)) else {
+        panic!("{:?} {:?}", done(&result, 0), done(&result, 1))
+    };
+    assert!(*a == archive && !first.is_empty() && !second.is_empty());
+    assert!(matches!(done(&result, 2), MessageOutcome::Gone));
+    let state = standin.state();
+    assert_eq!(state.requests.iter().filter(|r| r.operation == "MoveItem").count(), 1);
+    assert_eq!(state.items.iter().filter(|item| item.folder == archive).count(), 2);
+}
+
+#[test]
+fn moves_into_different_folders_are_asked_one_by_one() {
+    let standin = StandIn::new();
+    let (a, b) = (mail(&standin, "One"), mail(&standin, "Two"));
+    let first = standin.state().add_folder("First");
+    let second = standin.state().add_folder("Second");
+    let changes = vec![
+        MessageChange::Move { message: 1, id: a, to: first.clone(), to_folder: None },
+        MessageChange::Move { message: 2, id: b, to: second.clone(), to_folder: None },
+    ];
+    let result = run(&standin, &EwsMailRequest { messages: changes, ..base() });
+    assert!(matches!(done(&result, 0), MessageOutcome::Done { folder, .. } if *folder == first));
+    assert!(matches!(done(&result, 1), MessageOutcome::Done { folder, .. } if *folder == second));
+    assert_eq!(standin.state().requests.iter().filter(|r| r.operation == "MoveItem").count(), 2);
+}
+
+#[test]
 fn a_delete_for_good_is_a_soft_delete_and_never_a_hard_one() {
     let standin = StandIn::new();
     let id = mail(&standin, "Budget");
@@ -184,6 +220,181 @@ fn a_delete_for_good_is_a_soft_delete_and_never_a_hard_one() {
     // Gone already: nothing to do.
     let again = run(&standin, &EwsMailRequest { messages: vec![MessageChange::Delete { id }], ..base() });
     assert!(matches!(done(&again, 0), MessageOutcome::Gone));
+}
+
+#[test]
+fn deletes_go_up_in_one_request_and_each_is_answered() {
+    let standin = StandIn::new();
+    let ids: Vec<String> = ["One", "Two", "Three", "Four"].iter().map(|subject| mail(&standin, subject)).collect();
+    // The third is gone from the server already: only it is told so.
+    standin.state().items.retain(|item| item.id != ids[2]);
+    let changes: Vec<MessageChange> = ids.iter().map(|id| MessageChange::Delete { id: id.clone() }).collect();
+    let result = run(&standin, &EwsMailRequest { messages: changes, ..base() });
+    for at in [0, 1, 3] {
+        assert!(matches!(done(&result, at), MessageOutcome::Done { .. }), "{at}");
+    }
+    assert!(matches!(done(&result, 2), MessageOutcome::Gone));
+    let state = standin.state();
+    assert_eq!(state.requests.iter().filter(|r| r.operation == "DeleteItem").count(), 1);
+    assert_eq!(state.deletes, ["SoftDelete"]);
+    assert!(state.items.is_empty());
+}
+
+/// Answers every request for `operation` with `answer`, the server having done nothing.
+struct Answering<'a> {
+    inner: &'a StandIn,
+    operation: &'static str,
+    answer: HttpResponse,
+}
+
+impl HttpExchange for Answering<'_> {
+    fn exchange(&self, request: &HttpRequest) -> impl Future<Output = Result<HttpResponse, TransportError>> {
+        let body = String::from_utf8_lossy(request.body()).into_owned();
+        let hit = body.contains(&format!("<m:{} ", self.operation)) || body.contains(&format!("<m:{}>", self.operation));
+        std::future::ready(if hit { Ok(self.answer.clone()) } else { block_on(self.inner.exchange(request)).unwrap() })
+    }
+}
+
+/// The answer to `operation` made of these response messages.
+fn answer_of(operation: &str, messages: &str) -> HttpResponse {
+    let xml = format!(
+        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>\
+         <m:{operation}Response xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\">\
+         <m:ResponseMessages>{messages}</m:ResponseMessages></m:{operation}Response></s:Body></s:Envelope>"
+    );
+    HttpResponse::new(200, xml.into_bytes())
+}
+
+fn message_of(operation: &str, class: &str, code: &str) -> String {
+    format!(
+        "<m:{operation}ResponseMessage ResponseClass=\"{class}\"><m:ResponseCode>{code}</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey></m:{operation}ResponseMessage>"
+    )
+}
+
+/// The target folder is gone: the server answers the batch with one refusal for the whole request
+/// (the stand-in does), and each message is refused and put back, as when they went one by one.
+#[test]
+fn moves_into_a_folder_the_server_no_longer_has_are_each_refused() {
+    let standin = StandIn::new();
+    let ids: Vec<String> = ["One", "Two", "Three"].iter().map(|subject| mail(&standin, subject)).collect();
+    let archive = standin.state().add_folder("Archive");
+    standin.state().folders.retain(|folder| folder.id != archive);
+    let changes: Vec<MessageChange> =
+        ids.iter().zip(1..).map(|(id, message)| MessageChange::Move { message, id: id.clone(), to: archive.clone(), to_folder: None }).collect();
+    let result = run(&standin, &EwsMailRequest { messages: changes, ..base() });
+    for at in 0..3 {
+        assert!(matches!(done(&result, at), MessageOutcome::Refused { .. }), "{at}: {:?}", done(&result, at));
+    }
+    let state = standin.state();
+    assert_eq!(state.requests.iter().filter(|r| r.operation == "MoveItem").count(), 1);
+    assert!(ids.iter().all(|id| state.item(id).is_some()), "nothing moved");
+}
+
+/// One refusal for a whole delete request is each message's; a refusal of one item leaves the others done.
+#[test]
+fn a_refusal_for_the_whole_request_is_each_ones_and_one_for_an_item_is_its_own() {
+    let standin = StandIn::new();
+    let ids: Vec<String> = ["One", "Two", "Three"].iter().map(|subject| mail(&standin, subject)).collect();
+    let changes = |ids: &[String]| -> Vec<MessageChange> { ids.iter().map(|id| MessageChange::Delete { id: id.clone() }).collect() };
+    let whole = Answering { inner: &standin, operation: "DeleteItem", answer: fault_answer("DeleteItem", "ErrorAccessDenied") };
+    let (pieces, _) = run_with(&whole, &EwsMailRequest { messages: changes(&ids), ..base() });
+    let mut result = EwsMailResult::default();
+    pieces.into_iter().for_each(|piece| result.absorb(piece));
+    for at in 0..3 {
+        assert!(matches!(done(&result, at), MessageOutcome::Refused { .. }), "{at}: {:?}", done(&result, at));
+    }
+    // An answer for each: the first was done, the second refused with access denied.
+    let each = answer_of("DeleteItem", &(message_of("DeleteItem", "Success", "NoError") + &message_of("DeleteItem", "Error", "ErrorAccessDenied")));
+    let refusing = Answering { inner: &standin, operation: "DeleteItem", answer: each };
+    let (pieces, _) = run_with(&refusing, &EwsMailRequest { messages: changes(&ids[..2]), ..base() });
+    let mut result = EwsMailResult::default();
+    pieces.into_iter().for_each(|piece| result.absorb(piece));
+    assert!(matches!(done(&result, 0), MessageOutcome::Done { .. }), "{:?}", done(&result, 0));
+    assert!(matches!(done(&result, 1), MessageOutcome::Refused { .. }), "{:?}", done(&result, 1));
+}
+
+/// A short answer is not a refusal: one message that is not an error for several items is a
+/// truncated answer, and says so. A warning counts as done, as it does for a single item (the
+/// service only sends one for `ResolveNames`).
+#[test]
+fn a_short_answer_is_still_not_the_answer_and_a_warning_is_done() {
+    let standin = StandIn::new();
+    let two = changes::DeleteItem::many(&["a", "b"], DeleteMode::SoftDelete);
+    let short =
+        Answering { inner: &standin, operation: "DeleteItem", answer: answer_of("DeleteItem", &message_of("DeleteItem", "Success", "NoError")) };
+    let reply = block_on(client().call(&short, &two.element())).unwrap().unwrap();
+    assert!(matches!(two.answers(&reply), Err(crate::error::Error::Unexpected)));
+    let one = changes::DeleteItem::many(&["a"], DeleteMode::SoftDelete);
+    let warned =
+        Answering { inner: &standin, operation: "DeleteItem", answer: answer_of("DeleteItem", &message_of("DeleteItem", "Warning", "NoError")) };
+    let reply = block_on(client().call(&warned, &one.element())).unwrap().unwrap();
+    assert!(matches!(one.answers(&reply).unwrap().as_slice(), [Ok(())]));
+}
+
+/// A server answers a batch item by item, and may be busy for one item and not for the others: that
+/// one is its own, and what was done is not asked for again (an item moved is no longer where the
+/// request names it: asked again it would be recorded as gone). With nothing done beside it a busy
+/// message is the whole request's, asked again after the wait, as it always was.
+#[test]
+fn a_busy_item_beside_items_that_were_done_is_its_own_and_the_rest_are_not_asked_again() {
+    use crate::error::{Error, ResponseCode};
+    let standin = StandIn::new();
+    let ok = |operation: &str| message_of(operation, "Success", "NoError");
+    let busy = |operation: &str| message_of(operation, "Error", "ErrorServerBusy");
+    let denied = |operation: &str| message_of(operation, "Error", "ErrorAccessDenied");
+    let call = |operation: &'static str, element: &crate::soap::Element, messages: String| {
+        let answering = Answering { inner: &standin, operation, answer: answer_of(operation, &messages) };
+        block_on(client().call(&answering, element)).unwrap()
+    };
+    // Deletes: done, busy, done.
+    let delete = changes::DeleteItem::many(&["a", "b", "c"], DeleteMode::SoftDelete);
+    let reply = call("DeleteItem", &delete.element(), ok("DeleteItem") + &busy("DeleteItem") + &ok("DeleteItem")).unwrap();
+    assert_eq!(delete.answers(&reply).unwrap(), [Ok(()), Err(ResponseCode::ServerBusy), Ok(())]);
+    // Moves: busy, done.
+    let moves = changes::MoveItem::many(&["a", "b"], "target");
+    let reply = call("MoveItem", &moves.element(), busy("MoveItem") + &ok("MoveItem")).unwrap();
+    let answers = moves.answers(&reply).unwrap();
+    assert!(matches!(answers.as_slice(), [Err(ResponseCode::ServerBusy), Ok(_)]), "{answers:?}");
+    // Nothing done beside it, or only refusals: the whole request is busy.
+    for messages in
+        [busy("DeleteItem") + &busy("DeleteItem") + &busy("DeleteItem"), denied("DeleteItem") + &busy("DeleteItem") + &denied("DeleteItem")]
+    {
+        assert!(matches!(call("DeleteItem", &delete.element(), messages), Err(Error::Busy { .. })));
+    }
+    assert!(matches!(call("MoveItem", &moves.element(), busy("MoveItem") + &busy("MoveItem")), Err(Error::Busy { .. })));
+}
+
+/// Through a run: the deletes that were done are done, and the busy one is neither refused nor put
+/// back: it is left for the next run.
+#[test]
+fn a_busy_delete_beside_done_ones_is_left_for_the_next_run_not_refused() {
+    let standin = StandIn::new();
+    let ids: Vec<String> = ["One", "Two"].iter().map(|subject| mail(&standin, subject)).collect();
+    let changes: Vec<MessageChange> = ids.iter().map(|id| MessageChange::Delete { id: id.clone() }).collect();
+    let each = answer_of("DeleteItem", &(message_of("DeleteItem", "Success", "NoError") + &message_of("DeleteItem", "Error", "ErrorServerBusy")));
+    let partial = Answering { inner: &standin, operation: "DeleteItem", answer: each };
+    let (pieces, _) = run_with(&partial, &EwsMailRequest { messages: changes, ..base() });
+    let mut result = EwsMailResult::default();
+    pieces.into_iter().for_each(|piece| result.absorb(piece));
+    assert!(matches!(done(&result, 0), MessageOutcome::Done { .. }), "{:?}", done(&result, 0));
+    assert!(
+        result.messages.iter().all(|m| !matches!(m.outcome, MessageOutcome::Refused { .. } | MessageOutcome::Gone)),
+        "the busy one is not refused"
+    );
+    assert_eq!(result.messages.len(), 1, "and nothing is said of it: it is worked out again next run");
+}
+
+/// No request carries more than 25 items.
+#[test]
+fn twenty_six_deletes_go_up_in_two_requests() {
+    let standin = StandIn::new();
+    let ids: Vec<String> = (0..26).map(|n| mail(&standin, &format!("Mail {n}"))).collect();
+    let changes: Vec<MessageChange> = ids.iter().map(|id| MessageChange::Delete { id: id.clone() }).collect();
+    let result = run(&standin, &EwsMailRequest { messages: changes, ..base() });
+    assert!((0..26).all(|at| matches!(done(&result, at), MessageOutcome::Done { .. })));
+    let state = standin.state();
+    assert_eq!(state.requests.iter().filter(|r| r.operation == "DeleteItem").count(), 2);
+    assert!(state.items.is_empty());
 }
 
 #[test]
@@ -429,7 +640,7 @@ fn message(to: &str, bcc: &str) -> Box<Message> {
 #[test]
 fn a_message_never_saved_goes_as_mime_with_its_bcc_and_a_copy_is_filed_in_sent_items() {
     let standin = StandIn::new();
-    let send = SendUp { message: 3, draft: None, mime: Some(message("zoe@example.org", "kit@example.org")) };
+    let send = SendUp { message: 3, draft: None, mime: Some(message("zoe@example.org", "kit@example.org")), discard: String::new() };
     let result = run(&standin, &EwsMailRequest { sends: vec![send], ..base() });
     assert_eq!(result.sent[0].outcome, SendOutcome::Sent);
     let state = standin.state();
@@ -443,8 +654,8 @@ fn a_message_never_saved_goes_as_mime_with_its_bcc_and_a_copy_is_filed_in_sent_i
 fn a_message_that_cannot_go_is_held_with_why() {
     let standin = StandIn::new();
     let sends = vec![
-        SendUp { message: 1, draft: None, mime: Some(message("not an address", "")) },
-        SendUp { message: 2, draft: None, mime: Some(Box::new(Message { to: vec![], ..*message("a@example.org", "") })) },
+        SendUp { message: 1, draft: None, mime: Some(message("not an address", "")), discard: String::new() },
+        SendUp { message: 2, draft: None, mime: Some(Box::new(Message { to: vec![], ..*message("a@example.org", "") })), discard: String::new() },
     ];
     let result = run(&standin, &EwsMailRequest { sends, ..base() });
     assert!(matches!(&result.sent[0].outcome, SendOutcome::Held { lost: false, why } if !why.is_empty()));
@@ -458,7 +669,12 @@ fn saved_draft_to_send(standin: &StandIn) -> SendUp {
     let made = run(standin, &EwsMailRequest { drafts: vec![draft("mark-4", "Hello")], ..base() });
     let id = made.drafts[0].id.clone();
     assert!(!id.is_empty());
-    SendUp { message: 5, draft: Some(DraftUp { id, ..draft("mark-4", "Hello") }), mime: Some(message("zoe@example.org", "kit@example.org")) }
+    SendUp {
+        message: 5,
+        draft: Some(DraftUp { id, ..draft("mark-4", "Hello") }),
+        mime: Some(message("zoe@example.org", "kit@example.org")),
+        discard: String::new(),
+    }
 }
 
 #[test]
@@ -488,7 +704,7 @@ fn draft_made_but_unknown(standin: &StandIn) -> SendUp {
     let drafts = state.folder_id("drafts").unwrap();
     assert_eq!(state.items.iter().filter(|i| i.folder == drafts).count(), 1, "but it is there");
     drop(state);
-    SendUp { message: 5, draft: Some(draft("mark-9", "Hello")), mime: Some(message("zoe@example.org", "kit@example.org")) }
+    SendUp { message: 5, draft: Some(draft("mark-9", "Hello")), mime: Some(message("zoe@example.org", "kit@example.org")), discard: String::new() }
 }
 
 #[test]
@@ -589,7 +805,8 @@ impl HttpExchange for Refusing<'_> {
 #[test]
 fn a_send_whose_answer_was_lost_is_held_and_never_sent_twice() {
     {
-        let (operation, send) = ("CreateItem", SendUp { message: 3, draft: None, mime: Some(message("zoe@example.org", "")) });
+        let (operation, send) =
+            ("CreateItem", SendUp { message: 3, draft: None, mime: Some(message("zoe@example.org", "")), discard: String::new() });
         let standin = StandIn::new();
         let losing = Losing { inner: &standin, operation, lost: Cell::new(1) };
         let (pieces, _) = run_with(&losing, &EwsMailRequest { sends: vec![send], ..base() });
@@ -661,7 +878,7 @@ fn fault_answer(operation: &str, code: &str) -> HttpResponse {
 
 #[test]
 fn a_word_that_may_follow_the_send_holds_it_as_maybe_sent_and_only_a_refusal_before_it_does_not() {
-    let sends = || [("CreateItem", SendUp { message: 3, draft: None, mime: Some(message("zoe@example.org", "")) })];
+    let sends = || [("CreateItem", SendUp { message: 3, draft: None, mime: Some(message("zoe@example.org", "")), discard: String::new() })];
     let may_have_gone = |answer: HttpResponse| {
         for (operation, send) in sends() {
             let standin = StandIn::new();
@@ -699,7 +916,7 @@ fn a_word_that_may_follow_the_send_holds_it_as_maybe_sent_and_only_a_refusal_bef
 
 #[test]
 fn a_bare_503_to_a_send_is_lost_and_only_a_soap_busy_is_waited_out() {
-    let (operation, send) = ("CreateItem", SendUp { message: 3, draft: None, mime: Some(message("zoe@example.org", "")) });
+    let (operation, send) = ("CreateItem", SendUp { message: 3, draft: None, mime: Some(message("zoe@example.org", "")), discard: String::new() });
     let standin = StandIn::new();
     let replacing = Replacing { inner: &standin, operation, answer: HttpResponse::new(503, Vec::new()) };
     let (pieces, waits) = run_with(&replacing, &EwsMailRequest { sends: vec![send.clone()], ..base() });
@@ -776,4 +993,183 @@ fn a_draft_asks_for_a_read_receipt_where_the_schema_puts_it() {
     let update = ItemUpdate { read_receipt: Some(false), ..ItemUpdate::default() };
     let xml = UpdateItem::draft("ID1", "CK", update).element().write();
     assert!(xml.contains("message:IsReadReceiptRequested") && xml.contains("<t:IsReadReceiptRequested>false<"), "{xml}");
+}
+
+/// An Encrypted message as the host hands it to a run: its body for everybody but the Bcc recipients,
+/// and the message each Bcc recipient has of their own (bodies of a stand-in's: the server reads no
+/// encryption). The recipients of the Bcc line are `bcc`; `to` is who the message itself is for.
+fn encrypted_bcc(to: &[&str], bcc: &[&str]) -> Box<Message> {
+    use mailcraft_model::encrypting::{BlindCopy, EncryptTo, Encryption};
+    let body = |tag: u8| mailcraft_model::Original::new(mailcraft_mime_model::smime_enveloped(&[0x30, 0x03, 0x02, 0x01, tag]).unwrap()).unwrap();
+    let people = |all: &[&str]| all.iter().map(|a| Address::new("", *a)).collect::<Vec<_>>();
+    Box::new(Message {
+        subject: "Rota".into(),
+        from: Address::new("Ada", "ada@example.org"),
+        to: people(to),
+        bcc: people(bcc),
+        date: 1_791_993_600,
+        message_id: "rota@example.org".into(),
+        encrypt: Some(true),
+        encrypt_with: Some(Encryption {
+            format: mailcraft_model::digital_signature::SignatureFormat::Smime,
+            recipients: vec![EncryptTo {
+                address: "zoe@example.org".into(),
+                fingerprint: "AB".into(),
+                key: std::sync::Arc::new(vec![1]),
+                own: false,
+            }],
+            own_address: "ada@example.org".into(),
+        }),
+        original: Some(body(0xAA)),
+        blind_copies: bcc
+            .iter()
+            .enumerate()
+            .map(|(at, a)| BlindCopy { address: (*a).to_string(), original: body(0xB0 + u8::try_from(at).unwrap_or(0)) })
+            .collect(),
+        ..Default::default()
+    })
+}
+
+fn bcc_send(message: Box<Message>) -> EwsMailRequest {
+    EwsMailRequest { sends: vec![SendUp { message: 3, draft: None, mime: Some(message), discard: String::new() }], ..base() }
+}
+
+/// Answers a send that stops the run (the server busy, and nobody to wait for it) from the `after`th
+/// `CreateItem` on.
+struct BusyFrom<'a> {
+    inner: &'a StandIn,
+    after: u32,
+    seen: Cell<u32>,
+}
+
+impl HttpExchange for BusyFrom<'_> {
+    fn exchange(&self, request: &HttpRequest) -> impl Future<Output = Result<HttpResponse, TransportError>> {
+        let body = String::from_utf8_lossy(request.body()).into_owned();
+        if body.contains("<m:CreateItem ") || body.contains("<m:CreateItem>") {
+            let at = self.seen.get();
+            self.seen.set(at + 1);
+            if at >= self.after {
+                return std::future::ready(Ok(fault_answer("CreateItem", "ErrorServerBusy")));
+            }
+        }
+        std::future::ready(block_on(self.inner.exchange(request)).unwrap())
+    }
+}
+
+/// A run whose waits are refused: what the server's busy answers stop.
+fn run_refusing_waits<E: HttpExchange>(exchange: &E, request: &EwsMailRequest) -> EwsMailResult {
+    let mut pieces = Vec::new();
+    let cancel = AtomicBool::new(false);
+    let _ = block_on(sync_mail(&client(), exchange, request, &cancel, &mut |_| false, &mut |piece| pieces.push(piece)));
+    let mut all = EwsMailResult::default();
+    for piece in pieces {
+        all.absorb(piece);
+    }
+    all
+}
+
+#[test]
+fn an_encrypted_message_to_bcc_recipients_goes_theirs_first_and_only_the_message_itself_is_filed() {
+    let standin = StandIn::new();
+    let result = run(&standin, &bcc_send(encrypted_bcc(&["zoe@example.org"], &["erin@example.org", "finn@example.org"])));
+    assert_eq!(result.sent[0].outcome, SendOutcome::Sent);
+    assert_eq!(result.sent[0].blind_sent, ["erin@example.org", "finn@example.org"]);
+    let state = standin.state();
+    assert_eq!(state.outgoing.len(), 3);
+    // Erin's, Finn's, then the message itself, each told by its own Encrypted part (CodeRabbit on
+    // #1116): never the message before a Bcc recipient's that may fail.
+    // (Each is one Encrypted part: its body, read back from base64, carries the tag.)
+    let tag_of = |mime: &Vec<u8>| {
+        let text = String::from_utf8_lossy(mime);
+        let body: String = text.split_once("\r\n\r\n").map_or("", |(_, b)| b).chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = mailcraft_charset::base64::STANDARD.decode(body).unwrap_or_default();
+        [0xB0u8, 0xB1, 0xAA].into_iter().find(|t| bytes.windows(5).any(|w| w == [0x30, 0x03, 0x02, 0x01, *t])).unwrap_or(0)
+    };
+    let order: Vec<u8> = state.outgoing.iter().map(tag_of).collect();
+    assert_eq!(order, [0xB0, 0xB1, 0xAA]);
+    let sent_items = state.folder_id("sentitems").unwrap();
+    assert_eq!(state.items.iter().filter(|i| i.folder == sent_items).count(), 1, "one copy in Sent Items");
+}
+
+#[test]
+fn a_run_stopped_after_a_bcc_message_never_reports_the_message_sent() {
+    // Stopped at the second of three: Erin's went, and the message is neither Sent nor lost.
+    for after in [1, 2] {
+        let standin = StandIn::new();
+        let busy = BusyFrom { inner: &standin, after, seen: Cell::new(0) };
+        let request = bcc_send(encrypted_bcc(&["zoe@example.org"], &["erin@example.org", "finn@example.org"]));
+        let result = run_refusing_waits(&busy, &request);
+        assert!(!result.sent.iter().any(|d| d.outcome == SendOutcome::Sent), "stopped after {after}: {:?}", result.sent);
+        let went: Vec<&String> = result.sent.iter().flat_map(|d| &d.blind_sent).collect();
+        assert_eq!(went.len(), after as usize, "{:?}", result.sent);
+        assert_eq!(standin.state().outgoing.len(), after as usize);
+    }
+}
+
+#[test]
+fn a_send_again_gives_those_who_had_theirs_nothing_more() {
+    let standin = StandIn::new();
+    let mut message = encrypted_bcc(&["zoe@example.org"], &["erin@example.org", "finn@example.org"]);
+    // Erin's went in a run that was stopped: only Finn's is made now, and the message is sent without Erin.
+    message.blind_sent = vec!["erin@example.org".into()];
+    message.blind_copies.retain(|c| c.address != "erin@example.org");
+    let result = run(&standin, &bcc_send(message));
+    assert_eq!(result.sent[0].outcome, SendOutcome::Sent);
+    assert_eq!(result.sent[0].blind_sent, ["finn@example.org"]);
+    let state = standin.state();
+    assert_eq!(state.outgoing.len(), 2, "Finn's and the message itself");
+    let text: Vec<String> = state.outgoing.iter().map(|o| String::from_utf8_lossy(o).into_owned()).collect();
+    assert!(!text.iter().any(|t| t.contains("erin@example.org")), "{text:?}");
+}
+
+#[test]
+fn an_encrypted_message_to_bcc_recipients_alone_goes_and_the_last_of_theirs_is_filed() {
+    let standin = StandIn::new();
+    let result = run(&standin, &bcc_send(encrypted_bcc(&[], &["erin@example.org", "finn@example.org"])));
+    assert_eq!(result.sent[0].outcome, SendOutcome::Sent, "{:?}", result.sent);
+    assert_eq!(result.sent[0].blind_sent.len(), 2);
+    let state = standin.state();
+    assert_eq!(state.outgoing.len(), 2);
+    let sent_items = state.folder_id("sentitems").unwrap();
+    assert_eq!(state.items.iter().filter(|i| i.folder == sent_items).count(), 1);
+}
+
+/// #30 part 7, CodeRabbit on #1116: the clear copies a save whose answer was lost left in Drafts,
+/// found by their marker, are each moved to Deleted Items (never deleted for good); a look that
+/// can't be made is said to be unfinished, to be made again.
+#[test]
+fn the_clear_copies_of_a_marker_are_moved_to_deleted_items() {
+    let standin = StandIn::new();
+    let first = run(&standin, &EwsMailRequest { drafts: vec![draft("mark-7", "Hello")], ..base() });
+    let one = first.drafts[0].id.clone();
+    let two = {
+        let mut state = standin.state();
+        let mut copy = state.item(&one).unwrap().clone();
+        copy.id = state.next_id("item");
+        let id = copy.id.clone();
+        state.items.push(copy);
+        id
+    };
+    let result = run(&standin, &EwsMailRequest { clear_copies: vec!["mark-7".into(), "mark-none".into(), "bad marker".into()], ..base() });
+    assert_eq!(result.cleared.len(), 3);
+    let mut taken = result.cleared[0].taken.clone();
+    taken.sort();
+    let mut both = vec![one, two];
+    both.sort();
+    assert_eq!(taken, both);
+    assert!(!result.cleared[0].unfinished && result.cleared[0].refused == 0);
+    assert!(result.cleared[1].taken.is_empty() && !result.cleared[1].unfinished, "none there");
+    let state = standin.state();
+    let deleted = state.folder_id("deleteditems").unwrap();
+    assert!(state.items.iter().filter(|i| i.marker == "mark-7").all(|i| i.folder == deleted));
+    assert!(state.deletes.iter().all(|d| d == "MoveToDeletedItems"));
+    drop(state);
+    // An answer that doesn't say it holds the last is not taken for all of them.
+    let body = crate::standin::response(
+        "FindItem",
+        &crate::standin_mail::ok_message("FindItem", "<m:RootFolder TotalItemsInView=\"1\"><t:Items/></m:RootFolder>"),
+    );
+    let reply = crate::Reply::parse(body.as_bytes()).unwrap();
+    let (found, whole) = crate::compose::FindDraft::new(None, "mark-7").all(&reply).unwrap();
+    assert!(found.is_empty() && !whole);
 }

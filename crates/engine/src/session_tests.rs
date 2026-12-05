@@ -128,3 +128,12 @@ fn the_list_is_kept_under_a_short_key_however_many_conversations_are_open() {
     s.view.open.clear();
     assert_eq!(s.shown_key(), closed);
 }
+
+/// CodeRabbit on #1116: what a save kept of a draft (Encrypted or not, a server's clear copy
+/// deleted or not) is the save's bookkeeping, never an edit of the owner's.
+#[test]
+fn what_a_save_kept_is_not_an_owners_edit() {
+    let before = Compose { owner_changed: true, ..Default::default() };
+    let now = Compose { draft_sealed: Some(true), clear_copy_deleted: Some(false), ..before.clone() };
+    assert!(!super::changes_owners_message(Some(&before), Some(&now)));
+}

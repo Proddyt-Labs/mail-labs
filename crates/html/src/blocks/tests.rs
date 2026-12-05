@@ -156,7 +156,7 @@ fn hex(c: Rgb) -> String {
 /// A span's text with its formatting in front: `[B#ff0000^16:text→url]`.
 fn span_text(s: &Span) -> String {
     let mut marks = String::new();
-    for (on, mark) in [(s.bold, 'B'), (s.italic, 'I'), (s.underline, 'U'), (s.strike, 'S'), (s.code, 'C')] {
+    for (on, mark) in [(s.bold, 'B'), (s.italic, 'I'), (s.underline, 'U'), (s.strike, 'S'), (s.code, 'C'), (s.bare, 'N')] {
         if on {
             marks.push(mark);
         }
@@ -418,11 +418,97 @@ fn a_link_has_its_own_colour_or_none() {
     );
     assert_eq!(
         dump(r##"<a href="https://example.org" style="color:#ffffff;text-decoration:none">Shop</a>"##),
-        ["p|[#ffffff:Shop→https://example.org]"]
+        ["p|[N#ffffff:Shop→https://example.org]"]
     );
     assert_eq!(dump(r#"<a href="https://example.org"><span style="color:green">in</span></a>"#), ["p|[#008000:in→https://example.org]"]);
     // An anchor that leads nowhere is just text.
     assert_eq!(dump(r#"<font color=red><a name="top">x</a></font>"#), ["p|[#ff0000:x]"]);
+}
+
+/// A link is drawn with its line unless it says otherwise itself (`N`: by its style or a rule of
+/// the message's style sheet), as in a browser: neither what is around it nor what is inside it
+/// takes the line away, and an anchor that leads nowhere has none.
+#[test]
+fn a_link_has_its_line_unless_it_says_otherwise() {
+    assert_eq!(dump(r#"<a href="https://example.org">go</a>"#), ["p|[:go→https://example.org]"]);
+    assert_eq!(dump(r#"<a href="https://example.org" style="text-decoration:none">go</a>"#), ["p|[N:go→https://example.org]"]);
+    let sheet = r#"<style>a { text-decoration: none } .keep a { text-decoration: underline }</style>"#;
+    assert_eq!(
+        dump(&format!(r#"{sheet}<p><a href="https://example.org/a">a</a> <span class="keep"><a href="https://example.org/b">b</a></span></p>"#)),
+        ["p|[N:a→https://example.org/a] [U:b→https://example.org/b]"]
+    );
+    assert_eq!(
+        dump(
+            r#"<p style="text-decoration:none"><a href="https://example.org">go</a></p><table><tr><td style="text-decoration:none"><a href="https://example.org">cell</a></td></tr></table>"#
+        ),
+        ["p|[:go→https://example.org]", "p|[:cell→https://example.org]"]
+    );
+    assert_eq!(
+        dump(r#"<a href="https://example.org">a <span style="text-decoration:none">b</span></a> <a name="top" style="text-decoration:none">c</a>"#),
+        ["p|[:a b→https://example.org] c"]
+    );
+}
+
+/// A link or a span with a look of its own that asks to be a block (`display: block`) is a box
+/// as wide as its line, as a button written so is drawn, and the link leads where it did; without
+/// a look, in a heading, hidden, or with its end tag missing or doubled, nothing changes.
+#[test]
+fn a_link_written_as_a_block_is_a_button_as_wide_as_its_line() {
+    let button = r#"<a href="https://example.org/go" style="display:block;background:#0041d9;color:#ffffff;text-align:center;padding:10px 0;border-radius:8px;text-decoration:none">Explore</a>"#;
+    let drawn = "layout w=100%[(@0041d9 p.c|[N#ffffff:Explore→https://example.org/go])]";
+    assert_eq!(dump(button), [drawn]);
+    let mut blocks = parse(button);
+    let Some(BlockKind::Table(t)) = blocks.pop().map(|b| b.kind) else { panic!() };
+    let cell = &t.rows[0].cells[0];
+    assert_eq!((t.radius, cell.padding.map(|p| (p.top, p.bottom))), (8, Some((10, 10))));
+    // Text before and after it stays in lines of its own.
+    assert_eq!(dump(&format!("before {button} after")), ["p|before", drawn, "p|after"]);
+    assert_eq!(dump(r#"<span style="display:block;border:1px solid #cccccc;padding:4px">note</span>"#), ["layout+outline w=100%[(p|note)]"]);
+    // Without a look of its own, a block link is a link as before; so is one in a heading or hidden.
+    assert_eq!(dump(r#"<a href="https://example.org" style="display:block">plain</a>"#), ["p|[:plain→https://example.org]"]);
+    // The whole line (`width:100%`) is a look, though a box on a line asks for nothing by it: a
+    // button written so and nothing else takes a line of its own, with its words where it puts them.
+    let wide = r#"<a href="https://example.org" style="display:block;width:100%;text-align:center">wide</a>"#;
+    assert_eq!(dump(&format!("before {wide} after")), ["p|before", "p.c|[:wide→https://example.org]", "p|after"]);
+    assert_eq!(dump(r#"<h2><a href="https://example.org" style="display:block;background:#000">head</a></h2>"#).len(), 1);
+    assert_eq!(dump(r#"<a href="https://example.org" style="display:block;background:#000;visibility:hidden">x</a>y"#), ["p|y"]);
+    // Its end tag doubled, another link opened inside it, or its cell ended first: it ends, and
+    // what follows is outside it.
+    assert_eq!(dump(r#"<a href="https://a.example" style="display:block;background:#000">a</a></a>b"#).last().map(String::as_str), Some("p|b"));
+    assert_eq!(
+        dump(r#"<a href="https://a.example" style="display:block;background:#000">a<a href="https://b.example">b</a>c"#),
+        ["layout w=100%[(@000000 p|[:a→https://a.example])]", "p|[:b→https://b.example]c"]
+    );
+    // A `<span>` inside a span opened as a block ends itself, not the block: what follows it is
+    // still in the box.
+    assert_eq!(
+        dump(r#"<span style="display:block;background:#000">x <span style="color:red">y</span> z</span>after"#),
+        ["layout w=100%[(@000000 p|x [#ff0000:y] z)]", "p|after"]
+    );
+    let unclosed = dump(r#"<td><a href="https://a.example" style="display:block;background:#000">a</td><td>b</td>"#);
+    assert!(unclosed.iter().any(|b| b.contains("(p|b)")), "{unclosed:?}");
+}
+
+/// A link written as a block inside a paragraph is phrasing: the paragraph goes on round it, the
+/// button takes its alignment and colour, the text after it keeps them, and `</p>` adds no blank
+/// paragraph.
+#[test]
+fn a_block_link_inside_a_paragraph_stays_in_it() {
+    let html = r#"<p style="text-align:center;color:#333">Pay by Friday <a href="https://example.org/pay" style="display:block;padding:10px;background:#06c;color:#fff">Pay now</a> or call us.</p><p>Next</p>"#;
+    assert_eq!(
+        dump(html),
+        [
+            "p.c|[#333333:Pay by Friday]",
+            "layout w=100%[(@0066cc p.c|[#ffffff:Pay now→https://example.org/pay])]",
+            "p.c|[#333333:or call us.]",
+            "p|Next"
+        ]
+    );
+    // While an inline element's end tag is owed to the overflow count, a block link is opened
+    // inline, so its end tag closes it and what follows is not in the button.
+    let deep = format!("{}<a href='https://example.org' style='display:block;background:#000'>go</a>after", "<span>".repeat(MAX_DEPTH + 4));
+    let blocks = parse(&deep);
+    assert!(blocks.iter().all(|b| !matches!(b.kind, BlockKind::Table(_))), "{blocks:?}");
 }
 
 #[test]
@@ -474,6 +560,28 @@ fn nested_lists() {
     // Paragraphs inside an item: the first carries the marker, the rest stay under it.
     assert_eq!(dump("<ul><li><p>first</p><p>second</p></li><li>next</li></ul>"), ["ul0|first", "li0|second", "ul0|next"]);
     assert_eq!(dump("<ul><li>a<ul><li>b</li></ul>back</li></ul>"), ["ul0|a", "ul1|b", "li0|back"]);
+}
+
+#[test]
+fn every_block_inside_a_list_item_is_marked_as_part_of_it_whatever_it_looks_like() {
+    fn marks(blocks: &[Block], out: &mut Vec<(String, bool)>) {
+        for b in blocks {
+            match &b.kind {
+                BlockKind::Table(t) => {
+                    out.push(("table".to_string(), b.in_item));
+                    for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                        marks(&cell.blocks, out);
+                    }
+                }
+                _ => out.push((b.text(), b.in_item)),
+            }
+        }
+    }
+    let html = "<p>before</p><ul><li>a<pre>b</pre><h2>c</h2><table><tr><td>d</td><td>e</td></tr></table></li></ul><p>after</p>";
+    let mut out = Vec::new();
+    marks(&parse(html), &mut out);
+    let read: Vec<(&str, bool)> = out.iter().map(|(text, item)| (text.as_str(), *item)).collect();
+    assert_eq!(read, [("before", false), ("a", true), ("b", true), ("c", true), ("table", true), ("d", true), ("e", true), ("after", false)]);
 }
 
 #[test]
@@ -694,6 +802,20 @@ fn data_tables() {
     assert_eq!((t.columns, t.rows.first().and_then(|r| r.cells.first()).and_then(|c| c.width)), (2, Some(Length::Percent(50))));
     // `<thead>` and `<caption>` say data; the caption is text above the table.
     assert_eq!(dump("<table><caption>Totals</caption><thead><tr><td>a</td></tr></thead></table>"), ["p|Totals", "data[(p|a)]"]);
+    // Separator rules over all the columns and a short note under the grid keep the grid data.
+    let report = "<table><tr><td><b>Num</b></td><td><b>Name</b></td><td><b>Size</b></td></tr>\
+                  <tr><td colspan=3><hr /></td></tr>\
+                  <tr><td>1</td><td>one.example</td><td>64 GB</td></tr>\
+                  <tr><td colspan=3><hr /></td></tr>\
+                  <tr><td colspan=2>Taken: 17 min</td></tr></table>";
+    assert_eq!(dump(report), ["data[(p|[B:Num])(p|[B:Name])(p|[B:Size])][(x3 hr|)][(p|1)(p|one.example)(p|64 GB)][(x3 hr|)][(x2 p|Taken: 17 min)]"]);
+    // A note over all the columns may say more than a cell of the grid may.
+    let note = format!(
+        "<table><tr><td>a</td><td>1</td></tr><tr><td>b</td><td>2</td></tr><tr><td colspan=2>{}</td></tr></table>",
+        "x".repeat(DATA_CELL_TEXT + 8)
+    );
+    let (_, t) = only_table(&note);
+    assert!(!t.layout, "a note over all the columns is not what lays a table out");
 }
 
 #[test]
@@ -721,6 +843,14 @@ fn layout_tables() {
     // A table with a table inside lays things out.
     let nested = "<table><tr><td><table><tr><th>k</th><th>v</th></tr><tr><td>a</td><td>1</td></tr></table></td><td>side</td></tr></table>";
     assert_eq!(dump(nested), ["layout[(data[(th p|[B:k])(th p|[B:v])][(p|a)(p|1)])(p|side)]"]);
+    // A note over all the columns rescues nothing: a cell of the grid that says too much still
+    // lays the table out.
+    let wrapper = format!(
+        "<table><tr><td>{}</td><td>x</td></tr><tr><td>b</td><td>2</td></tr><tr><td colspan=2>note</td></tr></table>",
+        "a".repeat(DATA_CELL_TEXT + 8)
+    );
+    let (_, t) = only_table(&wrapper);
+    assert!(t.layout, "a grid cell of more than a little text lays the table out");
     // What a wrapper asks for keeps it: a width, a background, a frame.
     assert_eq!(dump("<table width=600 align=center><tr><td>x</td></tr></table>"), ["layout.c w=600[(p|x)]"]);
     assert_eq!(
@@ -1542,4 +1672,153 @@ fn an_hr_with_the_hidden_attribute_is_not_drawn() {
     assert_eq!(rules("<p>a</p><hr><p>b</p>"), 1);
     assert_eq!(rules("<p>a</p><hr hidden><p>b</p>"), 0);
     assert_eq!(rules("<p>a</p><hr style='display:none'><p>b</p>"), 0);
+}
+
+/// #603: a block says which way it reads, apart from the side its text stands at.
+#[test]
+fn a_block_keeps_the_direction_it_reads_in() {
+    let rtl = |html: &str| parse(html).iter().map(|b| b.rtl).collect::<Vec<_>>();
+    assert_eq!(rtl("<ul dir=rtl><li style='text-align:left'>a</li></ul>"), [true]);
+    assert_eq!(rtl("<ul><li style='text-align:right'>a</li></ul>"), [false]);
+    assert_eq!(rtl("<p>שלום</p><p dir=rtl>a</p>"), [false, true]);
+}
+
+/// A block that starts inside a link opened as a block (`<div>`, a table) keeps the link, in a
+/// `<p>` as anywhere else: the `<div>` doesn't end the `<p>` round the link, where closing it took
+/// the link and its box with it (a browser opens the link again inside the `<div>`).
+#[test]
+fn a_block_inside_a_block_link_keeps_the_link() {
+    let link = r#"<a href="https://example.org/pay" style="display:block;background:#0066cc;padding:8px">"#;
+    let button = "layout w=100%[(@0066cc p|[:Pay→https://example.org/pay])]";
+    assert_eq!(dump(&format!("<p>{link}<div>Pay</div></a></p>")), [button]);
+    assert_eq!(dump(&format!("<td>{link}<div>Pay</div></a></td>")), [button]);
+    assert_eq!(dump(&format!("{link}<div>Pay</div></a>")), [button]);
+    // Text before, in and after the `<div>` is all linked, in the one box; the text after the
+    // link isn't.
+    let three =
+        "layout w=100%[(@0066cc p|[:First→https://example.org/pay] ; p|[:Second→https://example.org/pay] ; p|[:Third→https://example.org/pay])]";
+    assert_eq!(dump(&format!("<p>{link}First<div>Second</div>Third</a>after</p>")), [three, "p|after"]);
+    assert_eq!(dump(&format!("<div>{link}First<div>Second</div>Third</a>after</div>")), [three, "p|after"]);
+    // A table inside the link is linked too, and the `<p>` goes on after the link.
+    assert_eq!(
+        dump(&format!("<p>{link}x<table><tr><td>cell</td></tr></table>y</a>z</p>")),
+        ["layout w=100%[(@0066cc p|[:x→https://example.org/pay] ; p|[:cell→https://example.org/pay] ; p|[:y→https://example.org/pay])]", "p|z"]
+    );
+    // A `<div>` after the link ends the `<p>` as it did.
+    assert_eq!(dump(&format!("<p>a {link}Pay</a><div>b</div>c</p>")), ["p|a", button, "p|b", "p|c"]);
+}
+
+#[test]
+fn a_span_that_lost_its_link_to_the_allowance_is_not_a_bare_link() {
+    // One long address under a link cut into thousands of spans: the spans past what the document
+    // may repeat lose the link, and with it the word that the link has no line.
+    let html = format!("<a href='https://example.org/{}' style='text-decoration:none'>{}</a>", "a".repeat(1000), "<b>x</b>y".repeat(2000));
+    let blocks = parse(&html);
+    let spans: Vec<&Span> = blocks.iter().flat_map(|b| b.spans.iter()).collect();
+    assert!(spans.first().is_some_and(|s| s.link.is_some() && s.bare));
+    assert!(spans.iter().any(|s| s.link.is_none()));
+    assert!(spans.iter().all(|s| s.link.is_some() || !s.bare));
+}
+
+/// The composer's table read (a paste into the body, a draft's own marked tables) keeps hidden
+/// what the reading pane hides: a row group's tag inside a cell's hidden element doesn't end the
+/// row there, and so doesn't close the element and let what follows it show.
+#[test]
+fn a_row_group_tag_in_a_cells_hidden_element_leaves_it_hidden_in_the_composers_table_read() {
+    fn own(link: &str) -> Option<String> {
+        Some(link.to_string())
+    }
+    for tag in ["</tbody>", "<tbody>", "</thead>", "<thead>", "</tfoot>", "<tfoot>"] {
+        for hide in ["<div hidden>", "<div style=\"display:none\">", "<span hidden>"] {
+            let close = if hide.starts_with("<span") { "</span>" } else { "</div>" };
+            let body = format!("<tr><td>shown {hide}{tag}SECRET{close} after</td></tr>");
+            let pane = all_text(&parse_text(&format!("<table>{body}</table>")));
+            assert!(!pane.contains("SECRET"), "the reading pane hides it: {tag} {hide}");
+            let pasted = all_text(&parse_text_with_tables(&format!("<table>{body}</table>"), None));
+            assert!(!pasted.contains("SECRET"), "a paste shows it: {tag} {hide}: {pasted:?}");
+            let draft = all_text(&parse_text_with_tables(&format!("<table data-mailcraft-grid=\"1\">{body}</table>"), Some(own)));
+            assert!(!draft.contains("SECRET"), "a draft shows it: {tag} {hide}: {draft:?}");
+        }
+    }
+}
+
+/// Inputs a review found where the composer's own way of ending rows changed what is shown:
+/// sizes inherited from a row closed early, CSS table parts read against the table instead of
+/// the cell, rows padded up to the cap before a hidden one, a hidden link's address and a hidden
+/// list marker that come along with visible words, and the same word hidden in one table and
+/// shown in another the other way round. `SECRET` is only ever where the pane hides it: nothing
+/// of it may reach what the composer gets, its links and markers included.
+#[test]
+fn the_composers_table_read_holds_nothing_the_pane_hides_where_its_rows_end_otherwise() {
+    fn own(link: &str) -> Option<String> {
+        Some(link.to_string())
+    }
+    let mut inputs = vec![
+        "<table><tr style=\"font-size:10px\"><td></tbody><span style=\"font-size:20%\">SECRET</span></td></tr></table>".to_string(),
+        "<table><tr><td></tbody><div hidden style=\"display:table-row\"><div style=\"display:table-row\">SECRET</div></div></table>".to_string(),
+        format!("<table>{}<tr hidden><td>SECRET</td></tr></table>", "<tr><td rowspan=\"200\">x</td></tr></tbody>".repeat(5)),
+        "<table><tr><td><div hidden></tbody><a href=\"https://example.org/SECRET\"></td>visible</a></tr></table>".to_string(),
+        "<table><tr><td><div hidden></tbody><p style=\"mso-list:l0 level1 lfo1\"><span style=\"mso-list:Ignore\">SECRET.</span></td>visible</p></tr></table>".to_string(),
+        "<table><tr><td><div hidden></tbody><a href=\"https://example.org/SECRET\">alpha</a></div></td></tr></table><table style=\"font-size:0\"><tr style=\"font-size:16px\"><td></tbody><a href=\"https://example.org/visible\">alpha</a></td></tr></table>".to_string(),
+    ];
+    inputs.push("<table><tr><td><div hidden></tbody><table background=\"cid:SECRET\" bgcolor=\"#5EC8E7\"><tr><td></td></tr></table></div></td></tr></table><p>visible</p>".to_string());
+    inputs.extend(inputs.clone().iter().map(|html| html.replace("<table", "<table data-mailcraft-grid=\"1\"")));
+    for html in &inputs {
+        for (read, name) in [(parse_text_with_tables(html, None), "a paste"), (parse_text_with_tables(html, Some(own)), "a draft")] {
+            assert!(!format!("{read:?}").contains("SECRET"), "{name} of {html} holds what the pane hides: {read:?}");
+            // (#5EC8E7, a colour only ever hidden here.)
+            assert!(!format!("{read:?}").contains("94, 200, 231"), "{name} of {html} holds a hidden colour: {read:?}");
+        }
+    }
+    // A spreadsheet's table, with nothing hidden in it, keeps its grid.
+    let sheet = "<table><tbody><tr><td>a</td><td></td></tr><tr><td></td><td>b</td></tr></tbody></table>";
+    let kept = parse_text_with_tables(sheet, None);
+    assert!(
+        matches!(&kept.first().map(|b| &b.kind), Some(BlockKind::Table(t)) if t.compose_grid && t.rows.len() == 2 && t.rows.iter().all(|r| r.cells.len() == 2)),
+        "{kept:?}"
+    );
+}
+
+/// Whether `word` is written anywhere in `blocks`: their text, link addresses, list markers,
+/// picture addresses, in the form `{:?}` gives them.
+fn holds(blocks: &[Block], word: &str) -> bool {
+    format!("{blocks:?}").contains(word)
+}
+
+/// A spreadsheet copied from a spreadsheet program, with its head, style sheet, conditional
+/// comments and the white space between its cells, keeps its grid: it shows nothing the reading
+/// pane leaves out. (So does one with a hidden empty row to line up its columns:
+/// `grid_guard_tests.rs`.)
+#[test]
+fn a_spreadsheet_with_its_head_and_style_sheet_keeps_its_grid() {
+    let html = "<html xmlns:o=\"urn:schemas-microsoft-com:office:office\">\r\n<head>\r\n<meta name=ProgId content=Excel.Sheet>\r\n<style>\r\n<!--table\r\n\t{mso-displayed-decimal-separator:\"\\.\";}\r\n.xl65\r\n\t{mso-number-format:\"0\\.00\";text-align:right;}\r\n-->\r\n</style>\r\n</head>\r\n<body>\r\n<!--StartFragment-->\r\n<table border=0 cellpadding=0 cellspacing=0 width=192 style='border-collapse:collapse;width:144pt'>\r\n <col width=64 span=3 style='width:48pt'>\r\n <tr height=20 style='height:15.0pt'>\r\n  <td height=20 width=64 style='height:15.0pt;width:48pt'>Part</td>\r\n  <td width=64 style='width:48pt'></td>\r\n  <td class=xl65 width=64 style='width:48pt'>12.30</td>\r\n </tr>\r\n <tr height=20 style='height:15.0pt'>\r\n  <td height=20 style='height:15.0pt'></td>\r\n  <td bgcolor=\"#FFFF00\">b</td>\r\n  <td></td>\r\n </tr>\r\n\r\n</table>\r\n<!--EndFragment-->\r\n</body>\r\n</html>";
+    let kept = parse_text_with_tables(html, None);
+    let grid = kept.iter().find_map(|b| match &b.kind {
+        BlockKind::Table(t) => Some(t),
+        _ => None,
+    });
+    assert!(grid.is_some_and(|t| t.compose_grid && t.rows.len() >= 2 && t.rows.iter().take(2).all(|r| r.cells.len() == 3)), "{kept:?}");
+}
+
+proptest::proptest! {
+    /// Nothing of `secretword` that the reading pane's read leaves out reaches the composer's
+    /// table reads (as text or in a link's address), whatever the tables, row groups, sizes, CSS
+    /// table parts, borders, alignment, backgrounds and hidden elements around it: checked in all
+    /// that the read gives.
+    #[test]
+    fn what_the_reading_pane_leaves_out_never_reaches_the_composers_table_read(
+        s in "(<(/)?(table|tr|td|th|tbody|thead|tfoot|caption|colgroup|col|template|div|span|b|p|a|ul|li|font)( (hidden|style=\"display:none\"|style=\"font-size:0\"|style=\"font-size:10px\"|style=\"font-size:20%\"|style=\"font-size:16px\"|style=\"display:table-row\"|style=\"display:table-cell\"|style=\"mso-list:l0 level1 lfo1\"|style=\"mso-list:Ignore\"|style=\"text-align:right;margin-left:40px\"|style=\"border:1px solid #123456\"|href=\"https://example.org/secretword\"|bgcolor=\"#123456\"|rowspan=\"0\"|rowspan=\"3\"|rowspan=\"200\"|colspan=\"9\"|data-mailcraft-grid=\"1\"))*>|(alpha|secretword|markword\\.) ){0,64}"
+    ) {
+        fn own(link: &str) -> Option<String> {
+            Some(link.to_string())
+        }
+        for (read, pane, name) in [
+            (parse_text_with_tables(&s, None), parse_text(&s), "a paste"),
+            (parse_text_with_tables(&s, Some(own)), parse_text_own(&s, own), "a draft"),
+        ] {
+            if !holds(&pane, "secretword") {
+                proptest::prop_assert!(!holds(&read, "secretword"), "{} holds what the pane leaves out: {:?}", name, read);
+            }
+        }
+    }
 }
