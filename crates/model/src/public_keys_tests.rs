@@ -228,3 +228,53 @@ fn an_undo_puts_back_only_what_its_step_changed() {
     assert_eq!(keep.source, KeySource::Collected);
     assert!(keep.verified);
 }
+
+/// CodeRabbit on #1116: the owner's latest choice of key for an address stands (one asked before
+/// another was chosen); none is chosen over a key they imported.
+#[test]
+fn the_latest_choice_of_key_stands() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 10));
+    keys.add("ada@example.org", key("BB", 20));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "BB"));
+    let chosen: Vec<&str> = keys.of("ada@example.org").iter().filter(|k| k.is_owners()).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(chosen, ["BB"]);
+    keys.add("ada@example.org", PublicKey { source: KeySource::Imported, ..key("CC", 30) });
+    assert!(!keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+}
+
+/// CodeRabbit on #1116: choose A, remove A, choose B, then undo the removal: A comes back, and B,
+/// the latest choice, stays the one chosen.
+#[test]
+fn an_undo_never_leaves_two_keys_chosen() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 10));
+    keys.add("ada@example.org", key("BB", 20));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+    let before = keys.clone();
+    keys.remove("ada@example.org", "AA");
+    let step = keys.differences(&before);
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "BB"));
+    keys.put_back(&before, &step);
+    let chosen: Vec<&str> = keys.of("ada@example.org").iter().filter(|k| k.source == KeySource::Chosen).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(chosen, ["BB"]);
+    assert_eq!(keys.of("ada@example.org").len(), 2, "A is back");
+}
+
+/// #2222: choose A, remove it, import C, then undo the removal: A comes back, and isn't the chosen
+/// one over the key the owner imported.
+#[test]
+fn an_undo_never_chooses_a_key_over_an_imported_one() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 10));
+    keys.add("ada@example.org", key("BB", 20));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+    let before = keys.clone();
+    keys.remove("ada@example.org", "AA");
+    let step = keys.differences(&before);
+    keys.add("ada@example.org", PublicKey { source: KeySource::Imported, ..key("CC", 30) });
+    keys.put_back(&before, &step);
+    assert!(keys.of("ada@example.org").iter().all(|k| k.source != KeySource::Chosen));
+    assert_eq!(keys.of("ada@example.org").len(), 3, "A is back");
+}

@@ -3,8 +3,9 @@
 //! Opening a page in the system's browser, with the browser brought in front of the window.
 //!
 //! Every page MailCraft opens comes through here: Microsoft's sign-in, consent and approval
-//! pages ([`open_page`]) and every link the window follows (egui's `OpenUrl` output, which
-//! [`take_links`] takes out of a frame before eframe would open it behind our back).
+//! pages and Google's sign-in page ([`Browser::open_and_wait`], or [`system_open`]), and every
+//! link the window follows (egui's `OpenUrl` output, which [`take_links`] takes out of a frame
+//! before eframe would open it behind our back).
 //!
 //! On Windows and macOS the system's own way of opening a page brings the browser forward, and
 //! that is all that is done there: `rundll32 url.dll,FileProtocolHandler <address>` and

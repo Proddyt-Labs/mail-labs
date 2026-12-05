@@ -30,7 +30,7 @@ pub(crate) fn said() -> String {
 /// Before the engine runs `id`: Cancel All calls off the run the window has under way, as Stop
 /// does (what came in stays). `None`: the engine's command answers.
 pub(crate) fn before(app: &mut MailApp, id: &str) -> Option<Result<Value, String>> {
-    if id != "sync.cancel" || !app.syncing() {
+    if id != "sync.cancel" || !app.stoppable() {
         return None;
     }
     app.ui_command("ui.cancelSync", &json!({}))
@@ -76,11 +76,11 @@ pub(crate) fn after_owner(app: &mut MailApp, id: &str, r: &Result<Value, String>
 /// Work Offline turned on: what is under way is called off (what came in stays), nothing waits
 /// to start, and no look-up is left in flight.
 fn went_offline(app: &mut MailApp) {
-    if app.syncing() {
+    if app.stoppable() {
         let _ = app.ui_command("ui.cancelSync", &json!({}));
     }
-    app.sync_queue.clear();
-    app.inbox_queue.clear();
+    app.session.driver.round.queue.clear();
+    app.session.driver.round.inbox_queue.clear();
     app.pause_fetch();
     // (A sender's image being looked up stops before its next request; none is kept.)
     app.sender_images = crate::sender_images::SenderImages::default();
@@ -90,7 +90,7 @@ fn went_offline(app: &mut MailApp) {
 /// Work Offline turned off: what waits in the Outbox goes with a Send/Receive at once.
 fn went_online(app: &mut MailApp) {
     app.status(tl!("Back online"));
-    if app.auto_sync && app.services.can_sync() && !app.server_accounts().is_empty() && !app.syncing() {
+    if app.session.driver.auto_sync() && app.services.can_sync() && !app.server_accounts().is_empty() && !app.syncing() {
         let _ = app.start_sync(&json!({"quiet": true}));
     }
 }

@@ -28,7 +28,7 @@ use mailcraft_model::sync::{
 };
 use mailcraft_model::{FolderKind, Id};
 use mailcraft_proto::ProtoError;
-use mailcraft_proto::imap::{Copied, Imap, Mailbox, decode_utf7, encode_utf7, searchable, uid_sets};
+use mailcraft_proto::imap::{Copied, Imap, Mailbox, Namespace, decode_utf7, encode_utf7, searchable, uid_sets};
 
 use crate::sync::{Run, because, label, shown, subject_said};
 use crate::transport::Stream;
@@ -56,7 +56,7 @@ pub(crate) type Arrived = HashMap<String, Vec<(u32, u32)>>;
 ///
 /// A mailbox's changes are made together: a run that is called off stops between two mailboxes,
 /// never between a copy and the removal of its original.
-pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mailbox]) -> Option<Arrived> {
+pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mailbox], made: AlreadyMade) -> Option<Arrived> {
     let request = run.request;
     let ops: Vec<&RemoteOp> = request.ops.iter().take(MAX_OPS).collect();
     let mut push = Push {
@@ -65,7 +65,10 @@ pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mail
         can_move: false,
         uidplus: false,
         gmail: false,
-        destinations: HashMap::new(),
+        personal_prefix: String::new(),
+        personal_delimiter: None,
+        // What the list's piece said already (#2036): neither worked out nor said again.
+        destinations: made.destinations.into_iter().map(|(folder, there)| (folder, Some(there))).collect(),
         arrived: Arrived::new(),
         searching: None,
     };
@@ -76,6 +79,19 @@ pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mail
                 push.can_move = capabilities.iter().any(|c| c == "MOVE");
                 push.uidplus = capabilities.iter().any(|c| c == "UIDPLUS");
                 push.gmail = capabilities.iter().any(|c| c.eq_ignore_ascii_case("X-GM-EXT-1"));
+                if capabilities.iter().any(|c| c == "NAMESPACE") {
+                    match imap.namespace() {
+                        Ok(Some(ns)) => {
+                            push.personal_prefix = ns.prefix;
+                            push.personal_delimiter = ns.delimiter;
+                        }
+                        Ok(None) | Err(ProtoError::Rejected(_)) => {}
+                        Err(e) => {
+                            run.out.problem(because(said!("Couldn't bring the server up to date"), &e.into()));
+                            return None;
+                        }
+                    }
+                }
             }
             // A server that won't say is taken for one that can do neither.
             Err(ProtoError::Rejected(_)) => {}
@@ -118,6 +134,69 @@ pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mail
     Some(push.arrived)
 }
 
+/// The folders made here that wait for a mailbox the server lists already, each with that
+/// mailbox (#2036). A run made the mailbox for the mail moved into the folder and ended before
+/// what it brought back was kept, so the folder follows nothing yet. It is told so in the piece
+/// that hands over the list ([`SyncResult::created`], which the mailbox here takes in before the
+/// list), so that no other folder is made here for that mailbox: that folder would take the
+/// server's copies of the mail (here twice), and the waiting one could never have its mailbox
+/// ("it has another folder of that name" at every run).
+///
+/// Worked out as the push will ([`Push::name_below`], [`Push::already_there`]) for the moves and
+/// places of this run's request into ordinary folders that follow no mailbox, with the server's
+/// personal namespace (`personal`, RFC 2342); nothing is asked of the server. A mailbox that more
+/// than one folder here would be made as is left to the push, which says so.
+pub(crate) fn already_made(request: &SyncRequest, mailboxes: &[Mailbox], personal: Option<&Namespace>) -> AlreadyMade {
+    let push = Push {
+        request,
+        mailboxes,
+        can_move: false,
+        uidplus: false,
+        gmail: false,
+        personal_prefix: personal.map(|ns| ns.prefix.clone()).unwrap_or_default(),
+        personal_delimiter: personal.and_then(|ns| ns.delimiter),
+        destinations: HashMap::new(),
+        arrived: Arrived::new(),
+        searching: None,
+    };
+    // (A standard folder that follows no mailbox is given the server's mailbox of its kind by
+    // the list itself; Gmail's archive is the push's to work out, for it asks the server first.)
+    let unmade: HashSet<Id> = request.folders.iter().filter(|f| f.remote.is_empty() && f.kind == FolderKind::Custom).map(|f| f.id).collect();
+    let moves = request.ops.iter().take(MAX_OPS).filter_map(|op| match op {
+        RemoteOp::Move { to, to_folder, create, .. } => Some((to.as_str(), *to_folder, create.as_slice())),
+        _ => None,
+    });
+    let places = request.places.iter().take(MAX_PLACES).map(|place| (place.to.as_str(), place.to_folder, place.create.as_slice()));
+    let mut seen: HashSet<Id> = HashSet::new();
+    let mut found: BTreeMap<String, Vec<(Id, Destination)>> = BTreeMap::new();
+    for (to, folder, create) in moves.chain(places) {
+        if create.is_empty() || !unmade.contains(&folder) || !seen.insert(folder) {
+            continue;
+        }
+        let Ok((raw, remote)) = push.name_below(to, create) else { continue };
+        if let Some(Ok(there)) = push.already_there(&raw, &remote, folder) {
+            found.entry(there.remote.clone()).or_default().push((folder, there));
+        }
+    }
+    let mut made = AlreadyMade::default();
+    for (remote, mut folders) in found {
+        if let (Some((folder, there)), true) = (folders.pop(), folders.is_empty()) {
+            made.created.push(Created { folder, remote });
+            made.destinations.insert(folder, there);
+        }
+    }
+    made
+}
+
+/// What [`already_made`] found: the folders here to be told they have their mailbox, and that
+/// mailbox as the push's destination for each, which the push then neither works out nor tells
+/// again.
+#[derive(Default)]
+pub(crate) struct AlreadyMade {
+    pub(crate) created: Vec<Created>,
+    destinations: HashMap<Id, Destination>,
+}
+
 /// Where the messages moved to a local folder go on the server.
 #[derive(Clone)]
 struct Destination {
@@ -137,6 +216,10 @@ struct Push<'a> {
     uidplus: bool,
     /// The server is Gmail's, or works as it does (`X-GM-EXT-1`): see the module's notes.
     gmail: bool,
+    /// Personal IMAP namespace prefix (RFC 2342), e.g. `"INBOX."`, or empty when none.
+    personal_prefix: String,
+    /// Hierarchy delimiter from `NAMESPACE`, if any.
+    personal_delimiter: Option<char>,
     /// The destination worked out for each local folder; `None` for one that can't be had (the
     /// reason was reported once).
     destinations: HashMap<Id, Option<Destination>>,
@@ -795,7 +878,8 @@ impl<'a> Push<'a> {
         // server's own separator.
         let (mut raw, delimiter) = if to.is_empty() {
             let inbox = self.mailboxes.iter().find(|m| kinds::is_inbox(m)).and_then(|m| m.delimiter);
-            (String::new(), inbox.or_else(|| self.mailboxes.iter().find_map(|m| m.delimiter)).unwrap_or('/'))
+            let delimiter = self.personal_delimiter.or(inbox).or_else(|| self.mailboxes.iter().find_map(|m| m.delimiter)).unwrap_or('/');
+            (self.personal_prefix.clone(), delimiter)
         } else {
             let parent = self.listed(to).ok_or_else(|| gone(to))?;
             let Some(delimiter) = parent.delimiter else {
@@ -814,7 +898,7 @@ impl<'a> Push<'a> {
             if level.is_empty() {
                 return Err(unnamed());
             }
-            if !raw.is_empty() {
+            if !raw.is_empty() && !raw.ends_with(delimiter) {
                 raw.push(delimiter);
             }
             raw.push_str(&encode_utf7(level));

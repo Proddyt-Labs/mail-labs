@@ -302,3 +302,21 @@ fn two_fields_keep_their_own_calendars() {
     h.run_steps(2);
     assert_eq!(h.state(), &["2026-01-05".to_string(), "2026-06-21".to_string()]);
 }
+
+/// Hebrew (#1683): the grid runs right to left, so Right goes to the earlier day and Left to the later; Up and Down are unchanged.
+#[test]
+fn in_hebrew_the_side_arrows_swap_and_up_and_down_do_not() {
+    let _language = crate::i18n::RestoreLanguage::hold();
+    crate::i18n::set_current(crate::i18n::Lang::Hebrew);
+    let mut h = harness("2026-10-14", Weekday::Sun, false);
+    open(&mut h);
+    press(&mut h, Key::ArrowRight);
+    assert_eq!(active(&h), long("2026-10-13"));
+    press(&mut h, Key::ArrowLeft);
+    press(&mut h, Key::ArrowLeft);
+    assert_eq!(active(&h), long("2026-10-15"));
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(active(&h), long("2026-10-08"));
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(active(&h), long("2026-10-15"));
+}

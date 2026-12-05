@@ -6,7 +6,7 @@ security problem is treated before feature work.
 ## Reporting a vulnerability
 
 **Please don't open a public issue.** Report it privately through GitHub:
-[Report a vulnerability](https://github.com/UCS-Care-Group/mailcraft/security/advisories/new)
+[Report a vulnerability](https://github.com/UCSLabs/mailcraft/security/advisories/new)
 (the repository's Security tab, "Report a vulnerability").
 
 Say what you found, the version (File › About, or Copy Diagnostics), the platform, and how to
@@ -35,10 +35,20 @@ example:
 - a picture download that reaches a private, loopback or link-local address, or sends cookies,
   a referrer or credentials;
 - the control port or the MCP server accepting a command without its key.
+- a signature reported as valid when it isn't, or as coming from someone it doesn't (a wrong or
+  unchecked certificate chain, a mismatched address, a part swapped after signing);
+- a message shown as decrypted when it wasn't, or an encrypted part shown in the clear to anyone
+  who shouldn't see it;
+- a private key, a passphrase or anything the gpg agent holds written to a file, a log or an
+  error, or sent anywhere at all.
 
 ## Known limits (not vulnerabilities)
 
-- There is no S/MIME or OpenPGP yet: signed and encrypted parts are shown as attachments.
+- An S/MIME certificate's revocation isn't checked: MailCraft fetches no revocation list and asks
+  no OCSP responder. An OpenPGP key's revocation is honoured when it comes with the key.
+- Private keys are kept by the system (the Windows certificate store, the macOS keychain, a PKCS#11
+  token, or the credential store, still under their passphrase) or by a gpg agent; MailCraft
+  doesn't protect against someone who already controls that store, token or agent.
 - The mailbox file on disk isn't encrypted by MailCraft; it relies on the operating system's disk
   encryption (BitLocker, FileVault, LUKS).
 - Anyone who can run programs as you on your computer can read your mailbox; MailCraft doesn't

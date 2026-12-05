@@ -1,9 +1,10 @@
 # Exchange servers other than Microsoft's
 
-> **Last reviewed:** 2026-10-30 · **Last updated:** 2026-11-04 · **Change:** patch
+> **Last reviewed:** 2026-10-30 · **Last updated:** 2026-11-14 · **Change:** minor
 
 An Exchange server account (#252) reaches an organisation's own mail server through Exchange Web
-Services, for mail (its calendar and contacts are not kept in step yet). This page says what has been seen
+Services, for mail and, as a preview, its own calendars (contacts and to-dos are not kept in step
+yet). This page says what has been seen
 working on servers other than Microsoft's, one at a time, and what has not. Everything here was
 tried with made-up mail on a server running on the same computer; no real mailbox was used.
 
@@ -44,6 +45,30 @@ This does not close every window. If MailCraft is killed, or the computer loses 
 
 - A Calendar (or Contacts, Tasks) folder taken in as a mail folder by the earlier trial build stays in the folder list as an empty stub on a delta run, until the next fresh read of the folders. It only affects accounts added with that build, which needed a testing switch to add one.
 
+### Calendar (preview, #962)
+
+**Seen:** the same deployment, Gromox 3.14.72 (December 2026), the made-up mailboxes only. The
+account's own calendar was driven through the engine's commands and a calendar run, then read
+again by a second, fresh copy of the account; the window was not used.
+
+| What | Result | Notes |
+|---|---|---|
+| A new appointment | Works | Made once; a second read finds it, not a copy. One whose first try may have reached the server is looked for by its mark before it is made again |
+| A change | Works | Only the changed fields go, with the version they were made to; the server is told never to overwrite a newer version |
+| A change to an item changed elsewhere meanwhile | Refused, as meant | The server refused it (its version was newer); the server's version is kept here and the owner told "it was changed on the server meanwhile" |
+| A deletion | Works | |
+| A series (Tuesday and Thursday, six times) | Works | Both days kept |
+| One day of it changed, another deleted | Works | Both in one run; a fresh read shows five days, one with the changed room |
+| A whole-day event | Works | The same days as here |
+| A meeting, with the owner's yes | Sent by the server | The server sent the invitation; this container's delivery couldn't store it in the other mailbox (a local setup fault, for any mail), so answering it was not tried here |
+| Crashes | None | |
+
+**Not tried:** answering an invitation, an update or a cancellation reaching the people invited,
+a calendar other than the main one, a series deleted on the server, and any of it against
+Exchange Server. Notes or people that MailCraft keeps only in part (notes longer than it keeps,
+somebody with no address it can write back) are never written back; that was tried only against
+made-up answers.
+
 ## Exchange Server 2019
 
 **Seen:** Exchange Server 2019 (a current cumulative update), on premises, reached through Exchange Web
@@ -73,15 +98,62 @@ twice for the account, and `sync.progress` gave empty `timings` for it.
 **Not tried:** NTLM, Autodiscover from an address, any change sent up (read, flag, move, draft, send),
 the Windows installer, and the window used by hand.
 
+### The signature of Outlook on the web (#484)
+
+**Seen:** an Exchange Server 2019 (15.2), on premises, Basic over TLS, a mailbox kept for testing, with a
+build of the change driven through the control channel. Signatures were written into the mailbox's
+options for the test and the options put back as they were afterwards.
+
+| What | Result | Notes |
+|---|---|---|
+| Where it is | `GetUserConfiguration` of `OWA.UserOptions` in the root folder, its `Dictionary` | The operation is [MS-OXWSUSRCFG]'s. A mailbox whose owner never saved a signature has a few options and no signature in it |
+| The names | `signaturehtml`, `signaturetext` (String), `autoaddsignature`, `autoaddsignatureonreply` (Boolean), in lower case | The names are in no protocol specification; `Set-MailboxMessageConfiguration`'s `SignatureHtml`, `SignatureText`, `AutoAddSignature` and `AutoAddSignatureOnReply` are their public counterpart. An entry written under the lower-case names shows in Outlook on the web's own options; under the camel-case names it does not, so MailCraft matches them whatever the case |
+| Taken in | Works | As a signature named for the account (`<address> (Exchange)`, or `<address> (Exchange 2)` when the owner already has one by that name), and the account starts new mail with it when none was chosen |
+| A large signature | Kept and given back whole | A signature of some 120 KB (a picture written into its HTML) was stored and given back whole to a request written by hand. MailCraft takes no signature from such an answer, neither the HTML nor the plain text beside it (a test keeps that shape) |
+
+What MailCraft does with it, and what it leaves out:
+
+- It is read, never written: nothing goes back to the server. The server's new words come in on the
+  next Send/Receive that reads every folder; until then an edit made here stays. A change of only
+  whether the server adds it to new mail or replies brings nothing in: those set the account's
+  defaults the first time only.
+- Only the signature it made is ever changed. A signature of the owner's with the same name is left as
+  it is, and the server's is called `<address> (Exchange 2)`. Renamed here, it is still the server's;
+  removed here, it comes back only with a change saved on the server, as a new signature.
+- HTML over 64 KB is no signature (not the plain-text one alone either). HTML that shows a picture as
+  a part of the message (`cid:`) would go out with a broken picture, since the account is not given
+  those parts: it is kept as rich text, its words and look, without those pictures.
+- Not tried: a signature with a picture saved in Outlook on the web itself, a shared mailbox's own
+  options, and any other build of Exchange.
+
+## Exchange Server 2010
+
+**Reported:** an organisation's own Exchange 2010 SP3 (build 14.3.513), by a tester with release
+0.12.0 (#1349). The account couldn't be added, and once past that its mail couldn't be read or
+marked. The tester measured what the server takes with hand-written requests, and MailCraft now
+asks it that way. **Not yet tried again against the server** since the change; the tests use a
+stand-in that refuses what the tester saw refused.
+
+| What the server does | What MailCraft does now |
+|---|---|
+| Knows no schema version after `Exchange2010_SP2` (`ErrorInvalidServerVersion`) | Asks for Exchange 2013's version first; on that refusal, asks once more for `Exchange2010_SP2`, and keeps to it for the rest of the run (one step down, no more). The version learnt isn't kept with the account, so each Send/Receive (and each download of whole messages) starts with one request the server refuses |
+| Has neither the preview nor the follow-up flag (a schema fault) | A server answering in a version older than Exchange 2013's isn't asked for them, and a schema fault from such a server is read as their lack. A schema fault from a server answering in a newer version is left as the error it is |
+| Won't give the recipients in the list of a folder's changes (`ErrorInvalidPropertyForOperation`) | They are asked with `GetItem`, a hundred messages to a request |
+| Changes a message only when it is named with its change key, even when told to write over what is there | The change is refused once without it; MailCraft then asks for the item's key and sends the change again with it, and asks for the key first for every change after that in the run. A draft known without a key is handled the same way |
+
+Without the preview, a message from such a server shows no preview line in the message list, and its
+flag isn't read from the server.
+
 ## Not yet tried
 
-Exchange Server Subscription Edition, SmarterMail, changes sent up and sending against Exchange Server itself, NTLM against a real server, Kerberos
+Exchange Server Subscription Edition, SmarterMail, changes sent up, sending and the calendar against Exchange Server itself, NTLM against a real server, Kerberos
 and modern sign-in (not built), a shared mailbox, and Autodiscover from an address.
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-14 | minor | #1349: Exchange Server 2010: what the reporter's server refused and how MailCraft now asks it; not yet tried again against that server |
 | 2026-11-04 | patch | #746: Exchange Server 2019 seen working for mail (Basic over TLS, 24,574 messages, exact folder counts), and taken off the not yet tried list |
 | 2026-11-01 | minor | #252: Exchange server accounts are on for everyone, for mail; the testing switch is gone |
 | 2026-10-30 | major | First version: what was seen on Grommunio (#252, E8) |

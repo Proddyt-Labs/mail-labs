@@ -167,6 +167,7 @@ pub(crate) fn sync_mail_renewing_with(
                 let (threads, busy_for) = threads::conversations(&graph, request, cancel);
                 (last.threads, last.busy_for) = (threads, busy_for);
             }
+            renamed_into(&graph, request, cancel, &mut last, emit);
             last
         }
         Err(e) => GraphMailResult {
@@ -209,8 +210,38 @@ fn inbox_pass(
         },
     };
     // (Only the Inbox was read: that is not every folder of the mailbox.)
-    (last.partial, last.whole, last.inbox_pass) = (true, false, true);
+    (last.partial, last.whole, last.inbox_pass, last.inbox_pass_end) = (true, false, true, true);
     emit(last);
+}
+
+/// Then a renamed category, for the mail that isn't kept here (#851): the owner's own mailbox
+/// alone, and not while the server asks to be left alone or the owner stopped the run. What
+/// came of it goes into `last`; how far it has got goes out through `emit` as it goes, for
+/// Send/Receive Progress.
+pub(super) fn renamed_into(
+    graph: &Graph<'_>,
+    request: &GraphMailRequest,
+    cancel: &AtomicBool,
+    last: &mut GraphMailResult,
+    emit: &mut dyn FnMut(GraphMailResult),
+) {
+    let quiet = last.busy_for.is_none() && !last.stopped && !cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let Some(rename) = request.rename.as_ref().filter(|_| quiet && !request.shared && !graph.shared()) else { return };
+    let items = super::recategorize::Items { lists: vec![graph.mail_path("/messages")], item: graph.batch_path("/messages/") };
+    let (account, email) = (request.account, request.email.clone());
+    let mut progress = |done: u32, total: u32| {
+        let renaming = Some(mailcraft_model::sync::RenameProgress { done, total });
+        emit(GraphMailResult { account, email: email.clone(), partial: true, renaming, ..Default::default() });
+    };
+    let came = super::recategorize::rename(graph, &items, rename, Some(cancel), &mut progress);
+    last.renamed = Some(came.renamed);
+    last.busy_for = came.busy_for;
+    // (Stopped by the owner part-way: said as for the rest of the run.)
+    last.stopped |= came.stopped;
+    // (Said, as for any other part of the run that the sign-in stops.)
+    if came.token_refused {
+        last.errors.push("Couldn't rename the category on Microsoft's server: the sign-in was refused.".into());
+    }
 }
 
 /// Every piece of a run of [`sync_mail_with`] put together, in order: what a caller that takes a
@@ -428,6 +459,37 @@ fn folders_in(graph: &Graph<'_>, request: &GraphMailRequest, gate: &Arc<Gate>, m
         out.errors.push(format!("Couldn't send through Microsoft: {e}"));
         if e.is_refused_sign_in() || matches!(e, NetError::Busy { .. }) {
             return out;
+        }
+    }
+    // The drafts that copies for Bcc recipients left behind, of messages no longer in the Outbox
+    // (#30 part 7): best effort, once a run.
+    if let Some(keep) = &request.bcc_keep
+        && let Err(e) = drafts::purge_orphan_copies(graph, keep)
+    {
+        log::info!("graph drafts: the drafts left by Bcc copies couldn't be looked for ({e})");
+    }
+    // The clear copies in Drafts of messages sent Encrypted since (#30 part 7): best effort; one
+    // not looked for to its end is looked for again next run. One that fails is no reason to leave
+    // the others (CodeRabbit on #1116); a refused sign-in or a busy server ends the run.
+    for marker in request.clear_copies.iter().take(MAX_CLEAR_COPIES) {
+        let mut looked = mailcraft_model::sync::ClearCopies::default();
+        match drafts::purge_clear_copies(graph, marker, &mut looked) {
+            Ok(()) => out.cleared.push(looked),
+            Err(e) => {
+                log::info!("graph drafts: a clear copy of a message sent Encrypted couldn't be looked for ({e})");
+                // (Said as a look not finished: the marker waits its turn behind the others, and is
+                // looked for again, #2222; what it took away before is still said, CodeRabbit on
+                // #2236.)
+                out.cleared.push(mailcraft_model::sync::ClearCopies { unfinished: true, marker: marker.clone(), ..looked });
+                if e.is_refused_sign_in() || matches!(e, NetError::Busy { .. }) {
+                    if let NetError::Busy { retry_after, .. } = &e {
+                        out.busy_for =
+                            Some(retry_after.unwrap_or(0).max(gate.paused_for().map_or(0, |left| u32::try_from(left.as_secs()).unwrap_or(u32::MAX))));
+                    }
+                    out.errors.push(format!("Couldn't look in Drafts on Microsoft's server: {e}"));
+                    return out;
+                }
+            }
         }
     }
     marks.sent = Some((started.elapsed(), graph.requests_asked()));
@@ -1011,11 +1073,15 @@ fn child_named(graph: &Graph<'_>, known: &Known, parent: &str, name: &str) -> Re
 
 mod delete_check;
 mod down;
+/// How many messages' clear copies are looked for in one run ([`GraphMailRequest::clear_copies`]).
+const MAX_CLEAR_COPIES: usize = 10;
+
 mod drafts;
 mod fetch;
 mod place;
 mod search;
 mod send;
+pub(in crate::graph) use send::{MAY_NOT_SEND, send_unfiled};
 mod threads;
 mod up;
 
@@ -1023,11 +1089,15 @@ pub use fetch::fetch_messages;
 pub use search::search_messages;
 
 #[cfg(test)]
+mod bcc_send_tests;
+#[cfg(test)]
 mod delete_check_tests;
 #[cfg(test)]
 mod down_tests;
 #[cfg(test)]
 mod draft_content_tests;
+#[cfg(test)]
+mod fetch_error_tests;
 #[cfg(test)]
 mod header_order_tests;
 #[cfg(test)]
@@ -1041,6 +1111,8 @@ mod search_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]
+mod signed_send_tests;
+#[cfg(test)]
 mod skip_tests;
 #[cfg(test)]
 mod tests;
@@ -1048,3 +1120,9 @@ mod tests;
 mod threads_tests;
 #[cfg(test)]
 mod well_known_tests;
+#[cfg(test)]
+mod window_continue_tests;
+#[cfg(test)]
+mod window_plain_tests;
+#[cfg(test)]
+mod window_tests;

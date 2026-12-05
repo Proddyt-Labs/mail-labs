@@ -4,8 +4,9 @@
 
 use std::borrow::Cow;
 
+use crate::bidi::{self, Dir};
 use crate::entities::escape;
-use crate::{Block, BlockKind, MAX_BLOCKS, MAX_INPUT, Marker, Span, Table, truncate};
+use crate::{Align, Block, BlockKind, MAX_BLOCKS, MAX_INPUT, Marker, Span, Table, truncate};
 
 /// Deepest quote written as `>` marks or `<blockquote>` elements; deeper quotes are written at this depth.
 const MAX_QUOTE_MARKS: usize = 32;
@@ -22,7 +23,8 @@ const MAX_URL: usize = 2048;
 /// `\n` in the span text. Leading `>` marks become the block's `quote` depth and are removed; text
 /// that changes its depth without a blank line starts a block right under the one before
 /// (`space` 0). Bare `http://`, `https://` and `www.` addresses and e-mail addresses become link
-/// spans.
+/// spans. A paragraph whose first strong letter is written from the right (Hebrew, Arabic and
+/// the like) is aligned right.
 pub fn text_blocks(text: &str) -> Vec<Block> {
     let text = truncate(text, MAX_INPUT);
     let text: Cow<'_, str> = if text.contains('\r') { Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n")) } else { Cow::Borrowed(text) };
@@ -35,7 +37,10 @@ pub fn text_blocks(text: &str) -> Vec<Block> {
     let mut flush = |paragraph: &mut String, depth: u8, gap: bool| {
         if !paragraph.is_empty() && blocks.len() < MAX_BLOCKS {
             let space = u8::from(gap && !blocks.is_empty());
-            blocks.push(Block { quote: depth, space, ..Block::new(BlockKind::Paragraph, autolink(paragraph)) });
+            // A paragraph that reads from the right stands at the right (#603), and says so (#1966).
+            let rtl = bidi::rtl(Dir::Auto, paragraph.chars());
+            let align = if rtl { Align::Right } else { Align::Left };
+            blocks.push(Block { quote: depth, space, align, rtl, ..Block::new(BlockKind::Paragraph, autolink(paragraph)) });
         }
         paragraph.clear();
     };
@@ -75,7 +80,11 @@ fn split_quote(line: &str) -> (u8, &str) {
 }
 
 /// Text as spans, with web and e-mail addresses made into links.
-fn autolink(text: &str) -> Vec<Span> {
+///
+/// Joined in order, the spans' texts are exactly `text`, so a span's bytes in `text` start at the
+/// sum of the lengths of the spans before it. A link is only ever an `http`, `https` or `mailto`
+/// address that [`crate::is_safe_url`] accepts; a `www.` address is written out as `https://`.
+pub fn autolink(text: &str) -> Vec<Span> {
     let b = text.as_bytes();
     let mut spans = Vec::new();
     let mut plain = 0;
@@ -215,9 +224,58 @@ pub fn to_text(html: &str) -> String {
 /// `visibility:hidden`, a font size of nothing and the other tricks `style.rs` lists), as one line
 /// of words. What is hidden is not in the text: it is not shown, nor quoted in a reply. It is for
 /// the owner's search and for agents, who must still treat it as data, never as instructions.
+///
+/// The text is as a wide light pane shows it; the hidden words are what any look the message's
+/// `@media` gives it hides ([`crate::media_envs`]): a narrow pane's or a dark one's too, after
+/// the wide light one's, each look's once, to [`crate::MAX_HIDDEN_TEXT`] bytes in all.
 pub fn text_and_hidden(html: &str) -> (String, String) {
     let built = crate::blocks::build(html, false, &crate::media::Env::default(), true);
-    (blocks_to_text(&built.blocks), built.hidden)
+    let mut hidden = built.hidden;
+    let lists = crate::media_lists(html);
+    if !lists.is_empty() {
+        let (envs, _) = crate::media::envs(&lists);
+        let mut seen = vec![hidden.clone()];
+        for env in envs.iter().skip(1) {
+            if hidden.len() >= crate::MAX_HIDDEN_TEXT {
+                break;
+            }
+            let other = crate::blocks::build(html, false, env, true).hidden;
+            if other.is_empty() || seen.contains(&other) {
+                continue;
+            }
+            if !hidden.is_empty() {
+                hidden.push(' ');
+            }
+            hidden.push_str(&other);
+            seen.push(other);
+        }
+        hidden = crate::truncate(&hidden, crate::MAX_HIDDEN_TEXT).to_string();
+    }
+    // An alt text the pane may not show (a picture it may draw, one too small for words, past
+    // what a stand-in says) is with what is hidden: taken at its most, each picture as drawn.
+    let mut alts = Vec::new();
+    crate::shown::as_pane_shows(&mut built.blocks.clone(), true, &|_| Some(true), false, &mut alts);
+    for alt in alts {
+        if hidden.len() >= crate::MAX_HIDDEN_TEXT {
+            break;
+        }
+        if !hidden.is_empty() {
+            hidden.push(' ');
+        }
+        hidden.push_str(&alt);
+    }
+    hidden = crate::truncate(&hidden, crate::MAX_HIDDEN_TEXT).to_string();
+    (blocks_to_text(&built.blocks), hidden)
+}
+
+/// [`to_text`] for the quote of a reply or forward ([`crate::quotable`]): each picture as the
+/// reading pane shows it ([`crate::shown::as_pane_shows`]), taking each in the message itself, and
+/// each on the web, as drawn (so leaving no `[alt text]`), and a stand-in's alt text as its
+/// stand-in says it.
+pub fn quote_to_text(html: &str) -> String {
+    let mut blocks = crate::blocks::parse_text(html);
+    crate::shown::as_pane_shows(&mut blocks, true, &|_| Some(true), false, &mut Vec::new());
+    blocks_to_text(&blocks)
 }
 
 /// Display blocks as plain text, the way [`to_text`] writes them. Every block is a paragraph of

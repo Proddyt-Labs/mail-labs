@@ -24,6 +24,8 @@ pub struct Smtp<S> {
     wire: Wire<S>,
     ext: Extensions,
     secrets: Secrets,
+    /// The code of the reply that refused the last [`send`](Smtp::send), if one did.
+    refusal: Option<u16>,
 }
 
 /// What the server offered in its answer to EHLO.
@@ -73,7 +75,7 @@ impl<S: Read + Write> Smtp<S> {
 
     /// Continue on a stream that already greeted (after the caller wrapped it in TLS).
     pub fn resume(stream: S) -> Self {
-        Smtp { wire: Wire::new(stream), ext: Extensions::default(), secrets: Secrets::default() }
+        Smtp { wire: Wire::new(stream), ext: Extensions::default(), secrets: Secrets::default(), refusal: None }
     }
 
     /// What the last [`hello`](Self::hello) learned.
@@ -201,6 +203,7 @@ impl<S: Read + Write> Smtp<S> {
 
     /// MAIL FROM, RCPT TO (every recipient must be accepted), DATA with CRLF normalisation and dot-stuffing.
     pub fn send(&mut self, from: &str, recipients: &[&str], message: &[u8]) -> Result<(), ProtoError> {
+        self.refusal = None;
         // Nothing is sent unless every address is safe to put on a command line.
         if !from.is_empty() && !is_address(from) {
             return Err(bad_address(from));
@@ -224,11 +227,13 @@ impl<S: Read + Write> Smtp<S> {
         }
         let reply = self.command(&mail)?;
         if reply.class() != 2 {
+            self.refusal = Some(reply.code);
             return Err(self.refused(&reply));
         }
         for rcpt in recipients {
             let reply = self.command(&format!("RCPT TO:<{rcpt}>"))?;
             if reply.class() != 2 {
+                self.refusal = Some(reply.code);
                 let refused = match self.refused(&reply) {
                     // (The address, then what the server said of it: no words of MailCraft's to say.)
                     ProtoError::Rejected(text) => {
@@ -241,6 +246,7 @@ impl<S: Read + Write> Smtp<S> {
         }
         let reply = self.command("DATA")?;
         if reply.code != 354 {
+            self.refusal = Some(reply.code);
             let refused = self.refused(&reply);
             return Err(self.give_up(refused));
         }
@@ -249,9 +255,18 @@ impl<S: Read + Write> Smtp<S> {
         self.wire.flush()?;
         let reply = self.reply()?;
         if reply.class() != 2 {
+            self.refusal = Some(reply.code);
             return Err(self.refused(&reply));
         }
         Ok(())
+    }
+
+    /// Whether the server refused the last [`send`](Self::send) for good: a 5xx reply to MAIL,
+    /// RCPT, DATA or the message itself (RFC 5321 §4.2.1), which the same message sent again
+    /// gets again. Not a 4xx (try again later), nor a 530 (RFC 4954 §6: a sign-in is wanted,
+    /// the account's to put right, not the message's), nor a send cut off without a refusal.
+    pub fn refused_for_good(&self) -> bool {
+        self.refusal.is_some_and(|code| code / 100 == 5 && code != 530)
     }
 
     /// QUIT. A server that hangs up without answering has quit all the same.

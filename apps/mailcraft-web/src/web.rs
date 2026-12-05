@@ -7,19 +7,32 @@ use std::rc::Rc;
 
 use mailcraft_engine::Session;
 use mailcraft_model::Mailbox;
-use mailcraft_ui_egui::opening::{Arrival, Trouble};
+use mailcraft_ui_egui::opening::{Arrival, StoredState, Trouble};
 use mailcraft_ui_egui::{Delivered, Inbox, MailApp, Services, UiState, Unread};
 use wasm_bindgen::JsCast as _;
 
+use crate::keep::{Keeper, Lease, Opened, State, Store, Unkept, open_stored};
 use crate::page;
 
 const MAILBOX_EXTS: &[&str] = &["mailcraft", "json"];
 const IMPORT_EXTS: &[&str] = &["eml", "mbox", "mbx", "ics", "ical", "vcf", "vcard"];
 const CANVAS_ID: &str = "mailcraft_canvas";
 const LOADING_ID: &str = "mailcraft_loading";
-/// Where the mailbox and the interface settings live in the browser's storage.
-const MAILBOX_KEY: &str = "mailcraft.mailbox.v1";
+/// Where the interface settings live in the browser's storage (the mailbox: `keep.rs`).
 const UI_KEY: &str = "mailcraft.ui.v1";
+
+thread_local! {
+    /// Whether a save may write the mailbox kept in this browser (`keep.rs`); nothing is written
+    /// until the stored one has been read.
+    static KEEPER: std::cell::RefCell<Keeper> = std::cell::RefCell::new(Keeper::held());
+    /// The browser's last answer about the lock (`keep.rs`), whenever it came.
+    static LEASE_NOW: std::cell::Cell<Option<Lease>> = const { std::cell::Cell::new(None) };
+    /// Whether the window has changes not kept anywhere yet ([`mailcraft_ui_egui::Services::on_dirty`]).
+    static UNSAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Another mailbox came into the window while the keeper was out of reach: it is behind as
+    /// soon as it is reached ([`with_keeper`], [`stored_state`]).
+    static SWAP_MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 pub fn start() {
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
@@ -34,11 +47,24 @@ pub fn start() {
         };
         // The JMAP accounts of the page that serves MailCraft, when it names some (`jmap.rs`).
         let hook = crate::jmap::Hook::read().map(Rc::new);
+        if let Some(window) = web_sys::window() {
+            leave_guard(&window);
+        }
         let mut options = eframe::WebOptions::default();
         if query().contains("webgl")
             && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+        }
+        // Ask the device for no more than the graphics chip offers (8192-pixel textures are more
+        // than some WebGL2 devices give), as the desktop app does (`graphics.rs`, #2069).
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+            let wanted = std::sync::Arc::clone(&create.device_descriptor);
+            create.device_descriptor = std::sync::Arc::new(move |adapter| {
+                let mut descriptor = wanted(adapter);
+                descriptor.required_limits = descriptor.required_limits.or_worse_values_from(&adapter.limits());
+                descriptor
+            });
         }
         let result = eframe::WebRunner::new()
             .start(
@@ -67,6 +93,8 @@ pub fn start() {
                         // The steps every opening takes (#793).
                         mailcraft_engine::cmd::file::after_opening(&mut session);
                         let mut app = MailApp::new(session, services);
+                        // A look around keeps nothing: what changes stays unsaved, and leaving asks.
+                        app.autosave = !page::is_ephemeral(&query());
                         match prefs {
                             Some(ui) => app.apply_prefs(ui),
                             None => app.fresh_prefs(),
@@ -76,12 +104,24 @@ pub fn start() {
                         }
                         app
                     });
+                    // Another tab's save of the mailbox puts this one behind at once (I2 of `keep.rs`).
+                    if let Some(window) = web_sys::window() {
+                        hear_other_tabs(&window, cc.egui_ctx.clone());
+                    }
                     wasm_bindgen_futures::spawn_local(async move {
                         after_a_frame().await;
-                        let _ = tx.send(first_mailbox(named));
+                        // One tab at a time keeps the mailbox (the browser's Web Locks).
+                        let lease = if page::is_ephemeral(&query()) { Lease::Unsupported } else { writer_lease(wake.clone()).await };
+                        let _ = tx.send(first_mailbox(named, lease));
                         wake.request_repaint();
                     });
-                    let opening = mailcraft_ui_egui::opening::Opening::new(rx, Default::default(), build);
+                    // The bundled spelling list is parsed after the page has had a frame, the same
+                    // deferral as the mailbox, so the first frame does not wait on it.
+                    wasm_bindgen_futures::spawn_local(async {
+                        after_a_frame().await;
+                        let _ = mailcraft_spell::en_us();
+                    });
+                    let opening = mailcraft_ui_egui::opening::Opening::new(rx, Default::default(), build).with_stored_state(stored_state);
                     let locale = web_sys::window().and_then(|w| w.navigator().language());
                     let app = MailApp::opening(opening, first_prefs, locale);
                     let saved_ui = serde_json::to_string(&app.prefs()).unwrap_or_default();
@@ -110,6 +150,43 @@ fn stored(key: &str) -> Option<String> {
     storage()?.get_item(key).ok()?
 }
 
+/// The browser's storage, for `keep.rs`. One that is missing or can't be read is held (nothing
+/// is written; the details go to the log); a full one is the usual failure, said plainly.
+struct Web;
+
+impl Store for Web {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        let unreadable = |detail: &dyn std::fmt::Debug| {
+            log::error!("the browser's storage couldn't be read: {detail:?}");
+            mailcraft_ui_egui::opening::storage_unreadable_text()
+        };
+        let store = storage().ok_or_else(|| unreadable(&"no localStorage for the page"))?;
+        // lean: a lone surrogate in the stored text (MailCraft never writes one) comes back as
+        // U+FFFD, in the compare and in a download alike (a UTF-8 file can't hold one either).
+        store.get_item(key).map_err(|e| unreadable(&e))
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        let store = storage().ok_or("this browser has no storage for the page (private window?)")?;
+        store
+            .set_item(key, value)
+            .map_err(|_| "this browser's storage for the page is full; save the mailbox as a file (File › Open & Export)".to_string())
+    }
+}
+
+/// What the keeper does with `f`; a keeper out of reach (never, in one thread) writes nothing.
+fn with_keeper<T>(f: impl FnOnce(&mut Keeper) -> Result<T, Unkept>) -> Result<T, Unkept> {
+    KEEPER
+        .try_with(|keeper| {
+            keeper.try_borrow_mut().map_err(|_| Unkept::Held).and_then(|mut keeper| {
+                if SWAP_MISSED.try_with(|missed| missed.replace(false)).unwrap_or(false) {
+                    keeper.behind();
+                }
+                f(&mut keeper)
+            })
+        })
+        .unwrap_or(Err(Unkept::Held))
+}
+
 fn sample() -> Mailbox {
     let now = mailcraft_time::now();
     mailcraft_engine::sample::mailbox(now, mailcraft_time::local_offset_minutes(now))
@@ -118,24 +195,35 @@ fn sample() -> Mailbox {
 /// The mailbox to start with: what the URL asks for, else the one kept in this browser, else the
 /// sample (an empty mail program in a browser tab has nothing to show), or an empty one when the
 /// page names accounts of its own (`named`), which are added to it. One kept here that can't be
-/// read says why before the window carries on with the sample or an empty one, as it always did.
-fn first_mailbox(named: bool) -> Arrival {
+/// read says why before the window carries on with the sample or an empty one, as it always did;
+/// it is left as it is until the owner chooses to replace it (`keep.rs`). `lease`: what the
+/// browser said of the lock so far (an answer that came since counts instead).
+fn first_mailbox(named: bool, lease: Lease) -> Arrival {
     let q = query();
-    if page::has_flag(&q, "empty") {
-        return Arrival::opened(Mailbox::with_local_account("", ""), None);
-    }
-    if page::has_flag(&q, "sample") {
-        return Arrival::opened(sample(), None);
-    }
+    let lease = LEASE_NOW.try_with(std::cell::Cell::get).ok().flatten().unwrap_or(lease);
     let fresh = || if named { Mailbox::with_local_account("", "") } else { sample() };
-    match stored(MAILBOX_KEY).map(|text| mailcraft_engine::io::read_mailbox(text.as_bytes())) {
-        Some(Ok(mailbox)) => Arrival::opened(mailbox, None),
-        Some(Err(e)) => {
-            log::error!("the stored mailbox couldn't be read: {e}");
-            Arrival { trouble: Some(Trouble::Unreadable(e.to_string())), ..Arrival::opened(fresh(), None) }
-        }
-        None => Arrival::opened(fresh(), None),
+    let (mut keeper, arrival) = if page::is_ephemeral(&q) {
+        let (keeper, _) = Keeper::open(&Web, true);
+        let mailbox = if page::has_flag(&q, "empty") { Mailbox::with_local_account("", "") } else { sample() };
+        (keeper, Arrival::opened(mailbox, None))
+    } else {
+        let (keeper, opened) = open_stored(&Web, |text| mailcraft_engine::io::read_mailbox(text.as_bytes()).map_err(|e| e.to_string()));
+        let arrival = match opened {
+            Opened::Mailbox(mailbox) => Arrival::opened(mailbox, None),
+            Opened::Nothing => Arrival::opened(fresh(), None),
+            Opened::Held { why, original } => {
+                log::error!("the stored mailbox couldn't be read: {why}");
+                Arrival { trouble: Some(Trouble::StoredUnreadable { why, original }), ..Arrival::opened(fresh(), None) }
+            }
+        };
+        (keeper, arrival)
+    };
+    if matches!(lease, Lease::Elsewhere | Lease::Waiting) {
+        log::info!("another tab keeps the mailbox, or the browser hasn't said yet: this one saves nothing ({lease:?})");
     }
+    keeper.leased(lease);
+    let _ = KEEPER.try_with(|k| k.try_borrow_mut().map(|mut k| *k = keeper));
+    arrival
 }
 
 /// Resolved once the browser has had a moment to show the page (a frame, as a rule).
@@ -292,12 +380,42 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
         download: Some(Box::new(download)),
         picked: Some(picked),
         inbox: Some(inbox),
-        persist: Some(Box::new(persist)),
+        persist: Some(Box::new(|bytes: &[u8]| keep(bytes, None))),
+        // A look around has nothing kept to replace.
+        replace_stored: (!page::is_ephemeral(&query())).then(|| {
+            Box::new(|bytes: &[u8], copy: Option<&[u8]>| keep(bytes, Some(copy))) as Box<dyn Fn(&[u8], Option<&[u8]>) -> Result<(), String>>
+        }),
+        stored_text: (!page::is_ephemeral(&query())).then(|| {
+            Box::new(|| Web.get(crate::keep::MAILBOX_KEY).map(|text| text.map(String::into_bytes)))
+                as Box<dyn Fn() -> Result<Option<Vec<u8>>, String>>
+        }),
+        stored_present: (!page::is_ephemeral(&query())).then(|| {
+            // (`key in localStorage`: nothing is copied out of it.)
+            Box::new(|| storage().is_some_and(|s| js_sys::Reflect::has(&s, &crate::keep::MAILBOX_KEY.into()).unwrap_or(false)))
+                as Box<dyn Fn() -> bool>
+        }),
+        stored_state: Some(Box::new(stored_state)),
+        // Another mailbox in the window without the copy, or before this tab kept the stored
+        // one: never saved over it without the owner's replace (`Keeper::swapped`).
+        stored_swapped: Some(Box::new(|copy: Option<&[u8]>| {
+            let copy = copy.map(|copy| crate::keep::fingerprint(&String::from_utf8_lossy(copy)));
+            let told = KEEPER.try_with(|k| k.try_borrow_mut().map(|mut k| k.swapped(copy)).is_ok()).unwrap_or(false);
+            if !told {
+                // Fail closed: behind (nothing saved over what is stored) once it is reached.
+                log::warn!("the keeper was busy when another mailbox came in; this tab saves nothing more until replaced");
+                let _ = SWAP_MISSED.try_with(|missed| missed.set(true));
+            }
+        })),
+        // Leaving the page with changes not kept asks first (`leave_guard`).
+        on_dirty: Some(Box::new(|dirty: bool| {
+            let _ = UNSAVED.try_with(|unsaved| unsaved.set(dirty));
+        })),
         // The browser's language, for an interface language left on Automatic; and the page says
         // which language it is in (`<html lang>`), for screen readers and the browser's own tools.
         system_locale: web_sys::window().and_then(|w| w.navigator().language()),
         // The same language's region (`en-GB`) is the one English dates are written for (#978).
         system_time_locale: web_sys::window().and_then(|w| w.navigator().language()),
+        spelling: Some(Box::new(mailcraft_ui_egui::spelling::BundledChecker)),
         on_language: Some(Box::new(move |code: &str| {
             let root = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element());
             if let Some(root) = root {
@@ -326,7 +444,7 @@ fn load_face(ctx: &egui::Context, file: &'static str) {
     wasm_bindgen_futures::spawn_local(async move {
         match fetch_face(file).await {
             Ok(bytes) => {
-                // Possible lost update: `reading/fonts.rs::install` also reads the definitions and
+                // Possible lost update: `fonts.rs::install` also reads the definitions and
                 // sets them back; if both land before egui applies fonts, the later one wins and
                 // drops the other's faces.
                 let fonts = ctx.fonts(|f| f.definitions().clone());
@@ -389,17 +507,180 @@ async fn read_file(file: &web_sys::File) -> Result<Vec<u8>, String> {
     Ok(js_sys::Uint8Array::new(&buffer).to_vec())
 }
 
-/// Keep the mailbox in the browser's storage. A full store is the usual failure: say so plainly.
-fn persist(bytes: &[u8]) -> Result<(), String> {
-    // A look around (`?sample`, `?empty`) never overwrites the mailbox kept in this browser.
-    if page::is_ephemeral(&query()) {
-        return Ok(());
-    }
+/// Keep the mailbox in the browser's storage when the page may (`keep.rs`); `replace`: the owner
+/// chose to write it over what is stored, which must still be the copy downloaded first (`None`:
+/// nothing was stored).
+fn keep(bytes: &[u8], replace: Option<Option<&[u8]>>) -> Result<(), String> {
+    use mailcraft_ui_egui::opening as said;
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-    let store = storage().ok_or("this browser has no storage for the page (private window?)")?;
-    store
-        .set_item(MAILBOX_KEY, text)
-        .map_err(|_| "this browser's storage for the page is full; save the mailbox as a file (File › Open & Export)".to_string())
+    let expected = replace.map(|copy| copy.map(|copy| crate::keep::fingerprint(&String::from_utf8_lossy(copy))));
+    with_keeper(|keeper| match expected {
+        Some(expected) => keeper.replace(&Web, text, expected),
+        None => keeper.save(&Web, text),
+    })
+    .map_err(|unkept| match unkept {
+        Unkept::LookAround => said::look_around_text(),
+        Unkept::Held => said::stored_held_text(),
+        Unkept::Behind => said::stored_overtaken_text(),
+        Unkept::Unreadable => said::replace_refused_text(StoredState::Unreadable),
+        Unkept::Elsewhere if expected.is_some() => said::replace_refused_text(StoredState::Elsewhere),
+        Unkept::Waiting if expected.is_some() => said::replace_refused_text(StoredState::Waiting),
+        Unkept::Elsewhere => said::unkept_text(StoredState::Elsewhere).unwrap_or_default(),
+        Unkept::Waiting => said::unkept_text(StoredState::Waiting).unwrap_or_default(),
+        Unkept::NothingToReplace => said::nothing_to_replace_text(),
+        Unkept::Changed if expected.flatten().is_none() => said::copy_needed_text(),
+        Unkept::Changed => said::stored_changed_text(),
+        Unkept::Failed(why) => why,
+    })
+}
+
+/// Where the page stands with the stored mailbox, for the window; one out of reach is held.
+fn stored_state() -> StoredState {
+    let missed = SWAP_MISSED.try_with(std::cell::Cell::get).unwrap_or(false);
+    match KEEPER.try_with(|k| k.try_borrow().ok().map(|k| k.state())).ok().flatten() {
+        Some(State::Kept) if missed => StoredState::Behind,
+        Some(State::Kept | State::LookAround) => StoredState::Kept,
+        Some(State::Held) => StoredState::Held,
+        Some(State::Unreadable) | None => StoredState::Unreadable,
+        Some(State::Behind) => StoredState::Behind,
+        Some(State::Elsewhere) => StoredState::Elsewhere,
+        Some(State::Waiting) => StoredState::Waiting,
+    }
+}
+
+/// Ask before the page goes while changes aren't kept ([`UNSAVED`]): the browser's own question.
+fn leave_guard(window: &web_sys::Window) {
+    let guard = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::BeforeUnloadEvent)>::new(|event: web_sys::BeforeUnloadEvent| {
+        if UNSAVED.try_with(std::cell::Cell::get).unwrap_or(false) {
+            event.prevent_default();
+            // (Older browsers ask only for a text that isn't empty; none shows it.)
+            event.set_return_value("MailCraft has changes that aren't kept.");
+        }
+    });
+    window.set_onbeforeunload(Some(guard.as_ref().unchecked_ref()));
+    // (The page's for as long as it is open.)
+    guard.forget();
+}
+
+/// Name of the lock the tab that keeps the mailbox holds.
+const LEASE: &str = "mailcraft.mailbox.v1.writer";
+
+/// `navigator.locks.request(LEASE, {ifAvailable}, cb)`: `answer(true)` once this tab holds the
+/// lock, which it does until the page goes (by a promise that never settles), `answer(false)` when
+/// another holds it (only with `if_available`; without, the request waits for it). `refused`: a
+/// request the browser turned down later (a page without the right to them), when `answer` is
+/// never called. `false`: no Web Locks here, or the request was refused at once.
+// lean: the glue between the browser and `keep.rs` has no automated test (the keeper's rules and
+// the start, `open_stored` and `Keeper::leased`, are tested on the host, `keep_tests.rs`); it is
+// checked by hand in headless Chrome with two tabs and a refused or silent lock request.
+fn request_lease(if_available: bool, answer: impl FnOnce(bool) + 'static, refused: impl FnOnce() + 'static) -> bool {
+    let held = wasm_bindgen::closure::Closure::once_into_js(move |lock: wasm_bindgen::JsValue| -> wasm_bindgen::JsValue {
+        let granted = !lock.is_null() && !lock.is_undefined();
+        answer(granted);
+        if granted { js_sys::Promise::new(&mut |_, _| {}).into() } else { wasm_bindgen::JsValue::UNDEFINED }
+    });
+    let request = || -> Option<js_sys::Promise> {
+        let navigator = web_sys::window()?.navigator();
+        let locks = js_sys::Reflect::get(&navigator, &"locks".into()).ok().filter(|v| v.is_object())?;
+        let request: js_sys::Function = js_sys::Reflect::get(&locks, &"request".into()).ok()?.dyn_into().ok()?;
+        let options = js_sys::Object::new();
+        js_sys::Reflect::set(&options, &"ifAvailable".into(), &if_available.into()).ok()?;
+        request.call3(&locks, &LEASE.into(), &options, &held).ok()?.dyn_into().ok()
+    };
+    let Some(requested) = request() else { return false };
+    let refused = wasm_bindgen::closure::Closure::once_into_js(move |why: wasm_bindgen::JsValue| {
+        log::warn!("the browser refused its lock: {why:?}");
+        refused();
+    });
+    let _ = js_sys::Reflect::get(&requested, &"catch".into())
+        .ok()
+        .and_then(|catch| catch.dyn_into::<js_sys::Function>().ok())
+        .map(|catch| catch.call1(&requested, &refused));
+    true
+}
+
+/// The browser's answer about the lock, whenever it comes: kept for the start
+/// ([`first_mailbox`]), and the keeper told at once.
+fn lease_answered(lease: Lease, ctx: &egui::Context) {
+    let _ = LEASE_NOW.try_with(|now| now.set(Some(lease)));
+    let _ = KEEPER.try_with(|k| {
+        k.try_borrow_mut().map(|mut k| match lease {
+            Lease::Granted => k.granted(&Web),
+            Lease::Unsupported => k.unsupported(),
+            Lease::Elsewhere | Lease::Waiting => k.leased(lease),
+        })
+    });
+    ctx.request_repaint();
+}
+
+/// Whether this tab keeps the mailbox: the lock asked for without waiting for it. Another tab's
+/// lock queues a request that waits for it (granted once that tab is closed). The page never
+/// waits long: with no answer within a moment it opens [`Lease::Waiting`], writing and replacing
+/// nothing until the answer comes. A browser without Web Locks, or one that refuses the request,
+/// is [`Lease::Unsupported`]: the compare before each save guards it then (`keep.rs`).
+async fn writer_lease(ctx: egui::Context) -> Lease {
+    let asked = js_sys::Promise::new(&mut |resolve, _| {
+        // (A promise settles once: whichever comes first lets the page go on.)
+        let go_on = |resolve: &js_sys::Function| {
+            let resolve = resolve.clone();
+            move || {
+                let _ = resolve.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::UNDEFINED);
+            }
+        };
+        let (answered, refused) = (go_on(&resolve), go_on(&resolve));
+        let (heard, turned_down) = (ctx.clone(), ctx.clone());
+        let asked = request_lease(
+            true,
+            move |granted| {
+                if granted {
+                    lease_answered(Lease::Granted, &heard);
+                } else {
+                    lease_answered(Lease::Elsewhere, &heard);
+                    // Wait for the lock: once the other tab is closed this one may replace the
+                    // stored mailbox (or reload to open it here). A refusal now leaves it waiting.
+                    let later = heard.clone();
+                    request_lease(
+                        false,
+                        move |granted| {
+                            if granted {
+                                lease_answered(Lease::Granted, &later)
+                            }
+                        },
+                        || {},
+                    );
+                }
+                answered();
+            },
+            move || {
+                lease_answered(Lease::Unsupported, &turned_down);
+                refused();
+            },
+        );
+        if !asked {
+            let _ = LEASE_NOW.try_with(|now| now.set(Some(Lease::Unsupported)));
+            go_on(&resolve)();
+            return;
+        }
+        let give_up = wasm_bindgen::closure::Closure::once_into_js(go_on(&resolve));
+        let _ = web_sys::window().map(|w| w.set_timeout_with_callback_and_timeout_and_arguments_0(give_up.unchecked_ref(), 2000));
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(asked).await;
+    LEASE_NOW.try_with(std::cell::Cell::get).ok().flatten().unwrap_or(Lease::Waiting)
+}
+
+/// Another tab's save of the mailbox (the `storage` event, which only other tabs get): this one is
+/// behind from now on when what is stored really changed (`Keeper::heard`), and the window says so.
+fn hear_other_tabs(window: &web_sys::Window, ctx: egui::Context) {
+    let heard = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::StorageEvent)>::new(move |event: web_sys::StorageEvent| {
+        // (No key: the whole storage was cleared.)
+        if event.key().is_none_or(|key| key == crate::keep::MAILBOX_KEY) {
+            let _ = KEEPER.try_with(|k| k.try_borrow_mut().map(|mut k| k.heard(&Web)));
+            ctx.request_repaint();
+        }
+    });
+    let _ = window.add_event_listener_with_callback("storage", heard.as_ref().unchecked_ref());
+    // (The page's for as long as it is open.)
+    heard.forget();
 }
 
 /// Trigger a browser download of `bytes` named after the last component of `path`.

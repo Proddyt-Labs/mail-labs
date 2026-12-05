@@ -67,7 +67,14 @@ fn exchange(id: u64, email: &str, trusted: &str) -> Account {
         kind: AccountKind::Exchange,
         email: email.into(),
         name: email.into(),
-        ews: Some(EwsServer { url: URL.into(), username: String::new(), trusted: trusted.into(), hierarchy: String::new() }),
+        ews: Some(EwsServer {
+            url: URL.into(),
+            username: String::new(),
+            trusted: trusted.into(),
+            hierarchy: String::new(),
+            parents: false,
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -96,7 +103,7 @@ fn from_file(accounts: Vec<Account>) -> Mailbox {
 }
 
 fn open(a: &mut MailApp, mailbox: Mailbox) {
-    a.session.replace_mailbox(mailbox);
+    a.session.replace_mailbox(mailbox, None);
     a.drop_secrets_if_replaced();
 }
 
@@ -319,6 +326,82 @@ fn the_old_name_moves_to_neither_of_two_accounts_with_one_address() {
     assert_eq!(store.keys(), vec![MailApp::legacy_secret_key("password", OWNER)]);
 }
 
+/// A JMAP account's secret is held in memory alone (M6): on an install from before secrets were
+/// bound to servers, the password under the old name of its address is not moved to it, nor is
+/// anything read from the store for it.
+#[test]
+fn the_old_name_never_moves_to_a_jmap_account() {
+    let store = Store::default();
+    store.set(&MailApp::legacy_secret_key("password", OWNER), SECRET).unwrap();
+    let server = mailcraft_model::JmapServer { session: "https://jmap.mail.example/jmap/session".into(), bearer: false };
+    let jmap = Account { id: 7001, kind: AccountKind::Jmap, email: OWNER.into(), name: OWNER.into(), jmap: Some(server), ..Default::default() };
+    let mut mb = mailcraft_engine::sample::mailbox(NOW, 0);
+    mb.accounts.push(jmap);
+    let mut a = MailApp::new(Session::at(mb, NOW, 0), Services::default());
+    a.autosave = false;
+    a.ui.remember_sign_in = true;
+    a.ui.sign_ins_bound = false;
+    a.services.secrets = Some(Arc::new(store.clone()));
+    a.drop_secrets_if_replaced();
+    a.execute("ui.confirmServers", json!({})).unwrap();
+    crate::secret_read_tests::settle(&mut a);
+    assert_eq!(a.remembered("password", 7001), None);
+    assert_eq!(store.keys(), vec![MailApp::legacy_secret_key("password", OWNER)], "nothing moved, nothing written");
+    assert!(a.ui.remembered_keys.iter().all(|key| !key.contains("jmap")), "{:?}", a.ui.remembered_keys);
+}
+
+/// A password an earlier version moved under a JMAP account's name is removed from the store at
+/// the next read, unread, and the account still has none remembered.
+#[test]
+fn a_secret_filed_under_a_jmap_account_s_name_is_removed() {
+    let store = Store::default();
+    let server = mailcraft_model::JmapServer { session: "https://jmap.mail.example/jmap/session".into(), bearer: false };
+    let jmap = Account { id: 7001, kind: AccountKind::Jmap, email: OWNER.into(), name: OWNER.into(), jmap: Some(server), ..Default::default() };
+    store.set(&MailApp::secret_key("password", &jmap), SECRET).unwrap();
+    let other = imap(7002, "zoe@mail.example", "mail.example");
+    store.set(&MailApp::secret_key("password", &other), "kept").unwrap();
+    let mut mb = mailcraft_engine::sample::mailbox(NOW, 0);
+    mb.accounts.extend([jmap, other]);
+    let mut a = MailApp::new(Session::at(mb, NOW, 0), Services::default());
+    a.autosave = false;
+    a.ui.remember_sign_in = true;
+    a.ui.sign_ins_bound = true;
+    a.services.secrets = Some(Arc::new(store.clone()));
+    a.drop_secrets_if_replaced();
+    a.execute("ui.confirmServers", json!({})).unwrap();
+    crate::secret_read_tests::settle(&mut a);
+    assert_eq!(a.remembered("password", 7001), None);
+    assert_eq!(a.remembered("password", 7002).as_deref(), Some("kept"), "another account's is left alone");
+    let jmap_key = MailApp::secret_key("password", a.session.mailbox.account(7001).unwrap());
+    assert!(!store.keys().contains(&jmap_key), "{:?}", store.keys());
+}
+
+/// The password typed for a JMAP account goes into memory for the session and nowhere else: a
+/// Send/Receive with it writes nothing to the store, even with sign-ins remembered, and even
+/// asked to remember it directly.
+#[test]
+fn a_typed_jmap_secret_is_never_written_to_the_store() {
+    let store = Store::default();
+    let server = mailcraft_model::JmapServer { session: "https://jmap.mail.example/jmap/session".into(), bearer: false };
+    let jmap = Account { id: 7001, kind: AccountKind::Jmap, email: OWNER.into(), name: OWNER.into(), jmap: Some(server), ..Default::default() };
+    let mut mb = mailcraft_engine::sample::mailbox(NOW, 0);
+    mb.accounts.push(jmap);
+    let mut a = MailApp::new(Session::at(mb, NOW, 0), Services::default());
+    a.autosave = false;
+    a.ui.remember_sign_in = true;
+    a.ui.sign_ins_bound = true;
+    a.services.secrets = Some(Arc::new(store.clone()));
+    a.services.jmap = Some(Box::new(|_job| mpsc::channel().1));
+    a.drop_secrets_if_replaced();
+    a.execute("ui.confirmServers", json!({})).unwrap();
+    crate::secret_read_tests::settle(&mut a);
+    let _ = a.execute("ui.sync", json!({"account": 7001, "password": SECRET}));
+    assert_eq!(a.jmap_secret(7001).as_deref(), Some(SECRET), "held for the session");
+    a.remember("password", 7001, SECRET);
+    assert!(store.keys().is_empty(), "{:?}", store.keys());
+    assert!(a.ui.remembered_keys.is_empty(), "{:?}", a.ui.remembered_keys);
+}
+
 /// A shared mailbox with its owner's address keeps no secret of its own: it doesn't hold the
 /// owner's mailbox back.
 #[test]
@@ -352,9 +435,28 @@ fn the_certificate_look_waits_for_the_servers_to_be_confirmed() {
 fn the_secret_cache_and_the_old_names_are_used_only_where_they_are_listed() {
     let allowed: &[(&str, &str, usize)] = &[
         ("lib.rs", "legacy_secret_key(", 2),
-        ("secret_read.rs", "legacy_secret_key(", 1),
+        ("secret_read.rs", "legacy_secret_key_for(", 1),
         ("lib.rs", "secret_cache.get(", 2),
         ("secret_read.rs", "secret_cache.contains_key(", 2),
+        // A subscribed calendar's address is kept like a password (#209): found again by the name
+        // that holds its host (`subscribed_address`), and moved into memory for the session when
+        // remembering is switched off (`keep_read_subscription_addresses`): two reads.
+        ("subscribed.rs", "secret_cache.get(", 2),
+        // A calendar server's password for one origin, found by the name that holds the account's
+        // address, the origin, the user name and the pin (`dav_password`, #209): one read.
+        ("dav_job.rs", "secret_cache.get(", 1),
+        // Whether that password is still to be read from the store by the DAV job, where it is
+        // used (`dav_names_to_read`, #209): one look, never a read of the value.
+        ("dav_secret_read.rs", "secret_cache.contains_key(", 1),
+        // Whether the store holds the password a server just took already, before it is written
+        // (`remember_dav_password`): one look.
+        ("dav_secret_read.rs", "secret_cache.get(", 1),
+        // A removed Google account's refresh token, taken to be revoked at Google (#2196): one
+        // read under its own name, one look before the store is asked, and one look at the old
+        // name for its address, whose entry is never sent (`google_grants_held`/`_stored`).
+        ("google_revoke.rs", "secret_cache.get(", 1),
+        ("google_revoke.rs", "secret_cache.contains_key(", 1),
+        ("google_revoke.rs", "legacy_secret_key(", 1),
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut stack = vec![root.clone()];
@@ -371,7 +473,7 @@ fn the_secret_cache_and_the_old_names_are_used_only_where_they_are_listed() {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            for needle in ["legacy_secret_key(", "secret_cache.get(", "secret_cache.contains_key("] {
+            for needle in ["legacy_secret_key(", "legacy_secret_key_for(", "secret_cache.get(", "secret_cache.contains_key("] {
                 let n = text.matches(needle).count();
                 if n > 0 {
                     found.push((name.clone(), needle, n));

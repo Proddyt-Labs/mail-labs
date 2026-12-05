@@ -35,7 +35,7 @@ impl MailApp {
     /// After the owner ran View Source: its window, with what it answered.
     pub(crate) fn show_source(&mut self, answer: &Value) {
         if let Some(source) = Source::from_answer(answer) {
-            self.dialog = Some(crate::dialogs::Dialog::ViewSource(Box::new(source)));
+            self.set_dialog(Some(crate::dialogs::Dialog::ViewSource(Box::new(source))));
         }
     }
 }
@@ -43,10 +43,12 @@ impl MailApp {
 /// The dialog's content; whether Close was pressed.
 pub(crate) fn show(ui: &mut Ui, source: &Source, t: &Tokens) -> bool {
     let mut close = false;
-    ui.label(egui::RichText::new(tl!("Shown as text: nothing in it runs, opens or is downloaded.")).color(t.text_dim).size(11.5));
-    if source.truncated {
-        ui.label(egui::RichText::new(tl!("The source is long: only its first megabyte is shown.")).color(t.text_dim).size(11.5));
-    }
+    crate::rtl::body(ui, |ui| {
+        ui.label(egui::RichText::new(tl!("Shown as text: nothing in it runs, opens or is downloaded.")).color(t.text_dim).size(11.5));
+        if source.truncated {
+            ui.label(egui::RichText::new(tl!("The source is long: only its first megabyte is shown.")).color(t.text_dim).size(11.5));
+        }
+    });
     egui::Frame::new().stroke(egui::Stroke::new(1.0, t.border)).fill(t.panel).inner_margin(6.0).show(ui, |ui| {
         egui::ScrollArea::both().max_height(420.0).auto_shrink([false, false]).show(ui, |ui| {
             // Read only, selectable, and never a link.
@@ -55,7 +57,7 @@ pub(crate) fn show(ui: &mut Ui, source: &Source, t: &Tokens) -> bool {
         });
     });
     ui.add_space(4.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    ui.with_layout(crate::rtl::trailing_layout(egui::Align::Center), |ui| {
         if ui.add(egui::Button::new(tl!("Close")).min_size(vec2(72.0, 26.0))).clicked() {
             close = true;
         }

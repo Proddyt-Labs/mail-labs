@@ -42,6 +42,14 @@ pub fn signed_content(cms: &[u8]) -> Option<Vec<u8>> {
 
 /// How deep elements may nest.
 pub const MAX_DEPTH: usize = 48;
+/// The most elements a value of `len` bytes is read as when it is written again as DER
+/// ([`to_der`]): each is remembered while it is, so it is tied to the size of the input (one for
+/// each 256 bytes, never fewer than 4,096), and hostile input of millions of tiny ones is refused
+/// rather than remembered. Real CMS and PKCS #12 files have thousands at most, and a long value
+/// in pieces has pieces of kilobytes.
+pub fn max_elements(len: usize) -> usize {
+    (len / 256).max(1 << 12)
+}
 
 /// The universal tag of an OCTET STRING, and of one in pieces.
 const OCTET_STRING: u8 = 0x04;
@@ -121,16 +129,22 @@ pub fn children(mut value: &[u8]) -> Option<Vec<Tlv<'_>>> {
 /// pieces joined into one, everything else as it was. One element is read, and must be all of
 /// `bytes` (bar trailing zero bytes, which some writers pad with). `None` when it isn't BER.
 pub fn to_der(bytes: &[u8]) -> Option<Vec<u8>> {
+    to_der_borrowed(bytes).map(std::borrow::Cow::into_owned)
+}
+
+/// [`to_der`] without a copy when `bytes` already are DER (the usual case: a large message is
+/// not copied to be read).
+pub fn to_der_borrowed(bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     if let Some((_, rest)) = read(bytes)
         && rest.iter().all(|b| *b == 0)
         && der_shaped(bytes.get(..bytes.len().saturating_sub(rest.len()))?, 0)
     {
-        return bytes.get(..bytes.len().saturating_sub(rest.len())).map(<[u8]>::to_vec);
+        return bytes.get(..bytes.len().saturating_sub(rest.len())).map(std::borrow::Cow::Borrowed);
     }
     let mut out = Vec::with_capacity(bytes.len());
     let used = element(bytes, 0, &mut out)?;
     let rest = bytes.get(used..)?;
-    rest.iter().all(|b| *b == 0).then_some(out)
+    rest.iter().all(|b| *b == 0).then_some(std::borrow::Cow::Owned(out))
 }
 
 /// Whether the elements of `bytes` all have definite lengths and no OCTET STRING is in pieces,
@@ -166,7 +180,7 @@ type Sizes = std::collections::HashMap<usize, Size>;
 
 /// The element at `at` in `input`: how many bytes it was, and its length as DER, header and all.
 fn measure(input: &[u8], at: usize, depth: usize, sizes: &mut Sizes) -> Option<(usize, usize)> {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || sizes.len() >= max_elements(input.len()) {
         return None;
     }
     let bytes = input.get(at..)?;
@@ -307,3 +321,6 @@ fn put_length(out: &mut Vec<u8>, len: usize) {
     out.push(0x80 | digits.len() as u8);
     out.extend_from_slice(digits);
 }
+
+#[cfg(test)]
+mod tests;

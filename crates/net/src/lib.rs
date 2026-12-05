@@ -29,9 +29,17 @@ mod anchors;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod anchors_nss;
 #[cfg(not(target_arch = "wasm32"))]
+<<<<<<< HEAD
 pub mod calendar_feed;
+=======
+mod autoconfig;
+>>>>>>> upstream/main
 #[cfg(not(target_arch = "wasm32"))]
 mod cert;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dav;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dav_find;
 #[cfg(not(target_arch = "wasm32"))]
 mod discover;
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,7 +61,13 @@ mod http;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod https;
 #[cfg(not(target_arch = "wasm32"))]
+<<<<<<< HEAD
 pub mod keep_auth;
+=======
+pub mod idle;
+#[cfg(test)]
+mod idle_tests;
+>>>>>>> upstream/main
 #[cfg(not(target_arch = "wasm32"))]
 mod kept;
 #[cfg(not(target_arch = "wasm32"))]
@@ -71,6 +85,8 @@ pub mod report;
 #[cfg(not(target_arch = "wasm32"))]
 mod send;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod subscription;
+#[cfg(not(target_arch = "wasm32"))]
 mod sync;
 #[cfg(not(target_arch = "wasm32"))]
 mod tls;
@@ -80,6 +96,8 @@ mod transport;
 pub mod update;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update_download;
+#[cfg(not(target_arch = "wasm32"))]
+mod xml_text;
 
 // (`cfg(test)` on its own line: that is how clippy knows test code, which may unwrap.)
 #[cfg(test)]
@@ -126,15 +144,15 @@ mod native {
 
     pub use crate::anchors::system_trust_anchors;
     pub use crate::cert::{CertificateFault, CertificateInfo, CertificateProblem, describe as describe_certificate};
-    pub use crate::discover::{discover, discover_at};
+    pub use crate::discover::{PLACES, Places, discover, discover_at};
     pub use crate::dns::{lookup_mx, lookup_mx_at};
     pub use crate::dns_srv::{
-        AutodiscoverTargets, SrvTarget, autodiscover_hosts, autodiscover_hosts_at, autodiscover_targets, autodiscover_targets_at,
-        lookup_autodiscover, lookup_autodiscover_at,
+        AutodiscoverTargets, DavRecords, DavService, SrvTarget, autodiscover_hosts, autodiscover_hosts_at, autodiscover_targets,
+        autodiscover_targets_at, lookup_autodiscover, lookup_autodiscover_at, lookup_dav, lookup_dav_at,
     };
     pub use crate::pinned::pin_check_under_way;
     pub use crate::send::send;
-    pub use crate::sync::{sync, sync_with, token_may_go_to};
+    pub use crate::sync::{sync, sync_with, sync_with_password_retry, token_may_go_to};
 
     /// Whether this build can talk to mail servers.
     pub const AVAILABLE: bool = true;
@@ -277,6 +295,36 @@ mod native {
         if secret.is_empty() || !text.contains(secret) { text.to_string() } else { text.replace(secret, "***") }
     }
 
+    /// `text` with every one of `hidden` blanked out at once, for a GNOME account's separate
+    /// incoming and outgoing passwords: matched against the original line, so one that overlaps
+    /// another leaves no part of either behind (blanking them one after the other could).
+    pub(crate) fn blank_all(text: &str, hidden: &[&str]) -> String {
+        if !hidden.iter().any(|s| !s.is_empty() && text.contains(*s)) {
+            return text.to_owned();
+        }
+        // A hostile reply can repeat a long credential at almost every offset. In that case
+        // hide the whole line instead of spending unbounded work comparing overlapping matches.
+        let comparison_bytes = hidden.iter().fold(0usize, |total, s| total.saturating_add(s.len()));
+        if text.len().saturating_mul(comparison_bytes) > 32 * 1024 * 1024 {
+            return "***".to_owned();
+        }
+        let mut clean = String::with_capacity(text.len());
+        let mut hidden_until = 0;
+        for (offset, character) in text.char_indices() {
+            let rest = text.get(offset..).unwrap_or_default();
+            let longest = hidden.iter().filter(|s| !s.is_empty() && rest.starts_with(**s)).map(|s| s.len()).max().unwrap_or(0);
+            if longest > 0 {
+                if offset >= hidden_until {
+                    clean.push_str("***");
+                }
+                hidden_until = hidden_until.max(offset.saturating_add(longest));
+            } else if offset >= hidden_until {
+                clean.push(character);
+            }
+        }
+        clean
+    }
+
     /// What an account that signs in with OAuth is told while there is no token for it.
     pub(crate) fn not_signed_in(account: &Account) -> NetError {
         let who: String = account.email.trim().chars().filter(|c| !c.is_control()).take(80).collect();
@@ -331,3 +379,9 @@ mod anchors_nss_tests;
 #[cfg(test)]
 #[cfg(all(unix, not(target_os = "macos")))]
 mod anchors_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod goa_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod imap_password_retry_tests;

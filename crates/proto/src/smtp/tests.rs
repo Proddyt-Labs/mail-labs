@@ -349,6 +349,40 @@ fn refusals_at_each_step() {
     assert_eq!(Smtp::connect(&mut s).unwrap_err(), ProtoError::Rejected("554 no service for you".into()));
 }
 
+/// #2347: a 5xx refusal of the message, at any step, is for good; a 4xx, a 530 asking for a
+/// sign-in, and a send that went are not. The next send starts afresh.
+#[test]
+fn a_refusal_for_good_is_told_from_one_to_try_again() {
+    let cases = [
+        ("552 5.3.4 too big\r\n", true),
+        ("250 ok\r\n550 5.1.1 no such user\r\n250 reset\r\n", true),
+        ("250 ok\r\n250 ok\r\n554 no\r\n250 reset\r\n", true),
+        ("250 ok\r\n250 ok\r\n354 go\r\n550 Attached file 'a.eml' has disallowed extension.\r\n", true),
+        ("250 ok\r\n450 4.2.1 mailbox busy\r\n250 reset\r\n", false),
+        ("250 ok\r\n250 ok\r\n354 go\r\n451 4.3.0 try later\r\n", false),
+        ("530 5.7.0 authentication required\r\n", false),
+    ];
+    for (replies, for_good) in cases {
+        let mut s = Script::new(replies);
+        let mut smtp = Smtp::resume(&mut s);
+        rejected(smtp.send("a@example.org", &["b@example.org"], b"x"));
+        assert_eq!(smtp.refused_for_good(), for_good, "{replies:?}");
+    }
+    // A send that goes after one refused for good is not refused.
+    let mut s = Script::new("552 5.3.4 too big\r\n250 ok\r\n250 ok\r\n354 go\r\n250 queued\r\n");
+    let mut smtp = Smtp::resume(&mut s);
+    rejected(smtp.send("a@example.org", &["b@example.org"], b"x"));
+    assert!(smtp.refused_for_good());
+    smtp.send("a@example.org", &["b@example.org"], b"x").unwrap();
+    assert!(!smtp.refused_for_good());
+    // Nor one cut off without an answer, after one that was.
+    let mut s = Script::new("552 5.3.4 too big\r\n250 ok\r\n");
+    let mut smtp = Smtp::resume(&mut s);
+    rejected(smtp.send("a@example.org", &["b@example.org"], b"x"));
+    assert!(matches!(smtp.send("a@example.org", &["b@example.org"], b"x"), Err(ProtoError::Io(_))));
+    assert!(!smtp.refused_for_good());
+}
+
 #[test]
 fn unsafe_addresses_are_never_sent() {
     let cases: [(&str, &[&str]); 6] = [

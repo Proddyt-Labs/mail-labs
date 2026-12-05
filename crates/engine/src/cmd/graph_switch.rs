@@ -54,7 +54,9 @@ fn has_imap_microsoft(s: &Session) -> Option<&'static str> {
 /// message held in the Outbox waits for its owner, not for a run.
 pub fn waiting(s: &Session, account: Id) -> usize {
     let mb = &s.mailbox;
-    let outbox = mb.folder_of_kind(account, FolderKind::Outbox).map_or(0, |f| mb.messages_in(f).filter(|m| m.held.is_empty()).count());
+    let now = s.now();
+    let outbox =
+        mb.folder_of_kind(account, FolderKind::Outbox).map_or(0, |f| mb.messages_in(f).filter(|m| m.held.is_empty() && !m.waits_until(now)).count());
     outbox.saturating_add(left_behind(s, account))
 }
 
@@ -241,13 +243,18 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
     done.dropped = drop.len();
     // The drafts: in Drafts, waiting to go up as the server's (made there with a marker of their own).
     done.drafts = unsent.len();
+    let tag = mb.draft_tag();
     for id in &unsent {
         let m = mb.message_mut(*id).map_err(|e| fail(e.to_string()))?;
         if let Some(d) = drafts {
             m.folder = d;
         }
-        m.server_draft =
-            Some(mailcraft_model::sync::ServerDraft { marker: super::graph_drafts::marker(*id, now), pending: true, saves: 1, ..Default::default() });
+        m.server_draft = Some(mailcraft_model::sync::ServerDraft {
+            marker: super::graph_drafts::marker(&tag, *id, now),
+            pending: true,
+            saves: 1,
+            ..Default::default()
+        });
     }
     // What only is here, in a local folder.
     let in_leaving = mb.messages.values().filter(|m| leaving.contains(&m.folder)).count();
@@ -260,7 +267,7 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
         for folder in mb.folders.iter_mut().filter(|f| leaving.contains(&f.id)) {
             folder.account = kept.account;
             if tops.contains(&folder.id) {
-                folder.parent = Some(kept.folder);
+                folder.set_parent(Some(kept.folder));
             }
         }
         for m in mb.messages.values_mut().filter(|m| m.folder == kept.folder || leaving.contains(&m.folder)) {
@@ -285,7 +292,11 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
     let a = mb.account_mut(account).map_err(|e| fail(e.to_string()))?;
     a.kind = AccountKind::Microsoft;
     (a.incoming, a.outgoing) = (None, None);
+    // (Microsoft keeps its calendars through Graph: no calendar and contacts server of its own.
+    // What one gave is kept as the mailbox's own, #2280 review.)
+    let dav_collections: Vec<String> = a.dav.take().into_iter().flat_map(|d| d.collections).map(|c| c.href).collect();
     a.graph_switch = GraphSwitch::NotAsked;
+    mb.keep_dav_as_own(account, &dav_collections);
     // What the session kept of the messages that went.
     let mb = &s.mailbox;
     s.sel.messages.retain(|id| mb.messages.contains_key(id));

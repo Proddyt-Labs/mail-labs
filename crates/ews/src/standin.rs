@@ -15,7 +15,8 @@
 //!   SOAP fault (`ErrorSchemaValidation`, HTTP 500), as the service answers a request that does
 //!   not fit its schema.
 //! - **The operations.** `GetFolder` (a `FolderShape` of a `BaseShape`, and `FolderIds` of
-//!   `DistinguishedFolderId` and `FolderId`). Any operation that would change something is
+//!   `DistinguishedFolderId` and `FolderId`), and `ResolveNames` over an address list of its
+//!   own ([`State::directory`], `crate::standin_directory`). Any operation that would change something is
 //!   noted ([`State::writes`]) and refused: nothing a client of this crate does before it has
 //!   the owner's say may ever be one.
 //! - **Refusals.** An organisation that doesn't allow the service answers 403 with an
@@ -59,6 +60,7 @@ const DISTINGUISHED: &[&str] = &[
     "recoverableitemsroot",
     "archiveroot",
     "archivemsgfolderroot",
+    "archivedeleteditems",
     "archiveinbox",
     "syncissues",
     "conflicts",
@@ -83,6 +85,15 @@ const WRITES: &[&str] = &[
     "DeleteAttachment",
     "MarkAllItemsAsRead",
 ];
+
+/// What a request for a folder by its name meets instead of an answer (#1834 review).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameTrouble {
+    /// An answer that isn't XML, with a status that says all is well.
+    Garbage,
+    /// The connection is dropped: no answer at all.
+    Dropped,
+}
 
 /// A way of answering that no service should have, for a client that has to take anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +193,8 @@ pub struct State {
     pub lacks_conversation: bool,
     /// Every `GetItem` is told that the server is busy, as [`State::busy`] tells it.
     pub busy_get_item: bool,
+    /// Every request of these operations (`GetUserConfiguration`) is told so too.
+    pub busy_ops: Vec<String>,
     /// A server that ignores `MaxChangesReturned` and gives every change it has in one answer.
     pub ignores_max: bool,
     /// With [`Hostile::BadItems`]: only the items of this folder (its id) are bad; empty for all.
@@ -198,6 +211,10 @@ pub struct State {
     /// (`folder:FolderClass` among the additional properties), as Grommunio does: its Default
     /// shape leaves it out (E8).
     pub class_only_when_asked: bool,
+    /// The dictionary of the `OWA.UserOptions` configuration of the root folder (#484): `None` for a
+    /// mailbox that has none (`ErrorItemNotFound`, as one whose options were never saved), else
+    /// its entries as `(key, type, values)`.
+    pub user_options: Option<Vec<(String, String, Vec<String>)>>,
     /// Distinguished names this server's schema lacks (an older or another server's): a request
     /// that names one is a schema fault (`ErrorSchemaValidation`, HTTP 500), as for any name the
     /// schema hasn't.
@@ -206,6 +223,41 @@ pub struct State {
     /// status and nothing else (403: a server that won't let them be seen; 401, 429), to see what
     /// a client does when only that request is refused.
     pub refuse_names: Option<(Vec<String>, u16)>,
+    /// Every request of one of these operations (`GetUserConfiguration`) is answered with this
+    /// HTTP status and nothing else (401: a password turned down at that request alone).
+    pub refuse_ops: Option<(Vec<String>, u16)>,
+    /// Every `GetFolder` that names one of these distinguished names gets this trouble instead of
+    /// an answer: one that isn't XML, or a connection dropped (#1834 review).
+    pub trouble_names: Option<(Vec<String>, NameTrouble)>,
+    /// The server behaves as an organisation's own Exchange 2010 SP3 does (#1349): it knows no
+    /// version after `Exchange2010_SP2` (`ErrorInvalidServerVersion`, a fault, HTTP 500); its
+    /// schema has neither `item:Preview` nor `item:Flag` (a schema fault, HTTP 500, when
+    /// `SyncFolderItems` names them); its `SyncFolderItems` won't give the recipients
+    /// (`ErrorInvalidPropertyForOperation`), which `GetItem` gives; and it changes an item only when
+    /// `UpdateItem` names it with its change key (`ErrorChangeKeyRequiredForWriteOperations`, even
+    /// with `AlwaysOverwrite`).
+    pub exchange2010: bool,
+    /// With [`State::exchange2010`]: the server takes any version a request names, so that what it
+    /// does with the properties and the change keys is seen apart from the version.
+    pub takes_any_version: bool,
+    /// The server's `SyncFolderItems` won't give the recipients (`ErrorInvalidPropertyForOperation`),
+    /// as Exchange 2010's doesn't ([`State::exchange2010`] implies it).
+    pub lists_no_recipients: bool,
+    /// Every `GetItem` is refused as a whole: a fault of `ErrorInternalServerError`, HTTP 500.
+    pub refuses_get_item: bool,
+    /// `GetItem` answers these items with `ErrorItemNotFound`, as when they went between the
+    /// listing and the question.
+    pub gone_from_get_item: Vec<String>,
+    /// The server's `SyncFolderItems` takes the recipients in the shape it is asked for and answers
+    /// without them, as Exchange 2013 to 2019 do (#1151); `GetItem` gives them.
+    pub omits_recipients: bool,
+    /// The versions every request asked for, in order.
+    pub versions: Vec<String>,
+    /// The organisation's address list, for `ResolveNames` (#1262) and its Offline Address Book
+    /// (#1393).
+    pub directory: Vec<crate::standin_directory::Person>,
+    /// How the Offline Address Book is published ([`crate::standin_oab`]).
+    pub oab: crate::standin_oab::Publishing,
 }
 
 impl Default for State {
@@ -266,6 +318,7 @@ impl Default for State {
             lacks_preview: false,
             lacks_conversation: false,
             busy_get_item: false,
+            busy_ops: Vec::new(),
             ignores_max: false,
             bad_items_in: String::new(),
             issued: 0,
@@ -273,8 +326,20 @@ impl Default for State {
             outgoing: Vec::new(),
             deletes: Vec::new(),
             class_only_when_asked: false,
+            user_options: None,
             unknown_names: Vec::new(),
             refuse_names: None,
+            refuse_ops: None,
+            trouble_names: None,
+            exchange2010: false,
+            takes_any_version: false,
+            lists_no_recipients: false,
+            refuses_get_item: false,
+            gone_from_get_item: Vec::new(),
+            omits_recipients: false,
+            versions: Vec::new(),
+            directory: Vec::new(),
+            oab: crate::standin_oab::Publishing::default(),
         }
     }
 }
@@ -299,7 +364,12 @@ impl StandIn {
 
 impl HttpExchange for StandIn {
     fn exchange(&self, request: &HttpRequest) -> impl Future<Output = Result<HttpResponse, TransportError>> {
-        ready(Ok(self.state().respond(request)))
+        let mut state = self.state();
+        ready(match state.name_trouble(request) {
+            Some(NameTrouble::Dropped) => Err(TransportError::Other),
+            Some(NameTrouble::Garbage) => Ok(HttpResponse::new(200, b"<html><body>Not a service</body></html>".to_vec())),
+            None => Ok(state.respond(request)),
+        })
     }
 }
 
@@ -418,7 +488,12 @@ impl State {
         let version = header.child("RequestServerVersion").ok_or_else(|| invalid("a RequestServerVersion is needed"))?;
         Check::is(version, TYPES, "RequestServerVersion", &["Version"])?;
         Check::empty(version)?;
-        if !Version::NAMES.contains(&Check::attribute(version, "Version")?) {
+        let asked_version = Check::attribute(version, "Version")?;
+        self.versions.push(asked_version.to_owned());
+        // (Exchange 2010 knows the versions up to its own, the first five names.)
+        let known =
+            if self.exchange2010 && !self.takes_any_version { Version::NAMES.get(..5).unwrap_or_default() } else { Version::NAMES.as_slice() };
+        if !known.contains(&asked_version) {
             return Err(Refusal { code: "ErrorInvalidServerVersion", why: "no such version of the schema".into() });
         }
         let body = Check::required(&root, parts.get(1).copied().flatten(), "Body")?;
@@ -440,7 +515,14 @@ impl State {
             ));
             return Ok((500, "ErrorServerBusy".into(), body));
         }
-        if self.busy_get_item && operation.name == "GetItem" {
+        if self.refuses_get_item && operation.name == "GetItem" {
+            let body = envelope(&format!(
+                "<s:Fault><faultcode xmlns:a=\"{TYPES}\">a:ErrorInternalServerError</faultcode><faultstring>An internal server error occurred.</faultstring>\
+                 <detail><e:ResponseCode xmlns:e=\"{ERRORS}\">ErrorInternalServerError</e:ResponseCode></detail></s:Fault>"
+            ));
+            return Ok((500, "ErrorInternalServerError".into(), body));
+        }
+        if (self.busy_get_item && operation.name == "GetItem") || self.busy_ops.contains(&operation.name) {
             self.busy.0 = self.busy.0.max(1);
         }
         if self.busy.0 > 0 {
@@ -461,9 +543,16 @@ impl State {
         }
         match operation.name.as_str() {
             "GetFolder" => self.get_folder(operation),
+            "FindFolder" => self.find_folder(operation),
+            // (The stand-in's other `FindItem` looks for a draft by its marker, with a
+            // restriction; a directory read has none.)
+            "FindItem" if operation.child_in(MESSAGES, "Restriction").is_none() => self.find_directory_item(operation),
+            "FindItem" => self.write("FindItem", operation),
             "SyncFolderHierarchy" => self.sync_hierarchy(operation),
             "SyncFolderItems" => self.sync_items(operation),
             "GetItem" => self.get_item(operation),
+            "GetUserConfiguration" => self.get_user_configuration(operation),
+            "ResolveNames" => self.resolve_names(operation),
             name if crate::standin_write::HANDLED.contains(&name) => {
                 self.writes.push(name.to_owned());
                 self.write(name, operation)
@@ -475,6 +564,170 @@ impl State {
             }
             _ => Err(Refusal { code: "ErrorInvalidRequest", why: "no such operation".into() }),
         }
+    }
+
+    /// The folders a `FindFolder` names, as the service holds them.
+    fn find_folder(&self, operation: &Node) -> Result<(u16, String, String), Refusal> {
+        Check::is(operation, MESSAGES, "FindFolder", &["Traversal"])?;
+        let traversal = Check::attribute(operation, "Traversal")?;
+        if !matches!(traversal, "Shallow" | "Deep") {
+            return Err(invalid("Traversal is Shallow or Deep"));
+        }
+        let parts = Check::children(
+            operation,
+            MESSAGES,
+            &["FolderShape", "IndexedPageFolderView", "FractionalPageFolderView", "Restriction", "ParentFolderIds"],
+        )?;
+        let shape = Check::required(operation, parts.first().copied().flatten(), "FolderShape")?;
+        Check::is(shape, MESSAGES, "FolderShape", &[])?;
+        let inside = Check::children(shape, TYPES, &["BaseShape", "AdditionalProperties"])?;
+        let base = Check::required(shape, inside.first().copied().flatten(), "BaseShape")?;
+        Check::is(base, TYPES, "BaseShape", &[])?;
+        Check::no_children(base)?;
+        if !["IdOnly", "Default", "AllProperties"].contains(&base.text.trim()) {
+            return Err(invalid("BaseShape is IdOnly, Default or AllProperties"));
+        }
+        if let Some(additional) = inside.get(1).copied().flatten() {
+            Check::is(additional, TYPES, "AdditionalProperties", &[])?;
+            Check::no_text(additional)?;
+            for field in &additional.children {
+                Check::is(field, TYPES, "FieldURI", &["FieldURI"])?;
+                Check::no_children(field)?;
+                if !matches!(Check::attribute(field, "FieldURI")?, "folder:FolderClass" | "folder:EffectiveRights") {
+                    return Err(Refusal {
+                        code: "ErrorInvalidPropertyRequest",
+                        why: "this stand-in answers the folder class and rights only".into(),
+                    });
+                }
+            }
+        }
+        let page = parts.get(1).copied().flatten();
+        let offset = page.and_then(|page| page.attribute("Offset")).and_then(|offset| offset.parse::<usize>().ok()).unwrap_or(0);
+        let max = page.and_then(|page| page.attribute("MaxEntriesReturned")).and_then(|max| max.parse::<usize>().ok()).unwrap_or(512).clamp(1, 1000);
+        let parents = Check::required(operation, parts.get(4).copied().flatten(), "ParentFolderIds")?;
+        Check::is(parents, MESSAGES, "ParentFolderIds", &[])?;
+        Check::no_text(parents)?;
+        let mut parent = None;
+        for one in &parents.children {
+            if one.is(TYPES, "DistinguishedFolderId") {
+                Check::is(one, TYPES, "DistinguishedFolderId", &["Id", "ChangeKey"])?;
+                Check::empty(one)?;
+                parent = self.folder(Check::attribute(one, "Id")?, true).map(|folder| folder.id.clone());
+            } else if one.is(TYPES, "FolderId") {
+                Check::is(one, TYPES, "FolderId", &["Id", "ChangeKey"])?;
+                Check::empty(one)?;
+                parent = self.folder(Check::attribute(one, "Id")?, false).map(|folder| folder.id.clone());
+            } else {
+                return Err(invalid(format!("ParentFolderIds has no place for {}", one.name)));
+            }
+        }
+        if parent.is_none() {
+            return Err(invalid("FindFolder names a folder this mailbox has not"));
+        }
+        let matching: Vec<&Folder> = self
+            .folders
+            .iter()
+            .filter(|folder| folder.distinguished != "root" && folder.distinguished != "msgfolderroot")
+            .filter(|folder| match parent.as_deref() {
+                Some(parent) if traversal == "Deep" => self.lies_under(folder, parent),
+                parent => parent == Some(folder.parent.as_str()),
+            })
+            .collect();
+        // (A page, as a server gives it: how many there are in all, where the next page starts,
+        // and whether this one reaches the end.)
+        let total = matching.len();
+        let mut folders: Vec<&Folder> = matching.into_iter().skip(offset).take(max).collect();
+        let next = offset.saturating_add(folders.len()).min(total);
+        let last = next >= total;
+        let mut xml = String::new();
+        for folder in folders.drain(..) {
+            xml.push_str(&format!(
+                "<t:Folder><t:FolderId Id=\"{}\" ChangeKey=\"AQAAAA==\"/><t:ParentFolderId Id=\"{}\"/><t:DisplayName>{}</t:DisplayName>\
+                 <t:FolderClass>{}</t:FolderClass><t:EffectiveRights><t:Read>true</t:Read><t:Modify>true</t:Modify></t:EffectiveRights></t:Folder>",
+                escape(&folder.id),
+                escape(&folder.parent),
+                escape(&folder.name),
+                escape(&folder.class)
+            ));
+        }
+        let message = format!(
+            "<m:FindFolderResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode>\
+             <m:RootFolder IndexedPagingOffset=\"{next}\" TotalItemsInView=\"{total}\" IncludesLastItemInRange=\"{last}\"><t:Folders>{xml}</t:Folders></m:RootFolder>\
+             </m:FindFolderResponseMessage>"
+        );
+        Ok((200, "NoError".into(), response("FindFolder", &message)))
+    }
+
+    /// A `FindItem` whose folder this stand-in has no calendar items in: an
+    /// empty page. (The tests of the directory run seed the answers by hand.)
+    fn find_directory_item(&self, operation: &Node) -> Result<(u16, String, String), Refusal> {
+        Check::is(operation, MESSAGES, "FindItem", &["Traversal"])?;
+        let traversal = Check::attribute(operation, "Traversal")?;
+        if !matches!(traversal, "Shallow" | "Associated") {
+            return Err(invalid("Traversal is Shallow or Associated"));
+        }
+        let parts = Check::children(
+            operation,
+            MESSAGES,
+            &[
+                "ItemShape",
+                "IndexedPageItemView",
+                "FractionalPageItemView",
+                "CalendarView",
+                "ContactsView",
+                "GroupBy",
+                "DistinguishedGroupBy",
+                "Restriction",
+                "SortOrder",
+                "ParentFolderIds",
+            ],
+        )?;
+        let shape = Check::required(operation, parts.first().copied().flatten(), "ItemShape")?;
+        Check::is(shape, MESSAGES, "ItemShape", &[])?;
+        let inside = Check::children(
+            shape,
+            TYPES,
+            &["BaseShape", "IncludeMimeContent", "BodyType", "FilterHtmlContent", "ConvertHtmlCodePageToUTF8", "AdditionalProperties"],
+        )?;
+        Check::required(shape, inside.first().copied().flatten(), "BaseShape")?;
+        // What Exchange Server won't give in a list (`FindItem` gives a summary of an item; its
+        // body, its people and its rule only `GetItem` does): asked for here, refused as it does.
+        if let Some(additional) = inside.get(5).copied().flatten() {
+            for field in &additional.children {
+                let uri = field.attribute("FieldURI").unwrap_or_default();
+                if NOT_IN_A_LIST.contains(&uri) {
+                    return Err(Refusal { code: "ErrorInvalidPropertyForOperation", why: format!("{uri} can't be asked for in FindItem") });
+                }
+            }
+        }
+        if parts.get(3).copied().flatten().is_some() {
+            let view = parts.get(3).copied().flatten().unwrap_or(shape);
+            Check::is(view, MESSAGES, "CalendarView", &["StartDate", "EndDate", "MaxEntriesReturned"])?;
+            Check::attribute(view, "StartDate")?;
+            Check::attribute(view, "EndDate")?;
+        } else {
+            let page = parts.get(1).copied().flatten().or_else(|| parts.get(2).copied().flatten());
+            if let Some(page) = page {
+                Check::is(page, MESSAGES, "IndexedPageItemView", &["MaxEntriesReturned", "Offset", "BasePoint"])?;
+            }
+        }
+        // The folder it is about, where the schema has it, and nothing else in its place.
+        let parents = Check::required(operation, parts.get(9).copied().flatten(), "ParentFolderIds")?;
+        Check::is(parents, MESSAGES, "ParentFolderIds", &[])?;
+        Check::no_text(parents)?;
+        if parents.children.is_empty() {
+            return Err(invalid("ParentFolderIds names no folder"));
+        }
+        for one in &parents.children {
+            if !one.is(TYPES, "FolderId") && !one.is(TYPES, "DistinguishedFolderId") {
+                return Err(invalid(format!("ParentFolderIds has no place for {}", one.name)));
+            }
+            Check::attribute(one, "Id")?;
+        }
+        let message = "<m:FindItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode>\
+                       <m:RootFolder IndexedPagingOffset=\"0\" TotalItemsInView=\"0\" IncludesLastItemInRange=\"true\"><t:Items/></m:RootFolder>\
+                       </m:FindItemResponseMessage>";
+        Ok((200, "NoError".into(), response("FindItem", message)))
     }
 
     fn get_folder(&self, operation: &Node) -> Result<(u16, String, String), Refusal> {
@@ -490,8 +743,20 @@ impl State {
         if !["IdOnly", "Default", "AllProperties"].contains(&base) {
             return Err(invalid("BaseShape is IdOnly, Default or AllProperties"));
         }
-        if inside.get(1).copied().flatten().is_some() {
-            return Err(Refusal { code: "ErrorInvalidRequest", why: "this stand-in answers shapes without added properties only".into() });
+        let added = inside.get(1).copied().flatten();
+        if let Some(additional) = added {
+            Check::is(additional, TYPES, "AdditionalProperties", &[])?;
+            Check::no_text(additional)?;
+            for field in &additional.children {
+                Check::is(field, TYPES, "FieldURI", &["FieldURI"])?;
+                Check::no_children(field)?;
+                if !matches!(Check::attribute(field, "FieldURI")?, "folder:FolderClass" | "folder:EffectiveRights") {
+                    return Err(Refusal {
+                        code: "ErrorInvalidPropertyRequest",
+                        why: "this stand-in answers the folder class and rights only".into(),
+                    });
+                }
+            }
         }
         let ids = self.folder_ids(Check::required(operation, parts.get(1).copied().flatten(), "FolderIds")?)?;
         let skip = usize::from(self.hostile == Some(Hostile::TooFew));
@@ -503,10 +768,12 @@ impl State {
                     let mut xml = format!("<t:Folder><t:FolderId Id=\"{}\" ChangeKey=\"AQAAAA==\"/>", escape(&id));
                     if base != "IdOnly" {
                         xml.push_str(&format!(
-                            "<t:DisplayName>{}</t:DisplayName><t:TotalCount>{}</t:TotalCount><t:ChildFolderCount>0</t:ChildFolderCount><t:UnreadCount>{}</t:UnreadCount>",
+                            "<t:DisplayName>{}</t:DisplayName><t:TotalCount>{}</t:TotalCount><t:ChildFolderCount>0</t:ChildFolderCount><t:UnreadCount>{}</t:UnreadCount>\
+                             <t:FolderClass>{}</t:FolderClass><t:EffectiveRights><t:Read>true</t:Read><t:Modify>true</t:Modify></t:EffectiveRights>",
                             escape(&folder.name),
                             folder.total,
-                            folder.unread
+                            folder.unread,
+                            escape(&folder.class)
                         ));
                     }
                     xml.push_str("</t:Folder>");
@@ -527,10 +794,23 @@ impl State {
         Ok((200, first, response("GetFolder", &messages)))
     }
 
-    /// The status [`State::refuse_names`] answers `request` with, when it names one of them.
-    fn refused_name(&self, request: &HttpRequest) -> Option<u16> {
-        let (names, status) = self.refuse_names.as_ref()?;
+    /// The trouble [`State::trouble_names`] meets `request` with, when it names one of them.
+    fn name_trouble(&self, request: &HttpRequest) -> Option<NameTrouble> {
+        let (names, trouble) = self.trouble_names.as_ref()?;
         let body = String::from_utf8_lossy(request.body());
+        (body.contains("GetFolder") && names.iter().any(|name| body.contains(&format!("Id=\"{name}\"")))).then_some(*trouble)
+    }
+
+    /// The status [`State::refuse_names`] answers `request` with, when it names one of them, or
+    /// [`State::refuse_ops`], when it is one of those operations.
+    fn refused_name(&self, request: &HttpRequest) -> Option<u16> {
+        let body = String::from_utf8_lossy(request.body());
+        if let Some((ops, status)) = self.refuse_ops.as_ref()
+            && ops.iter().any(|op| body.contains(&format!(":{op} ")) || body.contains(&format!(":{op}>")))
+        {
+            return Some(*status);
+        }
+        let (names, status) = self.refuse_names.as_ref()?;
         (body.contains("GetFolder") && names.iter().any(|name| body.contains(&format!("Id=\"{name}\"")))).then_some(*status)
     }
 
@@ -543,6 +823,9 @@ impl State {
         } else if !authorized {
             asked.status = 401;
             HttpResponse::new(401, Vec::new())
+        } else if let Some((operation, response)) = self.offline_address_book(request) {
+            (asked.operation, asked.status) = (operation.to_owned(), response.status());
+            response
         } else if let Some(status) = self.refused_name(request) {
             asked.status = status;
             HttpResponse::new(status, Vec::new())
@@ -579,6 +862,20 @@ pub(crate) fn error_message(operation: &str, code: &str) -> String {
          <m:ResponseCode>{code}</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey><m:Folders/></m:{operation}ResponseMessage>"
     )
 }
+
+/// The properties Exchange Server refuses in `FindItem` (`ErrorInvalidPropertyForOperation`):
+/// streamed or computed ones that only `GetItem` gives.
+const NOT_IN_A_LIST: [&str; 9] = [
+    "item:Body",
+    "item:Attachments",
+    "calendar:RequiredAttendees",
+    "calendar:OptionalAttendees",
+    "calendar:Resources",
+    "calendar:Recurrence",
+    "calendar:ModifiedOccurrences",
+    "calendar:DeletedOccurrences",
+    "calendar:ConflictingMeetings",
+];
 
 pub(crate) fn response(operation: &str, messages: &str) -> String {
     envelope(&format!(

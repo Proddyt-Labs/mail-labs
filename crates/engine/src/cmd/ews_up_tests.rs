@@ -251,7 +251,13 @@ fn a_draft_saved_goes_up_is_taken_in_and_a_send_is_held_when_its_answer_was_lost
     assert_eq!(request.sends.len(), 2);
     // The answer to one was lost: held, said so, not sent again by itself.
     let lost = request.sends[1].message;
-    let sent = SendDone { message: lost, outcome: SendOutcome::Held { lost: true, why: String::new() }, draft: None, draft_left: String::new() };
+    let sent = SendDone {
+        message: lost,
+        outcome: SendOutcome::Held { lost: true, why: String::new() },
+        draft: None,
+        draft_left: String::new(),
+        blind_sent: Vec::new(),
+    };
     let said = took(&mut s, account, mailcraft_model::sync::EwsMailResult { sent: vec![sent], partial: true, ..piece(account) });
     let held = &s.mailbox.message(lost).unwrap().held;
     assert!(held.contains("may have been sent") && held.contains("from the server") && !held.contains("Microsoft"), "{held}");
@@ -260,7 +266,7 @@ fn a_draft_saved_goes_up_is_taken_in_and_a_send_is_held_when_its_answer_was_lost
     assert!(next.sends.iter().all(|send| send.message != lost), "a held message is not offered again");
     // The other went: it leaves the Outbox, the server files the copy.
     let went = request.sends[0].message;
-    let sent = SendDone { message: went, outcome: SendOutcome::Sent, draft: None, draft_left: String::new() };
+    let sent = SendDone { message: went, outcome: SendOutcome::Sent, draft: None, draft_left: String::new(), blind_sent: Vec::new() };
     let said = took(&mut s, account, mailcraft_model::sync::EwsMailResult { sent: vec![sent], ..piece(account) });
     assert!(s.mailbox.message(went).is_none() && said["errors"].as_array().is_some());
     // Send Again puts the held one back.
@@ -293,7 +299,7 @@ fn a_saved_draft_goes_as_its_mime_and_a_draft_left_after_the_send_is_deleted_by_
     assert_eq!(send.draft.as_ref().map(|d| d.id.as_str()), Some("D1"));
     // It went, and the draft could not be taken away: the send is not offered again, and the
     // takeaway is an ordinary delete of the next run.
-    let sent = SendDone { message: queued, outcome: SendOutcome::Sent, draft: None, draft_left: "D1".into() };
+    let sent = SendDone { message: queued, outcome: SendOutcome::Sent, draft: None, draft_left: "D1".into(), blind_sent: Vec::new() };
     took(&mut s, account, mailcraft_model::sync::EwsMailResult { sent: vec![sent], partial: true, ..piece(account) });
     assert!(s.mailbox.message(queued).is_none());
     let next = ews_mail_request(&s, account, false).unwrap();
@@ -409,4 +415,48 @@ fn a_folder_deleted_for_good_goes_up() {
     assert!(s.mailbox.folder(projects).is_none());
     let request = ews_mail_request(&s, account, false).unwrap();
     assert!(request.changes.iter().any(|c| matches!(c, FolderChange::Delete { id, .. } if id == "F5")), "{:?}", request.changes);
+}
+
+/// CodeRabbit on #1116: a send whose answer can't be taken in is held as lost, keeping the Bcc
+/// recipients it went to, so that a send again gives them nothing more.
+#[test]
+fn a_send_answer_that_cant_be_taken_in_keeps_its_bcc_receipts() {
+    let mut result = piece(1);
+    result.sent.push(SendDone {
+        message: 7,
+        outcome: SendOutcome::Sent,
+        draft_left: "bad\nid".into(),
+        blind_sent: vec!["erin@example.org".into()],
+        ..Default::default()
+    });
+    crate::cmd::ews_up::bounded_up(&mut result);
+    assert_eq!(result.sent[0].outcome, SendOutcome::Held { lost: true, why: String::new() });
+    assert_eq!(result.sent[0].blind_sent, ["erin@example.org"]);
+}
+
+/// #30 part 7, CodeRabbit on #1116: a draft of an Exchange server account kept on this computer
+/// since Encrypt was turned on, with the marker of a save whose answer was lost, has its clear copy
+/// looked for by the run (never uploaded), and what the run did is told.
+#[test]
+fn a_kept_encrypted_drafts_clear_copy_is_looked_for_on_an_exchange_server() {
+    let (mut s, account, _, _) = setup();
+    let drafts = s.mailbox.folder_of_kind(account, FolderKind::Drafts).unwrap();
+    let sd = mailcraft_model::sync::ServerDraft { marker: "mailcraft-draft-ab-7-9".into(), ..Default::default() };
+    let m = mailcraft_model::Message {
+        folder: drafts,
+        account,
+        subject: "Rota".into(),
+        draft: true,
+        local_only: true,
+        server_draft: Some(sd),
+        ..Default::default()
+    };
+    let id = s.mailbox.add_message(m).unwrap();
+    let request = ews_mail_request(&s, account, false).unwrap();
+    assert_eq!(request.clear_copies, ["mailcraft-draft-ab-7-9"]);
+    assert!(request.drafts.is_empty(), "never uploaded");
+    let looked = mailcraft_model::sync::ClearCopies { marker: "mailcraft-draft-ab-7-9".into(), taken: vec!["X1".into()], ..Default::default() };
+    let answer = apply_ews_mail(&mut s, mailcraft_model::sync::EwsMailResult { cleared: vec![looked], ..piece(account) }).unwrap();
+    assert!(answer.to_string().contains("moved to its Deleted Items"), "{answer}");
+    assert!(s.mailbox.message(id).unwrap().server_draft.as_ref().is_some_and(|sd| sd.clear_looked));
 }

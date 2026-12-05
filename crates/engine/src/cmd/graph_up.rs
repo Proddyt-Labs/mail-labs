@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 
 use mailcraft_model::sync::{CategoriesUp, FlagUp, GraphMessage, MessageChange, MessageChangeDone, MessageOutcome, ServerMessage, same_category};
-use mailcraft_model::{FlagStatus, Folder, FolderKind, Id, Mailbox, Message, Queued};
+use mailcraft_model::{AccountKind, FlagStatus, Folder, FolderKind, Id, Mailbox, Message, Queued};
 use mailcraft_time::{DateTime, Timestamp};
 
 use crate::Session;
@@ -41,16 +41,24 @@ pub fn message_changes(s: &Session, account: Id, limit: usize) -> (Vec<MessageCh
         }
         count += 1;
     };
-    let today = s.zone().instant(DateTime::at_midnight(s.today()));
+    let today = s.instant_of(DateTime::at_midnight(s.today()));
     let now = s.now();
     // What waits in the Outbox is sent, not moved (R3.4.2).
     let outbox = mb.folder_of_kind(account, FolderKind::Outbox);
+    let sent_items = mb.folder_of_kind(account, FolderKind::Sent);
     for m in mb.messages.values().filter(|m| m.account == account && Some(m.folder) != outbox) {
         let Some(server) = m.server.as_ref().filter(|server| !server.gone && !server.id.is_empty()) else { continue };
         if let Some(update) = update_of(m, server, today, now) {
             note(&|| Some(update.clone()));
         }
-        if let Some((to, to_folder)) = destination(mb, account, m.folder).filter(|(to, _)| *to != server.folder) {
+        // A draft sent here as the server's draft is in Sent Items here at once, and Exchange
+        // files it there itself: moved meanwhile, it would be refused while it is being sent and
+        // put back into Drafts here (#1160). Only while the server has it in Drafts still: one it
+        // has anywhere else is moved as any other.
+        let filed_by_server = m.sent_here
+            && Some(m.folder) == sent_items
+            && mb.folder_by_server(account, &server.folder).and_then(|f| mb.folder(f)).is_some_and(|f| f.kind == FolderKind::Drafts);
+        if let Some((to, to_folder)) = destination(mb, account, m.folder).filter(|(to, _)| *to != server.folder && !filed_by_server) {
             note(&|| Some(MessageChange::Move { message: m.id, id: server.id.clone(), to: to.clone(), to_folder }));
         }
     }
@@ -123,6 +131,14 @@ fn same_categories(a: &[String], b: &[String]) -> bool {
 }
 
 /// The properties of `m` changed here since `server` said, as one change.
+/// Whether `m` (of `account`, whatever the server's copy is marked as) has a change here that the
+/// server hasn't heard of: an update of its marks or a move.
+pub(super) fn has_unsent(mb: &Mailbox, account: Id, m: &Message) -> bool {
+    let Some(server) = m.server.as_ref().filter(|server| !server.id.is_empty()) else { return false };
+    update_of(m, server, Timestamp::default(), Timestamp::default()).is_some()
+        || destination(mb, account, m.folder).is_some_and(|(to, _)| to != server.folder)
+}
+
 fn update_of(m: &Message, server: &ServerMessage, today: Timestamp, now: Timestamp) -> Option<MessageChange> {
     let read = (m.read != server.read).then_some(m.read);
     let flag_changed = m.flag != server.flag || (m.flag == FlagStatus::Flagged && m.flag_due != server.flag_due);
@@ -337,6 +353,12 @@ pub fn message_done(mb: &mut Mailbox, account: Id, done: &MessageChangeDone, ref
         }
         MessageChange::Move { message, id, to, to_folder } => {
             let to_name = folder_name(mb, account, to, *to_folder);
+            let exchange = mb.account(account).is_some_and(|a| a.kind == AccountKind::Exchange);
+            let mut forget = false;
+            // Where the server had it before: a folder of another mailbox (the archive's owner's,
+            // or the archive's) when the move goes between the two (#1834 review).
+            let from_elsewhere =
+                mb.message(*message).and_then(|m| m.server.as_ref()).is_some_and(|s| mb.folder_by_server(account, &s.folder).is_none());
             let Some(m) = mine(mb, account, *message, id) else { return false };
             let Some(server) = m.server.as_mut() else { return false };
             match &done.outcome {
@@ -346,6 +368,13 @@ pub fn message_done(mb: &mut Mailbox, account: Id, done: &MessageChangeDone, ref
                     // (a Microsoft account's ids stay: it says none).
                     if !now.is_empty() {
                         server.id = now.clone();
+                    } else if exchange && from_elsewhere {
+                        // Moved into another mailbox (between the mailbox and its online archive,
+                        // #1818), an Exchange server doesn't say the new id: what is here has none
+                        // that holds, and the next read of the folder brings the message as the
+                        // server has it, once. (Within one mailbox it is kept, as before: the next
+                        // read of its new folder finds it there.)
+                        forget = true;
                     }
                 }
                 MessageOutcome::Gone => {
@@ -365,6 +394,9 @@ pub fn message_done(mb: &mut Mailbox, account: Id, done: &MessageChangeDone, ref
                         refusals.note(Kind::Move, why, &subject, to_name);
                     }
                 }
+            }
+            if forget {
+                let _ = mb.forget_message_moved_away(*message);
             }
             true
         }

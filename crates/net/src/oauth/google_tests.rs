@@ -21,7 +21,17 @@ fn endpoint(server: &FakeHttp) -> Endpoints {
 }
 
 fn jwt(address: &str) -> String {
-    let claims = serde_json::json!({ "email": address, "name": "Example User", "email_verified": true });
+    let now = mailcraft_time::now();
+    let claims = serde_json::json!({
+        "iss": "https://accounts.google.com",
+        "aud": google().client_id,
+        "azp": google().client_id,
+        "iat": now - 60,
+        "exp": now + 3_540,
+        "email": address,
+        "name": "Example User",
+        "email_verified": true,
+    });
     format!("header.{}.signature", URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes()))
 }
 
@@ -191,10 +201,7 @@ fn google_refuses_malformed_missing_scope_and_unidentified_successes() {
     let error = sign_in_google_at(&endpoint(&malformed), &google(), STAND_IN_SECRET, "", &open, &AtomicBool::new(false)).unwrap_err();
     assert!(matches!(error, NetError::Proto(ProtoError::Protocol(_))));
 
-    let under = FakeHttp::answering(json_answer(
-        "200 OK",
-        r#"{"token_type":"Bearer","scope":"openid email","access_token":"under-scoped","id_token":"a.b.c"}"#,
-    ));
+    let under = FakeHttp::answering(json_answer("200 OK", r#"{"token_type":"Bearer","scope":"openid email","access_token":"under-scoped"}"#));
     let (open, _) = browser(false);
     let err = sign_in_google_at(&endpoint(&under), &google(), STAND_IN_SECRET, "", &open, &AtomicBool::new(false)).unwrap_err();
     assert!(err.is_refused_sign_in());

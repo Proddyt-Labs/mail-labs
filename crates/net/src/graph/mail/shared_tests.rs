@@ -75,7 +75,14 @@ fn a_shared_mailbox_is_read_at_its_own_address_with_the_owners_token() {
     let mut links: Vec<GraphLink> = Vec::new();
     for page in pieces.iter().flat_map(|p| &p.pages) {
         links.retain(|l| l.folder != page.folder);
-        links.push(GraphLink { folder: page.folder.clone(), link: page.link.clone(), caught_up: page.caught_up, counts: page.counts });
+        links.push(GraphLink {
+            folder: page.folder.clone(),
+            link: page.link.clone(),
+            caught_up: page.caught_up,
+            counts: page.counts,
+            afresh: false,
+            ..Default::default()
+        });
     }
     assert!(links.iter().all(|l| l.link.contains(&format!("/v1.0/users/{SHARED}/mailFolders/"))));
     server.state().other(SHARED).unwrap().mailbox.add(&theirs, "One more", NOW + 60);
@@ -86,7 +93,8 @@ fn a_shared_mailbox_is_read_at_its_own_address_with_the_owners_token() {
     assert!(server.state().requests.iter().all(|r| !r.path.join("/").starts_with("v1.0/me")));
 
     // Fetched whole at its address too.
-    let fetch = GraphFetchRequest { account: 4, email: SHARED.into(), shared: true, ids: vec![ids[0].clone()], background: false };
+    let fetch =
+        GraphFetchRequest { account: 4, email: SHARED.into(), shared: true, ids: vec![ids[0].clone()], background: false, ..Default::default() };
     let got = super::fetch::fetch_messages_with(&server.url(), TOKEN, &fetch, Arc::new(Gate::new()), QUICK, &AtomicBool::new(false));
     assert_eq!(got.fetched.len(), 1, "{:?}", got.errors);
     assert!(String::from_utf8_lossy(&got.fetched[0].mime).contains("Subject: Message 0\r\n"));
@@ -342,7 +350,7 @@ fn a_shared_mailboxs_drafts_and_sends_are_made_in_it_and_never_in_the_owners_mai
             ..Default::default()
         },
     ];
-    asked.sends = vec![SendUp { message: 7, draft: None, mime: Some(written("Opening hours")) }];
+    asked.sends = vec![SendUp { message: 7, draft: None, mime: Some(written("Opening hours")), discard: String::new() }];
     let all = whole(run(&server, &asked));
     assert!(all.errors.is_empty() && all.refused.is_none(), "{:?}", all.errors);
     assert_eq!(all.drafts.len(), 2, "{:?}", all.drafts);
@@ -361,7 +369,7 @@ fn a_shared_mailboxs_drafts_and_sends_are_made_in_it_and_never_in_the_owners_mai
     let made = all.drafts.iter().find(|d| d.change.message == 5).map(|d| d.id.clone()).unwrap();
     let mut asked = request(SHARED, Vec::new());
     let draft = DraftUp { message: 5, id: made.clone(), marker: "mailcraft-70-5".into(), ..Default::default() };
-    asked.sends = vec![SendUp { message: 5, draft: Some(draft), mime: None }];
+    asked.sends = vec![SendUp { message: 5, draft: Some(draft), mime: None, discard: String::new() }];
     let all = whole(run(&server, &asked));
     assert!(matches!(all.sent.as_slice(), [done] if done.outcome == SendOutcome::Sent), "{:?}", all.sent);
     {
@@ -383,7 +391,7 @@ fn a_send_exchange_wont_let_go_from_a_shared_mailbox_is_held_and_nothing_goes() 
     server.state().other(SHARED).unwrap().send_as_denied = true;
     let before = owners(&server);
     let mut asked = request(SHARED, Vec::new());
-    asked.sends = vec![SendUp { message: 7, draft: None, mime: Some(written("Denied")) }];
+    asked.sends = vec![SendUp { message: 7, draft: None, mime: Some(written("Denied")), discard: String::new() }];
     let all = whole(run(&server, &asked));
     match all.sent.as_slice() {
         [done] => assert_eq!(done.outcome, SendOutcome::Held { lost: false, why: SEND_AS_DENIED.into() }),
@@ -433,7 +441,8 @@ fn an_address_that_isnt_one_is_never_sent() {
     {
         let pieces = run(&server, &request(hostile, Vec::new()));
         assert!(pieces.len() == 1 && !pieces[0].errors.is_empty() && pieces[0].listing.is_none(), "{hostile:?}");
-        let fetch = GraphFetchRequest { account: 4, email: hostile.into(), shared: true, ids: vec!["AAkA".into()], background: false };
+        let fetch =
+            GraphFetchRequest { account: 4, email: hostile.into(), shared: true, ids: vec!["AAkA".into()], background: false, ..Default::default() };
         let got = super::fetch::fetch_messages_with(&server.url(), TOKEN, &fetch, Arc::new(Gate::new()), QUICK, &AtomicBool::new(false));
         assert!(got.fetched.is_empty() && !got.errors.is_empty());
     }

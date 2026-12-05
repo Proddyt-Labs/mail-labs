@@ -299,10 +299,10 @@ fn nothing_starts_sending_or_receiving_once_the_data_is_removed() {
         seen.fetch_add(1, Ordering::SeqCst);
         std::sync::mpsc::channel().1
     }));
-    a.auto_sync = true;
-    a.sync_queue.push_back((1, true));
+    a.session.driver.set_auto_sync(true);
+    a.session.driver.round.queue.push_back((1, true));
     a.execute("ui.removeAllData", json!({})).unwrap();
-    assert!(a.sync_queue.is_empty(), "a run was still waiting its turn");
+    assert!(a.session.driver.round.queue.is_empty(), "a run was still waiting its turn");
     // Every way a run starts: the button and the command, and the timer in every frame.
     assert!(!a.enabled("ui.sync"));
     assert!(a.execute("ui.sync", json!({"password": "x"})).is_err());
@@ -323,7 +323,7 @@ fn what_was_remembered_for_a_mailbox_that_is_no_longer_open_goes_too() {
     a.remember("refresh", a.account_at("avery@mail.example").map_or(0, |x| x.id), "invented-refresh-token");
     assert_eq!(store.0.lock().unwrap().len(), 1);
     // Another mailbox takes its place; the entry is still in the store.
-    a.session.replace_mailbox(mailcraft_model::Mailbox::with_local_account("", ""));
+    a.session.replace_mailbox(mailcraft_model::Mailbox::with_local_account("", ""), None);
     // The settings file names the entry and holds nothing secret.
     let saved = serde_json::to_string(&a.ui).unwrap();
     assert!(saved.contains("avery@mail.example") && !saved.contains("invented-refresh-token"));
@@ -339,7 +339,7 @@ fn turning_remembering_off_forgets_the_entries_of_other_mailboxes_too() {
     a.ui.remember_sign_in = true;
     a.execute("account.add", json!({"email": "avery@mail.example", "incoming": {"host": "imap.mail.example"}})).unwrap();
     a.remember("password", a.account_at("avery@mail.example").map_or(0, |x| x.id), "invented");
-    a.session.replace_mailbox(mailcraft_model::Mailbox::with_local_account("", ""));
+    a.session.replace_mailbox(mailcraft_model::Mailbox::with_local_account("", ""), None);
     a.execute("ui.rememberSignIn", json!({"value": false})).unwrap();
     assert!(store.0.lock().unwrap().is_empty());
     assert!(a.ui.remembered_keys.is_empty());
@@ -566,4 +566,15 @@ fn the_folder_shown_follows_the_mailbox_opened_since_start() {
     a.session.path = Some(at("home/ada/.config/mailcraft/mailbox.mailcraft"));
     a.execute("ui.openDataFolder", json!({})).unwrap();
     assert_eq!(asked.lock().unwrap().as_slice(), [at("home/ada/.config/mailcraft"), at("media/usb/archive"), at("home/ada/.config/mailcraft")]);
+}
+
+#[test]
+fn the_addresses_of_subscribed_calendars_in_memory_go_too() {
+    let (host, store) = (Host::default(), Store::default());
+    let mut a = app(&host, &store);
+    a.ui.remember_sign_in = false;
+    a.execute("calendar.subscribe", json!({"address": "https://cal.example.org/private/T0KEN/basic.ics"})).unwrap();
+    assert!(!a.subscribed.addresses_are_empty());
+    a.run("ui.removeAllData", json!({"confirmed": true})).unwrap();
+    assert!(a.subscribed.addresses_are_empty());
 }

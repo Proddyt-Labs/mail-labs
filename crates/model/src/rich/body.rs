@@ -4,9 +4,12 @@
 //! takes, and undo inside the message.
 
 use serde::{Deserialize, Deserializer, Serialize};
+use std::{collections::HashMap, sync::Arc};
+
+mod capitals;
 
 use super::find::{Place, moved};
-use super::{Format, ListKind, MAX_CHARS, RichText, Style};
+use super::{Align, Format, ListKind, MAX_CHARS, MAX_FIND, RichText, Style, clean_line};
 use crate::ModelError;
 
 /// Most undo steps one message keeps.
@@ -50,6 +53,17 @@ impl Selection {
 struct Step {
     text: RichText,
     selection: Selection,
+    /// A picture's width this step puts back, kept beside the text by its holder.
+    mark: Option<Mark>,
+}
+
+/// The width a picture is shown at, as a step of undo puts it back: the picture is kept beside
+/// the text (a message's pictures), so only its holder can set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub picture: u32,
+    /// `None`: its own width.
+    pub width: Option<u16>,
 }
 
 /// The owner's text in a message being written, with its selection and its own undo.
@@ -69,9 +83,15 @@ pub struct RichBody {
     undo: Vec<Step>,
     #[serde(skip)]
     redo: Vec<Step>,
-    /// Where typing goes on in the same undo step.
+    /// The start and end of the typed text in the current undo step.
     #[serde(skip)]
-    typing: Option<usize>,
+    typing: Option<(usize, usize)>,
+    /// Whether the next typed characters may join the last undo step.
+    #[serde(skip)]
+    typing_continues: bool,
+    /// How many times a new undo step was stored. A step put back by redo is not one of these.
+    #[serde(skip)]
+    undo_pushes: u64,
     /// The look Format Painter copied, to be put on the next selection.
     #[serde(skip)]
     painter: Option<Style>,
@@ -176,6 +196,27 @@ impl RichBody {
         !self.redo.is_empty()
     }
 
+    /// How many steps [`RichBody::undo`] can still take.
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// How many new undo steps have been stored. Redo does not count.
+    pub fn undo_pushes(&self) -> u64 {
+        self.undo_pushes
+    }
+
+    /// The next typed characters start a step of their own.
+    pub fn end_typing(&mut self) {
+        self.typing = None;
+    }
+
+    /// Drop what Redo would put back. A new edit of another part of the message (the Subject)
+    /// does this, as a new edit of the text itself does.
+    pub fn clear_redo(&mut self) {
+        self.redo.clear();
+    }
+
     /// Run an edit on a copy and keep it when it works, as one undo step (or as part of the last
     /// one, `typing`).
     fn edit(&mut self, typing: bool, f: impl FnOnce(&mut RichText, &mut Selection) -> Result<(), ModelError>) -> Result<(), ModelError> {
@@ -195,12 +236,41 @@ impl RichBody {
     }
 
     fn push_undo(&mut self) {
-        self.undo.push(Step { text: self.text.clone(), selection: self.selection });
+        self.push_step(None);
+    }
+
+    /// A step of its own that changes no text: undoing it puts `mark` back (a picture's width
+    /// before its holder changed it).
+    pub fn push_mark(&mut self, mark: Mark) {
+        self.push_step(Some(mark));
+        self.typing = None;
+    }
+
+    fn push_step(&mut self, mark: Option<Mark>) {
+        self.undo_pushes = self.undo_pushes.saturating_add(1);
+        self.undo.push(Step { text: self.text.clone(), selection: self.selection, mark });
         self.redo.clear();
         let mut kept: usize = self.undo.iter().map(|s| s.text.len()).sum();
+        // Snapshots share a table's immutable allocation, so charge it once across the history.
+        let mut tables = HashMap::<_, usize>::new();
+        for table in self.undo.iter().flat_map(|step| step.text.pasted_tables()) {
+            let count = tables.entry(Arc::as_ptr(table)).or_default();
+            if *count == 0 {
+                kept = kept.saturating_add(table.size);
+            }
+            *count += 1;
+        }
         while self.undo.len() > MAX_UNDO || (kept > MAX_UNDO_CHARS && self.undo.len() > 1) {
             let gone = self.undo.remove(0);
             kept = kept.saturating_sub(gone.text.len());
+            for table in gone.text.pasted_tables() {
+                if let Some(count) = tables.get_mut(&Arc::as_ptr(table)) {
+                    *count -= 1;
+                    if *count == 0 {
+                        kept = kept.saturating_sub(table.size);
+                    }
+                }
+            }
         }
     }
 
@@ -237,16 +307,41 @@ impl RichBody {
             self.typing = None;
             return Ok(());
         }
-        let continues = sel.is_empty() && self.typing == Some(sel.head) && !text.contains(['\n', '\r']) && self.can_undo();
+        let start = self.typing.filter(|&(_, end)| sel.is_empty() && end == sel.head && !text.contains(['\n', '\r']) && self.can_undo());
         let mut end = 0;
-        self.edit(continues, |t, s| {
+        self.edit(start.is_some() && self.typing_continues, |t, s| {
             t.delete(sel.start(), sel.end())?;
             end = t.insert(sel.start(), text, &style)?;
             *s = Selection::caret(end);
             Ok(())
         })?;
         self.pending = None;
-        self.typing = (!text.contains(['\n', '\r'])).then_some(end);
+        self.typing = (!text.contains(['\n', '\r'])).then_some((start.map_or(sel.start(), |(start, _)| start), end));
+        self.typing_continues = true;
+        Ok(())
+    }
+
+    /// Finish a typed word, then capitalize the first word of the sentence if needed.
+    /// The correction is its own undo step, so Undo restores what was typed.
+    pub fn type_with_auto_capitalization(&mut self, text: &str, language: &str) -> Result<(), ModelError> {
+        let sel = self.selection;
+        let initial = if sel.is_empty() && matches!(text, " " | "\n" | "\r" | "\r\n") {
+            self.typing.filter(|&(_, end)| end == sel.head).and_then(|(start, _)| capitals::find(&self.text, start, sel.head, language))
+        } else {
+            None
+        };
+        self.type_text(text)?;
+        let Some(initial) = initial else { return Ok(()) };
+        let extra = initial.extra_chars();
+        if self.text.storage_len().saturating_add(extra) > MAX_CHARS {
+            return Ok(());
+        }
+        self.edit(false, |text, selection| {
+            initial.replace(text)?;
+            *selection = Selection::caret(selection.head.saturating_add(extra));
+            Ok(())
+        })?;
+        self.typing = None;
         Ok(())
     }
 
@@ -318,7 +413,11 @@ impl RichBody {
         if at == 0 {
             return Ok(());
         }
-        self.delete(at - 1, at)
+        let typing = self.typing.filter(|&(start, end)| start < at && end == at);
+        self.delete(at - 1, at)?;
+        self.typing = typing.map(|(start, _)| (start, at - 1));
+        self.typing_continues = false;
+        Ok(())
     }
 
     /// Delete: the selection, or the character (or paragraph break) after the caret.
@@ -412,6 +511,43 @@ impl RichBody {
             *s = Selection { anchor: moved(s.anchor, places, with_chars), head: moved(s.head, places, with_chars) };
             Ok(())
         })?;
+        self.typing = None;
+        Ok(())
+    }
+
+    /// Replace the expected text at an exact position, as one undo step. The text
+    /// keeps the formatting of its unchanged edges, and the caret goes just after it.
+    pub fn replace_exact(&mut self, place: Place, expected: &str, with: &str) -> Result<(), ModelError> {
+        let (from, to) = place;
+        let valid_line = |text: &str| text.len() <= 4 * MAX_FIND && text.chars().count() <= MAX_FIND && clean_line(text) == text;
+        if from >= to || to - from > MAX_FIND || !valid_line(expected) || !valid_line(with) {
+            return Err(ModelError::Invalid("expected and replacement must be on one line".into()));
+        }
+        if to - from != expected.chars().count() || self.text.slice(from, to)?.text() != expected {
+            return Err(ModelError::Invalid("the text has changed at the place to replace".into()));
+        }
+        let prefix = expected.chars().zip(with.chars()).take_while(|(a, b)| a == b).count();
+        let suffix = expected
+            .chars()
+            .rev()
+            .zip(with.chars().rev())
+            .take((to - from - prefix).min(with.chars().count() - prefix))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let with_chars = with.chars().count();
+        let changed: String = with.chars().skip(prefix).take(with_chars - prefix - suffix).collect();
+        let (start, end) = (from + prefix, to - suffix);
+        self.edit(false, |text, selection| {
+            if start < end {
+                text.replace_places(&[(start, end)], &changed)?;
+            } else if !changed.is_empty() {
+                let style = text.style_at(start + usize::from(prefix == 0));
+                text.insert(start, &changed, &style)?;
+            }
+            *selection = Selection::caret(from + with_chars);
+            Ok(())
+        })?;
+        self.pending = None;
         self.typing = None;
         Ok(())
     }
@@ -520,13 +656,23 @@ impl RichBody {
         Ok(now)
     }
 
-    /// Move the list items the selection touches a level deeper (`by` 1) or shallower (-1); an
-    /// item at the outermost level that goes shallower leaves its list. Whether anything changed.
+    /// Align the ordinary paragraphs the selection touches (list items stay left).
+    pub fn set_align(&mut self, align: Align) -> Result<(), ModelError> {
+        let sel = self.selection;
+        self.edit(false, |t, _| t.set_align(sel.start(), sel.end(), align))?;
+        self.typing = None;
+        Ok(())
+    }
+
+    /// Move the paragraphs the selection takes in (as for bullets) a level deeper (`by` 1) or
+    /// shallower (-1): a list item in its list (one at the outermost level that goes shallower
+    /// leaves its list), an ordinary paragraph in from the left or back (#1658). Whether anything
+    /// changed.
     pub fn indent(&mut self, by: i8) -> Result<bool, ModelError> {
         let sel = self.selection;
         let before = self.text.clone();
         self.edit(false, |t, _| {
-            let touched: Vec<usize> = t.pieces(sel.start(), sel.end())?.iter().map(|(i, _, _)| *i).collect();
+            let touched = t.whole_paragraphs(sel.start(), sel.end())?;
             t.indent(sel.start(), sel.end(), by)?;
             if by < 0 {
                 for i in touched {
@@ -542,13 +688,14 @@ impl RichBody {
         Ok(self.text != before)
     }
 
-    /// Plain text again: the selection loses its formatting and its paragraphs their bullets
-    /// and numbers. With nothing selected, the next typed character is plain.
+    /// Plain text again: the selection loses its formatting and its paragraphs their bullets,
+    /// numbers, indent and alignment. With nothing selected, the next typed character is plain.
     pub fn clear_formatting(&mut self) -> Result<(), ModelError> {
         let sel = self.selection;
         self.edit(false, |t, _| {
             t.format(sel.start(), sel.end(), &Format::Clear)?;
-            t.set_list(sel.start(), sel.end(), ListKind::None)
+            t.set_list(sel.start(), sel.end(), ListKind::None)?;
+            t.set_align(sel.start(), sel.end(), Align::Left)
         })?;
         if sel.is_empty() {
             self.pending = Some(Style::default());
@@ -557,23 +704,39 @@ impl RichBody {
         Ok(())
     }
 
-    /// Back one step. Whether there was one.
+    /// Back one step. Whether there was one. A step's [`Mark`] is left as it is: see
+    /// [`RichBody::undo_with`].
     pub fn undo(&mut self) -> bool {
-        let Some(step) = self.undo.pop() else { return false };
-        let now = Step { text: std::mem::replace(&mut self.text, step.text), selection: std::mem::replace(&mut self.selection, step.selection) };
-        self.redo.push(now);
-        self.pending = None;
-        self.typing = None;
-        true
+        self.undo_with(|mark| mark)
     }
 
     /// Forward one step. Whether there was one.
     pub fn redo(&mut self) -> bool {
+        self.redo_with(|mark| mark)
+    }
+
+    /// Back one step, `swap` putting back the [`Mark`] the step has and answering the one it
+    /// replaced, which redo puts back in turn. Whether there was a step.
+    pub fn undo_with(&mut self, swap: impl FnOnce(Mark) -> Mark) -> bool {
+        let Some(step) = self.undo.pop() else { return false };
+        let now = self.take_step(step, swap);
+        self.redo.push(now);
+        true
+    }
+
+    /// Forward one step, as [`RichBody::undo_with`].
+    pub fn redo_with(&mut self, swap: impl FnOnce(Mark) -> Mark) -> bool {
         let Some(step) = self.redo.pop() else { return false };
-        let now = Step { text: std::mem::replace(&mut self.text, step.text), selection: std::mem::replace(&mut self.selection, step.selection) };
+        let now = self.take_step(step, swap);
         self.undo.push(now);
+        true
+    }
+
+    /// Put `step` in place: the step that brings back what was there.
+    fn take_step(&mut self, step: Step, swap: impl FnOnce(Mark) -> Mark) -> Step {
+        let mark = step.mark.map(swap);
         self.pending = None;
         self.typing = None;
-        true
+        Step { text: std::mem::replace(&mut self.text, step.text), selection: std::mem::replace(&mut self.selection, step.selection), mark }
     }
 }

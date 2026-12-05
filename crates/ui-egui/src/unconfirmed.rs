@@ -45,32 +45,67 @@ pub(crate) struct Held {
     graph_tasks: Option<Box<dyn Fn(crate::task_sync::TasksJob) -> Receiver<crate::task_sync::TasksResult>>>,
     graph_rules: Option<Box<dyn Fn(crate::rule_sync::RulesJob) -> Receiver<crate::rule_sync::RulesResult>>>,
     graph_auto_replies: Option<Box<dyn Fn(crate::auto_replies::AutoRepliesJob) -> Receiver<crate::auto_replies::AutoRepliesResult>>>,
+    graph_categories: Option<Box<dyn Fn(crate::category_sync::CategoriesJob) -> Receiver<crate::category_sync::CategoriesResult>>>,
     jmap: Option<Box<dyn Fn(crate::jmap_mail::JmapJob) -> Receiver<mailcraft_model::sync::JmapMailResult>>>,
     jmap_fetch: Option<Box<dyn Fn(crate::jmap_mail::JmapFetchJob) -> Receiver<mailcraft_model::sync::GraphFetchResult>>>,
     ews: Option<Box<dyn Fn(crate::ews_mail::EwsJob) -> Receiver<mailcraft_model::sync::EwsMailResult>>>,
     ews_fetch: Option<Box<dyn Fn(crate::ews_mail::EwsFetchJob) -> Receiver<mailcraft_model::sync::GraphFetchResult>>>,
+    ews_resolve: Option<Box<dyn Fn(crate::check_names::EwsResolveJob) -> Receiver<mailcraft_model::sync::EwsResolveResult>>>,
 }
 
 /// A hash of what a mailbox's accounts connect to: each account's address, kind and servers (a JMAP
-/// account's session address too, and how its secret goes), sorted, so the order in the file does
-/// not matter. SHA-256, so that a file cannot be made to match one the owner confirmed with other
-/// servers.
+/// account's session address too, and how its secret goes; an Exchange server or Zimbra account's
+/// server; where its calendars and contacts are), sorted, so the order in the file does not
+/// matter. Every host an account sends a secret to is here
+/// (`tests::every_host_an_account_sends_a_secret_to_is_shown_and_fingerprinted`). SHA-256, so that
+/// a file cannot be made to match one the owner confirmed with other servers; and no field can
+/// pass for the separators between them, which no setting that may be used holds.
 pub fn fingerprint(mailbox: &Mailbox) -> String {
+    // (A control character in a field of a file stands for none of the separators below. Every
+    // setting that may be used is without one, so its line is as it was.)
+    let f = |text: &str| -> String { text.trim().chars().map(|c| if c.is_control() { '\u{FFFD}' } else { c }).collect() };
     let server = |s: &Option<mailcraft_model::Server>| match s {
-        Some(s) => format!("{}:{}:{:?}", s.host.trim().to_ascii_lowercase(), s.port, s.security),
+        Some(s) => format!("{}:{}:{:?}", f(&s.host).to_ascii_lowercase(), s.port, s.security),
         None => "-".to_string(),
     };
     // (Only for an account that has one: what every other account's line was stays as it was.)
-    let jmap = |a: &Account| a.jmap.as_ref().map(|j| format!("\u{1}{}\u{1}{}", j.session.trim(), j.bearer)).unwrap_or_default();
+    let jmap = |a: &Account| a.jmap.as_ref().map(|j| format!("\u{1}{}\u{1}{}", f(&j.session), j.bearer)).unwrap_or_default();
     // (An Exchange server account's address and the user name its password goes with, likewise;
     // and the certificate it trusts besides the system's, for one that has one, AU3-02.)
     let ews = |a: &Account| {
         a.ews
             .as_ref()
             .map(|e| {
-                let pin = e.trusted.trim().to_ascii_lowercase();
+                let pin = f(&e.trusted).to_ascii_lowercase();
                 let pin = if pin.is_empty() { String::new() } else { format!("\u{1}pin={pin}") };
-                format!("\u{1}{}\u{1}{}{pin}", e.url.trim(), e.username.trim())
+                format!("\u{1}{}\u{1}{}{pin}", f(&e.url), f(&e.username))
+            })
+            .unwrap_or_default()
+    };
+    // (A Zimbra account's server, the name its password goes with and the certificate it trusts,
+    // likewise.)
+    let zimbra = |a: &Account| {
+        a.zimbra
+            .as_ref()
+            .map(|z| format!("\u{1}zimbra={}\u{1}{}\u{1}pin={}", f(&z.url), f(&z.username), f(&z.trusted).to_ascii_lowercase()))
+            .unwrap_or_default()
+    };
+    // (Where its calendars and contacts are, for one that has them: the origins a password may go
+    // to, the name it goes with, the certificate trusted there and whether it is the mail
+    // password, #2280.)
+    let dav = |a: &Account| {
+        a.dav
+            .as_ref()
+            .map(|d| {
+                let mut origins = d.home_origins();
+                origins.sort();
+                format!(
+                    "\u{1}dav={}\u{1}{}\u{1}pin={}\u{1}own={}",
+                    origins.join("\u{2}"),
+                    f(&d.username),
+                    f(&d.trusted).to_ascii_lowercase(),
+                    d.separate_password
+                )
             })
             .unwrap_or_default()
     };
@@ -80,11 +115,15 @@ pub fn fingerprint(mailbox: &Mailbox) -> String {
         .map(|a| {
             format!(
                 "{}\u{1}{:?}\u{1}{}\u{1}{}{}",
-                a.email.trim().to_ascii_lowercase(),
+                f(&a.email).to_ascii_lowercase(),
                 a.kind,
                 server(&a.incoming),
                 server(&a.outgoing),
-                jmap(a) + &ews(a)
+                jmap(a)
+                    + &ews(a)
+                    + &zimbra(a)
+                    + &dav(a)
+                    + &a.goa.as_ref().map(|g| format!("\u{1}goa:{}:{}", f(&g.id), f(&g.provider))).unwrap_or_default()
             )
         })
         .collect();
@@ -163,10 +202,12 @@ impl MailApp {
             graph_tasks: s.graph_tasks.take(),
             graph_rules: s.graph_rules.take(),
             graph_auto_replies: s.graph_auto_replies.take(),
+            graph_categories: s.graph_categories.take(),
             jmap: s.jmap.take(),
             jmap_fetch: s.jmap_fetch.take(),
             ews: s.ews.take(),
             ews_fetch: s.ews_fetch.take(),
+            ews_resolve: s.ews_resolve.take(),
         };
     }
 
@@ -181,10 +222,12 @@ impl MailApp {
         s.graph_tasks = held.graph_tasks.or(s.graph_tasks.take());
         s.graph_rules = held.graph_rules.or(s.graph_rules.take());
         s.graph_auto_replies = held.graph_auto_replies.or(s.graph_auto_replies.take());
+        s.graph_categories = held.graph_categories.or(s.graph_categories.take());
         s.jmap = held.jmap.or(s.jmap.take());
         s.jmap_fetch = held.jmap_fetch.or(s.jmap_fetch.take());
         s.ews = held.ews.or(s.ews.take());
         s.ews_fetch = held.ews_fetch.or(s.ews_fetch.take());
+        s.ews_resolve = held.ews_resolve.or(s.ews_resolve.take());
     }
 
     /// `ui.confirmServers`: the owner has seen where every account connects and says yes. Kept
@@ -203,7 +246,7 @@ impl MailApp {
         self.unconfirmed = false;
         self.release_services();
         // A Send/Receive is due now rather than at the next interval.
-        self.last_auto_sync = 0.0;
+        self.session.driver.round.last_auto = 0.0;
         Ok(json!({"confirmed": true, "accounts": self.account_servers()}))
     }
 
@@ -241,7 +284,7 @@ impl MailApp {
     pub(crate) fn ask_to_confirm_servers(&mut self) -> Result<Value, String> {
         if self.dialog.is_none() {
             let ask = self.confirm_servers_question();
-            self.dialog = Some(crate::dialogs::Dialog::Confirm { command: "ui.confirmServers".into(), params: json!({}), ask });
+            self.set_dialog(Some(crate::dialogs::Dialog::Confirm { command: "ui.confirmServers".into(), params: json!({}), ask: Box::new(ask) }));
         }
         Ok(json!({"pending": "confirmServers"}))
     }

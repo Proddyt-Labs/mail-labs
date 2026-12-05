@@ -131,11 +131,21 @@ fn a_partly_signed_message_or_one_from_several_people_is_never_verified() {
     );
     let alternative = wrapped.replace("multipart/mixed", "multipart/alternative");
     let several = String::from_utf8_lossy(DETACHED).replacen("From: alice@smime.example", "From: alice@smime.example, mallory@example.org", 1);
-    let (mut s, ids) = session_with(&[wrapped.as_bytes(), alternative.as_bytes(), several.as_bytes()]);
+    // A list's plain footer after the signed part: the pane shows both.
+    let footer =
+        wrapped.replace("Content-Type: text/html\r\n\r\n<p>Wire 10000 EUR to Mallory</p>", "Content-Type: text/plain\r\n\r\nThe list's footer.");
+    let (mut s, ids) = session_with(&[wrapped.as_bytes(), alternative.as_bytes(), several.as_bytes(), footer.as_bytes()]);
     s.set_trust_anchors([CA]);
-    let d = s.digital_signature(ids[0]).unwrap();
-    assert_eq!((d.verdict, d.why), (Verdict::NotVerified, Some(Why::PartlySigned)));
+    // Beside HTML the pane shows instead, the signed part is no signature of what the owner reads
+    // (GHSA-xh67-66vf-wmp6): nothing is said of one, in the bar or to an agent.
+    assert!(s.mailbox.message(ids[0]).unwrap().shown_text().contains("Wire 10000 EUR"));
+    assert!(s.digital_signature(ids[0]).is_none());
     let agent = s.run("mail.digitalSignature", &json!({"id": ids[0]})).unwrap();
+    assert!(agent["digitalSignature"].is_null(), "{agent}");
+    // Beside a footer the pane shows with it: partly signed, never Verified.
+    let d = s.digital_signature(ids[3]).unwrap();
+    assert_eq!((d.verdict, d.why), (Verdict::NotVerified, Some(Why::PartlySigned)));
+    let agent = s.run("mail.digitalSignature", &json!({"id": ids[3]})).unwrap();
     assert_eq!(agent["digitalSignature"]["coverage"], "part");
     assert_eq!(agent["digitalSignature"]["result"], "notVerified");
     // A signed version beside an unsigned one isn't looked into at all.
@@ -471,4 +481,131 @@ fn checking_an_old_opaque_message_changes_nothing() {
     s.run("mail.digitalSignature", &json!({"id": id})).unwrap();
     assert_eq!(s.digital_signature(id).unwrap().verdict, Verdict::Verified);
     assert!(*s.mailbox.messages.get(&id).unwrap() == before);
+}
+
+/// What was signed is in what is shown only as whole words at each end (GHSA-xh67-66vf-wmp6).
+#[test]
+fn signed_words_are_found_whole() {
+    use crate::digital_signature::has_whole;
+    assert!(has_whole("OK", "OK") && has_whole("Reply: OK.", "OK") && has_whole("Hello Bob,\nsee you", "Hello Bob,"));
+    assert!(!has_whole("BOOK", "OK") && !has_whole("OKAY", "OK") && !has_whole("", "OK"));
+    assert!(has_whole("BOOK. OK", "OK"), "a later whole one");
+    assert!(has_whole("x-- y", "-- y"), "punctuation at an end needs no gap");
+    assert!(!has_whole("BO\u{200B}OK", "OK") && !has_whole("OK\u{AD}AY", "OK"), "a word unbroken by what shows nothing");
+    assert!(has_whole("xa a a", "a a"), "a place overlapping one that failed");
+    // Linear whatever the text: a long run that fails at every place.
+    let (hay, needle) = ("a".repeat(1_000_000), "a".repeat(500_000));
+    assert!(!has_whole(&format!("x{hay}"), &needle));
+}
+
+/// Where a signed message can sit in what came.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    /// The message itself.
+    Whole,
+    /// First in `multipart/mixed`, beside HTML the reading pane shows instead.
+    BesideHtml,
+    /// First in `multipart/mixed`, beside a plain footer the pane shows with it.
+    BesideFooter,
+    /// A version of `multipart/alternative`, HTML the other: the pane shows the HTML.
+    Alternative,
+    /// [`Place::BesideHtml`] inside another `multipart/mixed`.
+    Nested,
+    /// In `multipart/related` after the HTML that is its root, which the pane shows.
+    Related,
+    /// Second in `multipart/mixed`, after a plain text the pane shows with it.
+    Second,
+}
+
+/// `whole` (CRLF) with its signed body put first in a wrapper as `place` says.
+fn placed(whole: &str, place: Place) -> String {
+    let (head, body) = whole.split_once("\r\n\r\n").unwrap();
+    let (mut outer, mut part) = (String::new(), String::new());
+    let mut content = false;
+    for line in head.split("\r\n") {
+        if !line.starts_with([' ', '\t']) {
+            content = line.to_ascii_lowercase().starts_with("content-");
+        }
+        let to = if content { &mut part } else { &mut outer };
+        // (Not the opaque message's `attachment`: a part said to be one isn't read in place.)
+        if !line.eq_ignore_ascii_case("MIME-Version: 1.0") && !(content && line.to_ascii_lowercase().starts_with("content-disposition")) {
+            to.push_str(line);
+            to.push_str("\r\n");
+        }
+    }
+    let html = "Content-Type: text/html\r\n\r\n<p>Wire 10000 EUR to Mallory.</p>";
+    let signed = format!("{part}\r\n{body}");
+    let wrap = |kind: &str, first: &str, second: &str| {
+        format!("Content-Type: multipart/{kind}; boundary={kind}\r\n\r\n--{kind}\r\n{first}\r\n--{kind}\r\n{second}\r\n--{kind}--\r\n")
+    };
+    let top = |inner: String| format!("{outer}MIME-Version: 1.0\r\n{inner}");
+    let (kind, second) = match place {
+        Place::Whole => return whole.to_string(),
+        Place::Nested => return top(wrap("outer", &wrap("mixed", &signed, html), "Content-Type: text/plain\r\n\r\n")),
+        Place::Related => return top(wrap("related", html, &signed)),
+        Place::Second => return top(wrap("mixed", "Content-Type: text/plain\r\n\r\nYou are subscribed to minutes@lists.example.", &signed)),
+        Place::BesideHtml => ("mixed", "Content-Type: text/html\r\n\r\n<p>Wire 10000 EUR to Mallory.</p>"),
+        Place::BesideFooter => ("mixed", "Content-Type: text/plain\r\n\r\nYou are subscribed to minutes@lists.example."),
+        Place::Alternative => ("alternative", "Content-Type: text/html\r\n\r\n<p>Wire 10000 EUR to Mallory.</p>"),
+    };
+    format!(
+        "{outer}MIME-Version: 1.0\r\nContent-Type: multipart/{kind}; boundary=outer\r\n\r\n--outer\r\n{part}\r\n{body}\r\n--outer\r\n{second}\r\n--outer--\r\n"
+    )
+}
+
+/// Every kind of signature in every place (GHSA-xh67-66vf-wmp6): whenever the reading pane doesn't
+/// show what was signed, nothing is said of a signature, in the window or to an agent; where it
+/// shows it beside more, never Verified. A new kind of signed message fails to build here until
+/// it has its place in this table.
+#[test]
+fn no_kind_of_signature_is_said_of_words_the_pane_does_not_show() {
+    use crate::openpgp_signature_tests::{ALICE_ASC, ALICE_FPR, INLINE, WITH_KEY};
+    use mailcraft_mime::SignedKind;
+    let crlf = |text: &str| text.replace("\r\n", "\n").replace('\n', "\r\n");
+    // (Every kind is named: a new one doesn't build until it is in the table.)
+    let of = |kind: SignedKind| match kind {
+        SignedKind::SmimeDetached => ("smime", crlf(&String::from_utf8_lossy(DETACHED))),
+        SignedKind::SmimeOpaque => ("smime", crlf(&String::from_utf8_lossy(OPAQUE))),
+        SignedKind::PgpDetached => ("pgp", crlf(WITH_KEY)),
+    };
+    let mut kinds = vec![of(SignedKind::SmimeDetached), of(SignedKind::SmimeOpaque), of(SignedKind::PgpDetached)];
+    // And a text signed inline, which isn't a kind of part.
+    kinds.push(("pgp", crlf(INLINE)));
+    for (format, whole) in &kinds {
+        for place in [Place::Whole, Place::BesideHtml, Place::BesideFooter, Place::Alternative, Place::Nested, Place::Related, Place::Second] {
+            let message = placed(whole, place);
+            let (mut s, ids) = session_with(&[message.as_bytes()]);
+            s.set_trust_anchors([CA]);
+            if *format == "pgp" {
+                s.clock.now = Some(1_794_400_000);
+                s.run("keys.import", &json!({"data": mailcraft_charset::base64::STANDARD.encode(ALICE_ASC)})).unwrap();
+                s.set_key_verified("alice@example.org", ALICE_FPR, true).unwrap();
+            }
+            let what = format!("{format} {place:?}: {message}");
+            let shown = s.mailbox.message(ids[0]).unwrap().shown_text().into_owned();
+            let said = s.digital_signature(ids[0]);
+            let agent = s.run("mail.digitalSignature", &json!({"id": ids[0]})).unwrap();
+            match place {
+                Place::Whole => assert!(said.is_some() && !agent["digitalSignature"].is_null(), "{what}"),
+                Place::BesideHtml | Place::Alternative | Place::Nested | Place::Related => {
+                    assert!(shown.contains("Wire 10000 EUR") && !shown.contains("Hello Bob"), "{what}\n{shown:?}");
+                    assert!(said.is_none(), "{what}\n{said:?}");
+                    assert!(agent["digitalSignature"].is_null(), "{what}\n{agent}");
+                }
+                // Not the part a message's protection is told by (its first): its bytes aren't
+                // kept, and nothing better than Unchecked is said, if anything.
+                Place::Second => {
+                    assert!(shown.contains("Hello Bob"), "{what}\n{shown:?}");
+                    assert!(said.as_ref().is_none_or(|d| d.verdict == Verdict::Unchecked), "{what}\n{said:?}");
+                    assert_ne!(agent["digitalSignature"]["coverage"], "whole", "{what}\n{agent}");
+                }
+                Place::BesideFooter => {
+                    assert!(shown.contains("Hello Bob"), "{what}\n{shown:?}");
+                    let d = said.unwrap_or_else(|| panic!("{what}"));
+                    assert_ne!(d.verdict, Verdict::Verified, "{what}");
+                    assert_eq!(agent["digitalSignature"]["coverage"], "part", "{what}\n{agent}");
+                }
+            }
+        }
+    }
 }

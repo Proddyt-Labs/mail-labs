@@ -36,9 +36,12 @@ use crate::http::{self, Reply};
 /// anything was asked to go).
 pub(super) fn sends(graph: &Graph<'_>, sends: &[SendUp], out: &mut Vec<SendDone>) -> Result<(), NetError> {
     for send in sends.iter().take(MAX_SENDS) {
-        let mut done = SendDone { message: send.message, outcome: SendOutcome::Waits, draft: None, draft_left: String::new() };
+        let mut done =
+            SendDone { message: send.message, outcome: SendOutcome::Waits, draft: None, draft_left: String::new(), blind_sent: Vec::new() };
         let result = one(graph, send, &mut done);
-        let tried = done.draft.is_some() || done.outcome != SendOutcome::Waits;
+        // (A message cut off after some of its Bcc recipients had theirs is told, so that a retry
+        // sends only the rest.)
+        let tried = done.draft.is_some() || done.outcome != SendOutcome::Waits || !done.blind_sent.is_empty();
         if tried {
             out.push(done);
         }
@@ -53,6 +56,17 @@ pub(super) fn sends(graph: &Graph<'_>, sends: &[SendUp], out: &mut Vec<SendDone>
 
 fn one(graph: &Graph<'_>, send: &SendUp, done: &mut SendDone) -> Result<(), NetError> {
     let url = match (&send.draft, &send.mime) {
+        // A message to be Digitally signed goes only as its own bytes (#30 R19): sending the
+        // server's draft would have Microsoft build it again, unsigned. Never sent that way.
+        (Some(_), Some(message)) if message.sign_with.is_some() => {
+            done.outcome = SendOutcome::Held { lost: false, why: mailcraft_mime::NOT_SIGNED.to_string() };
+            return Ok(());
+        }
+        // The same for one to be Encrypted (#30 part 7): never sent as the server's draft, which is clear.
+        (Some(_), Some(message)) if message.encrypt_with.is_some() || message.encrypt == Some(true) => {
+            done.outcome = SendOutcome::Held { lost: false, why: mailcraft_mime::NOT_ENCRYPTED.to_string() };
+            return Ok(());
+        }
         (Some(draft), _) => {
             let mut up = DraftDone { change: draft.without_data(), id: draft.id.clone(), ..Default::default() };
             let brought = super::drafts::one(graph, draft, &mut up);
@@ -74,27 +88,186 @@ fn one(graph: &Graph<'_>, send: &SendUp, done: &mut SendDone) -> Result<(), NetE
             graph.url(&graph.mail_path(&format!("/messages/{id}/send")))
         }
         (None, Some(message)) => {
-            let body = match mime_body(message) {
-                Ok(body) => body,
-                // Not a message that can go (no recipients, an address that isn't one): said so.
-                Err(e) => {
-                    done.outcome = SendOutcome::Held { lost: false, why: e.to_string() };
+            // Each of an Encrypted message's Bcc recipients is sent a message of their own first, to
+            // them alone (#30 part 7: one message for everybody would name their keys); then the
+            // message goes without them (or not at all when it has nobody but them). Whatever can't
+            // go is found before any goes. (Each body is made again as it goes, and let go of
+            // after: never all of them held at once, CodeRabbit on #1116.) The whole message is
+            // checked first, as SMTP and Exchange do: a Bcc recipient with no Encrypted message of
+            // their own holds it, never leaves them out (#2222).
+            if mailcraft_mime_model::encryption_missing(message) {
+                done.outcome = SendOutcome::Held { lost: false, why: mailcraft_mime::NOT_ENCRYPTED.to_string() };
+                return Ok(());
+            }
+            let mut parts: Vec<(Option<String>, std::borrow::Cow<'_, mailcraft_model::Message>)> = Vec::new();
+            for (address, copy) in message.blind_messages(true) {
+                if mailcraft_mime_model::body_not_encrypted(&copy) {
+                    done.outcome = SendOutcome::Held { lost: false, why: mailcraft_mime::NOT_ENCRYPTED.to_string() };
                     return Ok(());
                 }
+                parts.push((Some(address), std::borrow::Cow::Owned(copy)));
+            }
+            if message.has_main_recipients() {
+                parts.push((None, message.for_main()));
+            } else if parts.is_empty() && message.blind_sent.is_empty() {
+                done.outcome = SendOutcome::Held { lost: false, why: "the message has no recipients".to_string() };
+                return Ok(());
+            }
+            if let Some(e) = parts.iter().find_map(|(_, m)| mime_body(m).err()) {
+                done.outcome = SendOutcome::Held { lost: false, why: e.to_string() };
+                return Ok(());
+            }
+            // Everybody who was to get a message of their own has had it: nothing is left to send.
+            let Some(last) = parts.len().checked_sub(1) else {
+                done.outcome = SendOutcome::Sent;
+                return Ok(());
             };
-            let asked = graph.call(
-                Kind::Once,
-                &graph.url(&graph.mail_path("/sendMail")),
-                "POST",
-                &[("Content-Type", "text/plain")],
-                Some(&body),
-                SEND_TIMEOUT,
-                MAX_PAGE,
-            );
-            return settle(graph, asked, done);
+            for (at, (address, part)) in parts.iter().enumerate() {
+                let body = match mime_body(part) {
+                    Ok(body) => body,
+                    Err(e) => {
+                        done.outcome = SendOutcome::Held { lost: false, why: e.to_string() };
+                        return Ok(());
+                    }
+                };
+                let body = body.as_str();
+                // The message itself files the one copy in Sent Items (a message to Bcc recipients
+                // alone, the last of theirs does); the copies of the others are not filed.
+                let filed = at == last;
+                done.outcome = SendOutcome::Waits;
+                if filed {
+                    let asked = graph.call(
+                        Kind::Once,
+                        &graph.url(&graph.mail_path("/sendMail")),
+                        "POST",
+                        &[("Content-Type", "text/plain")],
+                        Some(body),
+                        SEND_TIMEOUT,
+                        MAX_PAGE,
+                    );
+                    settle(graph, asked, done)?;
+                } else {
+                    send_unfiled(graph, body, &part.message_id, done)?;
+                }
+                if done.outcome != SendOutcome::Sent {
+                    // (Held, or told to wait: what went already is remembered, and a send again
+                    // gives them nothing more. Only the message itself, last, makes it Sent.)
+                    return Ok(());
+                }
+                if let Some(address) = address {
+                    done.blind_sent.push(address.clone());
+                }
+                if !filed {
+                    done.outcome = SendOutcome::Waits;
+                }
+            }
+            // A Digitally signed message saved as a draft went as its own bytes (#30 R19): the
+            // draft the server has goes now. One that couldn't be taken away is named, and goes
+            // with the next run as any other delete; the send is never made again.
+            if done.outcome == SendOutcome::Sent && !send.discard.is_empty() {
+                match discard(graph, &send.discard) {
+                    Ok(true) => {}
+                    Ok(false) => done.draft_left = send.discard.clone(),
+                    // It went: the rest of the run's sends go on, and the draft goes next run.
+                    Err(e) => {
+                        log::info!("graph sending: the draft of a signed message sent couldn't be taken away ({e}); it goes next run");
+                        done.draft_left = send.discard.clone();
+                    }
+                }
+            }
+            return Ok(());
         }
         (None, None) => return Ok(()),
     };
+    let asked = graph.call(Kind::Once, &url, "POST", &[("Content-Type", "application/json")], Some("{}"), SEND_TIMEOUT, MAX_PAGE);
+    settle(graph, asked, done)
+}
+
+/// The property that has the server take a message away once it is sent, so that no copy is filed in
+/// Sent Items (`PidTagDeleteAfterSubmit`, a Boolean).
+const DELETE_AFTER_SUBMIT: &str = "Boolean 0x0E01";
+
+/// Send the message `body` (MIME in base64) to whom it names without a copy of it staying in Sent
+/// Items: `sendMail` with MIME files one, and has no way not to, so it is made a draft, marked to be
+/// taken away once it is sent, and sent as a draft (#30 part 7: each Bcc recipient of an Encrypted
+/// message has a message of their own, and the owner's Sent Items has the one). A server that won't
+/// mark it sends it all the same, and its copy stays: logged. Whatever became of it is `done.outcome`,
+/// as for any send.
+pub(in crate::graph) fn send_unfiled(graph: &Graph<'_>, body: &str, message_id: &str, done: &mut SendDone) -> Result<(), NetError> {
+    // An earlier try that was cut short may have left its draft behind (the answer to making it
+    // lost, or a send that was told to wait): found by the Message-ID the message carries, checked
+    // as every purge is, and taken away first.
+    if let Some(filter) = super::drafts::by_internet_id(message_id)
+        && let Err(e) = super::drafts::purge_matching(graph, &filter, "")
+    {
+        log::info!("graph sending: a draft left by an earlier try couldn't be looked for ({e})");
+    }
+    let made = graph.call(
+        Kind::Once,
+        &graph.url(&graph.mail_path("/messages")),
+        "POST",
+        &[("Content-Type", "text/plain")],
+        Some(body),
+        SEND_TIMEOUT,
+        MAX_PAGE,
+    );
+    let reply = match made {
+        Ok(reply) => reply,
+        // (Not known whether it was made; it was not sent, as nothing asked for that. If it was made,
+        // the next try finds it by its Message-ID and takes it away.)
+        Err(e) if e.is_unreachable() => {
+            done.outcome = SendOutcome::Held { lost: false, why: "Microsoft didn't answer".to_string() };
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    super::refusing(graph, &reply)?;
+    let id = match reply.status {
+        200..=299 => {
+            let json = serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null);
+            id_of(text(&json, "id")).map(|id| http::encode(&id))
+        }
+        _ => None,
+    };
+    let Some(id) = id else {
+        // Made with no id to send it by: it was not sent, and goes again with the next try (whose
+        // sweep finds the draft by its Message-ID). Never taken for sent (CodeRabbit on #1116).
+        // (Any answer that says it was made: none of them says it was sent, #2222.)
+        if (200..=299).contains(&reply.status) {
+            done.outcome = SendOutcome::Held { lost: false, why: "Microsoft didn't say what it made".to_string() };
+            return Ok(());
+        }
+        // Refused or not understood: what a send says of it.
+        return settle(graph, Ok(reply), done);
+    };
+    let result = send_made(graph, &id, done);
+    // Whatever became of it but being sent, the draft made for it doesn't stay (it holds a message
+    // only its recipient can read, and the owner would find it in Drafts): taken away, best effort.
+    // (Not when the answer to the send was lost: the draft may be on its way, and the next try's
+    // sweep decides. And asked outside the mailbox's gate: a throttled mailbox pauses it, and the
+    // delete would wait behind the very pause that made it needed.)
+    let lost = matches!(done.outcome, SendOutcome::Held { lost: true, .. });
+    if !lost && (result.is_err() || done.outcome != SendOutcome::Sent) {
+        let url = graph.url(&graph.mail_path(&format!("/messages/{id}")));
+        let _ = graph.ask_as(Kind::Same, &url, "DELETE", &[], None, SEND_TIMEOUT, MAX_PAGE);
+    }
+    result
+}
+
+/// Mark the draft `id` to go without a copy, and send it.
+fn send_made(graph: &Graph<'_>, id: &str, done: &mut SendDone) -> Result<(), NetError> {
+    // (And our marker, so that a draft this leaves behind is found by a later run: `drafts::purge_orphan_copies`.)
+    let mark = serde_json::json!({"singleValueExtendedProperties": [
+        {"id": DELETE_AFTER_SUBMIT, "value": "true"},
+        {"id": super::up::MARKER, "value": super::drafts::BCC_COPY_MARKER},
+    ]})
+    .to_string();
+    let url = graph.url(&graph.mail_path(&format!("/messages/{id}")));
+    match graph.call(Kind::Same, &url, "PATCH", &[("Content-Type", "application/json")], Some(&mark), SEND_TIMEOUT, MAX_PAGE) {
+        Ok(reply) if matches!(reply.status, 200..=299) => {}
+        _ => log::info!("graph sending: a Bcc recipient's message couldn't be marked not to be filed; it is sent, and its copy stays in Sent Items"),
+    }
+    let url = graph.url(&graph.mail_path(&format!("/messages/{id}/send")));
     let asked = graph.call(Kind::Once, &url, "POST", &[("Content-Type", "application/json")], Some("{}"), SEND_TIMEOUT, MAX_PAGE);
     settle(graph, asked, done)
 }
@@ -133,6 +306,9 @@ fn settle(graph: &Graph<'_>, asked: Result<Reply, NetError>, done: &mut SendDone
 }
 
 /// Held for a refusal: why, in plain words. `shared`: it was to go from a shared mailbox (#70).
+/// Why a message is held when Microsoft refuses this account sending it (403).
+pub(in crate::graph) const MAY_NOT_SEND: &str = "Microsoft says this account may not send it";
+
 fn held_refused(status: u16, code: &str, shared: bool) -> SendOutcome {
     let why = match (status, code) {
         // Exchange's own permission, not the program's: nothing goes from another address.
@@ -140,9 +316,31 @@ fn held_refused(status: u16, code: &str, shared: bool) -> SendOutcome {
         (_, "ErrorSendAsDenied") => "Microsoft says this account may not send as that address".to_string(),
         (413, _) => "the message is too large for Microsoft to send".to_string(),
         (_, "ErrorInvalidRecipients") => "Microsoft says a recipient isn't valid".to_string(),
-        (403, _) => "Microsoft says this account may not send it".to_string(),
+        (403, _) => MAY_NOT_SEND.to_string(),
         (404, _) => "Microsoft no longer has the draft it was saved as".to_string(),
         _ => "Microsoft wouldn't take the message".to_string(),
     };
     SendOutcome::Held { lost: false, why }
+}
+
+/// Take away the server's draft of a message that went another way: whether it is gone (or never
+/// was there), or nothing more can be done about it. Graph's delete keeps it recoverable for the
+/// retention period.
+fn discard(graph: &Graph<'_>, id: &str) -> Result<bool, NetError> {
+    let Some(id) = id_of(id).map(|id| http::encode(&id)) else {
+        // No request can name it, now or at a later run: said, and not tried again (a delete
+        // queued for it could never go either).
+        log::warn!("graph sending: the draft of a signed message sent has an id that can't be used in a request, so it is left on the server");
+        return Ok(true);
+    };
+    let url = graph.url(&graph.mail_path(&format!("/messages/{id}")));
+    let reply = graph.call(Kind::Same, &url, "DELETE", &[], None, SEND_TIMEOUT, MAX_PAGE)?;
+    super::refusing(graph, &reply)?;
+    match reply.status {
+        200..=299 | 404 | 410 => Ok(true),
+        status => {
+            log::info!("graph sending: the draft of a signed message sent couldn't be taken away (status {status}); it goes next run");
+            Ok(false)
+        }
+    }
 }
