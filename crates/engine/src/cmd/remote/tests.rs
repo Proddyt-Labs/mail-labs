@@ -3,6 +3,7 @@
 //! Downloads merged into the sample mailbox. The server's side is written out by hand, as
 //! `mailcraft-net` brings it from Microsoft Graph.
 
+use mailcraft_model::contact_sync::ContactChangeKind;
 use mailcraft_model::remote::{
     ContactsDownload, EventChange, EventChangeKind, EventFields, EventOp, EventOutcome, EventReminder, EventRepeat, EventResult, EventTime,
     EventWall, EventsDownload, EventsUpload, EventsUploaded, RemoteContact, RemoteEvent, RemoteEventKind,
@@ -85,7 +86,7 @@ fn person(id: &str, first: &str, email: &str) -> RemoteContact {
 }
 
 fn everybody(account: Id, contacts: Vec<RemoteContact>) -> ContactsDownload {
-    ContactsDownload { account, email: "ada@example.org".into(), complete: true, contacts }
+    ContactsDownload { account, email: "ada@example.org".into(), complete: true, contacts, ..Default::default() }
 }
 
 /// The events that came from `account`'s server, by start.
@@ -122,6 +123,10 @@ fn names(s: &Session, account: Id) -> Vec<String> {
 fn contact_called(s: &Session, account: Id, remote: &str) -> Contact {
     let found = s.mailbox.contacts.values().find(|c| c.origin.account == account && c.origin.id == remote);
     found.map(|c| c.as_ref().clone()).unwrap_or_else(|| panic!("no contact {remote}"))
+}
+
+fn names_of(s: &Session, name: &str) -> Id {
+    s.mailbox.contacts.values().find(|c| c.name() == name).map(|c| c.id).unwrap_or_else(|| panic!("no contact {name}"))
 }
 
 fn counts(merged: &Value) -> (u64, u64, u64, u64, u64) {
@@ -202,6 +207,7 @@ fn a_download_becomes_events_in_a_calendar_of_the_accounts_own() {
                 series: "series-1".into(),
                 guest: true,
                 occurrence: None,
+                original: None,
             },
             ..Default::default()
         }
@@ -417,7 +423,7 @@ fn what_is_not_an_event_of_its_own_is_passed_over() {
         (500, 100_000, 500, Some(40_320))
     );
     assert!(wordy.title.starts_with("Budget  review") && wordy.end >= wordy.start && wordy.start.date.year == 9999);
-    assert_eq!(wordy.organizer, Some(Address { name: "Bo  Bcc: eve@example.org".into(), email: String::new() }));
+    assert_eq!(wordy.organizer, Some(Address { name: "Bo Bcc: eve@example.org".into(), email: String::new() }));
     assert!(s.mailbox.clone().repair().is_empty());
 }
 
@@ -465,6 +471,19 @@ fn times_become_the_wall_clock_times_of_their_own_moment() {
     // day the clocks go back is twenty-five hours long there.
     assert_eq!(days(at(2026, 11, 1, 4, 0), at(2026, 11, 2, 5, 0), &new_york), november_first);
     assert_eq!(days(at(2026, 10, 31, 22, 0), at(2026, 11, 1, 22, 0), &|_| 120), november_first);
+    // An all-day event whose midnight is the evening before in UTC (`2026-11-22T23:00Z` for the
+    // 23rd in Europe): its own zone names the day, wherever this computer is.
+    let evening = RemoteEvent {
+        start: at(2026, 11, 22, 23, 0),
+        end: at(2026, 11, 23, 23, 0),
+        all_day: true,
+        start_zone: "W. Europe Standard Time".into(),
+        ..remote("e", "x", 0, 0)
+    };
+    for offset_at in [&new_york as &dyn Fn(Timestamp) -> i32, &utc, &far_east, &far_west] {
+        let event = event_from_remote(&evening, "", offset_at);
+        assert_eq!((event.start, event.end), (clock(2026, 11, 23, 0, 0), clock(2026, 11, 24, 0, 0)));
+    }
     // Nothing overflows at the ends of time.
     for instant in [i64::MIN, -1, 0, i64::MAX] {
         for offset in [i32::MIN, 0, i32::MAX] {
@@ -1386,6 +1405,8 @@ fn contacts_are_merged_and_those_from_a_server_are_not_changed_here() {
             birthday: Date::new(1815, 12, 10),
             notes: "Met at the Royal Society.".into(),
             origin: Origin { account, id: "c-ada".into(), change_key: "ck-c-ada-1".into(), ..Default::default() },
+            // In the account's main contacts folder, made for it.
+            folder: s.mailbox.main_contact_folder(account).unwrap(),
             ..Default::default()
         }
     );
@@ -1394,21 +1415,22 @@ fn contacts_are_merged_and_those_from_a_server_are_not_changed_here() {
     let found = run(&mut s, "people.list", json!({"query": "Lovelace"}));
     assert_eq!(found["contacts"][0]["email"], "ada@example.org");
 
-    // A contact from the server isn't changed or deleted here…
-    let why =
-        "This contact is kept by the server of ada@example.org. Changes made here are not sent back yet, so it can't be changed or deleted here.";
-    let snapshot = s.mailbox.clone();
-    assert_eq!(refused(&mut s, "people.edit", json!({"id": kept.id, "first": "Augusta"})), why);
-    assert_eq!(refused(&mut s, "people.delete", json!({"id": kept.id})), why);
-    run(&mut s, "people.select", json!({"id": kept.id}));
-    assert_eq!(refused(&mut s, "people.delete", json!({})), why);
-    assert!(s.mailbox == snapshot);
-    // …but what is only kept here is: its categories, and whether it is a favourite.
+    // A contact from the server is changed here, and the change waits to go up (#1917): an
+    // edit taken back is none.
+    run(&mut s, "people.edit", json!({"id": kept.id, "first": "Augusta"}));
+    assert_eq!(s.mailbox.contact_changes.len(), 1);
+    run(&mut s, "people.edit", json!({"id": kept.id, "first": "Ada"}));
+    assert!(s.mailbox.contact_changes.is_empty());
+    // Its categories go up too; whether it is a favourite is kept here.
     run(&mut s, "people.categorize", json!({"id": kept.id, "category": "Red category"}));
     run(&mut s, "people.favorite", json!({"id": kept.id, "value": true}));
+    assert_eq!(
+        s.mailbox.contact_changes.iter().map(|c| c.fields.iter().copied().collect::<Vec<_>>()).collect::<Vec<_>>(),
+        [[mailcraft_model::contact_sync::ContactField::Categories]]
+    );
     assert_eq!(run(&mut s, "people.get", json!({"id": kept.id}))["company"], "Analytical Engines Ltd");
     // And the mailbox's own contacts are changed as ever.
-    let mine = run(&mut s, "people.new", json!({"first": "Dee", "email": "dee@example.org"}))["id"].as_u64().unwrap();
+    let mine = run(&mut s, "people.new", json!({"first": "Dee", "email": "dee@example.org", "folder": 0}))["id"].as_u64().unwrap();
     run(&mut s, "people.edit", json!({"id": mine, "last": "Park"}));
     let before = own(&s);
 
@@ -1452,12 +1474,30 @@ fn contacts_are_merged_and_those_from_a_server_are_not_changed_here() {
     assert!(merge_contacts(&mut s.mailbox, &everybody(424_242, Vec::new())).is_err());
     assert!(s.mailbox == snapshot);
     // An empty list that is all there is: everybody from the server goes, the one that is
-    // selected too, and nobody else.
-    run(&mut s, "people.select", json!({"id": kept.id}));
-    assert_eq!(counts(&apply_contacts(&mut s, &everybody(account, Vec::new())).unwrap()), (0, 0, 4, 0, 0));
-    assert!(names(&s, account).is_empty() && s.sel.contact.is_none());
+    // selected too, and nobody else; but one changed here (Ada's categories) is made again.
+    let cy = names_of(&s, "Cy");
+    run(&mut s, "people.select", json!({"id": cy}));
+    assert_eq!(counts(&apply_contacts(&mut s, &everybody(account, Vec::new())).unwrap()), (0, 1, 3, 0, 0));
+    assert!(names(&s, account) == ["Ada Lovelace"] && s.sel.contact.is_none());
+    assert_eq!(s.mailbox.contact_changes.iter().map(|c| (c.contact, c.kind)).collect::<Vec<_>>(), [(kept.id, ContactChangeKind::Create)]);
     assert_eq!(own(&s), before);
     assert!(s.mailbox.clone().repair().is_empty());
+}
+
+/// A contact an agent made (#891) stays the agent's when the server's copy of it changes: the
+/// download doesn't confirm it for pictures.
+#[test]
+fn a_server_update_keeps_a_contact_marked_as_the_agents() {
+    let (mut s, account) = session();
+    apply_contacts(&mut s, &everybody(account, vec![person("c-ada", "Ada", "ada@example.org")])).unwrap();
+    let id = contact_called(&s, account, "c-ada").id;
+    s.mailbox.contact_mut(id).unwrap().by_agent = true;
+    let changed = RemoteContact { change_key: "ck-2".into(), company: "Engines".into(), ..person("c-ada", "Ada", "ada@example.org") };
+    let merged = apply_contacts(&mut s, &everybody(account, vec![changed])).unwrap();
+    assert_eq!(counts(&merged), (0, 1, 0, 0, 0));
+    let kept = contact_called(&s, account, "c-ada");
+    assert_eq!(kept.company, "Engines");
+    assert!(kept.by_agent, "the update replaced the contact and dropped the mark");
 }
 
 #[test]
@@ -1878,6 +1918,36 @@ fn a_series_made_elsewhere_keeps_its_days_of_the_week_here() {
     assert_eq!((here.by_day.clone(), here.until, series.start), (vec![mailcraft_time::Weekday::Mon], Some(day(10, 26)), clock(2026, 10, 5, 20, 0)));
     assert_eq!((series.exceptions.len(), from_server(&s, account).len()), (0, 1));
     assert_eq!(shown(&s, "Tokyo call"), [(5, 20), (12, 20), (19, 20), (26, 20)]);
+}
+
+/// A series changed here, with the server yet to hear, whose rule on the server became one that
+/// can't be said here (CodeRabbit on #2471): it stays as the owner left it, and the server's
+/// occurrences of it are its own days, not events beside it. Once the server has heard, a rule it
+/// still can't say here is dropped: the occurrences are events of their own, and nothing is left
+/// on the old days beyond them.
+#[test]
+fn a_series_changed_here_keeps_its_rule_while_the_server_s_can_t_be_said() {
+    let (mut s, account) = session();
+    apply_events(&mut s, &october(account, standup(&STANDUP_DAYS))).unwrap();
+    let series = event_called(&s, account, "s-1");
+    run(&mut s, "calendar.edit", json!({"id": series.id, "location": "Room 2"}));
+    let ruleless = |days: &[u8]| {
+        let mut events = standup(days);
+        events.last_mut().unwrap().recurrence = None;
+        october(account, events)
+    };
+    apply_events(&mut s, &ruleless(&[5, 7])).unwrap();
+    let kept = s.mailbox.event(series.id).unwrap();
+    assert_eq!((kept.recurrence.is_some(), kept.location.as_str()), (true, "Room 2"));
+    assert_eq!(from_server(&s, account).iter().filter(|e| e.title == "Stand-up").count(), 1, "no occurrence beside the series");
+    assert_eq!(ops(&s, account).len(), 1, "the change still waits");
+
+    push_done(&mut s, account);
+    apply_events(&mut s, &ruleless(&[5, 7])).unwrap();
+    assert!(from_server(&s, account).iter().all(|e| e.recurrence.is_none()));
+    assert_eq!(shown(&s, "Stand-up"), [(5, 9), (7, 9)]);
+    let later = s.mailbox.events.values().filter(|e| e.title == "Stand-up").flat_map(|e| e.occurrences(day(11, 1), day(12, 31))).count();
+    assert_eq!(later, 0, "nothing on the old days beyond the stretch");
 }
 
 #[test]
@@ -2457,7 +2527,7 @@ fn every_calendar_of_the_account_is_a_calendar_here() {
         [
             ("Calendar", "", "My Calendars", false, true),
             ("Team", "cal-team", "My Calendars", false, false),
-            ("Holidays  in Wonderland", "cal-holidays", "Other Calendars", true, false)
+            ("Holidays in Wonderland", "cal-holidays", "Other Calendars", true, false)
         ]
     );
     // The main one is the calendar events came into before there was a list; colours are the server's.
@@ -2512,7 +2582,7 @@ fn every_calendar_of_the_account_is_a_calendar_here() {
     push_done(&mut s, account);
 
     // A calendar the account may only read refuses every change, in plain words.
-    let read_only = "The calendar \"Holidays  in Wonderland\" can only be read: its owner hasn't let this account change it.";
+    let read_only = "The calendar \"Holidays in Wonderland\" can only be read: its owner hasn't let this account change it.";
     let holiday = event_called(&s, account, "h-1").id;
     for (command, params) in [
         ("calendar.new", json!({"title": "Mine", "start": "2026-10-26T10:00", "calendar": holidays})),
@@ -2567,6 +2637,7 @@ fn every_calendar_of_the_account_is_a_calendar_here() {
             mailcraft_model::Category { name: "Project X\r\n".into(), color: Rgb(7, 7, 7) },
             mailcraft_model::Category { name: " ".into(), color: Rgb(1, 1, 1) },
         ],
+        complete: true,
     };
     assert_eq!(super::apply_categories(&mut s, &categories).unwrap()["changed"], 2);
     assert_eq!(s.mailbox.category("red category").map(|c| (c.name.as_str(), c.color)), Some(("RED Category", Rgb(9, 9, 9))));
@@ -3030,4 +3101,76 @@ fn a_download_rehomes_only_strays_never_what_is_on_its_way_to_the_server() {
     assert!(in_server(&s, made) && in_server(&s, mine));
     assert!([made, mine].iter().all(|id| s.mailbox.event(*id).is_some_and(|e| e.origin.account == account && !e.origin.id.is_empty())));
     assert!(!creating(&s, made) && !creating(&s, mine));
+}
+
+/// A calendar the server no longer lists goes, with what the server had in it (#2416: one the
+/// owner deleted elsewhere). What was made or changed in it here and not sent yet is the owner's
+/// alone: it is kept on this computer, the owner is told, and nothing is sent for it.
+#[test]
+fn a_calendar_that_goes_keeps_what_was_not_sent_yet_on_this_computer() {
+    use mailcraft_model::remote::{CalendarsDownload, RemoteCalendar};
+    let (mut s, account, _, _, _) = served();
+    let entry = |id: &str, main: bool| RemoteCalendar { id: id.into(), name: id.into(), main, ..Default::default() };
+    let list = |calendars: Vec<RemoteCalendar>| CalendarsDownload {
+        account,
+        email: "ada@example.org".into(),
+        complete: true,
+        calendars,
+        ..Default::default()
+    };
+    super::apply_calendars(&mut s, &list(vec![entry("cal-main", true), entry("cal-team", false)])).unwrap();
+    let team = s.mailbox.calendars.iter().find(|c| c.origin.account == account && c.origin.id == "cal-team").map(|c| c.id).unwrap();
+    let download = EventsDownload {
+        calendar: "cal-team".into(),
+        ..october(account, vec![remote("t-1", "Offsite", at(2026, 10, 20, 13, 0), 60), remote("t-2", "Standup", at(2026, 10, 21, 9, 0), 15)])
+    };
+    apply_events(&mut s, &download).unwrap();
+    let (offsite, standup) = (event_called(&s, account, "t-1").id, event_called(&s, account, "t-2").id);
+    // Made here, and changed here: neither sent yet. The stand-up is as the server has it.
+    let made = run(&mut s, "calendar.new", json!({"title": "Retro", "start": "2026-10-21T10:00", "calendar": team}))["id"].as_u64().unwrap();
+    run(&mut s, "calendar.edit", json!({"id": offsite, "title": "Offsite, moved"}));
+    assert_eq!(s.mailbox.event_changes.len(), 2);
+
+    // (On their way to the server when the list comes.)
+    let sending = event_upload(&s, account).unwrap();
+    let merged = super::apply_calendars(&mut s, &list(vec![entry("cal-main", true)])).unwrap();
+    assert_eq!(merged["removed"], 1);
+    assert!(s.mailbox.calendar(team).is_none() && s.mailbox.event(standup).is_none());
+    for (id, title) in [(made, "Retro"), (offsite, "Offsite, moved")] {
+        let kept = s.mailbox.event(id).unwrap_or_else(|| panic!("{title} is kept"));
+        assert_eq!(kept.title, title);
+        assert!(kept.origin.is_local() && s.mailbox.calendar(kept.calendar).is_some_and(|c| c.origin.is_local()), "{title}");
+    }
+    assert!(s.mailbox.event_changes.is_empty(), "nothing is sent for them");
+    let said: Vec<&str> = merged["dropped"]["messages"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let said = said.join("\n");
+    assert!(said.contains("\"Retro\" was in a calendar the server no longer lists") && said.contains("Offsite, moved"), "{said}");
+    assert!(s.mailbox.clone().repair().is_empty());
+    // The server's answer to what was on its way doesn't take them back there.
+    apply_event_outcomes(&mut s, &all_done(&sending)).unwrap();
+    for id in [made, offsite] {
+        assert!(s.mailbox.event(id).is_some_and(|kept| kept.origin.is_local()), "{id}");
+    }
+    assert!(s.mailbox.event_changes.iter().all(|change| change.event != made && change.event != offsite));
+
+    // A mailbox with as many calendars as it may have still keeps them: the one that goes
+    // makes the room.
+    let (mut s, account, _, _, _) = served();
+    super::apply_calendars(&mut s, &list(vec![entry("cal-main", true), entry("cal-team", false)])).unwrap();
+    let team = s.mailbox.calendars.iter().find(|c| c.origin.account == account && c.origin.id == "cal-team").map(|c| c.id).unwrap();
+    let made = run(&mut s, "calendar.new", json!({"title": "Retro", "start": "2026-10-21T10:00", "calendar": team}))["id"].as_u64().unwrap();
+    // (Every other calendar is another account's server's: none is the mailbox's own.)
+    let other = s.mailbox.accounts.iter().map(|a| a.id).find(|id| *id != account).unwrap();
+    let mut others = 0;
+    for calendar in s.mailbox.calendars.iter_mut().filter(|c| c.origin.is_local()) {
+        others += 1;
+        calendar.origin = Origin { account: other, id: format!("x-{others}"), ..Default::default() };
+    }
+    while s.mailbox.calendars.len() < super::MAX_CALENDARS {
+        let id = s.mailbox.alloc_id();
+        let origin = Origin { account: other, id: format!("y-{id}"), ..Default::default() };
+        s.mailbox.calendars.push(mailcraft_model::Calendar { id, name: format!("Other {id}"), origin, ..Default::default() });
+    }
+    super::apply_calendars(&mut s, &list(vec![entry("cal-main", true)])).unwrap();
+    assert!(s.mailbox.event(made).is_some_and(|kept| kept.origin.is_local() && s.mailbox.calendar(kept.calendar).is_some()));
 }

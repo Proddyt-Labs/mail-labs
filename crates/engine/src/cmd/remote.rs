@@ -62,14 +62,16 @@
 //! ([`Dropped`]), and what it changed is put back.
 //!
 //! Undo: a change that hasn't been sent yet is undone like any other, and the note goes with it
-//! (the mailbox is put back whole, the notes included). Once the server has been told, the undo
+//! (the events the change touched are put back as they were, with their notes; what downloads
+//! brought for the others since stays, #1674, `crate::undo`). Once the server has been told, the undo
 //! history is forgotten, as it is when mail was moved on the server: the mailbox of before is
 //! not what the server has any more. Should an answer arrive for a change that was undone while
 //! it was on its way, the server is told the opposite ([`apply_event_outcomes`]).
 //!
-//! Contacts and calendars as such are not sent back yet: the commands that would change or
-//! delete one that a server keeps refuse ([`changeable`]). The calendars of an account and its
-//! categories are taken in as the server lists them ([`apply_calendars`], [`apply_categories`]).
+//! Calendars as such are not sent back yet: the commands that would change or delete one that a
+//! server keeps refuse ([`changeable`]). Contacts go both ways (`super::contacts_remote`). The
+//! calendars of an account and its categories are taken in as the server lists them
+//! ([`apply_calendars`], [`apply_categories`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,10 +80,9 @@ use mailcraft_model::remote::EventZones;
 use mailcraft_model::remote::{
     CalendarsDownload, CategoriesDownload, ContactsDownload, EventChange, EventChangeKind, EventCheck, EventFields, EventOp, EventOutcome,
     EventReminder, EventRepeat, EventResult, EventTime, EventWall, EventsDownload, EventsUpload, EventsUploaded, FavoritesDownload, FavoritesOutcome,
-    MAX_CHECK_AGE, MAX_CHECK_TRIES, MAX_CONTACTS, MAX_EVENT_CHANGES, MAX_EVENT_CHECKS, MAX_EVENT_OPS, MAX_EVENTS, MAX_FAVORITE_DEPTH, MAX_KEY,
-    RemoteContact, RemoteEvent, RemoteEventKind, RemoteFavorite, clean_key, id_tag,
+    MAX_CHECK_AGE, MAX_CHECK_TRIES, MAX_EVENT_CHANGES, MAX_EVENT_CHECKS, MAX_EVENT_OPS, MAX_EVENTS, MAX_FAVORITE_DEPTH, MAX_KEY, RemoteContact,
+    RemoteEvent, RemoteEventKind, RemoteFavorite, clean_key, id_tag,
 };
-use mailcraft_model::sync::same_category;
 use mailcraft_model::zoned;
 use mailcraft_model::{
     Account, Attendee, Calendar, Contact, Event, FolderKind, Id, Importance, Mailbox, OnlineMeeting, Origin, Proposal, Response, Rights,
@@ -117,13 +118,13 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"download": EventsDownload} — what a host brought from the account's server: {"account": number, "email"?: string, "calendar"?: string, "from": seconds, "to": seconds, "complete": bool, "events": [RemoteEvent]} — answers {"added", "updated", "removed", "unchanged", "skipped", "complete", "calendar", "verified" (changes that were sent and are now seen there), "putBack" (changes the server said it took and doesn't show: the events are as the server has them again), "unverified", "messages": [string], "dropped": {"count", "reasons": [string], "messages": [string]}}"#),
         CommandSpec::new("sync.applyContacts", "Apply Downloaded Contacts", "Send / Receive", apply_contacts_command)
             .pure()
-            .params(r#"{"download": ContactsDownload} — what a host brought from the account's server: {"account": number, "email"?: string, "complete": bool, "contacts": [RemoteContact]}"#),
+            .params(r#"{"download": ContactsDownload} — what a host brought of one contacts folder from the account's server: {"account": number, "email"?: string, "complete": bool, "contacts": [RemoteContact], "folder"?: {"id": string (none: the main one), "name", "parent"?: string, "owner"?: {"mailbox": address} | {"person": address}, "writable": bool} (none: the account's own main folder), "gone"?: [string] (contacts the server deleted), "delta"?: string (where its list of changes is read up to)} — a contact changed here keeps the fields the owner changed (field by field), and one deleted there that was changed here is made again"#),
         CommandSpec::new("sync.applyCalendars", "Apply Downloaded Calendar List", "Send / Receive", apply_calendars_command)
             .pure()
             .params(r#"{"download": CalendarsDownload} — the account's calendars as a host brought them from its server: {"account": number, "email"?: string, "complete": bool, "calendars": [{"id": string, "name": string, "color"?: [r, g, b], "group"?: string, "readOnly": bool, "main": bool}]}"#),
         CommandSpec::new("sync.applyCategories", "Apply Downloaded Categories", "Send / Receive", apply_categories_command)
             .pure()
-            .params(r#"{"download": CategoriesDownload} — the mailbox's categories as a host brought them from the account's server: {"account": number, "email"?: string, "categories": [{"name": string, "color": [r, g, b]}]}"#),
+            .params(r#"{"download": CategoriesDownload} — the mailbox's categories as a host brought them from the account's server: {"account": number, "email"?: string, "categories": [{"name": string, "color": [r, g, b]}], "complete"?: bool (every category the server has is here; without it, none is taken for deleted there for not being here)}"#),
         CommandSpec::new("sync.applyFavorites", "Apply Downloaded Favorites", "Send / Receive", apply_favorites_command)
             .pure()
             .params(r#"{"download": FavoritesDownload} — the account's Favorites as a host read them from its server (the folders Outlook shows under Favorites): {"account": number, "email"?: string, "outcome": "read"|"missing"|"notPermitted"|"failed", "folders": [{"path": [string] (names from the top of the mailbox down to the folder), "kind": "inbox"|"drafts"|"sent"|"deleted"|"junk"|"archive"|"outbox"|"custom", "root"?: the same (which special folder the first name of the path is)}], "skipped": number, "unresolved": number} — "read": the folders of that account that match (by kind first, then by path, whatever the case) are its Favorites from now on, in that order, and `folder.favorite` is refused for it; "missing" or "notPermitted": the server has no list to show, and the Favorites marked here are what there is; "failed": nothing changes. The marks made here are never touched. Answers {"outcome", "from": "server"|"mailbox", "favorites": [number], "absent": number (listed by the server, not a folder here), "changed": bool}"#),
@@ -253,7 +254,7 @@ pub(crate) fn who(account: &Account) -> &str {
     [account.name.trim(), account.email.trim()].into_iter().find(|name| !name.is_empty()).unwrap_or("its account")
 }
 
-/// Refuse to change `what` ("contact", "calendar") when an account's server keeps it: the change
+/// Refuse to change `what` ("calendar") when an account's server keeps it: the change
 /// would not reach the server, and the next download would take it back. (Events are sent back:
 /// [`note_changed`].)
 pub(crate) fn changeable(mailbox: &Mailbox, origin: &Origin, what: &'static str) -> Result<(), CmdError> {
@@ -596,6 +597,8 @@ pub fn event_from_remote(remote: &RemoteEvent, owner: &str, offset_at: &dyn Fn(T
             series: remote.series.clone(),
             guest,
             occurrence: None,
+            // (An occurrence with no series to name: what a `RECURRENCE-ID` names it by.)
+            original: remote.original.filter(|_| remote.kind == RemoteEventKind::Single && remote.series.is_empty()),
         },
         importance: remote.importance,
         response_options: remote.options,
@@ -735,6 +738,7 @@ pub fn contact_from_remote(remote: &RemoteContact) -> Contact {
         websites: remote.websites.clone(),
         birthday: remote.birthday,
         notes: remote.notes.clone(),
+        categories: remote.categories.clone().unwrap_or_default(),
         origin: Origin { account: 0, id: remote.id.clone(), change_key: remote.change_key.clone(), ..Default::default() },
         ..Default::default()
     }
@@ -750,11 +754,12 @@ fn server_start(event: &Event, offset_at: &dyn Fn(Timestamp) -> i32) -> Timestam
 /// the mailbox still has the account: where an event made here goes to be on the server too.
 pub(crate) fn server_calendar(mailbox: &Mailbox) -> Option<&Calendar> {
     // The default account's first; never a shared mailbox's (#70), which is no place for what
-    // its owner makes without saying where.
+    // its owner makes without saying where, nor a JMAP account's, whose calendars are only read
+    // (#1072).
     mailbox
         .accounts
         .iter()
-        .filter(|account| !account.is_shared())
+        .filter(|account| !account.is_shared() && account.kind != mailcraft_model::AccountKind::Jmap)
         .find_map(|account| mailbox.calendars.iter().find(|calendar| calendar.origin.account == account.id && calendar.origin.id.is_empty()))
 }
 
@@ -772,14 +777,15 @@ pub fn only_here(mailbox: &Mailbox) -> Vec<(Id, usize)> {
     if server_calendar(mailbox).is_none() {
         return Vec::new();
     }
-    let own = mailbox.calendars.iter().filter(|calendar| keeper(mailbox, &calendar.origin).is_none());
+    let own = mailbox.calendars.iter().filter(|calendar| keeper(mailbox, &calendar.origin).is_none() && !calendar.is_subscribed());
     own.map(|calendar| (calendar.id, mailbox.events.values().filter(|event| event.calendar == calendar.id).count())).filter(|(_, n)| *n > 0).collect()
 }
 
 /// Whether the event `id` is kept on this computer only although an account's server keeps a
 /// calendar here ([`only_here`]): a change to it goes nowhere, and whoever makes one is told.
 pub fn stays_here(mailbox: &Mailbox, id: Id) -> bool {
-    let own = |calendar: Id| mailbox.calendar(calendar).is_some_and(|calendar| keeper(mailbox, &calendar.origin).is_none());
+    let own =
+        |calendar: Id| mailbox.calendar(calendar).is_some_and(|calendar| keeper(mailbox, &calendar.origin).is_none() && !calendar.is_subscribed());
     server_calendar(mailbox).is_some() && mailbox.event(id).is_some_and(|event| own(event.calendar))
 }
 
@@ -789,8 +795,11 @@ pub fn stays_here(mailbox: &Mailbox, id: Id) -> bool {
 /// not one that is only free and busy blocks.
 pub fn is_own_calendar(mailbox: &Mailbox, calendar: &Calendar) -> bool {
     match keeper(mailbox, &calendar.origin) {
-        None => true,
-        Some(account) => !account.is_shared() && calendar.rights != Rights::FreeBusy && !super::calendar_settings::is_shared_with(account, calendar),
+        // (Not a copy of somebody's calendar on the web either: nothing in it is the owner's.)
+        None => !calendar.is_subscribed(),
+        Some(account) => {
+            !account.is_shared() && calendar.rights != Rights::FreeBusy && !super::calendar_settings::is_shared_with(mailbox, account, calendar)
+        }
     }
 }
 
@@ -855,6 +864,8 @@ fn new_token(event: Id, salt: u64) -> String {
 /// only read (somebody else's, a calendar of holidays): the server would refuse it anyway.
 pub(crate) fn writable(mailbox: &Mailbox, calendar: Id) -> Result<(), CmdError> {
     match mailbox.calendar(calendar) {
+        // A copy of a calendar on the web (Internet Calendars): the next look would take a change back.
+        Some(c) if c.is_subscribed() => Err(failed!("The calendar \"{name}\" is a copy of one on the web: it can only be read here.", name = c.name)),
         // A shared mailbox's calendar, with the rights this account has on it (#70): the owner
         // of the mailbox sets them, and they are read again at every listing.
         Some(c) if !c.can_edit() && keeper(mailbox, &c.origin).is_some_and(Account::is_shared) => {
@@ -869,6 +880,20 @@ pub(crate) fn writable(mailbox: &Mailbox, calendar: Id) -> Result<(), CmdError> 
                     name = c.name
                 ))
             }
+        }
+        // A calendar on a calendar server (#209): read down, whatever rights the server gave,
+        // because this version sends nothing up. The owner's rights are not the reason.
+        Some(c)
+            if !c.can_edit()
+                && keeper(mailbox, &c.origin)
+                    .and_then(|a| a.dav.as_ref())
+                    .is_some_and(|d| d.collections.iter().any(|s| !s.contacts && s.href == c.origin.id)) =>
+        {
+            Err(failed!("The calendar \"{name}\" is on a calendar server: this version reads it but can't send changes to it yet.", name = c.name))
+        }
+        // A JMAP account's calendar (#1072): read down, and this version sends nothing up.
+        Some(c) if !c.can_edit() && keeper(mailbox, &c.origin).is_some_and(|a| a.kind == mailcraft_model::AccountKind::Jmap) => {
+            Err(failed!("The calendar \"{name}\" is on a JMAP server: this version reads it but can't send changes to it yet.", name = c.name))
         }
         Some(c) if !c.can_edit() && keeper(mailbox, &c.origin).is_some() => {
             if c.rights == Rights::FreeBusy {
@@ -1217,7 +1242,11 @@ fn keep_on_this_computer(mailbox: &mut Mailbox, id: Id) -> bool {
     if mailbox.event(id).is_none() {
         return false;
     }
-    let own = mailbox.calendars.iter().find(|calendar| keeper(mailbox, &calendar.origin).is_none()).map(|calendar| calendar.id);
+    let own = mailbox
+        .calendars
+        .iter()
+        .find(|calendar| keeper(mailbox, &calendar.origin).is_none() && !calendar.is_subscribed())
+        .map(|calendar| calendar.id);
     let own = match own {
         Some(own) => own,
         None if mailbox.calendars.len() < MAX_CALENDARS => {
@@ -1410,6 +1439,13 @@ pub fn event_upload(s: &Session, account: Id) -> Result<EventsUpload, CmdError> 
             kind: change.kind,
             event: change.event,
             remote: change.remote.clone(),
+            // (The version the change was made to: the base's, the server's as it was last read;
+            // for one occurrence, the series' as it was when the change was made.)
+            change_key: if change.of_occurrence() {
+                change.change_key.clone()
+            } else {
+                change.base.as_deref().map(|base| base.origin.change_key.clone()).unwrap_or_default()
+            },
             token: change.token.clone(),
             fields,
             series: if change.of_occurrence() { change.series.clone() } else { String::new() },
@@ -1417,16 +1453,22 @@ pub fn event_upload(s: &Session, account: Id) -> Result<EventsUpload, CmdError> 
             calendar,
             cancel,
             response: if change.kind == EventChangeKind::Respond { change.response } else { Response::None },
-            send: (change.kind == EventChangeKind::Respond || forwards) && change.send,
+            // (For a new meeting, a change or a deletion, the owner's yes to the mail the server
+            // sends of it: a server told whether to send it sends nothing without, [`permitted`].)
+            send: change.send,
             comment: if said { change.comment.clone() } else { String::new() },
             proposed: change.proposed.filter(|_| proposes),
             to: if forwards && change.send { change.to.clone() } else { Vec::new() },
             meeting,
+            tries: change.failures,
         });
     }
     // (The zone the calendar is shown in: whole days are days there, and a series without a
     // zone of its own is told by its clock.)
-    Ok(EventsUpload { ops, zone: s.zone().id(), ..Default::default() }.for_account(owner))
+    // A category renamed here, for the events on the server that aren't kept here (#851): the
+    // account's own calendars alone, never a shared mailbox's.
+    let rename = s.mailbox.events_rename(owner.id);
+    Ok(EventsUpload { ops, zone: s.zone().id(), rename, ..Default::default() }.for_account(owner))
 }
 
 /// The sign-in of `account` changed (the owner gave a permission, say): what was held back
@@ -1478,6 +1520,8 @@ pub struct EventsApplied {
     pub unverified: usize,
     /// What the owner should hear, a line each.
     pub messages: Vec<String>,
+    /// How many events on the server were given a renamed category's new name (#851).
+    pub renamed: u32,
     /// Changes that were given up without the server taking them: one that could not be sent
     /// any more, or one about an event the server no longer has ([`Dropped`]).
     pub dropped: Vec<Dropped>,
@@ -1610,6 +1654,10 @@ pub fn apply_event_outcomes(s: &mut Session, uploaded: &EventsUploaded) -> Resul
     let checks_before = s.mailbox.event_checks.clone();
     let mut applied = EventsApplied::default();
     let mut told = false;
+    // The versions of each series this upload started from or went past, by the series. (The
+    // outcomes are in the order the changes were made, which the chain follows: pinned by
+    // `two_occurrences_of_one_series_go_up_in_one_run` in mailcraft-ews.)
+    let mut left_behind: HashMap<String, Vec<String>> = HashMap::new();
     for outcome in uploaded.outcomes.iter().take(MAX_OUTCOMES) {
         let mut outcome = outcome.clone();
         outcome.tidy();
@@ -1622,20 +1670,73 @@ pub fn apply_event_outcomes(s: &mut Session, uploaded: &EventsUploaded) -> Resul
             EventChangeKind::Delete => deleted(mailbox, account, &outcome, now, &mut applied, &mut told),
             EventChangeKind::Respond => responded(mailbox, account, &outcome, now, &mut applied, &mut told),
         }
+        if outcome.result == EventResult::Done {
+            follow_series(&mut s.mailbox, account, &outcome, &mut left_behind);
+        }
     }
     for dropped in tidy_changes(&mut s.mailbox) {
         applied.say(dropped.message.clone());
         applied.dropped.push(dropped);
     }
+    // A renamed category, given to the events that aren't kept here (#851): what is done no
+    // longer holds the old name's deletion, and what the server wouldn't change is said.
+    let sweeps_before = s.mailbox.category_sweeps.get(&account).cloned();
+    if let Some(came) = &uploaded.renamed {
+        let mut came = came.clone();
+        came.tidy();
+        // (Said once it is done: a part that goes on with a later run says nothing yet.)
+        // (With what the runs before reached.)
+        applied.renamed = if came.done { s.mailbox.renamed_before(account, false, &came).saturating_add(came.changed) } else { 0 };
+        if let Some(line) = s.mailbox.take_renamed(account, false, &came) {
+            applied.say(line);
+        }
+    }
+    let renamed = s.mailbox.category_sweeps.get(&account) != sweeps_before.as_ref();
     applied.waiting = s.mailbox.event_changes.iter().filter(|change| change.account == account).count();
     applied.unverified = events_unverified(s, account);
     if told {
         s.forget_history();
     }
-    if told || applied.refused > 0 || !applied.dropped.is_empty() || s.mailbox.event_changes != before || s.mailbox.event_checks != checks_before {
+    if told
+        || renamed
+        || applied.refused > 0
+        || !applied.dropped.is_empty()
+        || s.mailbox.event_changes != before
+        || s.mailbox.event_checks != checks_before
+    {
         s.mailbox_changed();
     }
     Ok(applied)
+}
+
+/// A change this account made to a series went up, and the server said the series' version it
+/// left: what else waits for that series, made to a version before (the one the change was made
+/// to, or one an earlier change of this upload left, `left_behind`), is made to that one (and so
+/// is the series here), so it isn't refused for this account's own changes (#962 review). A
+/// version the server says for any other reason is never taken so: it comes down with the series.
+fn follow_series(mailbox: &mut Mailbox, account: Id, outcome: &EventOutcome, left_behind: &mut HashMap<String, Vec<String>>) {
+    let op = &outcome.op;
+    let series = if op.of_occurrence() { op.series.as_str() } else { op.remote.as_str() };
+    if series.is_empty() || op.change_key.is_empty() || outcome.series_key.is_empty() {
+        return;
+    }
+    let before = left_behind.entry(series.to_owned()).or_default();
+    for key in [&op.change_key, &outcome.series_key] {
+        if !before.contains(key) {
+            before.push(key.clone());
+        }
+    }
+    let gone_past = |key: &String| *key != outcome.series_key && before.contains(key);
+    for change in &mut mailbox.event_changes {
+        if change.account == account && change.of_occurrence() && change.series == series && gone_past(&change.change_key) {
+            change.change_key.clone_from(&outcome.series_key);
+        }
+    }
+    for event in mailbox.events.values_mut() {
+        if event.origin.account == account && event.origin.id == series && gone_past(&event.origin.change_key) {
+            std::sync::Arc::make_mut(event).origin.change_key.clone_from(&outcome.series_key);
+        }
+    }
 }
 
 /// Note that a change couldn't be sent, or may not be: it waits, longer after each failure.
@@ -1826,6 +1927,7 @@ fn skip_days_there(mailbox: &mut Mailbox, account: Id, id: Id, offset_at: &dyn F
                 kind: EventChangeKind::Delete,
                 event: id,
                 series: series.origin.id.clone(),
+                change_key: series.origin.change_key.clone(),
                 occurrence,
                 ..Default::default()
             });
@@ -1860,6 +1962,7 @@ pub(crate) fn note_occurrence_changed(s: &mut Session, series: &Event, day: Date
         event: id,
         base: Some(Box::new(was)),
         series: series.origin.id.clone(),
+        change_key: series.origin.change_key.clone(),
         occurrence,
         send,
         ..Default::default()
@@ -1888,6 +1991,7 @@ pub(crate) fn note_occurrence_gone(
         kind: if response == Response::None { EventChangeKind::Delete } else { EventChangeKind::Respond },
         event: series.id,
         series: series.origin.id.clone(),
+        change_key: series.origin.change_key.clone(),
         occurrence,
         send,
         comment: comment.to_string(),
@@ -2537,9 +2641,15 @@ fn updated(
             applied.refused += 1;
             let name = called(event.and_then(|id| mailbox.event(id)));
             if let (Some(base), Some(Ok(event))) = (change.base, event.map(|id| mailbox.event_mut(id))) {
-                // As the server has it.
-                let (id, calendar) = (event.id, event.calendar);
+                // As the server has it. Categories the base has as this very change sent them
+                // are not there: a change never sends what its base has, so an undo or a redo took
+                // them to be there while the change was on its way (#661). The event keeps its own.
+                let guessed = op.fields.categories.as_ref().is_some_and(|sent| *sent == base.categories);
+                let (id, calendar, categories) = (event.id, event.calendar, std::mem::take(&mut event.categories));
                 *event = Event { id, calendar, ..*base };
+                if guessed {
+                    event.categories = categories;
+                }
             }
             applied.say(format!("The server wouldn't take the change to {name}{}. It was put back as it was.", because(&outcome.error)));
         }
@@ -2683,7 +2793,11 @@ pub const LOCAL_CALENDAR: &str = "On this computer";
 /// was, is called what the server calls it.
 fn settle_calendars(mailbox: &mut Mailbox) {
     let server_kept = |mailbox: &Mailbox, calendar: &Calendar| keeper(mailbox, &calendar.origin).is_some();
-    if !mailbox.calendars.iter().any(|calendar| server_kept(mailbox, calendar)) {
+    // (A JMAP account's calendars are only read, #1072: new events still go to the mailbox's own,
+    // which stays as it is beside them.)
+    let takes_events =
+        |mailbox: &Mailbox, calendar: &Calendar| keeper(mailbox, &calendar.origin).is_some_and(|a| a.kind != mailcraft_model::AccountKind::Jmap);
+    if !mailbox.calendars.iter().any(|calendar| takes_events(mailbox, calendar)) {
         return;
     }
     rehome_strays(mailbox);
@@ -2727,7 +2841,7 @@ fn rehome_strays(mailbox: &mut Mailbox) {
         return;
     }
     // (One that is shown, when there is one: what was in view stays in view.)
-    let own = || mailbox.calendars.iter().filter(|c| keeper(mailbox, &c.origin).is_none());
+    let own = || mailbox.calendars.iter().filter(|c| keeper(mailbox, &c.origin).is_none() && !c.is_subscribed());
     let home = match own().find(|c| c.visible).or_else(|| own().next()).map(|c| c.id) {
         Some(calendar) => calendar,
         None if mailbox.calendars.len() < MAX_CALENDARS => {
@@ -3117,7 +3231,7 @@ pub fn merge_events(mailbox: &mut Mailbox, download: &EventsDownload, offset_at:
     let mut fixed: HashSet<String> = HashSet::new();
     let mut ruleless: HashSet<String> = HashSet::new();
     for master in &series {
-        if master.recurrence.is_none() || shapes.len() >= MAX_SERIES {
+        if shapes.len() >= MAX_SERIES {
             ruleless.insert(master.id.clone());
             merged.skipped += 1;
             continue;
@@ -3125,13 +3239,18 @@ pub fn merge_events(mailbox: &mut Mailbox, download: &EventsDownload, offset_at:
         match waiting.get(&master.id) {
             // Deleted here, and the server is yet to hear: it stays deleted.
             Some(EventChangeKind::Delete) => merged.skipped += 1,
-            // Changed here, and the server is yet to hear: what the download has is the older.
+            // Changed here, and the server is yet to hear: what the download has is the older,
+            // whatever its rule. (Its occurrences are its own days, not events beside it.)
             Some(_) if known.contains_key(&master.id) => {
                 if let Some(here) = kept(mailbox, &known, &master.id) {
                     shapes.insert(master.id.clone(), here);
                     fixed.insert(master.id.clone());
                 }
                 merged.unchanged += 1;
+            }
+            _ if master.recurrence.is_none() => {
+                ruleless.insert(master.id.clone());
+                merged.skipped += 1;
             }
             _ => {
                 let mut fresh = series_from_remote(master, &email, offset_at);
@@ -3429,72 +3548,23 @@ fn adopt(mailbox: &mut Mailbox, account: Id, id: Id, mut fresh: Event, token: &s
     skip_days_there(mailbox, account, id, offset_at);
 }
 
-/// Merge the contacts a server has into the mailbox.
-///
-/// - A contact the mailbox doesn't have (by what the server calls it) is added; one it has is
-///   updated when anything about it differs, keeping its id here, its categories and whether it
-///   is a favourite.
-/// - A contact that came from this account's server earlier and is not in the download is
-///   removed, when the download is [complete](ContactsDownload::complete).
-/// - Contacts made here, and those of other accounts, are not looked at. Doing it twice changes
-///   nothing the second time.
-///
-/// Nothing is changed when this returns an error.
+/// Merge the contacts of one contacts folder a server has into the mailbox
+/// ([`super::contacts_remote::merge_contacts`]).
 pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Result<Merged, CmdError> {
-    let account = owner(mailbox, download.account, &download.email)?.id;
-    let mut merged = Merged::default();
-    let mut known: HashMap<String, Id> = HashMap::new();
-    let mut extra: Vec<Id> = Vec::new();
-    for contact in mailbox.contacts.values().filter(|contact| contact.origin.account == account && !contact.origin.id.is_empty()) {
-        extra.extend(known.insert(contact.origin.id.clone(), contact.id));
-    }
-    let mut seen: HashSet<String> = HashSet::new();
-    for remote in download.contacts.iter().take(MAX_CONTACTS) {
-        let mut remote = remote.clone();
-        remote.tidy();
-        let mut fresh = contact_from_remote(&remote);
-        // Somebody with no name, company or address would be an empty line in the list.
-        if remote.id.is_empty() || fresh.name().is_empty() || !seen.insert(remote.id.clone()) {
-            merged.skipped += 1;
-            continue;
-        }
-        fresh.origin.account = account;
-        match known.get(&remote.id).and_then(|id| mailbox.contact(*id)) {
-            Some(old) => {
-                fresh.id = old.id;
-                // What is only kept here stays as it is here.
-                fresh.categories = old.categories.clone();
-                fresh.favorite = old.favorite;
-                fresh.uid = old.uid.clone();
-                if *old == fresh {
-                    merged.unchanged += 1;
-                } else if let Ok(contact) = mailbox.contact_mut(fresh.id) {
-                    *contact = fresh;
-                    merged.updated += 1;
-                }
-            }
-            None => {
-                mailbox.add_contact(fresh);
-                merged.added += 1;
-            }
-        }
-    }
-    if download.complete && download.contacts.len() <= MAX_CONTACTS {
-        let gone: Vec<Id> = known.iter().filter(|(remote, _)| !seen.contains(*remote)).map(|(_, id)| *id).chain(extra).collect();
-        for id in gone {
-            if mailbox.remove_contact(id).is_ok() {
-                merged.removed += 1;
-            }
-        }
-    }
-    Ok(merged)
+    super::contacts_remote::merge_contacts(mailbox, download)
 }
 
 /// The local zone's offset at an instant, as the session's clock has it.
 pub(crate) fn offset_of(s: &Session) -> impl Fn(Timestamp) -> i32 + use<> {
     // The zone the calendar is shown in, which is the one the mailbox's times are by.
-    let (fixed, zone) = (s.clock.offset, s.zone());
-    move |instant| fixed.unwrap_or_else(|| zone.offset_at(instant))
+    // Where the system names no zone, the phone's offset stands in, as in `Session::offset_at`.
+    let (fixed, zone, fallback) = (s.clock.offset, s.zone(), s.fallback_offset.clone());
+    move |instant| {
+        fixed.unwrap_or_else(|| match &fallback {
+            Some(phone) if zone.is_local() => phone(instant).clamp(-18 * 60, 18 * 60),
+            _ => zone.offset_at(instant),
+        })
+    }
 }
 
 /// Take in the events a host downloaded ([`merge_events`]), with times in the session's zone.
@@ -3508,6 +3578,14 @@ pub fn apply_events(s: &mut Session, download: &EventsDownload) -> CmdResult {
 /// [`apply_events`], with what the merge came to as it is ([`Merged`]): for a host that tells
 /// the owner what was put back, and logs it.
 pub fn take_in_events(s: &mut Session, download: &EventsDownload) -> Result<Merged, CmdError> {
+    // A calendar opened by address takes events only once its list made it here, with its rights:
+    // they never make one (writable by default), nor bring back one removed while they came down.
+    // (The calendar as `merge_events` takes it: trimmed.)
+    let calendar = download.calendar.trim();
+    let here = |id: &str| s.mailbox.calendars.iter().any(|c| c.origin.account == download.account && c.origin.id.eq_ignore_ascii_case(id));
+    if calendar.starts_with(mailcraft_model::remote::OPENED_PREFIX) && !here(calendar) {
+        return Ok(Merged::default());
+    }
     let (offset_at, now) = (offset_of(s), s.now());
     // A change that no download has been able to say anything about for a day is not waited
     // for any longer (its event is outside everything that is asked for).
@@ -3554,7 +3632,24 @@ pub fn forget(s: &mut Session, account: Id) -> CmdResult {
         .filter(|event| event.origin.account == account)
         .partition(|event| event.origin.id.is_empty());
     let (made_here, events): (Vec<Id>, Vec<Id>) = (made_here.iter().map(|event| event.id).collect(), events.iter().map(|event| event.id).collect());
-    let contacts: Vec<Id> = mailbox.contacts.values().filter(|contact| contact.origin.account == account).map(|contact| contact.id).collect();
+    // A contact made here that the server has no id for yet stays too, on this computer.
+    let (contacts_made_here, contacts): (Vec<&Contact>, Vec<&Contact>) = mailbox
+        .contacts
+        .values()
+        .map(|contact| contact.as_ref())
+        .filter(|contact| contact.origin.account == account)
+        .partition(|contact| contact.origin.id.is_empty());
+    let (contacts_made_here, contacts): (Vec<Id>, Vec<Id>) =
+        (contacts_made_here.iter().map(|contact| contact.id).collect(), contacts.iter().map(|contact| contact.id).collect());
+    for id in &contacts_made_here {
+        if let Ok(contact) = mailbox.contact_mut(*id) {
+            (contact.folder, contact.origin) = (0, Origin::default());
+        }
+    }
+    let folders_before = mailbox.contact_folders.len();
+    mailbox.contact_folders.retain(|folder| folder.account != account);
+    mailbox.contact_changes.retain(|change| change.account != account);
+    let folders_gone = folders_before != mailbox.contact_folders.len();
     for id in &events {
         let _ = mailbox.remove_event(*id);
     }
@@ -3598,7 +3693,7 @@ pub fn forget(s: &mut Session, account: Id) -> CmdResult {
     // to: not another account's, whose server would never be sent it.
     let left_in = |event: &std::sync::Arc<Event>| mailbox.calendars.iter().any(|calendar| calendar.id == event.calendar && followed(calendar));
     let homeless = mailbox.events.values().any(left_in);
-    let own_stays = mailbox.calendars.iter().any(|calendar| !followed(calendar) && calendar.origin.is_local());
+    let own_stays = mailbox.calendars.iter().any(|calendar| !followed(calendar) && calendar.is_own());
     if calendars > 0 && (calendars == mailbox.calendars.len() || (homeless && !own_stays)) {
         // No calendar of the mailbox's own would be left (for what was made here, or at all):
         // one becomes that, the account's main one when it is here (not a Birthdays it lists
@@ -3612,7 +3707,7 @@ pub fn forget(s: &mut Session, account: Id) -> CmdResult {
     }
     let gone: Vec<Id> = mailbox.calendars.iter().filter(|calendar| followed(calendar)).map(|calendar| calendar.id).collect();
     // Events made here that sat in a calendar that goes move to one of the mailbox's own.
-    let home = mailbox.calendars.iter().find(|calendar| !followed(calendar) && calendar.origin.is_local());
+    let home = mailbox.calendars.iter().find(|calendar| !followed(calendar) && calendar.is_own());
     if let Some(home) = home.map(|calendar| calendar.id) {
         for event in mailbox.events.values_mut().filter(|event| gone.contains(&event.calendar)) {
             std::sync::Arc::make_mut(event).calendar = home;
@@ -3622,6 +3717,8 @@ pub fn forget(s: &mut Session, account: Id) -> CmdResult {
     if !events.is_empty()
         || !made_here.is_empty()
         || !contacts.is_empty()
+        || !contacts_made_here.is_empty()
+        || folders_gone
         || calendars > 0
         || unsent > 0
         || tasks_gone > 0
@@ -3641,7 +3738,12 @@ pub fn forget(s: &mut Session, account: Id) -> CmdResult {
 /// holidays and the rest wait for the owner to tick them), and one that is here already keeps
 /// whatever the owner set, whatever a later list says. Not an undo step.
 pub fn apply_calendars(s: &mut Session, download: &CalendarsDownload) -> CmdResult {
-    let account = owner(&s.mailbox, download.account, &download.email)?.id;
+    let (account, kind) = owner(&s.mailbox, download.account, &download.email).map(|a| (a.id, a.kind))?;
+    // A JMAP server lists no calendar at all (every one unsubscribed from, say, #1072): when that is
+    // all of them, those that came from it go below; the main one stays. Its run says so only when
+    // every account's list came back whole, as a list. Any other host's empty list takes nothing
+    // away (Graph never calls one complete): one empty answer is no reason to lose every calendar.
+    let none_listed = kind == mailcraft_model::AccountKind::Jmap && download.complete && download.calendars.is_empty();
     let mut download = download.clone();
     download.tidy();
     // Calendars opened by address (#70) come from the host, never from a server's list, and
@@ -3657,11 +3759,13 @@ pub fn apply_calendars(s: &mut Session, download: &CalendarsDownload) -> CmdResu
     // A list that doesn't say which calendar is the main one can't be told from the calendar
     // that is here already (its events would come a second time, under another calendar's
     // name): nothing is made of it.
-    if !download.calendars.iter().any(|calendar| calendar.main) {
+    if !none_listed && !download.calendars.iter().any(|calendar| calendar.main) {
         return Ok(json!({"added": 0, "updated": 0, "removed": 0, "complete": false}));
     }
     let mailbox = &mut s.mailbox;
     let (mut added, mut updated) = (0usize, 0usize);
+    // (Listed calendars the mailbox had no room for: the list is then not taken whole.)
+    let mut skipped = 0usize;
     let mut listed: HashSet<String> = HashSet::new();
     for remote in &download.calendars {
         // The main one has no name of its own here: it is "the account's calendar".
@@ -3706,6 +3810,8 @@ pub fn apply_calendars(s: &mut Session, download: &CalendarsDownload) -> CmdResu
                 ..Default::default()
             });
             added += 1;
+        } else {
+            skipped = skipped.saturating_add(1);
         }
     }
     // What the server no longer lists: never the main one, and only when the list is all of it.
@@ -3724,24 +3830,72 @@ pub fn apply_calendars(s: &mut Session, download: &CalendarsDownload) -> CmdResu
     };
     let mut dropped: Vec<Dropped> = Vec::new();
     if !gone.is_empty() {
+        // (The calendars go first: a mailbox with as many calendars as it may have then has room
+        // for one of its own to keep what wasn't sent.)
+        mailbox.calendars.retain(|calendar| !gone.contains(&calendar.id));
+        dropped = keep_unsent(mailbox, account, &gone);
         let events: Vec<Id> = mailbox.events.values().filter(|event| gone.contains(&event.calendar)).map(|event| event.id).collect();
         for id in events {
             let _ = mailbox.remove_event(id);
         }
-        mailbox.calendars.retain(|calendar| !gone.contains(&calendar.id));
-        dropped = tidy_changes(mailbox);
+        dropped.extend(tidy_changes(mailbox));
     }
     settle_calendars(mailbox);
     let before = s.mailbox.account(account).map(|a| a.opened_calendars.clone());
+    // A Microsoft 365 group opened by its address (#2353): its id is kept with the address, and
+    // its calendar is read at the group from now on, without asking at the address again.
+    if let Ok(owner) = s.mailbox.account_mut(account) {
+        for remote in download.calendars.iter().filter(|remote| !remote.group_id.is_empty()) {
+            let address = mailcraft_model::remote::opened_address(&remote.id);
+            let opened = owner.opened_calendars.iter_mut().find(|o| address.as_ref().is_some_and(|a| o.address.eq_ignore_ascii_case(a)));
+            if let Some(opened) = opened {
+                opened.group = remote.group_id.clone();
+            }
+        }
+    }
     let about_opened = super::calendar_opened::after_list(s, account, &download.refused);
     let changed_list = s.mailbox.account(account).map(|a| a.opened_calendars.clone()) != before;
     if added + updated + gone.len() > 0 || changed_list {
         s.mailbox_changed();
     }
     Ok(json!({
-        "added": added, "updated": updated, "removed": gone.len(), "complete": download.complete, "dropped": dropped_json(&dropped),
+        "added": added, "updated": updated, "removed": gone.len(), "complete": download.complete, "skipped": skipped, "dropped": dropped_json(&dropped),
         "refused": about_opened["refused"], "duplicates": about_opened["duplicates"], "listedTwice": about_opened["listedTwice"],
     }))
+}
+
+/// Why a waiting change is given up when the server no longer lists its calendar ([`keep_unsent`]).
+const CALENDAR_GONE: &str = "the server no longer lists its calendar; the event is kept on this computer";
+
+/// Keep on this computer what was made or changed here in `account`'s calendars `gone` (the
+/// server no longer lists them) and not sent yet: it would go with them, and nothing else has
+/// it. Its changes go, and the owner is told; what the server had of it stays the server's.
+fn keep_unsent(mailbox: &mut Mailbox, account: Id, gone: &[Id]) -> Vec<Dropped> {
+    let in_gone = |event: &Event| event.origin.account == account && gone.contains(&event.calendar);
+    let mut unsent: Vec<(Id, EventChangeKind)> = mailbox
+        .event_changes
+        .iter()
+        .filter(|change| change.account == account && matches!(change.kind, EventChangeKind::Create | EventChangeKind::Update))
+        .filter(|change| mailbox.event(change.event).is_some_and(in_gone))
+        .map(|change| (change.event, change.kind))
+        .collect();
+    unsent.sort_by_key(|(id, _)| *id);
+    unsent.dedup_by_key(|(id, _)| *id);
+    let mut told = Vec::new();
+    for (id, kind) in unsent {
+        let name = called(mailbox.event(id));
+        // (The calendars that went made room for one of the mailbox's own, so this holds.)
+        if !keep_on_this_computer(mailbox, id) {
+            continue;
+        }
+        mailbox.event_changes.retain(|change| change.event != id);
+        log::warn!("calendar: an event not yet sent was in a calendar the server no longer lists; kept on this computer ({kind:?})");
+        let message = format!(
+            "{name} was in a calendar the server no longer lists, before what was done to it here was sent. It is kept on this computer only."
+        );
+        told.push(Dropped { account, kind, reason: CALENDAR_GONE, message });
+    }
+    told
 }
 
 /// Remove the calendars `ids` and their events from the mailbox, and the changes of them that
@@ -3758,48 +3912,45 @@ pub(crate) fn forget_calendars(mailbox: &mut Mailbox, ids: &[Id]) -> usize {
 }
 
 /// Take in the mailbox's own categories as an account's server has them
-/// ([`CategoriesDownload`]): each is a category of a Microsoft account's own list (#633; any
-/// other's go on the shared list), in the server's colour. Categories that are only here stay,
-/// and one that its server has stopped listing leaves the list. Not an undo step.
+/// ([`CategoriesDownload`]): a Microsoft account's go on its own list (#633), kept in step with
+/// its server both ways (#661, [`mailcraft_model::Mailbox::take_server_categories`]): what wasn't
+/// changed here since the last read follows the server, and what was changed here and not sent
+/// yet stays. Any other account's go on the shared list, in the server's colours. Not an undo
+/// step.
 pub fn apply_categories(s: &mut Session, download: &CategoriesDownload) -> CmdResult {
     let microsoft = owner(&s.mailbox, download.account, &download.email)?.kind == mailcraft_model::AccountKind::Microsoft;
     let mut download = download.clone();
     download.tidy();
-    let list = if microsoft { s.mailbox.junk_owner(download.account) } else { 0 };
-    let names: Vec<String> = download.categories.iter().map(|c| c.name.clone()).collect();
-    if microsoft {
+    let changed = if microsoft {
+        let list = s.mailbox.junk_owner(download.account);
+        let names: Vec<String> = download.categories.iter().map(|c| c.name.clone()).collect();
         s.mailbox.start_account_categories(list, &names);
-    }
-    let mut changed = 0usize;
-    for category in &download.categories {
-        let have = s.mailbox.category_of(list, &category.name).map(|have| (have.name == category.name, have.color));
-        if have != Some((true, category.color)) && s.mailbox.categories_of(list).len() < 2 * mailcraft_model::remote::MAX_REMOTE_CATEGORIES {
-            // Under the server's spelling of the name, wherever that list is used.
-            if have.is_some_and(|(same, _)| !same) {
-                let old = s.mailbox.category_of(list, &category.name).map(|have| have.name.clone()).unwrap_or_default();
-                let _ = s.mailbox.rename_category(list, &old, &category.name);
+        s.mailbox.take_server_categories(list, &download.categories, download.complete)
+    } else {
+        let mut changed = 0usize;
+        for category in &download.categories {
+            let have = s.mailbox.category(&category.name).map(|have| (have.name == category.name, have.color));
+            if have == Some((true, category.color)) {
+                continue;
             }
-            if s.mailbox.set_category(list, &category.name, category.color).is_ok() {
+            // Under the server's spelling of the name; a colour of one already there is always
+            // taken, and a new name while the list has room.
+            if have.is_some_and(|(same, _)| !same) {
+                let old = s.mailbox.category(&category.name).map(|have| have.name.clone()).unwrap_or_default();
+                let _ = s.mailbox.rename_category(0, &old, &category.name);
+            }
+            if (have.is_some() || s.mailbox.categories.len() < mailcraft_model::MAX_CATEGORIES)
+                && s.mailbox.set_category(0, &category.name, category.color).is_ok()
+            {
                 changed += 1;
             }
         }
-    }
-    // Outlook's list, by name, for its colours to win here (R3 spec S18). The items of a name that
-    // left it keep the name, in grey.
-    if microsoft {
-        let last = s.mailbox.server_categories.get(&list);
-        if last != Some(&names) {
-            let left: Vec<String> = last.into_iter().flatten().filter(|old| !names.iter().any(|name| same_category(name, old))).cloned().collect();
-            if let Some(own) = s.mailbox.account_categories.get_mut(&list) {
-                own.retain(|c| !left.iter().any(|old| same_category(old, &c.name)));
-            }
-            s.mailbox.server_categories.insert(list, names);
-            changed += 1;
-        }
-    }
+        changed
+    };
     if changed > 0 {
         s.mailbox_changed();
     }
+    let list = s.mailbox.junk_owner(download.account);
     Ok(json!({"changed": changed, "categories": s.mailbox.categories_of(list).len()}))
 }
 
@@ -3944,3 +4095,12 @@ mod shared_calendar_tests;
 
 #[cfg(test)]
 mod cross_move_tests;
+
+#[cfg(test)]
+mod fallback_offset_tests;
+
+#[cfg(test)]
+mod undo_events_tests;
+
+#[cfg(test)]
+mod undo_gate_tests;

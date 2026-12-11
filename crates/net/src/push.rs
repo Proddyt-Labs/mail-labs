@@ -28,7 +28,7 @@ use mailcraft_model::sync::{
 };
 use mailcraft_model::{FolderKind, Id};
 use mailcraft_proto::ProtoError;
-use mailcraft_proto::imap::{Copied, Imap, Mailbox, decode_utf7, encode_utf7, searchable, uid_sets};
+use mailcraft_proto::imap::{Copied, Imap, Mailbox, Namespace, decode_utf7, encode_utf7, searchable, uid_sets};
 
 use crate::sync::{Run, because, label, shown, subject_said};
 use crate::transport::Stream;
@@ -39,7 +39,11 @@ use mailcraft_i18n::{Text, said};
 const MAX_OPS: usize = 10_000;
 /// Deepest a mailbox is made below one the server has.
 const MAX_LEVELS: usize = 32;
-/// Most messages with a placed message's `Message-ID` that are looked at to find its copy.
+/// Most messages with a placed message's `Message-ID` that are looked at to find its copy; and in
+/// [`Push::holds_mail_of`], most places and moved messages looked for, and most messages a search
+/// for a moved one's `Message-ID` finds that are read, each. Not the mailboxes the moved ones
+/// left: up to as many as the push moves from ([`MAX_OPS`]) are opened to see which are still
+/// there, until this many moved ones have been searched for.
 const MAX_LOOKED_AT: usize = 3;
 /// Longest marker a copy carries (the engine's are far shorter).
 const MAX_MARKER: usize = 200;
@@ -56,18 +60,14 @@ pub(crate) type Arrived = HashMap<String, Vec<(u32, u32)>>;
 ///
 /// A mailbox's changes are made together: a run that is called off stops between two mailboxes,
 /// never between a copy and the removal of its original.
-pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mailbox]) -> Option<Arrived> {
+pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mailbox], made: AlreadyMade) -> Option<Arrived> {
     let request = run.request;
     let ops: Vec<&RemoteOp> = request.ops.iter().take(MAX_OPS).collect();
     let mut push = Push {
-        request,
-        mailboxes,
-        can_move: false,
-        uidplus: false,
-        gmail: false,
-        destinations: HashMap::new(),
-        arrived: Arrived::new(),
-        searching: None,
+        // What the list's piece said already (#2036): neither worked out nor said again.
+        destinations: made.destinations.into_iter().map(|(folder, there)| (folder, Some(there))).collect(),
+        standard: made.standard,
+        ..Push::new(request, mailboxes)
     };
     if ops.iter().any(|op| !matches!(op, RemoteOp::Flags { .. })) || !request.places.is_empty() {
         // Asked now: what a server can do is often only told once it knows who is asking.
@@ -76,6 +76,19 @@ pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mail
                 push.can_move = capabilities.iter().any(|c| c == "MOVE");
                 push.uidplus = capabilities.iter().any(|c| c == "UIDPLUS");
                 push.gmail = capabilities.iter().any(|c| c.eq_ignore_ascii_case("X-GM-EXT-1"));
+                if capabilities.iter().any(|c| c == "NAMESPACE") {
+                    match imap.namespace() {
+                        Ok(Some(ns)) => {
+                            push.personal_prefix = ns.prefix;
+                            push.personal_delimiter = ns.delimiter;
+                        }
+                        Ok(None) | Err(ProtoError::Rejected(_)) => {}
+                        Err(e) => {
+                            run.out.problem(because(said!("Couldn't bring the server up to date"), &e.into()));
+                            return None;
+                        }
+                    }
+                }
             }
             // A server that won't say is taken for one that can do neither.
             Err(ProtoError::Rejected(_)) => {}
@@ -99,6 +112,10 @@ pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mail
         }
         let here: Vec<&RemoteOp> = ops.iter().copied().filter(|op| op.mailbox() == remote).collect();
         let alive = push.mailbox(imap, remote, &here, &mut run.out);
+        if !alive {
+            // Said before the run ends, as it would be at the end of the push.
+            push.tell_given(&mut run.out);
+        }
         if run.out.has_news() || !run.out.errors.is_empty() {
             run.hand_over_in(imap, SyncStep::new(SyncStage::Updating, &label(remote), 0, 0));
         }
@@ -108,6 +125,9 @@ pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mail
     }
     if !request.places.is_empty() && !run.cancelled() {
         let alive = push.places(imap, &mut run.out);
+        if !alive {
+            push.tell_given(&mut run.out);
+        }
         if run.out.has_news() || !run.out.errors.is_empty() {
             run.hand_over_in(imap, SyncStep::new(SyncStage::Updating, "", 0, 0));
         }
@@ -115,7 +135,162 @@ pub(crate) fn push(run: &mut Run, imap: &mut Imap<Stream<'_>>, mailboxes: &[Mail
             return None;
         }
     }
+    // A folder whose moved message had gone is told if this run made, for another folder, the
+    // mailbox it would be made as.
+    if push.tell_given(&mut run.out) {
+        run.hand_over_in(imap, SyncStep::new(SyncStage::Updating, "", 0, 0));
+    }
     Some(push.arrived)
+}
+
+/// The folders made here that wait for a mailbox the server lists already, each with that
+/// mailbox (#2036). A run made the mailbox for the mail moved into the folder and ended before
+/// what it brought back was kept, so the folder follows nothing yet. It is told so in the piece
+/// that hands over the list ([`SyncResult::created`], which the mailbox here takes in before the
+/// list), so that no other folder is made here for that mailbox: that folder would take the
+/// server's copies of the mail (here twice), and the waiting one could never have its mailbox
+/// ("it has another folder of that name" at every run).
+///
+/// Worked out as the push will ([`Push::name_below`], [`Push::already_there`]) for the moves and
+/// places of this run's request into ordinary folders that follow no mailbox, with the server's
+/// personal namespace (`personal`, RFC 2342). They are taken in the order the push takes them:
+/// the moves by the mailbox they leave, each in the order it is first spoken of, then the places,
+/// then the moves out of a mailbox the server doesn't list (the push makes none of them). A
+/// mailbox that more than one folder here would be made as (two names here can make one there) is
+/// the first one's whose mail it holds ([`Push::holds_mail_of`]): the run that made it made it
+/// for the first folder whose mail it came to, which can be a later one, when the messages moved
+/// into an earlier one had gone from where they were, say. A copy put there from here, by the
+/// marker it carries ([`Push::holds_placed`]), says whose it is before a moved message does
+/// ([`Push::holds_moved`]): only that folder's copy carries its marker, while a moved message is
+/// known by its Message-ID, which another message can have too (that copy itself, say). When it
+/// holds none of theirs, it is the first one's. The push tells the others that the server has
+/// another folder of that name.
+///
+/// A mailbox the server says is for a standard folder's job (`standard`, [`kinds::designated`]),
+/// such as its junk, is the list's to give (to the folder of that kind here, when that one follows
+/// no other mailbox), unless it holds mail of a folder made here that it would be made for. Then a
+/// run that was cut off made it for that folder and put the mail there, and the server took the
+/// name for that job (as a server that marks well-known names does): it is that folder's, found as
+/// above when more than one would be made as it ([`Push::holds_mail_of`]), as when that run's
+/// answer is kept, and the mail is not taken in a second time by the folder of that kind.
+/// Only these looks ask the server anything here: in a standard folder's mailbox, and in one the
+/// server lists that more than one folder here would be made as. `Err`: the connection went while
+/// looking, with the name of the mailbox being read; nothing is decided then.
+pub(crate) fn already_made(
+    imap: &mut Imap<Stream<'_>>,
+    request: &SyncRequest,
+    mailboxes: &[Mailbox],
+    personal: Option<&Namespace>,
+    standard: HashSet<String>,
+) -> Result<AlreadyMade, (String, NetError)> {
+    let mut push = Push {
+        personal_prefix: personal.map(|ns| ns.prefix.clone()).unwrap_or_default(),
+        personal_delimiter: personal.and_then(|ns| ns.delimiter),
+        standard,
+        ..Push::new(request, mailboxes)
+    };
+    // (A standard folder that follows no mailbox is given the server's mailbox of its kind by
+    // the list itself; Gmail's archive is the push's to work out, for it asks the server first.)
+    let unmade: HashSet<Id> = request.folders.iter().filter(|f| f.remote.is_empty() && f.kind == FolderKind::Custom).map(|f| f.id).collect();
+    // A move out of a mailbox the push makes nothing in ([`Push::changes_in`]) comes last.
+    let (made_now, waiting): (Vec<&RemoteOp>, Vec<&RemoteOp>) = in_push_order(request).into_iter().partition(|op| push.changes_in(op.mailbox()));
+    let places = request.places.iter().take(MAX_PLACES).map(|place| (place.to.as_str(), place.to_folder, place.create.as_slice()));
+    let mut seen: HashSet<Id> = HashSet::new();
+    // The folders, in that order, with the mailbox each would be made as, and the name here of
+    // the one the server lists under that name.
+    let mut waiting_folders: Vec<(Id, String, String, Option<String>)> = Vec::new();
+    for (to, folder, create) in made_now.into_iter().filter_map(moved).chain(places).chain(waiting.into_iter().filter_map(moved)) {
+        if create.is_empty() || !unmade.contains(&folder) || !seen.insert(folder) {
+            continue;
+        }
+        let Ok((raw, remote)) = push.name_below(to, create) else { continue };
+        let listed = push.listed_under(&raw, &remote).map(kinds::remote_name);
+        waiting_folders.push((folder, raw, remote, listed));
+    }
+    // The waiting folders by the mailbox the server lists under the name each would be made as,
+    // in their order: the ones that could have the same mailbox, found without going through all.
+    let mut by_listed: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, (.., listed)) in waiting_folders.iter().enumerate() {
+        if let Some(listed) = listed {
+            by_listed.entry(listed.as_str()).or_default().push(at);
+        }
+    }
+    // The standard folders' mailboxes that hold none of the mail of the folders that would be made
+    // as them: the list's.
+    let mut left: HashSet<String> = HashSet::new();
+    let mut made = AlreadyMade::default();
+    for (at, (folder, raw, remote, _)) in waiting_folders.iter().enumerate() {
+        // Given already: the mailbox an earlier folder here would be made as holds this one's mail.
+        if push.destinations.contains_key(folder) {
+            continue;
+        }
+        // This folder and the ones after it that would be made as the mailbox the server lists as
+        // `listed`, in their order.
+        let candidates = |listed: &str| -> Vec<Id> {
+            let after = by_listed.get(listed).into_iter().flatten().filter(|&&i| i > at).filter_map(|&i| waiting_folders.get(i).map(|w| w.0));
+            std::iter::once(*folder).chain(after).collect()
+        };
+        // A standard folder's mailbox is the first of these folders' whose mail it holds.
+        let mut owner = None;
+        if let Some(there) = push.standard_for(raw, remote, *folder) {
+            if left.contains(&there.remote) {
+                continue;
+            }
+            let Some(holder) = push.holds_mail_of(imap, &candidates(&there.remote), &there)? else {
+                left.insert(there.remote);
+                continue;
+            };
+            push.standard.remove(&there.remote);
+            owner = Some(holder);
+        }
+        // One that an earlier folder of these has is another's ([`Push::taken`]).
+        let Some(Ok(there)) = push.already_there(raw, remote, *folder) else { continue };
+        // Any other is the first of these folders' whose mail it holds, when more than one would be
+        // made as it; this one's when it holds none of theirs.
+        let owner = match owner {
+            Some(owner) => owner,
+            None => {
+                let candidates = candidates(&there.remote);
+                if candidates.len() > 1 { push.holds_mail_of(imap, &candidates, &there)?.unwrap_or(*folder) } else { *folder }
+            }
+        };
+        made.created.push(Created { folder: owner, remote: there.remote.clone() });
+        push.destinations.insert(owner, Some(there));
+    }
+    made.destinations = push.destinations.into_iter().filter_map(|(folder, there)| Some((folder, there?))).collect();
+    made.standard = push.standard;
+    Ok(made)
+}
+
+/// Where a move goes: as [`RemoteOp::Move`] says it, and the local folder.
+fn moved(op: &RemoteOp) -> Option<(&str, Id, &[String])> {
+    match op {
+        RemoteOp::Move { to, to_folder, create, .. } => Some((to.as_str(), *to_folder, create.as_slice())),
+        _ => None,
+    }
+}
+
+/// The request's changes in the order the push makes them: by the mailbox they are made in, each
+/// in the order it is first spoken of (as many as one run makes).
+fn in_push_order(request: &SyncRequest) -> Vec<&RemoteOp> {
+    let mut ops: Vec<&RemoteOp> = request.ops.iter().take(MAX_OPS).collect();
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    for op in &ops {
+        let next = first.len();
+        first.entry(op.mailbox()).or_insert(next);
+    }
+    ops.sort_by_key(|op| first.get(op.mailbox()).copied());
+    ops
+}
+
+/// What [`already_made`] found: the folders here to be told they have their mailbox, and that
+/// mailbox as the push's destination for each, which the push then neither works out nor tells
+/// again; and the mailboxes the list gives standard folders here, which the push gives no other.
+#[derive(Default)]
+pub(crate) struct AlreadyMade {
+    pub(crate) created: Vec<Created>,
+    destinations: HashMap<Id, Destination>,
+    standard: HashSet<String>,
 }
 
 /// Where the messages moved to a local folder go on the server.
@@ -137,13 +312,57 @@ struct Push<'a> {
     uidplus: bool,
     /// The server is Gmail's, or works as it does (`X-GM-EXT-1`): see the module's notes.
     gmail: bool,
+    /// Personal IMAP namespace prefix (RFC 2342), e.g. `"INBOX."`, or empty when none.
+    personal_prefix: String,
+    /// Hierarchy delimiter from `NAMESPACE`, if any.
+    personal_delimiter: Option<char>,
     /// The destination worked out for each local folder; `None` for one that can't be had (the
     /// reason was reported once).
     destinations: HashMap<Id, Option<Destination>>,
+    /// The mailboxes, by their names here, that the server says are for a standard folder's job
+    /// ([`kinds::designated`]): the list's to give (to the folder of that kind here, when that one
+    /// follows no other mailbox), never a waiting ordinary folder's. ([`already_made`] leaves out
+    /// one it found to hold such a folder's mail.)
+    standard: HashSet<String>,
     arrived: Arrived,
     /// The destination open to be looked in for copies put there before ([`Push::copies`]): its
     /// name as the server writes it, and the `UIDVALIDITY` it was opened with.
     searching: Option<(String, u32)>,
+    /// Folders waiting for a mailbox the server didn't list, noted by [`Push::adopt`] once for
+    /// each move into them whose message had gone, with that mailbox's name here: told at the end
+    /// of the push if this run made it for another folder ([`Push::tell_given`]).
+    not_listed: Vec<(Id, String)>,
+    /// The folders that only exist here and that this run's moves and places go to, by the path
+    /// those name for them (`to` and `create`, as [`RemoteOp::Move`] says it): the first one's.
+    paths: HashMap<(&'a str, &'a [String]), Id>,
+}
+
+impl<'a> Push<'a> {
+    /// A push of `request`'s changes, as the server's `mailboxes` were listed, before the server
+    /// is asked what it can do.
+    fn new(request: &'a SyncRequest, mailboxes: &'a [Mailbox]) -> Push<'a> {
+        let moves = request.ops.iter().take(MAX_OPS).filter_map(moved);
+        let places = request.places.iter().take(MAX_PLACES).map(|place| (place.to.as_str(), place.to_folder, place.create.as_slice()));
+        let mut paths = HashMap::new();
+        for (to, folder, create) in moves.chain(places).filter(|(_, _, create)| !create.is_empty()) {
+            paths.entry((to, create)).or_insert(folder);
+        }
+        Push {
+            request,
+            mailboxes,
+            paths,
+            can_move: false,
+            uidplus: false,
+            gmail: false,
+            personal_prefix: String::new(),
+            personal_delimiter: None,
+            destinations: HashMap::new(),
+            standard: HashSet::new(),
+            arrived: Arrived::new(),
+            searching: None,
+            not_listed: Vec::new(),
+        }
+    }
 }
 
 /// Note a problem that ends the work on a mailbox: what couldn't be done, and `error`, why.
@@ -289,7 +508,14 @@ impl<'a> Push<'a> {
             let RemoteOp::Move { message, from, uid, to_folder, .. } = op else { continue };
             if !present.contains(uid) {
                 self.adopt(op, result);
-                result.moved.push(Moved { message: *message, from: from.clone(), uid: *uid, to_folder: *to_folder, ..Default::default() });
+                result.moved.push(Moved {
+                    message: *message,
+                    from: from.clone(),
+                    uid: *uid,
+                    to_folder: *to_folder,
+                    gone: true,
+                    ..Default::default()
+                });
                 continue;
             }
             match batches.iter_mut().find(|(folder, _)| folder == to_folder) {
@@ -357,7 +583,7 @@ impl<'a> Push<'a> {
             let Some(RemoteOp::Move { message, from, to_folder, .. }) = by_uid.get(uid) else { continue };
             let new_uid = new_uids.get(uid).copied().unwrap_or(0);
             let uid_validity = if new_uid == 0 { 0 } else { copied.uid_validity };
-            result.moved.push(Moved { message: *message, from: from.clone(), uid: *uid, to_folder: *to_folder, new_uid, uid_validity });
+            result.moved.push(Moved { message: *message, from: from.clone(), uid: *uid, to_folder: *to_folder, new_uid, uid_validity, gone: false });
             if new_uid != 0 {
                 self.arrived.entry(destination.remote.clone()).or_default().push((uid_validity, new_uid));
             }
@@ -666,7 +892,8 @@ impl<'a> Push<'a> {
     }
 
     /// The messages in the destination's mailbox whose header field `key.0` has `key.1` in it (a
-    /// message's `Message-ID` as it is written, or a copy's marker) that the mailbox here doesn't
+    /// message's `Message-ID`, as it is written or without its angle brackets, or a copy's marker)
+    /// that the mailbox here doesn't
     /// know (no message of the folder has that UID) and this run hasn't put there, with the
     /// mailbox's `UIDVALIDITY`. `Ok(None)`: they can't be looked for (no key, one that can't be
     /// asked for, the server won't say, or the mailbox is numbered anew); `Err`: the connection
@@ -724,9 +951,10 @@ impl<'a> Push<'a> {
     }
 
     /// See [`destination`](Self::destination). `Err` is what to tell the owner, and whether the
-    /// connection is still good.
+    /// connection is still good. A mailbox made is the folder's from then on
+    /// ([`Push::destinations`]), also when the connection is lost after that.
     fn find_destination(
-        &self,
+        &mut self,
         imap: &mut Imap<Stream<'_>>,
         to: &str,
         to_folder: Id,
@@ -749,18 +977,30 @@ impl<'a> Push<'a> {
             result.created.push(Created { folder: to_folder, remote: destination.remote.clone() });
             return Ok(destination);
         }
+        // Made in this run for another folder here, whose name makes the same one there.
+        if self.given(&remote, to_folder) {
+            return Err(another_of_that_name(&remote));
+        }
+        // Never inside a mailbox the folder above, which waits too, can't have.
+        if let Some(above) = self.kept_above(to, create) {
+            return Err(another_of_that_name(&above));
+        }
         if let Err(e) = imap.create(&raw) {
             let e = NetError::from(e);
             return Err((because(said!("Couldn't make the folder \"{name}\" on the server", name = shown(&remote)), &e), !e.is_fatal()));
         }
         result.created.push(Created { folder: to_folder, remote: remote.clone() });
+        let made = Destination { raw, remote };
+        // Given now, so that a folder waiting for the same name is told even when the connection
+        // goes next ([`Push::tell_given`]).
+        self.destinations.insert(to_folder, Some(made.clone()));
         // So that other mail programs list it too. A server that keeps no such list loses nothing.
-        if let Err(e) = imap.subscribe(&raw)
+        if let Err(e) = imap.subscribe(&made.raw)
             && NetError::from(e.clone()).is_fatal()
         {
-            return Err((because(said!("Couldn't make the folder \"{name}\" on the server", name = shown(&remote)), &e.into()), false));
+            return Err((because(said!("Couldn't make the folder \"{name}\" on the server", name = shown(&made.remote)), &e.into()), false));
         }
-        Ok(Destination { raw, remote })
+        Ok(made)
     }
 
     /// Where the messages archived here go at Gmail when the local folder `to_folder` is the
@@ -788,6 +1028,44 @@ impl<'a> Push<'a> {
         self.mailboxes.iter().find(|m| kinds::remote_name(m) == remote)
     }
 
+    /// The mailbox the server lists under the name one would be made with ([`Push::name_below`]):
+    /// `raw` as the server writes it, `remote` as it is known here.
+    fn listed_under(&self, raw: &str, remote: &str) -> Option<&'a Mailbox> {
+        self.mailboxes.iter().find(|m| m.raw == raw || kinds::remote_name(m) == remote)
+    }
+
+    /// Whether the push makes changes in mailbox `remote`, as far as the list says: it lists it,
+    /// and not as one that can't be opened. ([`Push::mailbox`] can still find it can't be opened,
+    /// or has started a new life.)
+    fn changes_in(&self, remote: &str) -> bool {
+        self.mailboxes.iter().any(|m| kinds::selectable(m) && kinds::remote_name(m) == remote)
+    }
+
+    /// For a folder that only exists here, made `create` below `to`: the mailbox for a level above
+    /// it, one that a folder here waits for too, that the folder of that level can't have, so
+    /// nothing is made inside it. The server lists it as one for a standard folder's job
+    /// ([`Push::standard`]); or another folder here has it: one that follows it, or one this run
+    /// gave it to, whether the server listed it or this run made it. The folder of that level is
+    /// known by the path its own moves and places name ([`Push::paths`]); when it has none in this
+    /// run, no mailbox was given to it, and any folder that has the mailbox is another.
+    fn kept_above(&self, to: &str, create: &[String]) -> Option<String> {
+        (1..create.len()).find_map(|levels| {
+            let (raw, remote) = self.name_below(to, &create[..levels]).ok()?;
+            let listed = self.listed_under(&raw, &remote);
+            let name = listed.map_or(remote, kinds::remote_name);
+            if listed.is_some() && self.standard.contains(&name) {
+                return Some(name);
+            }
+            let another = match self.paths.get(&(to, &create[..levels])) {
+                Some(level) => self.taken(&name, *level),
+                None => {
+                    self.request.folders.iter().any(|f| f.remote == name) || self.destinations.values().flatten().any(|there| there.remote == name)
+                }
+            };
+            another.then_some(name)
+        })
+    }
+
     /// The mailbox to make for a folder that only exists here, `create` below `to` (see
     /// [`RemoteOp::Move`]): its name as the server wants it, and as it will be known here.
     fn name_below(&self, to: &str, create: &[String]) -> Result<(String, String), (Text, bool)> {
@@ -795,7 +1073,8 @@ impl<'a> Push<'a> {
         // server's own separator.
         let (mut raw, delimiter) = if to.is_empty() {
             let inbox = self.mailboxes.iter().find(|m| kinds::is_inbox(m)).and_then(|m| m.delimiter);
-            (String::new(), inbox.or_else(|| self.mailboxes.iter().find_map(|m| m.delimiter)).unwrap_or('/'))
+            let delimiter = self.personal_delimiter.or(inbox).or_else(|| self.mailboxes.iter().find_map(|m| m.delimiter)).unwrap_or('/');
+            (self.personal_prefix.clone(), delimiter)
         } else {
             let parent = self.listed(to).ok_or_else(|| gone(to))?;
             let Some(delimiter) = parent.delimiter else {
@@ -814,7 +1093,7 @@ impl<'a> Push<'a> {
             if level.is_empty() {
                 return Err(unnamed());
             }
-            if !raw.is_empty() {
+            if !raw.is_empty() && !raw.ends_with(delimiter) {
                 raw.push(delimiter);
             }
             raw.push_str(&encode_utf7(level));
@@ -825,25 +1104,180 @@ impl<'a> Push<'a> {
     }
 
     /// The mailbox the server already has under the name one would be made with for local folder
-    /// `to_folder`; `None` when it has none. It is the folder's, unless it can't be opened or a
-    /// folder here follows it already.
+    /// `to_folder`; `None` when it has none. It is the folder's, unless it can't be opened,
+    /// another folder here has it ([`Push::taken`]), or it is a standard folder's
+    /// ([`Push::standard`]) and `to_folder` is an ordinary one.
     fn already_there(&self, raw: &str, remote: &str, to_folder: Id) -> Option<Result<Destination, (Text, bool)>> {
-        let existing = self.mailboxes.iter().find(|m| m.raw == raw || kinds::remote_name(m) == remote)?;
+        let existing = self.listed_under(raw, remote)?;
         let remote = kinds::remote_name(existing);
-        if !kinds::selectable(existing) || self.request.folders.iter().any(|f| f.id != to_folder && f.remote == remote) {
-            return Some(Err((
-                said!("Couldn't make the folder \"{name}\" on the server: it has another folder of that name", name = shown(&remote)),
-                true,
-            )));
+        let standard = self.standard.contains(&remote) && self.request.folders.iter().any(|f| f.id == to_folder && f.kind == FolderKind::Custom);
+        if !kinds::selectable(existing) || standard || self.taken(&remote, to_folder) {
+            return Some(Err(another_of_that_name(&remote)));
         }
         Some(Ok(Destination { raw: existing.raw.clone(), remote }))
+    }
+
+    /// Whether a folder here other than `to_folder` has the mailbox known here as `remote`: it
+    /// follows it, or this run gave it to it ([`Push::given`]).
+    fn taken(&self, remote: &str, to_folder: Id) -> bool {
+        self.request.folders.iter().any(|f| f.id != to_folder && f.remote == remote) || self.given(remote, to_folder)
+    }
+
+    /// Whether this run gave the mailbox known here as `remote` to a folder here other than
+    /// `to_folder`, as its destination.
+    fn given(&self, remote: &str, to_folder: Id) -> bool {
+        self.destinations.iter().any(|(folder, there)| *folder != to_folder && there.as_ref().is_some_and(|there| there.remote == remote))
+    }
+
+    /// The mailbox [`Push::already_there`] finds for ordinary folder `to_folder` when only its
+    /// being a standard folder's ([`Push::standard`]) keeps it from the folder.
+    fn standard_for(&self, raw: &str, remote: &str, to_folder: Id) -> Option<Destination> {
+        let existing = self.listed_under(raw, remote)?;
+        let remote = kinds::remote_name(existing);
+        let ordinary = self.request.folders.iter().any(|f| f.id == to_folder && f.kind == FolderKind::Custom);
+        (ordinary && kinds::selectable(existing) && self.standard.contains(&remote) && !self.taken(&remote, to_folder))
+            .then(|| Destination { raw: existing.raw.clone(), remote })
+    }
+
+    /// Of local folders `folders`, in that order, the first whose mail mailbox `there` holds: mail
+    /// that waits to go up, put there by a run whose answer was never kept. `None` when it holds
+    /// none of theirs. A folder's mail is looked for in `there`:
+    /// - the copy of a message placed into the folder, by the marker it carries ([`Push::copies`],
+    ///   [`Push::carrying`]): the first few places into the folder, in the order the push puts
+    ///   them;
+    /// - a message moved into the folder, by its Message-ID ([`RemoteOp::Move`]), once it has left
+    ///   the mailbox it was moved from: the first few that have, in the order the push takes them.
+    ///   Whether one has left is asked of the mailbox it was moved from (the push opens it too),
+    ///   until the first few have been looked for. One moved out of a mailbox that isn't listed,
+    ///   can't be opened, has started a new life, or won't say what it holds isn't looked for (one
+    ///   that is empty holds none of them, said or not). Of the messages the search finds, the
+    ///   oldest few are read, and one counts only if it has that Message-ID itself
+    ///   ([`with_message_id`]). A message with no Message-ID, or one the server can't be asked
+    ///   for ([`searchable`]: not plain ASCII, or too long), can't be looked for.
+    ///
+    /// A message another program put there (one the owner moved there on a phone, say) can't be
+    /// told from one that run put there, nor can one moved into another folder here that has the
+    /// same Message-ID (the copies in the Inbox and in Sent of a message sent to oneself). So every
+    /// folder's placed copies are looked for first ([`Push::holds_placed`]), and their moved
+    /// messages only when it holds none of them ([`Push::holds_moved`]).
+    ///
+    /// `Err`: the connection went, with the name of the mailbox being read.
+    fn holds_mail_of(&mut self, imap: &mut Imap<Stream<'_>>, folders: &[Id], there: &Destination) -> Result<Option<Id>, (String, NetError)> {
+        for folder in folders {
+            if self.holds_placed(imap, *folder, there)? {
+                return Ok(Some(*folder));
+            }
+        }
+        for folder in folders {
+            if self.holds_moved(imap, *folder, there)? {
+                return Ok(Some(*folder));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first half of [`Push::holds_mail_of`]: a copy of a message placed into `folder`, by
+    /// the marker it carries.
+    fn holds_placed(&mut self, imap: &mut Imap<Stream<'_>>, folder: Id, there: &Destination) -> Result<bool, (String, NetError)> {
+        let request = self.request;
+        let places = request.places.iter().take(MAX_PLACES).filter(|place| place.to_folder == folder);
+        for place in places.take(MAX_LOOKED_AT) {
+            let Some(marker) = Some(place.marker.as_str()).filter(|m| marked(m)) else { continue };
+            let id = mailcraft_mime::written_message_id(&place.message.message_id).filter(|id| searchable(id));
+            let key = id.map_or((PLACE_HEADER, marker.to_string()), |id| ("Message-ID", id));
+            let went = |e| (there.remote.clone(), e);
+            if let Some((_, uids)) = self.copies(imap, there, folder, Some(&key)).map_err(went)?
+                && self.carrying(imap, &uids, marker).map_err(went)?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The second half of [`Push::holds_mail_of`]: a message moved into `folder` that has left
+    /// the mailbox it was moved from, by its Message-ID.
+    fn holds_moved(&mut self, imap: &mut Imap<Stream<'_>>, folder: Id, there: &Destination) -> Result<bool, (String, NetError)> {
+        let request = self.request;
+        // The messages moved into the folder that can be looked for, by the mailbox they leave, in
+        // the order the push takes them. A header can give the Message-ID without its angle
+        // brackets, and the server finds a part of a header's text: the bare one finds it either
+        // way, and what it finds is read to be sure.
+        let mut sources: Vec<(&str, Vec<(u32, &str)>)> = Vec::new();
+        for op in in_push_order(request) {
+            let RemoteOp::Move { from, uid, to_folder, message_id, .. } = op else { continue };
+            if *to_folder != folder || *uid == 0 || !searchable(bare_message_id(message_id)) {
+                continue;
+            }
+            match sources.iter_mut().find(|(source, _)| *source == from.as_str()) {
+                Some((_, moved)) => moved.push((*uid, message_id)),
+                None => sources.push((from.as_str(), vec![(*uid, message_id)])),
+            }
+        }
+        let mut sought = 0;
+        'sources: for (from, moved) in sources {
+            if sought == MAX_LOOKED_AT {
+                break;
+            }
+            // Its UIDs say which messages they are only in the life of the mailbox they were
+            // learned in.
+            let learned_under = request.folders.iter().find(|f| f.remote == from).map_or(0, |f| f.uid_validity);
+            let Some(source) = self.listed(from).filter(|m| kinds::selectable(m)).map(|m| m.raw.clone()) else { continue };
+            if learned_under == 0 {
+                continue;
+            }
+            let went = |e: NetError| (from.to_string(), e);
+            self.searching = None;
+            let selected = match imap.select(&source, true) {
+                Ok(selected) => selected,
+                Err(e) => {
+                    fatal(e).map_err(went)?;
+                    continue;
+                }
+            };
+            if selected.uid_validity != learned_under {
+                continue;
+            }
+            // The ones still there.
+            let uids: Vec<u32> = moved.iter().map(|(uid, _)| *uid).collect();
+            let mut still: HashSet<u32> = HashSet::new();
+            for (set, _) in uid_sets(&uids) {
+                match imap.uid_fetch_flags(&set) {
+                    Ok(listed) => still.extend(listed.iter().filter(|m| !has(&m.flags, "\\Deleted")).map(|m| m.uid)),
+                    // Some servers refuse to look into an empty mailbox rather than answer with nothing.
+                    Err(ProtoError::Rejected(_)) if selected.exists == 0 => {}
+                    // Another refusal says nothing either way.
+                    Err(e) => {
+                        fatal(e).map_err(went)?;
+                        continue 'sources;
+                    }
+                }
+            }
+            // One that has left is looked for where it was moved to.
+            for (_, id) in moved.iter().filter(|(uid, _)| !still.contains(uid)) {
+                if sought == MAX_LOOKED_AT {
+                    break;
+                }
+                sought += 1;
+                let went = |e| (there.remote.clone(), e);
+                if let Some((_, found)) = self.copies(imap, there, folder, Some(&("Message-ID", bare_message_id(id).to_string()))).map_err(went)?
+                    && with_message_id(imap, &found, id).map_err(went)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// For a move whose message is no longer where it was to be moved from. When the folder it
     /// was moved to only exists here, and the server has the mailbox that would be made for it,
     /// the folder is told so. A run that was cut off after it had made the mailbox and moved
     /// the message leaves just that behind; without the tie, what comes down from the mailbox
-    /// would be taken for another folder's, and the moved message would show twice.
+    /// would be taken for another folder's, and the moved message would show twice. When the
+    /// mailbox can't be the folder's, the owner is told; when the server doesn't list it, the
+    /// owner is told at the end of the push if this run made it for another folder here by then
+    /// ([`Push::tell_given`]).
     fn adopt(&mut self, op: &RemoteOp, result: &mut SyncResult) {
         let RemoteOp::Move { to, to_folder, create, .. } = op else { return };
         if create.is_empty() || self.destinations.contains_key(to_folder) {
@@ -855,11 +1289,73 @@ impl<'a> Push<'a> {
             return;
         }
         let Ok((raw, remote)) = self.name_below(to, create) else { return };
-        if let Some(Ok(destination)) = self.already_there(&raw, &remote, *to_folder) {
-            result.created.push(Created { folder: *to_folder, remote: destination.remote.clone() });
-            self.destinations.insert(*to_folder, Some(destination));
+        match self.already_there(&raw, &remote, *to_folder) {
+            Some(Ok(destination)) => {
+                result.created.push(Created { folder: *to_folder, remote: destination.remote.clone() });
+                self.destinations.insert(*to_folder, Some(destination));
+            }
+            // The mailbox can't be the folder's (another folder here has it): the owner is told,
+            // once, as for a move whose message is still there.
+            Some(Err((line, _))) => {
+                result.problem(line);
+                self.destinations.insert(*to_folder, None);
+            }
+            // Not in the list, which is from before the push: this run may have made it for
+            // another folder here whose name makes the same one there, or may yet. Asked once
+            // the moves and places are done.
+            None => self.not_listed.push((*to_folder, remote)),
         }
     }
+
+    /// Tell each folder [`Push::adopt`] found waiting for a mailbox the server didn't list, when
+    /// this run made that mailbox for another folder here, before or after ([`Push::given`]):
+    /// once, as when its message is still there. Asked when the moves and places are done, or
+    /// the connection is lost, so that which of the two folders' moves came first makes no
+    /// difference. Whether anything was said.
+    fn tell_given(&mut self, result: &mut SyncResult) -> bool {
+        let mut told = false;
+        for (folder, remote) in std::mem::take(&mut self.not_listed) {
+            if !self.destinations.contains_key(&folder) && self.given(&remote, folder) {
+                result.problem(another_of_that_name(&remote).0);
+                self.destinations.insert(folder, None);
+                told = true;
+            }
+        }
+        told
+    }
+}
+
+/// A Message-ID without the white space and angle brackets at its ends.
+fn bare_message_id(id: &str) -> &str {
+    id.trim().trim_start_matches('<').trim_end_matches('>')
+}
+
+/// Whether one of `uids`, messages of the open mailbox, has `id` for its Message-ID, read as a
+/// message coming down is ([`mailcraft_mime::parse_fetched`]): `id` as it is kept here (a message
+/// that came down has it as the server does), or without the angle brackets at its ends (a copy
+/// put there from here has it as [`mailcraft_mime::written_message_id`] wrote it). The oldest few
+/// are looked at: a copy a run made there came before anything filed there since. One whose
+/// Message-ID only has `id` in it never has. `Err`: the connection went, and why.
+fn with_message_id(imap: &mut Imap<Stream<'_>>, uids: &[u32], id: &str) -> Result<bool, NetError> {
+    for uid in uids.iter().take(MAX_LOOKED_AT) {
+        match imap.uid_fetch_header(*uid) {
+            Ok(Some(fetched)) => {
+                let found = mailcraft_mime::parse_fetched(fetched.body.as_deref().unwrap_or_default()).message_id;
+                if found == id || found == bare_message_id(id) {
+                    return Ok(true);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => fatal(e)?,
+        }
+    }
+    Ok(false)
+}
+
+/// What the owner is told when the mailbox a folder made here would be made as is another
+/// folder's.
+fn another_of_that_name(remote: &str) -> (Text, bool) {
+    (said!("Couldn't make the folder \"{name}\" on the server: it has another folder of that name", name = shown(remote)), true)
 }
 
 /// What the owner is told when the mailbox that messages were to go to isn't there.

@@ -275,3 +275,167 @@ fn an_exchange_password_is_kept_once_the_server_answers_with_its_folders() {
     assert_eq!(kept(&a, &store, id), None);
     assert!(!a.passwords.contains_key(&id), "the next Send/Receive asks");
 }
+
+#[test]
+fn typed_imap_auth_verdict_preserves_service_failures_and_forgets_persistent_refusal() {
+    for refused in [false, true] {
+        let store = Store::default();
+        let (mut app, id, pipe) = imap_run(&store);
+        send(&mut app, &pipe, piece(id, SyncStage::Listed, &[]));
+        assert_eq!(kept(&app, &store, id).as_deref(), Some(TYPED));
+        send(
+            &mut app,
+            &pipe,
+            SyncResult {
+                account: id,
+                auth_refused: Some(refused),
+                errors: vec![if refused { "credentials were rejected" } else { "sign-in service unavailable; sign in transport interrupted" }.into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(kept(&app, &store, id).is_none(), refused);
+        assert_eq!(app.passwords.contains_key(&id), !refused);
+        assert!(app.has_sync_problems());
+    }
+}
+
+#[test]
+fn a_refusal_before_an_unsuccessful_retry_prevents_a_later_round_from_using_the_saved_password() {
+    let store = Store::default();
+    let (mut app, id, pipe) = imap_run(&store);
+    let key = MailApp::secret_key("password", app.session.mailbox.account(id).unwrap());
+    store.set(&key, TYPED).unwrap();
+    // The network host retains the original explicit refusal when its replacement
+    // never authenticates. It must not emit an accepted/Listed stage in between.
+    send(
+        &mut app,
+        &pipe,
+        SyncResult { account: id, auth_refused: Some(true), errors: vec!["server refused the password".into()], ..Default::default() },
+    );
+    assert_eq!(store.get(&key), None);
+    assert!(!app.passwords.contains_key(&id));
+    assert!(!app.syncing());
+    pipe.lock().unwrap().take();
+    for _ in 0..2 {
+        app.dialog = None;
+        let answer = app.execute("ui.sync", json!({"account": id})).unwrap();
+        assert!(answer["pending"] == "secrets" || answer["pending"] == "password");
+        crate::secret_read_tests::settle(&mut app);
+        assert_eq!(app.dialog.as_ref().map(|dialog| dialog.name()), Some("password"));
+        assert!(!app.syncing());
+        assert!(!app.can_sync_quietly(id));
+        assert!(pipe.lock().unwrap().is_none(), "later rounds cannot reach the network worker before a password is supplied");
+    }
+}
+
+#[test]
+fn typed_smtp_refusal_is_not_cleared_by_later_imap_success() {
+    let store = Store::default();
+    let (mut app, id, pipe) = imap_run(&store);
+    let key = MailApp::secret_key("password", app.session.mailbox.account(id).unwrap());
+    store.set(&key, TYPED).unwrap();
+    send(
+        &mut app,
+        &pipe,
+        SyncResult { account: id, partial: true, auth_refused: Some(true), errors: vec!["outgoing refusal".into()], ..Default::default() },
+    );
+    let mut accepted = piece(id, SyncStage::Listed, &[]);
+    accepted.auth_refused = Some(false);
+    send(&mut app, &pipe, accepted);
+    send(&mut app, &pipe, SyncResult { account: id, auth_refused: Some(false), ..Default::default() });
+    assert_eq!(store.get(&key), None);
+    assert!(!app.passwords.contains_key(&id));
+}
+
+/// An IMAP account whose outgoing server signs in with a name and password of its own (#1089),
+/// with mail waiting to go and a Send/Receive of it under way.
+fn own_outgoing_run(store: &Store) -> (MailApp, u64, Pipe<SyncResult>) {
+    let mut a = app(store);
+    let pipe: Pipe<SyncResult> = Pipe::default();
+    let feed = pipe.clone();
+    a.services.sync = Some(Box::new(move |_: SyncRequest| {
+        let (tx, rx) = mpsc::channel();
+        *feed.lock().unwrap() = Some(tx);
+        rx
+    }));
+    let added = a.execute(
+        "account.add",
+        json!({"email": "avery@mail.example", "incoming": {"host": "imap.mail.example", "port": 993}, "outgoing": {"host": "smtp.mail.example", "port": 465}}),
+    );
+    let id = added.unwrap()["id"].as_u64().unwrap();
+    a.execute("account.edit", json!({"id": id, "outgoingOwnSignIn": true, "outgoingUsername": "relay@mail.example"})).unwrap();
+    a.adopt_outgoing_password(id, "relay-secret".into());
+    let outbox = a.session.mailbox.folder_of_kind(id, mailcraft_model::FolderKind::Outbox).unwrap();
+    let waiting = mailcraft_model::Message {
+        account: id,
+        folder: outbox,
+        to: vec![mailcraft_model::Address::new("Bob", "bob@example.org")],
+        subject: "Waiting".into(),
+        ..Default::default()
+    };
+    a.session.mailbox.add_message(waiting).unwrap();
+    assert_eq!(a.execute("ui.sync", json!({"account": id, "password": TYPED})).unwrap()["started"], true);
+    (a, id, pipe)
+}
+
+fn smtp_kept(a: &MailApp, store: &Store, id: u64) -> Option<String> {
+    store.get(&MailApp::secret_key("smtp", a.session.mailbox.account(id).unwrap()))
+}
+
+#[test]
+fn both_servers_refusing_forgets_both_passwords_and_one_refusing_only_its_own() {
+    // Both refused in one run: neither password is sent again.
+    let store = Store::default();
+    let (mut a, id, pipe) = own_outgoing_run(&store);
+    let refused =
+        SyncResult { account: id, auth_refused: Some(true), smtp_auth_refused: Some(true), errors: vec!["refused".into()], ..Default::default() };
+    send(&mut a, &pipe, refused);
+    assert!(!a.passwords.contains_key(&id) && !a.outgoing_passwords.contains_key(&id));
+    // Only the outgoing server refused: the incoming password it let in stays.
+    let store = Store::default();
+    let (mut a, id, pipe) = own_outgoing_run(&store);
+    let refused =
+        SyncResult { account: id, auth_refused: Some(false), smtp_auth_refused: Some(true), errors: vec!["refused".into()], ..Default::default() };
+    send(&mut a, &pipe, refused);
+    assert!(a.passwords.contains_key(&id) && !a.outgoing_passwords.contains_key(&id));
+}
+
+#[test]
+fn an_outgoing_password_the_server_took_is_kept_when_the_run_is_called_off_later() {
+    let store = Store::default();
+    let (mut a, id, pipe) = own_outgoing_run(&store);
+    send(&mut a, &pipe, SyncResult { account: id, smtp_signed_in: Some(true), stopped: true, auth_refused: Some(false), ..Default::default() });
+    assert_eq!(smtp_kept(&a, &store, id).as_deref(), Some("relay-secret"));
+}
+
+#[test]
+fn a_verdict_on_the_outgoing_sign_in_is_for_the_name_the_run_used() {
+    let store = Store::default();
+    let (mut a, id, pipe) = own_outgoing_run(&store);
+    // The name changes while the run is under way, and the same password is typed for it.
+    a.execute("account.edit", json!({"id": id, "outgoingUsername": "other@mail.example"})).unwrap();
+    a.adopt_outgoing_password(id, "relay-secret".into());
+    let refused =
+        SyncResult { account: id, auth_refused: Some(false), smtp_auth_refused: Some(true), errors: vec!["refused".into()], ..Default::default() };
+    send(&mut a, &pipe, refused);
+    assert_eq!(a.outgoing_passwords.get(&id).map(String::as_str), Some("relay-secret"), "the new name's password is not the refused one's");
+}
+
+#[test]
+fn undoing_an_outgoing_name_change_keeps_the_incoming_password() {
+    let store = Store::default();
+    let mut a = app(&store);
+    let added = a.execute(
+        "account.add",
+        json!({"email": "avery@mail.example", "incoming": {"host": "imap.mail.example", "port": 993}, "outgoing": {"host": "smtp.mail.example", "port": 465}}),
+    );
+    let id = added.unwrap()["id"].as_u64().unwrap();
+    a.execute("account.edit", json!({"id": id, "outgoingOwnSignIn": true, "outgoingUsername": "relay@mail.example"})).unwrap();
+    a.adopt_password(id, TYPED.into());
+    a.adopt_outgoing_password(id, "relay-secret".into());
+    a.execute("account.edit", json!({"id": id, "outgoingUsername": "other@mail.example"})).unwrap();
+    a.adopt_outgoing_password(id, "other-secret".into());
+    a.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(a.passwords.get(&id).map(String::as_str), Some(TYPED));
+    assert!(!a.outgoing_passwords.contains_key(&id));
+}

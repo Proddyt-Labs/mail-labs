@@ -20,8 +20,15 @@ fn named(v: &Value) -> Result<mailcraft_model::Id, CmdError> {
 /// (no Bcc, none of the owner's marks, only the headers that came with it).
 pub(super) fn attach_item(s: &mut Session, v: &Value) -> CmdResult {
     let id = named(v)?;
-    if s.mailbox.message(id).is_none() {
-        return Err(failed!("no message with id {id}", id));
+    let m = s.mailbox.message(id).ok_or_else(|| failed!("no message with id {id}", id))?;
+    // Only its headers and a preview are here (#653): attached, that would go out as the
+    // message, without its files. As Reply and Forward refuse it for an IMAP account's message;
+    // the window fetches it first (`needs_whole`), a CLI, MCP or agent call gets this refusal.
+    if m.unfetched && s.mailbox.account(m.account).is_some_and(|a| a.kind == mailcraft_model::AccountKind::Imap) {
+        return Err(failed!(
+            "“{subject}” isn't downloaded yet: open it once you're online, then forward it as an attachment",
+            subject = super::subject_of(m)
+        ));
     }
     let a = eml_attachment(s, id)?;
     add(s, a)

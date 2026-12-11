@@ -20,8 +20,9 @@
 //!   Not the address (only its hash: the folder doesn't list what was read), not the message,
 //!   not who sent it, nothing a server said besides the bytes. The same picture at two addresses
 //!   is one file.
-//! - **Only pictures:** bytes are kept when they begin as a PNG, a JPEG, a GIF or a WebP does
-//!   (or an ICO, a web site's icon, for a sender's picture: [`Cache::get_as`]) and are no
+//! - **Only pictures:** bytes are kept when they begin as a PNG, a JPEG, a GIF, a WebP or an SVG
+//!   drawing does (#565; or an ICO, a web site's icon, for a sender's picture, which is never a
+//!   drawing: [`Cache::get_as`]) and are no
 //!   larger than a download may be; the window, which decodes them, takes back what turns
 //!   out to be none ([`Cache::forget`]). Nothing here is ever run, opened by another program on
 //!   our say-so, or served to anyone: a file is read back as bytes, and only when it is a plain
@@ -116,6 +117,9 @@ pub struct Cache {
     /// MailCraft's data is being removed from this computer (#177): nothing is written any more,
     /// whatever download is still in flight.
     stopped: AtomicBool,
+    /// The owner turned off keeping pictures on this computer (#1346): nothing is read or
+    /// written, and a download already in flight is not kept. Shared with the window.
+    memory_only: Arc<AtomicBool>,
 }
 
 /// The time, in Unix seconds.
@@ -123,8 +127,15 @@ fn clock() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
-/// Whether bytes begin the way a picture that is shown begins: PNG, JPEG, GIF or WebP.
+/// Whether bytes begin the way a picture of a message that is shown begins: PNG, JPEG, GIF, WebP
+/// or an SVG drawing (#565).
 pub fn looks_like_a_picture(bytes: &[u8]) -> bool {
+    looks_like_a_raster(bytes) || mailcraft_ui_egui::looks_like_svg(bytes)
+}
+
+/// Whether bytes begin the way a PNG, JPEG, GIF or WebP does: a picture of pixels, as a sender's
+/// picture is ([`crate::sender_images`]).
+pub fn looks_like_a_raster(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(b"\xff\xd8\xff")
         || bytes.starts_with(b"GIF87a")
@@ -225,6 +236,7 @@ impl Cache {
             max_total: max_total.min(MAX_TOTAL),
             ahead: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
+            memory_only: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -236,6 +248,15 @@ impl Cache {
 
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// The switch the window sets when the owner turns off keeping pictures (#1346).
+    pub fn memory_only_switch(&self) -> Arc<AtomicBool> {
+        self.memory_only.clone()
+    }
+
+    fn is_memory_only(&self) -> bool {
+        self.memory_only.load(Ordering::SeqCst)
     }
 
     /// The time as this cache has it, in Unix seconds.
@@ -308,6 +329,9 @@ impl Cache {
     /// site's icon as well (`sender_images`).
     pub fn get_as(&self, url: &str, looks: fn(&[u8]) -> bool) -> Option<Vec<u8>> {
         let address = key(url)?;
+        if self.is_memory_only() {
+            return None;
+        }
         let entry = {
             let mut state = self.lock();
             let entry = *state.entries.get(&address)?;
@@ -359,11 +383,18 @@ impl Cache {
     /// [`Cache::put`], with `looks` saying what begins as a picture ([`Cache::get_as`]).
     pub fn put_as(self: &Arc<Self>, url: &str, bytes: &[u8], looks: fn(&[u8]) -> bool) -> bool {
         let Some(address) = key(url) else { return false };
-        if self.is_stopped() || bytes.is_empty() || bytes.len() > MAX_PICTURE || bytes.len() as u64 > self.max_total || !looks(bytes) {
+        if self.is_stopped()
+            || self.is_memory_only()
+            || bytes.is_empty()
+            || bytes.len() > MAX_PICTURE
+            || bytes.len() as u64 > self.max_total
+            || !looks(bytes)
+        {
             return false;
         }
         let content = Digest::of(bytes);
-        if self.is_stopped() {
+        // Checked again just before the write: the owner may have turned keeping off meanwhile.
+        if self.is_stopped() || self.is_memory_only() {
             return false;
         }
         if let Err(e) = self.write(&content, bytes) {
@@ -535,7 +566,9 @@ impl Cache {
     /// The folder is not made for it: keeping a picture makes it, and an index of a folder
     /// that is gone (cleared, or taken away under us) names nothing worth writing down.
     fn write_index(&self, now: bool) -> bool {
-        if self.is_stopped() {
+        // Keeping turned off (#1346): nothing is written; `dirty` stays, so the index is written
+        // once keeping is on again.
+        if self.is_stopped() || self.is_memory_only() {
             return true;
         }
         let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
@@ -624,16 +657,28 @@ impl mailcraft_ui_egui::PictureCache for Kept {
 
 /// Download the picture at `url`, or take it from `cache` when it is kept there; what was
 /// downloaded is kept for the next time. On a background thread: it waits for the network.
-pub fn picture(url: &str, cache: Option<&Arc<Cache>>) -> Result<Vec<u8>, String> {
+/// Not `keep`: a picture of an opened Encrypted message (#2413), the cache is neither looked in
+/// nor written to, as when keeping pictures is off (#1346).
+pub fn picture(url: &str, cache: Option<&Arc<Cache>>, keep: bool) -> Result<Vec<u8>, String> {
+    picture_with(url, cache, keep, |url| mailcraft_net::pictures::fetch(url).map_err(|e| e.to_string()))
+}
+
+/// [`picture`], downloading with `fetch`.
+fn picture_with(url: &str, cache: Option<&Arc<Cache>>, keep: bool, fetch: impl FnOnce(&str) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    let cache = cache.filter(|_| keep);
     if let Some(bytes) = cache.and_then(|cache| cache.get(url)) {
         return Ok(bytes);
     }
-    let bytes = mailcraft_net::pictures::fetch(url).map_err(|e| e.to_string())?;
+    let bytes = fetch(url)?;
     if let Some(cache) = cache {
         cache.put(url, &bytes);
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+#[path = "picture_memory_tests.rs"]
+mod memory_tests;
 
 #[cfg(test)]
 mod tests {
@@ -760,16 +805,24 @@ mod tests {
             bytes.extend([7u8; 60]);
             bytes
         };
-        for (name, bytes) in
-            [("png", png(2, 64)), ("jpeg", b"\xff\xd8\xff\xe0\0\x10JFIF\0rest".to_vec()), ("gif", b"GIF89a\x01\0\x01\0rest".to_vec()), ("webp", webp)]
-        {
+        for (name, bytes) in [
+            ("png", png(2, 64)),
+            ("jpeg", b"\xff\xd8\xff\xe0\0\x10JFIF\0rest".to_vec()),
+            ("gif", b"GIF89a\x01\0\x01\0rest".to_vec()),
+            ("webp", webp),
+            // A drawing (#565), which the window draws with what it says runs left out.
+            ("svg", b"<?xml version='1.0'?>\n<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec()),
+        ] {
             assert!(looks_like_a_picture(&bytes) && cache.put(&format!("https://img.example/{name}"), &bytes), "{name}");
+            assert_eq!(cache.get(&format!("https://img.example/{name}")).as_deref(), Some(&bytes[..]), "{name}");
         }
+        // A drawing is no sender's picture.
+        assert!(!looks_like_a_raster(b"<svg xmlns='http://www.w3.org/2000/svg'/>"));
         let too_large = png(3, MAX_PICTURE + 1);
         for (what, bytes) in [
             ("nothing", &b""[..]),
             ("a web page", b"<!DOCTYPE html><html><script>alert(1)</script></html>"),
-            ("a drawing with a script", b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"),
+            ("a web page with a drawing in it", b"<html><svg xmlns='http://www.w3.org/2000/svg'/></html>"),
             ("a program", b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xff\xff\0\0"),
             ("a script", b"#!/bin/sh\nrm -rf ~\n"),
             ("a shortcut", b"[InternetShortcut]\r\nURL=file:///C:/Windows/System32/calc.exe\r\n"),
@@ -783,7 +836,7 @@ mod tests {
         }
         assert_eq!(cache.get("https://img.example/other"), None);
         assert!(!cache.put("", &png(4, 64)) && !cache.put(&"a".repeat(MAX_ADDRESS + 1), &png(4, 64)));
-        assert_eq!(cache.usage().0, 4);
+        assert_eq!(cache.usage().0, 5);
         // Every file kept has a name of 64 hex digits and nothing after it: nothing to run.
         for file in temp.files().iter().filter(|file| *file != "index") {
             let name = file.rsplit('/').next().unwrap();
@@ -1110,14 +1163,14 @@ mod tests {
         // An address the downloader refuses unseen (this machine): there is no network in this
         // test. With nothing kept the refusal comes back, in the downloader's words.
         let url = "http://127.0.0.1:9/logo.png";
-        let refused = picture(url, Some(&cache)).unwrap_err();
+        let refused = picture(url, Some(&cache), true).unwrap_err();
         assert!(refused.contains("private network"), "{refused}");
-        assert_eq!(picture(url, None).unwrap_err(), refused);
+        assert_eq!(picture(url, None, true).unwrap_err(), refused);
         // Kept, it comes from the folder, and nobody is asked.
         assert!(cache.put(url, &png(8, 700)));
-        assert_eq!(picture(url, Some(&cache)), Ok(png(8, 700)));
-        assert!(picture(url, None).is_err());
+        assert_eq!(picture(url, Some(&cache), true), Ok(png(8, 700)));
+        assert!(picture(url, None, true).is_err());
         cache.forget(url);
-        assert!(picture(url, Some(&cache)).is_err());
+        assert!(picture(url, Some(&cache), true).is_err());
     }
 }

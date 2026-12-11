@@ -48,12 +48,22 @@ const WAITING_HELP: &str = "Your organisation lets only an administrator approve
 const WHY: &str = "Your organisation lets only an administrator approve a new program, and none has approved MailCraft yet. Nothing is wrong with your account or your password.";
 const ENDED_HELP: &str =
     "Your organisation then lets only an administrator approve a new program. Nothing is wrong with your account or your password.";
-const DECLINED_HELP: &str = "You came back from Microsoft's page without having signed in: you said no there, or the page sent you back.";
-const TIMED_OUT_HELP: &str = "The page was closed, or five minutes went by before the sign-in was finished.";
+const DECLINED_HELP: &str = tl_later!("You came back from Microsoft's page without having signed in: you said no there, or the page sent you back.");
+const TIMED_OUT_HELP: &str = tl_later!("The page was closed, or five minutes went by before the sign-in was finished.");
+/// How an own identity provider's sign-in ended, said without Microsoft's name (#1844 real-server test).
+const OWN_DECLINED: &str = tl_later!("Your identity provider's page came back without signing you in");
+const OWN_DECLINED_HELP: &str =
+    tl_later!("You came back from your identity provider's page without having signed in: you said no there, or the page sent you back.");
+const OWN_TIMED_OUT: &str = tl_later!("Nothing came back from your identity provider's sign-in page");
+const OWN_NO_BROWSER_HELP: &str = tl_later!(
+    "Signing in happens on your identity provider's page in a web browser, and none could be started on this computer. Check that it has a default browser, then try again."
+);
 /// Said while the browser has the sign-in: some systems can't tell the program that no browser
 /// could be started.
 const NO_BROWSER_OPENED: &str = "If no browser opened, check that this computer has a default browser (on Windows: Settings, Apps, Default apps), then press Open the page again.";
-const NO_BROWSER_HELP: &str = "Signing in happens on Microsoft's page in a web browser, and none could be started on this computer. Check that it has a default browser, then try again.";
+const NO_BROWSER_HELP: &str = tl_later!(
+    "Signing in happens on Microsoft's page in a web browser, and none could be started on this computer. Check that it has a default browser, then try again."
+);
 
 impl AccountSetup {
     /// The page that says what to do when its organisation has to approve MailCraft first, for
@@ -71,6 +81,12 @@ impl AccountSetup {
     /// or saying what to do about an approval.
     pub(crate) fn at_sign_in(&self) -> bool {
         self.oauth.is_some() && matches!(self.page, Page::SignIn | Page::Approval)
+    }
+
+    /// Whether the sign-in is Microsoft's, the one whose administrator consent this help is about:
+    /// not Google's, nor an own identity provider's (#1844 real-server test).
+    fn microsoft(&self) -> bool {
+        self.oauth.as_ref().is_some_and(|o| o.provider == OAuthProvider::Microsoft)
     }
 
     /// The account the approval page is about: one that exists, or 0 for the one being set up.
@@ -127,10 +143,11 @@ impl AccountSetup {
             self.approval.said |= end == SignInEnd::Approval;
             return;
         }
-        let google = self.oauth.as_ref().is_some_and(|oauth| oauth.provider == OAuthProvider::Google);
+        let microsoft = self.microsoft();
         match end {
-            // Google's Workspace/test-user restrictions are not Microsoft's admin-consent API.
-            SignInEnd::Approval if !google => self.open_approval(true),
+            // Google's Workspace/test-user restrictions are not Microsoft's admin-consent API, nor
+            // is anything an own identity provider says (#1844 real-server test).
+            SignInEnd::Approval if microsoft => self.open_approval(true),
             // The Google page explains this known outcome without exposing a raw provider error.
             SignInEnd::Approval | SignInEnd::Declined | SignInEnd::TimedOut | SignInEnd::NoBrowser => self.error.clear(),
             SignInEnd::Other => self.error = error,
@@ -184,6 +201,9 @@ impl AccountSetup {
     pub(crate) fn run(&mut self, app: &mut MailApp, what: Help) -> Result<Value, String> {
         if self.oauth.as_ref().is_some_and(|oauth| oauth.provider == OAuthProvider::Google) {
             return Err(tl!("Google sign-in does not use Microsoft's administrator consent flow").to_string());
+        }
+        if !self.microsoft() {
+            return Err(tl!("Signing in with your own identity provider does not use Microsoft's administrator consent flow").to_string());
         }
         if !self.at_sign_in() {
             return Err(tl!("No sign-in with Microsoft is under way").to_string());
@@ -240,9 +260,9 @@ impl AccountSetup {
             ui,
             t,
             tl!("I'm an administrator: approve it for my organisation"),
-            about(
-                "Opens Microsoft's approval page in your browser. Sign in there with an administrator account and accept; MailCraft carries on by itself.",
-            ),
+            about(tl_later!(
+                "Opens Microsoft's approval page in your browser. Sign in there with an administrator account and accept; MailCraft carries on by itself."
+            )),
         );
         app.hit.add("approvalAdministrator", self.existing, administrator.rect);
         if administrator.clicked() {
@@ -252,7 +272,7 @@ impl AccountSetup {
             ui,
             t,
             tl!("Copy a message for my administrator"),
-            about("A short note with the link to that page, to paste into mail or chat. MailCraft sends nothing itself."),
+            about(tl_later!("A short note with the link to that page, to paste into mail or chat. MailCraft sends nothing itself.")),
         );
         app.hit.add("approvalCopyMessage", self.existing, copy.rect);
         if copy.clicked() {
@@ -267,17 +287,23 @@ impl AccountSetup {
         let t = pass.t;
         let provider = self.oauth.as_ref().map(|o| o.provider.label()).unwrap_or_default();
         let google = self.oauth.as_ref().is_some_and(|o| o.provider == OAuthProvider::Google);
+        let microsoft = self.microsoft();
         let who = shown(self.email.trim(), 120);
         let mut action = None;
         page(ui, &t, |ui| {
-            if self.approved && !google {
+            if self.approved && microsoft {
                 note(ui, tl!("Your organisation has approved MailCraft. Now sign in with your own account."), t.green);
             }
             ui.add_space(8.0);
             ui.vertical_centered(|ui| {
                 crate::software::spinner(ui, 30.0, Some(t.accent));
                 ui.add_space(8.0);
-                let open = fmt(tl!("{provider}'s sign-in page is open in your browser"), &[("provider", provider)]);
+                // (An own identity provider has no name to begin the sentence with, #1844 review.)
+                let open = if self.oauth.as_ref().is_some_and(|o| o.provider == OAuthProvider::Custom) {
+                    tl!("Your identity provider's sign-in page is open in your browser").to_string()
+                } else {
+                    fmt(tl!("{provider}'s sign-in page is open in your browser"), &[("provider", provider)])
+                };
                 ui.label(RichText::new(open).font(medium(13.5)).color(t.text));
                 let then = fmt(tl!("Sign in there as {address}. This window carries on by itself once you have."), &[("address", &who)]);
                 ui.label(RichText::new(then).color(t.text_dim));
@@ -300,7 +326,7 @@ impl AccountSetup {
                     ),
                     t.text_dim,
                 );
-            } else {
+            } else if microsoft {
                 rule(ui, &t);
                 ui.label(RichText::new(tl!("If that page says you need admin approval")).font(semibold(13.0)).color(t.text));
                 note(ui, tl!(WAITING_HELP), t.text);
@@ -350,6 +376,7 @@ impl AccountSetup {
     pub(super) fn sign_in_ended_page(&mut self, app: &mut MailApp, ui: &mut Ui, pass: &Pass) -> Option<Action> {
         let t = pass.t;
         let google = self.oauth.as_ref().is_some_and(|o| o.provider == OAuthProvider::Google);
+        let microsoft = self.microsoft();
         let (title, text) = if google {
             match self.ended {
                 Some(SignInEnd::Approval) => (
@@ -379,15 +406,23 @@ impl AccountSetup {
                     ),
                 ),
             }
+        } else if !microsoft {
+            // An own identity provider's page: nothing of Microsoft's in what is said of it.
+            match self.ended {
+                Some(SignInEnd::Declined) => (OWN_DECLINED, OWN_DECLINED_HELP),
+                Some(SignInEnd::TimedOut) => (OWN_TIMED_OUT, TIMED_OUT_HELP),
+                Some(SignInEnd::NoBrowser) => (crate::approval::NO_BROWSER, OWN_NO_BROWSER_HELP),
+                _ => (tl_later!("Signing in didn't work"), ""),
+            }
         } else {
             match self.ended {
                 Some(SignInEnd::Declined) => (crate::approval::SIGN_IN_DECLINED, DECLINED_HELP),
                 Some(SignInEnd::TimedOut) => (crate::approval::SIGN_IN_TIMED_OUT, TIMED_OUT_HELP),
                 Some(SignInEnd::NoBrowser) => (crate::approval::NO_BROWSER, NO_BROWSER_HELP),
-                _ => ("Signing in didn't work", ""),
+                _ => (tl_later!("Signing in didn't work"), ""),
             }
         };
-        let may_need_approval = !google && matches!(self.ended, Some(SignInEnd::Declined | SignInEnd::TimedOut));
+        let may_need_approval = microsoft && matches!(self.ended, Some(SignInEnd::Declined | SignInEnd::TimedOut));
         let (mut approval, mut step) = (false, None);
         page(ui, &t, |ui| {
             heading(ui, tl!(title), &t);
@@ -404,8 +439,10 @@ impl AccountSetup {
                 let more = ui.link(tl!("More about this"));
                 app.hit.add("signInApprovalHelp", self.existing, more.rect);
                 approval = more.clicked();
-            } else if !google && self.ended.is_some() {
-                // Whatever it was: it may have ended for want of an approval all the same.
+            } else if microsoft && self.ended.is_some() {
+                // Whatever it was: it may have ended for want of an approval all the same. (Only
+                // Microsoft's: its help is about Microsoft's administrator consent, which an own
+                // identity provider has nothing of, #1844 real-server test.)
                 let link = ui.link(tl!("My organisation has to approve MailCraft first: what to do"));
                 app.hit.add("signInApprovalHelp", self.existing, link.rect);
                 approval = link.clicked();
@@ -421,7 +458,7 @@ impl AccountSetup {
                     button(ui, if self.edit.is_some() { tl!("Back to account settings") } else { tl!("Use an app password") }, false, true).clicked();
             } else {
                 manual = button(ui, tl!("Set up manually"), false, true).clicked();
-                if !self.mail_only {
+                if microsoft && !self.mail_only {
                     mail_only = button(ui, tl!("Mail only"), false, true).on_hover_text(tl!("Sign in again, asking for mail alone")).clicked();
                 }
             }

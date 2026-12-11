@@ -52,6 +52,12 @@ fn bounded_message(m: &mut GraphMessage, folder: &str) -> bool {
     if !is_id(&m.server.id) {
         return false;
     }
+    // Past what is kept of a list, or a recipient left out, what it said is left out; and so is the
+    // end of a subject past what is kept of one (#566).
+    m.categories_cut |= m.server.categories.len() > 50;
+    let (to, cc) = (people(&m.to), people(&m.cc));
+    // (A blank and a character after it, at the most, say a subject on one line is longer.)
+    m.cut |= to.len() < m.to.len() || cc.len() < m.cc.len() || line(&m.subject, MAX_TEXT + 2).chars().count() > MAX_TEXT;
     let server = &mut m.server;
     server.folder = folder.to_owned();
     server.gone = false;
@@ -68,8 +74,7 @@ fn bounded_message(m: &mut GraphMessage, folder: &str) -> bool {
     m.subject = line(&m.subject, MAX_TEXT);
     m.preview = line(&m.preview, MAX_PREVIEW);
     m.from = person(&m.from).unwrap_or_default();
-    m.to = people(&m.to);
-    m.cc = people(&m.cc);
+    (m.to, m.cc) = (to, cc);
     true
 }
 
@@ -115,6 +120,8 @@ fn bounded_deltas(deltas: &mut EwsFolderDeltas) -> bool {
     // (The server's own folders, #779: a mark, never a cut that matters.)
     deltas.well_known.truncate(MAX_LISTED_FOLDERS);
     deltas.well_known.retain(|id| is_id(id));
+    deltas.left_out.truncate(MAX_LISTED_FOLDERS);
+    deltas.left_out.retain(|id| is_id(id));
     // (An afresh read that lists no folder is not a listing: an account always has an Inbox.)
     deltas.afresh &= whole && !deltas.changed.is_empty();
     whole
@@ -212,6 +219,23 @@ fn parents_first(folders: &mut [GraphFolder]) {
     folders.sort_by_key(|f| depths.get(&f.id).copied().unwrap_or(0));
 }
 
+/// What taking in a run's folder list did, beyond the folders themselves.
+pub(crate) struct FoldersTaken {
+    /// How many folders went.
+    pub removed: usize,
+    /// Whether the folder list has to be read afresh next time.
+    pub lost: bool,
+    /// Mail only this computer had in a folder the list left out, kept here (#747).
+    pub kept: Option<KeptHere>,
+}
+
+/// Mail kept on this computer from a folder the server's list leaves out: how many messages, and
+/// the local folder they are in now.
+pub(crate) struct KeptHere {
+    pub count: usize,
+    pub folder: String,
+}
+
 /// Take in the folder list of a run: the folders created or updated, and those deleted, by server
 /// id. The server's folders this mailbox has that the delta doesn't mention are listed as they
 /// were, so that the listing is a complete one (a folder that isn't in it is gone, with the mail in
@@ -227,7 +251,8 @@ fn parents_first(folders: &mut [GraphFolder]) {
 /// earlier version queued of it was dropped, or the folder went here before the upgrade and its
 /// deletion is no longer queued (the server refused it then, and the refusal dropped it): a delta
 /// that names it as the server's own but neither brings it nor says it went.
-pub(crate) fn take_folders(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDeltas, taken: &mut super::graph_mail::Taken) -> (usize, bool) {
+pub(crate) fn take_folders(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDeltas, taken: &mut super::graph_mail::Taken) -> FoldersTaken {
+    let kept = keep_left_out(mb, account, deltas);
     let own: HashSet<String> = deltas.well_known.iter().cloned().collect();
     let have = |id: &str| deltas.changed.iter().any(|f| f.id == id) || mb.folder_by_server(account, id).is_some();
     let queued = mb.queued.iter().any(|q| matches!(q, Queued::DeleteFolder { account: a, id, .. } if *a == account && own.contains(id) && !have(id)));
@@ -236,7 +261,14 @@ pub(crate) fn take_folders(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDelt
     let lost = queued || missing;
     super::graph_mail::drop_own_deletes(mb, account, &own);
     let mut folders: Vec<GraphFolder> = deltas.changed.clone();
-    if !deltas.afresh {
+    // What isn't in the list stays as it is: all of it after a delta, or after a read afresh past
+    // a mail folder that couldn't be read nor where it lies; after one past folders that lie in
+    // known places, what lies directly in those places, for it may be one of them (#1108). (A
+    // place this account doesn't have is the top here, where such a folder is kept.)
+    let keep_all = !deltas.afresh || deltas.unreadable_anywhere;
+    let places: HashSet<&str> =
+        deltas.unreadable_in.iter().map(|p| if mb.folder_by_server(account, p).is_some() { p.as_str() } else { "" }).collect();
+    if keep_all || !places.is_empty() {
         let named: HashSet<&str> = deltas.changed.iter().map(|f| f.id.as_str()).chain(deltas.deleted.iter().map(String::as_str)).collect();
         let stubs: Vec<GraphFolder> = mb
             .folders
@@ -244,6 +276,7 @@ pub(crate) fn take_folders(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDelt
             .filter(|f| f.account == account)
             .filter_map(|f| f.server.as_ref().map(|server| (f.kind, server)))
             .filter(|(_, server)| !named.contains(server.id.as_str()))
+            .filter(|(_, server)| keep_all || places.contains(server.parent.as_str()))
             .map(|(kind, server)| GraphFolder {
                 id: server.id.clone(),
                 parent: server.parent.clone(),
@@ -261,7 +294,74 @@ pub(crate) fn take_folders(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDelt
     let listing = FolderListing { folders, complete: true };
     let removed = super::jmap_down::keep_what_is_only_here(mb, account, &listing);
     super::graph_mail::take_listing(mb, account, &listing, taken);
-    (removed, lost)
+    FoldersTaken { removed, lost, kept }
+}
+
+/// Before a list that leaves out a folder the server still has ([`EwsFolderDeltas::left_out`]:
+/// its Outbox while it is empty, #747): the mail only this computer has in that folder here (moved
+/// or copied into it from another account or from this computer, which an Exchange server account
+/// doesn't put on its server, or a draft that is here whole) goes to the folder on this computer
+/// `Kept from <address>`, as on a switch to Graph ([`super::graph_switch`]). The folder then goes
+/// like any other the list doesn't have. Kept in the account for that mail, it would be a folder
+/// of this computer's that each run makes on the server, and the server refuses it every time:
+/// its Outbox is there. A draft here whole whose server copy is in another folder (moved into the
+/// left-out folder here, the move not yet gone up) goes back to that folder instead, still the
+/// server's draft; and a copy made here into the left-out folder that hasn't gone up is no longer
+/// to be made there.
+fn keep_left_out(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDeltas) -> Option<KeptHere> {
+    let deleted: HashSet<&str> = deltas.deleted.iter().map(String::as_str).collect();
+    let left: HashSet<&str> = deltas.left_out.iter().map(String::as_str).filter(|id| deleted.contains(id)).collect();
+    if left.is_empty() {
+        return None;
+    }
+    // (Custom folders only: the server's Outbox is listed as one while it holds mail, and the
+    // account's own Outbox, which is sent from, is never swept whatever the list says.)
+    let folders: HashSet<Id> = mb
+        .folders
+        .iter()
+        .filter(|f| f.account == account && f.kind == FolderKind::Custom)
+        .filter(|f| f.server.as_ref().is_some_and(|server| left.contains(server.id.as_str())))
+        .map(|f| f.id)
+        .collect();
+    let mut only_here: Vec<Id> = Vec::new();
+    // (A draft whose server copy lies in another folder of the account's, and that folder here.)
+    let mut back: Vec<(Id, Id)> = Vec::new();
+    for m in mb.messages.values().filter(|m| m.account == account && folders.contains(&m.folder)) {
+        match &m.server {
+            None => only_here.push(m.id),
+            Some(server) if super::jmap_down::draft_here(m) => {
+                match mb.folder_by_server(account, &server.folder).filter(|_| !deleted.contains(server.folder.as_str())) {
+                    Some(there) => back.push((m.id, there)),
+                    // (Its server copy was in the folder left out, or in one gone here too: this
+                    // computer's alone, as a draft in a folder gone is in `keep_what_is_only_here`.)
+                    None => only_here.push(m.id),
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    for (id, there) in back {
+        if let Ok(m) = mb.message_mut(id) {
+            m.folder = there;
+        }
+    }
+    if only_here.is_empty() {
+        return None;
+    }
+    // A copy made here into that folder that hasn't gone up: the copy is this computer's now, so
+    // nothing of it is asked of the server.
+    let moved: HashSet<Id> = only_here.iter().copied().collect();
+    mb.queued.retain(|q| !matches!(q, Queued::CopyMessage { account: whose, copy, .. } if *whose == account && moved.contains(copy)));
+    let of = mb.account(account).cloned()?;
+    let kept = super::graph_switch::kept_folder_again(mb, &of).ok()?;
+    let name = mb.folder(kept.folder).map(|f| f.name.clone()).unwrap_or_default();
+    let count = only_here.len();
+    for id in only_here {
+        if let Ok(m) = mb.message_mut(id) {
+            (m.account, m.folder, m.server) = (kept.account, kept.folder, None);
+        }
+    }
+    Some(KeptHere { count, folder: name })
 }
 
 /// Take in one page of a folder's changes with the sync state that goes on from it, when the page
@@ -287,6 +387,7 @@ pub(crate) fn take_page(mb: &mut Mailbox, index: &mut ServerIndex, account: Id, 
         link: String::new(),
         caught_up: false,
         afresh: page.afresh,
+        relist_gen: 0,
         counts: None,
     };
     graph_down::take_page(mb, index, account, &as_page, down);

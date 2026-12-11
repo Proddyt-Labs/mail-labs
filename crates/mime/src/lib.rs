@@ -17,6 +17,7 @@
 
 mod address;
 mod charset;
+mod encrypting;
 mod header;
 mod mailto;
 mod mbox;
@@ -25,6 +26,7 @@ mod message;
 mod parse;
 mod protected;
 mod signed;
+mod signing;
 mod transfer;
 mod words;
 mod write;
@@ -38,11 +40,19 @@ mod private_headers_tests;
 #[cfg(test)]
 mod protected_tests;
 #[cfg(test)]
+mod reaction_tests;
+#[cfg(test)]
 mod read_receipt_tests;
 #[cfg(test)]
 mod signed_tests;
 #[cfg(test)]
+mod signing_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tnef_tests;
+#[cfg(test)]
+mod write_tests;
 
 pub use mailto::{Mailto, is_mailto, parse_mailto};
 
@@ -103,14 +113,16 @@ pub fn write_placed(message: &Message, opts: &WriteOptions, marker: &str) -> Vec
 pub fn carries_place(header: &[u8], marker: &str) -> bool {
     !marker.is_empty() && header::split(header, true).0.0.iter().any(|f| f.name.eq_ignore_ascii_case(PLACE_HEADER) && f.value == marker)
 }
-pub use mbox::{MboxMessages, mbox_messages, parse_mbox, write_mbox};
+pub use encrypting::{NOT_ENCRYPTED, entity_to_encrypt, is_encrypted, multipart_encrypted, smime_enveloped};
+pub use mbox::{MboxMessages, count_mbox, mbox_messages, parse_mbox, write_mbox};
 pub use media::media_type_for;
 pub use message::{Address, Attachment, Body, FlagStatus, Importance, Message, Timestamp};
-pub use parse::{MAX_CATEGORIES, MAX_RECIPIENTS, parse};
+pub use parse::{MAX_CATEGORIES, MAX_READ_HEADER, MAX_RECIPIENTS, parse};
 pub use protected::{MAX_ARMOUR_SCAN, MAX_ORIGINAL, Protection, crlf, has_binary, is_protected, parse_fetched, protection};
-pub use signed::{SignedKind, SignedParts, signed_parts};
+pub use signed::{Sender, SignedKind, SignedParts, sender, signed_parts};
+pub use signing::{LayoutError, NOT_SIGNED, SignatureKind, multipart_signed, signed_kind};
 pub use words::{decode_words, encode_words};
-pub use write::{write, writes_original, written_message_id};
+pub use write::{signable, write, writes_original, written_message_id};
 
 /// How [`write()`] and [`write_mbox`] write a message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

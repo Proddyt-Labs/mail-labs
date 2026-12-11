@@ -78,6 +78,22 @@ fn mail_get_gives_the_warnings_as_data() {
 }
 
 #[test]
+fn a_lifted_authentication_result_updates_the_sender_warning() {
+    let (mut s, _) = imap(vec![mail("Lin Zhao", "lin.zhao@harborworks.example", "Invoice")]);
+    let id = id_of(&s, "Invoice");
+    let m = s.mailbox.message_mut(id).unwrap();
+    m.read = true;
+    m.header_block = mailcraft_model::HeaderBlock::of(&[mailcraft_model::HeaderLine {
+        at: 0,
+        name: "Authentication-Results".into(),
+        value: "mx.lumen.example; dmarc=fail header.from=harborworks.example".into(),
+    }]);
+    assert!(!kinds(&mut s, "Invoice").iter().any(|kind| kind == "failedCheck"));
+    s.run("mail.select", &json!({"id": id})).unwrap();
+    assert!(kinds(&mut s, "Invoice").iter().any(|kind| kind == "failedCheck"));
+}
+
+#[test]
 fn a_contact_or_a_new_recipient_makes_a_lookalike_known() {
     let (mut s, _) = imap(vec![
         mail("Lin Zhao", "lin.zhao@harborworks.example", "Old thread"),
@@ -101,7 +117,9 @@ fn a_contact_or_a_new_recipient_makes_a_lookalike_known() {
     assert_eq!(kinds(&mut s, "Second"), ["lookalikeSender", "external"]);
     s.run("mail.new", &json!({})).unwrap();
     s.run("compose.set", &json!({"to": "robin@cloudlines.example", "subject": "Hello"})).unwrap();
-    s.run("compose.send", &json!({})).unwrap();
+    // A lookalike recipient now too (#509): sent anyway.
+    assert!(s.run("compose.send", &json!({})).unwrap_err().to_string().contains("lookalikeRecipient robin@cloudlines.example"));
+    s.run("compose.send", &json!({"confirmed": true})).unwrap();
     assert_eq!(kinds(&mut s, "Second"), ["external"]);
 }
 
@@ -178,7 +196,7 @@ fn the_knowledge_follows_another_mailbox() {
     let (mut s, _) = imap(vec![]);
     s.run("people.new", &json!({"displayName": "Lin Zhao", "email": "lin.zhao@harborworks.example"})).unwrap();
     assert!(s.knows("lin.zhao@harborworks.example"));
-    s.replace_mailbox(mailcraft_model::Mailbox::with_local_account("", ""));
+    s.replace_mailbox(mailcraft_model::Mailbox::with_local_account("", ""), None);
     assert!(!s.knows("lin.zhao@harborworks.example"));
 }
 

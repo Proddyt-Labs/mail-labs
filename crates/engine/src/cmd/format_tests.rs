@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Writing in rich text through commands: the selection, typing, formatting, links, lists and
-//! undo inside the message, and messages written before rich text.
+//! Writing in rich text through commands: the selection, typing, formatting, links, lists,
+//! alignment and undo inside the message, and messages written before rich text.
 
-use mailcraft_model::rich::{ListKind, Selection};
+use mailcraft_model::rich::{Align, LINE_BREAK, ListKind, Selection};
 use mailcraft_time::{Date, DateTime};
 use serde_json::{Value, json};
 
@@ -26,6 +26,16 @@ fn compose(s: &Session) -> &Compose {
 fn mine(s: &Session) -> String {
     let text = compose(s).body.plain();
     text.split("\n\nAvery Quinn").next().unwrap_or("").to_string()
+}
+
+#[test]
+fn composing_body_is_a_newline_where_a_manual_break_is() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    run(&mut s, "compose.type", json!({"text": format!("one{LINE_BREAK}two")}));
+    let body = run(&mut s, "view.inspect", json!({}))["composing"]["body"].as_str().unwrap().to_string();
+    assert!(body.starts_with("one\ntwo"), "{body:?}");
+    assert!(!body.contains(LINE_BREAK), "{body:?}");
 }
 
 #[test]
@@ -179,6 +189,28 @@ fn a_formatted_message_goes_out_as_html_with_a_plain_text_part() {
     assert_eq!(mailcraft_mime_model::rich::from_html(back.body.html.as_deref().unwrap()), mailcraft_mime_model::rich::from_html(&html));
 }
 
+/// Increase Indent on an ordinary paragraph (#1658): it moves in, reopens moved in from a saved
+/// draft, and goes out with a left margin in the HTML and spaces in the plain text.
+#[test]
+fn an_ordinary_paragraph_indents_and_stays_indented() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({"to": "maya@lumen.example", "subject": "Note", "body": "Hello\nthere"}));
+    assert_eq!(run(&mut s, "format.indent", json!({"from": 0}))["level"], 1);
+    assert_eq!(run(&mut s, "format.indent", json!({"from": 0}))["level"], 2);
+    assert_eq!(run(&mut s, "format.outdent", json!({"from": 0}))["level"], 1);
+    let levels = |s: &crate::Session| compose(s).body.text().paragraphs().iter().map(|p| p.level).take(2).collect::<Vec<_>>();
+    assert_eq!(levels(&s), [1, 0]);
+    let d = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": d}));
+    assert_eq!(levels(&s), [1, 0], "the draft reopened without its indent");
+    let id = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+    let m = s.mailbox.message(id).unwrap();
+    let html = m.body.html.as_deref().unwrap();
+    assert!(html.contains("<div style=\"margin-left:40px\"><div>Hello</div></div>") && html.contains("<div>there</div>"), "{html}");
+    assert!(m.body.text.starts_with("   Hello\nthere"), "{:?}", m.body.text);
+}
+
 #[test]
 fn a_formatted_draft_reopens_formatted() {
     let mut s = session();
@@ -210,7 +242,8 @@ fn pasted_html_is_reduced_to_the_set() {
         json!({"html": "<script>alert(1)</script><p style=\"color:red\"><b>Hi</b> <a href=\"javascript:x\">there</a></p><table><tr><td><i>cell</i></td></tr></table><img src=\"https://tracker.example/p.gif\">"}),
     );
     let t = compose(&s).body.text().clone();
-    assert!(t.text().starts_with("Hi there\n\ncell"), "{:?}", t.text());
+    assert!(t.to_plain().starts_with("Hi there\n\ncell"), "{:?}", t.to_plain());
+    assert!(t.paragraphs().iter().flat_map(|p| &p.runs).any(|r| r.table.is_some()));
     assert!(t.paragraphs().iter().flat_map(|p| &p.runs).all(|r| r.style.link.is_none()));
     assert!(t.all(0, 2, |st| st.bold).unwrap());
     // Plain text in a plain-text message, and nothing formatted can be asked for there.
@@ -299,6 +332,33 @@ fn html_that_can_be_pasted_is_pasted_beside_a_text_too_long_to_be() {
 }
 
 #[test]
+fn a_plain_text_message_pastes_the_clipboards_own_text() {
+    // A copied link: the HTML's words and the clipboard's text differ.
+    let copied = json!({"html": "<a href=\"https://example.org/plan\">Agenda</a>", "text": "https://example.org/plan"});
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    run(&mut s, "compose.set", json!({"body": "Plan for Friday"}));
+    // An HTML message takes the HTML, link and all.
+    run(&mut s, "compose.select", json!({"from": 0, "to": 4}));
+    run(&mut s, "edit.paste", copied.clone());
+    assert_eq!(compose(&s).body.plain(), "Agenda for Friday");
+    let link = compose(&s).body.text().paragraphs().iter().flat_map(|p| p.runs.iter()).find_map(|r| r.style.link.clone());
+    assert_eq!(link.as_deref(), Some("https://example.org/plan"));
+    // A plain-text one takes the clipboard's text.
+    run(&mut s, "compose.formatPlain", json!({}));
+    run(&mut s, "compose.select", json!({"from": 0, "to": 6}));
+    run(&mut s, "edit.paste", copied);
+    assert_eq!(compose(&s).body.plain(), "https://example.org/plan for Friday");
+    // A text that comes to nothing gives way to the HTML, as HTML alone does.
+    run(&mut s, "compose.select", json!({"from": 0, "to": 24}));
+    run(&mut s, "edit.paste", json!({"html": "<b>Agenda</b>", "text": "\u{0}"}));
+    assert_eq!(compose(&s).body.plain(), "Agenda for Friday");
+    // And a text too long to paste is refused there.
+    run(&mut s, "compose.select", json!({"from": 0, "to": 6}));
+    assert!(s.run("edit.paste", &json!({"html": "<b>Agenda</b>", "text": "x".repeat(5 << 20)})).is_err());
+}
+
+#[test]
 fn a_reply_is_written_the_way_the_original_was() {
     let mut s = session();
     let plain = s.mailbox.messages.values().find(|m| m.body.html.is_none() && !m.draft).map(|m| m.id).unwrap();
@@ -337,6 +397,193 @@ fn list_items_indent_and_the_selection_is_copied_as_html_and_text() {
     run(&mut s, "compose.formatPlain", json!({}));
     assert!(run(&mut s, "edit.copy", json!({"from": 0, "to": 2}))["html"].is_null());
     assert!(s.run("format.indent", &json!({})).is_err());
+}
+
+/// How each paragraph of the message being written is aligned.
+fn aligns(s: &Session) -> Vec<Align> {
+    compose(s).body.text().paragraphs().iter().map(|p| p.align).collect()
+}
+
+#[test]
+fn align_text_takes_the_paragraphs_of_the_selection_or_of_from_and_to_and_answers_the_value() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    run(&mut s, "compose.set", json!({"body": "Avery\nLumen\nStudio"}));
+    run(&mut s, "compose.select", json!({"from": 2, "to": 8}));
+    assert_eq!(run(&mut s, "format.align", json!({"value": "center"}))["value"], "center");
+    assert_eq!(aligns(&s), [Align::Center, Align::Center, Align::Left]);
+    assert_eq!(run(&mut s, "format.align", json!({"value": "right", "from": 13}))["value"], "right");
+    assert_eq!(aligns(&s), [Align::Center, Align::Center, Align::Right]);
+    assert!(compose(&s).dirty);
+    // As a menu writes it, too.
+    assert_eq!(run(&mut s, "format.align", json!({"value": "Left", "from": 0, "to": 18}))["value"], "left");
+    assert_eq!(aligns(&s), [Align::Left; 3]);
+}
+
+#[test]
+fn align_text_leaves_a_list_item_left_and_says_so() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    run(&mut s, "compose.set", json!({"body": "Agenda\nfirst"}));
+    run(&mut s, "format.bullets", json!({"from": 7}));
+    assert_eq!(run(&mut s, "format.align", json!({"value": "center", "from": 0, "to": 12}))["value"], "center");
+    assert_eq!(aligns(&s), [Align::Center, Align::Left]);
+    // The item alone: it stays left, and the answer says so.
+    assert_eq!(run(&mut s, "format.align", json!({"value": "right", "from": 9}))["value"], "left");
+    assert_eq!(aligns(&s), [Align::Center, Align::Left]);
+}
+
+#[test]
+fn a_centred_paragraph_pasted_at_the_start_of_a_list_item_leaves_it_left() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    run(&mut s, "compose.set", json!({"body": "first"}));
+    run(&mut s, "format.bullets", json!({"from": 0}));
+    run(&mut s, "compose.select", json!({"from": 0}));
+    run(&mut s, "edit.paste", json!({"html": "<div style=\"text-align:center\">X</div>"}));
+    assert_eq!(compose(&s).body.plain(), "Xfirst");
+    assert_eq!((compose(&s).body.text().list_at(0), aligns(&s)), (ListKind::Bullet, vec![Align::Left]));
+    assert_eq!(run(&mut s, "format.align", json!({"value": "left", "from": 0}))["value"], "left");
+}
+
+#[test]
+fn bullets_on_a_line_and_its_break_leave_the_centred_line_after_it_as_it_was() {
+    for (from, to) in [(0, 6), (6, 0)] {
+        let mut s = session();
+        run(&mut s, "mail.new", json!({}));
+        run(&mut s, "compose.set", json!({"body": "Avery\nLumen"}));
+        run(&mut s, "format.align", json!({"value": "center", "from": 6}));
+        run(&mut s, "format.bullets", json!({"from": from, "to": to}));
+        let text = compose(&s).body.text();
+        assert_eq!(
+            (text.list_at(0), text.list_at(6), aligns(&s)),
+            (ListKind::Bullet, ListKind::None, vec![Align::Left, Align::Center]),
+            "{from} {to}"
+        );
+        // Again, Avery alone is a bullet, so it stops being one.
+        run(&mut s, "format.bullets", json!({"from": from, "to": to}));
+        let text = compose(&s).body.text();
+        assert_eq!((text.list_at(0), text.list_at(6), aligns(&s)), (ListKind::None, ListKind::None, vec![Align::Left, Align::Center]), "{from} {to}");
+    }
+}
+
+#[test]
+fn align_text_refuses_junk_values_and_a_plain_text_message_and_changes_nothing() {
+    let mut s = session();
+    assert!(!s.enabled("format.align"));
+    run(&mut s, "mail.new", json!({"body": "Hello"}));
+    let before = compose(&s).clone();
+    for params in [json!({}), json!({"value": "justify"}), json!({"value": 5}), json!({"value": null}), json!({"value": "center", "from": 99})] {
+        assert!(s.run("format.align", &params).is_err(), "{params}");
+        assert_eq!(compose(&s), &before, "{params}");
+    }
+    let e = s.run("format.align", &json!({"value": "middle"})).unwrap_err();
+    assert!(e.to_string().contains("left, center or right"), "{e}");
+    run(&mut s, "compose.formatPlain", json!({}));
+    let before = compose(&s).clone();
+    assert!(!s.enabled("format.align"));
+    assert!(s.run("format.align", &json!({"value": "center"})).is_err());
+    assert_eq!(compose(&s), &before);
+}
+
+#[test]
+fn a_message_switched_to_plain_text_is_sent_left_and_gets_its_alignment_back_as_html() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({"to": "maya@lumen.example", "body": "Hello"}));
+    run(&mut s, "compose.formatHtml", json!({}));
+    run(&mut s, "format.align", json!({"value": "center", "from": 0}));
+    // Plain text has no alignment to show, but the paragraph keeps it for when it is HTML again.
+    run(&mut s, "compose.formatPlain", json!({}));
+    assert_eq!(compose(&s).body.text().align_at(0), Align::Center);
+    run(&mut s, "compose.formatHtml", json!({}));
+    assert_eq!(compose(&s).body.text().align_at(0), Align::Center);
+    // Sent as plain text: words alone.
+    run(&mut s, "compose.formatPlain", json!({}));
+    let id = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+    let m = s.mailbox.message(id).unwrap();
+    assert!(m.body.html.is_none() && m.body.text.starts_with("Hello\n"), "{:?}", m.body);
+}
+
+#[test]
+fn an_aligned_message_goes_out_with_text_align_inline() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({"to": "maya@lumen.example", "subject": "Plan", "body": "Agenda\nfirst"}));
+    run(&mut s, "compose.formatHtml", json!({}));
+    run(&mut s, "format.align", json!({"value": "center", "from": 0}));
+    run(&mut s, "format.bullets", json!({"from": 7}));
+    let id = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+    let m = s.mailbox.message(id).unwrap().clone();
+    let html = m.body.html.clone().unwrap();
+    assert!(
+        html.contains("<div style=\"text-align:center\">Agenda</div>") && html.contains("<li>first</li>") && !html.contains("<li style"),
+        "{html}"
+    );
+    // On the wire, and read back.
+    let back = mailcraft_mime_model::parse(&mailcraft_mime_model::write(&m, &mailcraft_mime_model::WriteOptions::default()));
+    assert_eq!(mailcraft_mime_model::rich::from_html(back.body.html.as_deref().unwrap()).align_at(0), Align::Center);
+}
+
+#[test]
+fn an_aligned_draft_reopens_aligned() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({"to": "maya@lumen.example", "body": "\n\nCentred\nRight"}));
+    run(&mut s, "compose.formatHtml", json!({}));
+    run(&mut s, "format.align", json!({"value": "center", "from": 2}));
+    run(&mut s, "format.align", json!({"value": "right", "from": 10}));
+    let d = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    let written = compose(&s).body.text().clone();
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": d}));
+    assert_eq!(compose(&s).body.text(), &unmarked(&written));
+    assert_eq!(aligns(&s)[..4], [Align::Left, Align::Left, Align::Center, Align::Right]);
+}
+
+#[test]
+fn pasted_html_keeps_its_alignment() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    run(&mut s, "compose.set", json!({"body": "Plan"}));
+    run(&mut s, "compose.select", json!({"from": 0}));
+    let html = "<div style=\"text-align:center\">Lumen</div><p align=\"right\">Studio</p>";
+    run(&mut s, "edit.paste", json!({"html": html}));
+    assert_eq!(compose(&s).body.plain(), "Lumen\n\nStudioPlan");
+    assert_eq!(aligns(&s), [Align::Center, Align::Left, Align::Right]);
+    // Into a plain-text message, words alone.
+    run(&mut s, "compose.discard", json!({}));
+    run(&mut s, "mail.new", json!({}));
+    run(&mut s, "compose.set", json!({"body": "Plan"}));
+    run(&mut s, "compose.formatPlain", json!({}));
+    run(&mut s, "compose.select", json!({"from": 0}));
+    run(&mut s, "edit.paste", json!({"html": html}));
+    assert_eq!(aligns(&s), [Align::Left; 3]);
+}
+
+#[test]
+fn lines_pasted_into_a_centred_paragraph_stay_centred_as_typed_ones_do() {
+    for (from, body) in [(6, "Hello a\nbworld"), (11, "Hello worlda\nb")] {
+        let mut s = session();
+        run(&mut s, "mail.new", json!({}));
+        run(&mut s, "compose.set", json!({"body": "Hello world"}));
+        run(&mut s, "format.align", json!({"value": "center", "from": 0}));
+        run(&mut s, "compose.select", json!({"from": from}));
+        run(&mut s, "edit.paste", json!({"text": "a\nb"}));
+        assert_eq!((compose(&s).body.plain(), aligns(&s)), (body.to_string(), vec![Align::Center; 2]), "at {from}");
+    }
+}
+
+#[test]
+fn alignment_is_undone_inside_the_message_not_the_mailbox() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({"body": "Avery\nLumen"}));
+    run(&mut s, "compose.formatHtml", json!({}));
+    let mailbox_undo = s.can_undo();
+    run(&mut s, "format.align", json!({"value": "right", "from": 0, "to": 11}));
+    assert_eq!(aligns(&s)[..2], [Align::Right, Align::Right]);
+    assert_eq!(s.can_undo(), mailbox_undo);
+    run(&mut s, "compose.undo", json!({}));
+    assert_eq!(aligns(&s)[..2], [Align::Left, Align::Left]);
+    run(&mut s, "compose.redo", json!({}));
+    assert_eq!(aligns(&s)[..2], [Align::Right, Align::Right]);
 }
 
 /// The text without its signature marked: a draft reopened from its HTML doesn't know which
@@ -446,4 +693,211 @@ fn a_typed_marker_and_space_start_a_list_and_undo_puts_the_marker_back() {
     run(&mut s, "format.bullets", json!({}));
     key(&mut s, "* ");
     assert_eq!(mine(&s), "* ");
+}
+
+#[test]
+fn typed_sentence_initials_capitalize_on_space_or_enter_and_undo_restores_the_letter() {
+    let key_type = |s: &mut Session, text: &str| {
+        for c in text.chars() {
+            run(s, "compose.type", json!({"text": c.to_string(), "autoCapitalize": true}));
+        }
+    };
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    key_type(&mut s, "è pronto. «quanto costa?»\necco ");
+    assert_eq!(mine(&s), "È pronto. «Quanto costa?»\nEcco ");
+    run(&mut s, "compose.undo", json!({}));
+    assert_eq!(mine(&s), "È pronto. «Quanto costa?»\necco ");
+    run(&mut s, "compose.redo", json!({}));
+    assert_eq!(mine(&s), "È pronto. «Quanto costa?»\nEcco ");
+
+    let mut s = session();
+    s.interface_language = mailcraft_i18n::Lang::Dutch;
+    run(&mut s, "mail.new", json!({}));
+    key_type(&mut s, "ijs\n");
+    assert_eq!(mine(&s), "IJs\n");
+
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    key_type(&mut s, "istanbul");
+    run(&mut s, "compose.type", json!({"text": " ", "autoCapitalize": true, "capitalLanguage": "tr-TR"}));
+    assert_eq!(mine(&s), "İstanbul ");
+}
+
+#[test]
+fn automatic_capitalization_leaves_abbreviations_addresses_and_pasted_text_alone() {
+    let key_type = |s: &mut Session, text: &str| {
+        for c in text.chars() {
+            run(s, "compose.type", json!({"text": c.to_string(), "autoCapitalize": true}));
+        }
+    };
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    key_type(&mut s, "gentile dott. rossi. https://example.org/ciao\ninfo@example.org\n");
+    assert_eq!(mine(&s), "Gentile dott. rossi. https://example.org/ciao\ninfo@example.org\n");
+    run(&mut s, "edit.paste", json!({"text": "testo"}));
+    key_type(&mut s, " ");
+    assert!(mine(&s).ends_with("\ntesto "));
+
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    run(&mut s, "file.options", json!({"autoCapitalize": false}));
+    key_type(&mut s, "resta minuscolo ");
+    assert_eq!(mine(&s), "resta minuscolo ");
+}
+
+#[test]
+fn replace_exact_checks_the_old_word_and_keeps_its_style_and_list() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({}));
+    run(&mut s, "compose.set", json!({"body": "oggi sopratutto"}));
+    run(&mut s, "format.bullets", json!({}));
+    run(&mut s, "format.bold", json!({"from": 5, "to": 15}));
+    run(&mut s, "compose.select", json!({"from": 0}));
+    assert!(s.run("compose.replaceText", &json!({"from": 5, "to": 15, "expected": "altra cosa", "text": "soprattutto"})).is_err());
+    assert_eq!(mine(&s), "oggi sopratutto");
+    assert_eq!(compose(&s).body.selection(), Selection::caret(0));
+
+    run(&mut s, "compose.replaceText", json!({"from": 5, "to": 15, "expected": "sopratutto", "text": "soprattutto"}));
+    let body = &compose(&s).body;
+    assert_eq!(body.text().list_at(0), ListKind::Bullet);
+    assert!(body.text().all(5, 16, |style| style.bold).unwrap());
+    assert!(!body.text().style_at(5).bold);
+    assert_eq!(mine(&s), "oggi soprattutto");
+    assert_eq!(body.selection(), Selection::caret(16));
+
+    run(&mut s, "compose.undo", json!({}));
+    assert_eq!(mine(&s), "oggi sopratutto");
+    assert_eq!(compose(&s).body.selection(), Selection::caret(0));
+}
+
+/// A plain-text message in the inbox, with `example` addresses, so a reply quotes it.
+fn plain_note(s: &mut Session, text: &str) -> u64 {
+    use mailcraft_model::{Address, Message};
+    let inbox = s.mailbox.inbox().unwrap();
+    let account = s.mailbox.accounts[0].id;
+    s.mailbox
+        .add_message(Message {
+            account,
+            folder: inbox,
+            from: Address::new("Sam Rivera", "sam@rivera.example"),
+            to: vec![Address::new("Avery Quinn", "avery@lumen.example")],
+            subject: "Notes".into(),
+            body: mailcraft_model::Body { text: text.into(), html: None },
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+/// Character offsets of the one `word` in a plain-text reply.
+fn word_span(plain: &str, word: &str) -> (u64, u64) {
+    assert_eq!(plain.matches(word).count(), 1, "`{word}` once, in the quoted original:\n{plain}");
+    let byte = plain.find(word).unwrap_or_else(|| panic!("`{word}` missing:\n{plain}"));
+    let from = plain[..byte].chars().count();
+    (from as u64, (from + word.chars().count()) as u64)
+}
+
+fn plain_reply(s: &mut Session, text: &str) -> String {
+    let id = plain_note(s, text);
+    run(s, "mail.reply", json!({"id": id}));
+    let plain = compose(s).body.plain();
+    assert!(plain.contains("-----Original Message-----"), "{plain}");
+    plain
+}
+
+#[test]
+fn a_range_in_the_quoted_original_is_deleted_copied_and_replaced() {
+    const ORIGINAL: &str = "Please fix teh typo";
+    const WORD: &str = "teh";
+
+    let mut s = session();
+    let before = plain_reply(&mut s, ORIGINAL);
+    let (from, to) = word_span(&before, WORD);
+    run(&mut s, "compose.delete", json!({"from": from, "to": to}));
+    assert_eq!(compose(&s).body.plain(), before.replacen(WORD, "", 1));
+
+    let mut s = session();
+    let before = plain_reply(&mut s, ORIGINAL);
+    let (from, to) = word_span(&before, WORD);
+    assert_eq!(run(&mut s, "edit.copy", json!({"from": from, "to": to}))["text"], WORD);
+    assert_eq!(compose(&s).body.plain(), before, "copying the original changes nothing");
+
+    let mut s = session();
+    let before = plain_reply(&mut s, ORIGINAL);
+    let (from, to) = word_span(&before, WORD);
+    run(&mut s, "compose.replaceText", json!({"from": from, "to": to, "expected": WORD, "text": "the"}));
+    assert_eq!(compose(&s).body.plain(), before.replacen(WORD, "the", 1));
+
+    let mut s = session();
+    let before = plain_reply(&mut s, ORIGINAL);
+    let r = run(&mut s, "edit.replace", json!({"text": WORD, "with": "the", "all": true}));
+    assert_eq!(r["replaced"], 1);
+    assert_eq!(compose(&s).body.plain(), before.replacen(WORD, "the", 1));
+    assert!(compose(&s).body.plain().contains("Please fix the typo"));
+}
+
+/// A new message is not a reply MailCraft wrote, so a pasted opening line does not cut Find or spelling.
+#[test]
+fn a_new_message_is_searched_and_spellchecked_past_a_pasted_original_line() {
+    let mut s = session();
+    run(&mut s, "mail.new", json!({"body": "Notes\n\n-----Original Message-----\nprices will rise teh"}));
+    run(&mut s, "compose.formatPlain", json!({}));
+    let found = run(&mut s, "edit.find", json!({"text": "prices"}));
+    assert_eq!(found["found"], true, "{found}");
+    let spelled = spelling_words(&mut s);
+    assert!(spelled.iter().any(|word| word == "teh"), "{spelled:?}");
+    // A draft of that new message still has no cut.
+    let draft = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": draft}));
+    assert_eq!(compose(&s).mode, crate::ComposeMode::Draft);
+    assert!(compose(&s).source.is_none());
+    assert!(compose(&s).in_reply_to.is_empty());
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "prices"}))["found"], true);
+    let spelled = spelling_words(&mut s);
+    assert!(spelled.iter().any(|word| word == "teh"), "{spelled:?}");
+}
+
+/// Find searches a plain reply's quoted original, and text the owner writes below it. Spelling
+/// does not report a misspelling that is only in the original.
+#[test]
+fn find_searches_a_plain_replys_quoted_original_and_spelling_does_not() {
+    let mut s = session();
+    plain_reply(&mut s, "prices will rise teh");
+    run(&mut s, "compose.select", json!({"from": 0}));
+    run(&mut s, "compose.type", json!({"text": "tehh "}));
+    let end = compose(&s).body.text().len();
+    run(&mut s, "compose.select", json!({"from": end}));
+    run(&mut s, "compose.type", json!({"text": "\nrisen"}));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "prices"}))["found"], true);
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "risen"}))["found"], true);
+    let spelled = spelling_words(&mut s);
+    assert!(spelled.iter().any(|word| word == "tehh"), "{spelled:?}");
+    assert!(!spelled.iter().any(|word| word == "teh"), "{spelled:?}");
+}
+
+/// Saving a plain reply and opening the draft again keeps the spelling cut. Reopening is
+/// `ComposeMode::Draft` with no `source`; the reply's `In-Reply-To` is what still marks it.
+#[test]
+fn a_reopened_draft_of_a_plain_reply_still_skips_the_original_for_spelling() {
+    let mut s = session();
+    let id = plain_note(&mut s, "Please fix teh typo");
+    s.mailbox.message_mut(id).unwrap().message_id = "<note@rivera.example>".into();
+    run(&mut s, "mail.reply", json!({"id": id}));
+    run(&mut s, "compose.select", json!({"from": 0}));
+    run(&mut s, "compose.type", json!({"text": "tehh "}));
+    let draft = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": draft}));
+    let c = compose(&s);
+    assert_eq!(c.mode, crate::ComposeMode::Draft);
+    assert!(c.source.is_none());
+    assert_eq!(c.in_reply_to, "<note@rivera.example>");
+    let spelled = spelling_words(&mut s);
+    assert!(spelled.iter().any(|word| word == "tehh"), "{spelled:?}");
+    assert!(!spelled.iter().any(|word| word == "teh"), "{spelled:?}");
+}
+
+fn spelling_words(s: &mut Session) -> Vec<String> {
+    run(s, "review.spelling", json!({}))["issues"].as_array().unwrap().iter().filter_map(|issue| issue["word"].as_str().map(str::to_string)).collect()
 }

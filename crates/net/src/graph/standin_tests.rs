@@ -72,8 +72,14 @@ fn done(server: &StandIn, op: EventOp, zone: &str) -> EventOutcome {
 
 /// October 2026 of a calendar of the stand-in's, as this crate reads it.
 fn october(server: &StandIn, calendar: &str) -> EventsDownload {
-    let query =
-        EventsQuery { calendar: calendar.into(), from: at(2026, 10, 1, 0, 0), to: at(2026, 11, 1, 0, 0), series: Vec::new(), shared: String::new() };
+    let query = EventsQuery {
+        calendar: calendar.into(),
+        from: at(2026, 10, 1, 0, 0),
+        to: at(2026, 11, 1, 0, 0),
+        series: Vec::new(),
+        shared: String::new(),
+        group: String::new(),
+    };
     events_in_at(&server.url(), TOKEN, &query).unwrap()
 }
 
@@ -192,8 +198,14 @@ fn whole_days_and_series_go_in_the_owners_zone() {
     assert_eq!((master.start, master.zone.as_str(), master.recurrence.is_some()), (at(2026, 10, 5, 13, 0), EASTERN, true));
     // It comes down as its occurrences and as itself, with its rule; after the clocks go back
     // it is still at nine there, which is an hour later in UTC.
-    let query =
-        EventsQuery { calendar: String::new(), from: at(2026, 10, 26, 0, 0), to: at(2026, 11, 8, 0, 0), series: Vec::new(), shared: String::new() };
+    let query = EventsQuery {
+        calendar: String::new(),
+        from: at(2026, 10, 26, 0, 0),
+        to: at(2026, 11, 8, 0, 0),
+        series: Vec::new(),
+        shared: String::new(),
+        group: String::new(),
+    };
     let down = events_in_at(&server.url(), TOKEN, &query).unwrap();
     let starts: Vec<Timestamp> =
         down.events.iter().filter(|e| e.kind == RemoteEventKind::Occurrence && e.series == made.remote).map(|e| e.start).collect();
@@ -865,8 +877,14 @@ fn a_series_in_a_zone_of_its_own_keeps_its_hour_there_across_a_change_of_the_clo
     assert_eq!(sent["start"], json!({"dateTime": "2026-10-19T09:00:00", "timeZone": "W. Europe Standard Time"}));
     assert_eq!(sent["recurrence"]["range"]["startDate"], json!("2026-10-19"));
     assert_eq!(sent["recurrence"]["range"]["recurrenceTimeZone"], json!("W. Europe Standard Time"));
-    let query =
-        EventsQuery { calendar: String::new(), from: at(2026, 10, 18, 0, 0), to: at(2026, 11, 10, 0, 0), series: Vec::new(), shared: String::new() };
+    let query = EventsQuery {
+        calendar: String::new(),
+        from: at(2026, 10, 18, 0, 0),
+        to: at(2026, 11, 10, 0, 0),
+        series: Vec::new(),
+        shared: String::new(),
+        group: String::new(),
+    };
     let down = events_in_at(&server.url(), TOKEN, &query).unwrap();
     let starts: Vec<Timestamp> =
         down.events.iter().filter(|e| e.kind == RemoteEventKind::Occurrence && e.series == made.remote).map(|e| e.start).collect();
@@ -874,6 +892,62 @@ fn a_series_in_a_zone_of_its_own_keeps_its_hour_there_across_a_change_of_the_clo
     assert_eq!(starts, [at(2026, 10, 19, 7, 0), at(2026, 10, 26, 8, 0), at(2026, 11, 2, 8, 0), at(2026, 11, 9, 8, 0)]);
     let itself = down.events.iter().find(|e| e.kind == RemoteEventKind::SeriesMaster).unwrap();
     assert_eq!((itself.start_zone.as_str(), itself.recurrence.as_ref(), itself.series_day), ("W. Europe Standard Time", Some(&rule), Some(first)));
+    assert_eq!(refusals(&server), []);
+}
+
+#[test]
+fn an_event_that_happens_once_goes_by_the_clock_of_the_owners_zone() {
+    // #1130: Outlook shows an event in the zone it was told in, so an appointment made here in
+    // New York is told at nine by New York's clock, not at 13:00 UTC.
+    let server = StandIn::start().unwrap();
+    let made = done(&server, create(MARK, appointment("Dentist", at(2026, 10, 15, 13, 0), 45)), EASTERN);
+    assert_eq!(made.zone, EASTERN);
+    let sent = server.state().requests.last().unwrap().json();
+    assert_eq!(
+        (sent["start"].clone(), sent["end"].clone()),
+        (json!({"dateTime": "2026-10-15T09:00:00", "timeZone": EASTERN}), json!({"dateTime": "2026-10-15T09:45:00", "timeZone": EASTERN}))
+    );
+    let have = server.state().event("Dentist").cloned().unwrap();
+    assert_eq!((have.start, have.end, have.zone.as_str(), have.end_zone()), (at(2026, 10, 15, 13, 0), at(2026, 10, 15, 13, 45), EASTERN, EASTERN));
+    // Read back: the same moments, in the zone it was made in, which is the calendar's own (so
+    // the mailbox gives it no zone of its own).
+    let down = october(&server, "");
+    let dentist = down.events.iter().find(|event| event.title == "Dentist").unwrap();
+    assert_eq!((dentist.start, dentist.end, dentist.start_zone.as_str()), (at(2026, 10, 15, 13, 0), at(2026, 10, 15, 13, 45), EASTERN));
+
+    // Moved over the night the clocks go back: by the clock, from half past eleven to half past
+    // two, which is four hours; the service has the moments that were meant.
+    let night = EventFields { time: timed(at(2026, 11, 1, 3, 30), 240), ..Default::default() };
+    done(&server, update(&made.remote, night), EASTERN);
+    let sent = server.state().requests.last().unwrap().json();
+    assert_eq!(
+        (sent["start"].clone(), sent["end"].clone()),
+        (json!({"dateTime": "2026-10-31T23:30:00", "timeZone": EASTERN}), json!({"dateTime": "2026-11-01T02:30:00", "timeZone": EASTERN}))
+    );
+    let have = server.state().event("Dentist").cloned().unwrap();
+    assert_eq!((have.start, have.end, have.zone.as_str()), (at(2026, 11, 1, 3, 30), at(2026, 11, 1, 7, 30), EASTERN));
+    // Ending in the hour that comes twice: as the moments, in UTC, which the service takes too.
+    let repeated = EventFields { time: timed(at(2026, 11, 1, 4, 0), 150), ..Default::default() };
+    assert_eq!(done(&server, update(&made.remote, repeated), EASTERN).zone, "UTC");
+    let have = server.state().event("Dentist").cloned().unwrap();
+    assert_eq!((have.start, have.end, have.zone.as_str()), (at(2026, 11, 1, 4, 0), at(2026, 11, 1, 6, 30), "UTC"));
+
+    // Made a whole-day event and timed again: days in the owner's zone, then its clock.
+    let day =
+        EventFields { time: Some(EventTime { start: at(2026, 10, 20, 0, 0), end: at(2026, 10, 21, 0, 0), all_day: true }), ..Default::default() };
+    done(&server, update(&made.remote, day), EASTERN);
+    assert_eq!(
+        server.state().event("Dentist").map(|e| (e.all_day, e.start, e.zone.clone())),
+        Some((true, at(2026, 10, 20, 4, 0), EASTERN.to_string()))
+    );
+    done(&server, update(&made.remote, EventFields { time: timed(at(2026, 10, 20, 14, 0), 30), ..Default::default() }), EASTERN);
+    let sent = server.state().requests.last().unwrap().json();
+    assert_eq!((sent["start"].clone(), sent["isAllDay"].clone()), (json!({"dateTime": "2026-10-20T10:00:00", "timeZone": EASTERN}), json!(false)));
+
+    // No zone known here: the moments in UTC, as before.
+    let made = done(&server, create("22222222-d9cb-469f-a165-70867728950e", appointment("Nowhere", at(2026, 10, 16, 8, 0), 60)), "");
+    assert_eq!(made.zone, "UTC");
+    assert_eq!(server.state().event("Nowhere").map(|e| (e.start, e.zone.clone())), Some((at(2026, 10, 16, 8, 0), "UTC".to_string())));
     assert_eq!(refusals(&server), []);
 }
 
@@ -888,11 +962,12 @@ fn a_zone_the_service_has_no_name_for_costs_the_name_and_never_the_moment() {
     let have = server.state().event("Visit").cloned().unwrap();
     assert_eq!((have.start, have.end, have.zone.as_str()), (at(2026, 10, 15, 8, 0), at(2026, 10, 15, 9, 0), "UTC"));
     assert_eq!(refusals(&server).iter().map(|(method, _, status)| (method.as_str(), *status)).collect::<Vec<_>>(), [("POST", 400)]);
-    // A zone that is no zone at all, and an offset: never asked about by name.
+    // A zone that is no zone at all, and an offset: never asked about by name; the moment goes
+    // by the clock of the owner's zone, as an event without a zone of its own does.
     for (mark, zone) in [("22222222-d9cb-469f-a165-70867728950e", "Mars/Olympus"), ("33333333-d9cb-469f-a165-70867728950e", "UTC+05:30")] {
         let odd = in_zones(appointment(zone, at(2026, 10, 16, 8, 0), 60), zone, "");
-        assert_eq!(done(&server, create(mark, odd), EASTERN).zone, "UTC");
-        assert_eq!(server.state().event(zone).map(|e| (e.start, e.zone.clone())), Some((at(2026, 10, 16, 8, 0), "UTC".to_string())));
+        assert_eq!(done(&server, create(mark, odd), EASTERN).zone, EASTERN);
+        assert_eq!(server.state().event(zone).map(|e| (e.start, e.zone.clone())), Some((at(2026, 10, 16, 8, 0), EASTERN.to_string())));
     }
     assert_eq!(refusals(&server).len(), 1);
     // A series by that zone's clock is not sent by another clock: in UTC it would be another

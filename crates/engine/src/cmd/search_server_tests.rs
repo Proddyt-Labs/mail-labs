@@ -103,6 +103,29 @@ fn all_mailboxes_asks_each_microsoft_mailbox_once_and_current_folder_that_folder
 }
 
 #[test]
+fn changing_the_owners_account_kind_discards_a_shared_mailbox_search() {
+    let (mut s, _, owner, shared) = session();
+    s.view.folder = s.mailbox.folder_by_server(shared, "ar").unwrap();
+    search(&mut s, "budget", "folder");
+    let first = asked(&mut s).pop().unwrap();
+    assert_eq!(first.account, shared);
+    answer(&mut s, &first, vec![found("first", "ar", "Budget first", NOW)], "https://graph.example.org/next");
+    assert_eq!(subjects(&s), ["Budget first"]);
+    let next = asked(&mut s).pop().unwrap();
+    assert!(s.server_search.waiting());
+    assert!(!next.next.is_empty());
+
+    s.run("account.edit", &json!({"id": owner, "kind": "local"})).unwrap();
+    assert!(s.mailbox.owner_of(shared).is_none());
+    assert_ne!(s.server_search.ticket, next.ticket);
+    assert!(!s.server_search.waiting());
+    assert!(s.server_search.mailboxes.is_empty() && s.server_search.results.is_empty());
+    let late = answer(&mut s, &next, vec![found("late", "ar", "Budget late", NOW)], "");
+    assert_eq!(late["stale"], true);
+    assert!(s.server_search.results.is_empty());
+}
+
+#[test]
 fn results_come_fifty_a_page_newest_first_and_mail_here_shows_once_locally() {
     let (mut s, _, owner, _) = session();
     s.run("account.removeSharedMailbox", &json!({"address": SHARED})).unwrap();
@@ -148,7 +171,7 @@ fn what_graph_doesnt_understand_is_checked_here_and_deleted_mail_stays_out_of_ev
     let request = asked(&mut s).remove(0);
     assert!(s.server_search.checked_here);
     let mut read = found("AAkA-read", "in", "Budget read", NOW);
-    read.server.read = true;
+    read.server.read = Some(true);
     let messages = vec![
         found("AAkA-1", "in", "Budget unread", NOW - 60),
         read,
@@ -231,7 +254,7 @@ fn opening_a_result_puts_it_in_its_folder_to_be_fetched_and_selects_it() {
     let requests = asked(&mut s);
     let theirs = requests.iter().find(|r| r.account == shared).unwrap().clone();
     let mut message = found("AAkA-1", "ar", "Budget archived", NOW);
-    message.has_attachments = true;
+    message.has_attachments = Some(true);
     answer(&mut s, &theirs, vec![message], "");
     let archive = s.mailbox.folder_by_server(shared, "ar").unwrap();
     let before = s.mailbox.count(archive);
@@ -324,4 +347,32 @@ fn current_mailbox_and_subfolders_ask_the_account_in_view_and_keep_what_they_loo
     assert_eq!(requests.iter().map(|r| (r.account, r.folder.as_str())).collect::<Vec<_>>(), [(shared, "")]);
     answer(&mut s, &requests[0], replies(), "");
     assert_eq!(subjects(&s), ["Budget in"]);
+}
+
+#[test]
+fn a_received_day_is_sent_with_exact_utc_bounds_and_late_results_are_ignored() {
+    use mailcraft_time::iso_to_timestamp;
+
+    let (mut s, _, _, _) = session();
+    let utc = |at| iso_to_timestamp(at, 0).unwrap();
+    s.clock = crate::Clock { now: Some(utc("2026-10-12T18:00:00Z")), offset: Some(-480), zone: None };
+    s.run("account.removeSharedMailbox", &json!({"address": SHARED})).unwrap();
+    search(&mut s, "received:today", "everywhere");
+    let request = asked(&mut s).remove(0);
+    let (start, end) = (utc("2026-10-12T08:00:00Z"), utc("2026-10-13T08:00:00Z"));
+    assert_eq!(request.received, Some((Some(start), Some(end))));
+    assert!(!s.server_search.checked_here);
+    let messages = vec![
+        found("AAkA-1", "in", "At the start", start),
+        found("AAkA-2", "in", "At the end", end),
+        found("AAkA-3", "in", "Before the start", start - 1),
+    ];
+    answer(&mut s, &request, messages.clone(), "");
+    assert_eq!(subjects(&s), ["At the start"]);
+    s.clock.now = Some(end);
+    let next = asked(&mut s).remove(0);
+    assert_eq!(next.received, Some((Some(end), Some(end + 86_400))));
+    assert_ne!(next.ticket, request.ticket);
+    assert_eq!(answer(&mut s, &request, messages, "")["stale"], true);
+    assert!(subjects(&s).is_empty());
 }

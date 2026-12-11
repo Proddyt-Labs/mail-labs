@@ -400,3 +400,18 @@ fn whatever_a_mailbox_file_said_of_how_favorites_were_read_it_opens() {
         assert_eq!(mailbox, t.s.mailbox, "{said}");
     }
 }
+
+#[test]
+fn a_favorite_is_found_by_the_name_its_folder_is_kept_by() {
+    // The server's favourites name their folders as the server has them; the folders are kept
+    // with their names cleaned (#454), two spaces as one, one of nothing that shows as Folder.
+    let mut t = setup();
+    let q3 = run(&mut t.s, "folder.new", json!({"name": "Q3  Reports", "account": t.account}))["id"].as_u64().unwrap();
+    let unseen = run(&mut t.s, "folder.new", json!({"name": "Folder", "account": t.account}))["id"].as_u64().unwrap();
+    let download = read(
+        t.account,
+        vec![favorite(&["Q3  Reports"], FolderKind::Custom, FolderKind::Custom), favorite(&["\u{200b}"], FolderKind::Custom, FolderKind::Custom)],
+    );
+    let answer = apply_favorites(&mut t.s, &download).unwrap();
+    assert_eq!((answer["favorites"].clone(), answer["absent"].clone()), (json!([q3, unseen]), json!(0)));
+}

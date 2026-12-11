@@ -127,3 +127,26 @@ fn shift_tab_takes_nobody() {
     let Some(Dialog::Form(Form::Event(form))) = &h.state().dialog else { panic!("the meeting's form is open") };
     assert_eq!(form.command().1["attendees"], json!("zed"));
 }
+
+/// #2352: a row whose address is far longer than the list is wide stays one line high, with the
+/// name whole: the address is cut, the name is not squeezed into a column of letters.
+#[test]
+fn a_long_address_keeps_its_row_one_line_high() {
+    use mailcraft_engine::cmd::compose::Suggestion;
+    let long = format!("{}@clients.example", "98de5480".repeat(8));
+    let row_height = |email: &str, name: &str| {
+        let who = Suggestion { name: name.into(), email: email.into(), contact: false };
+        let content = crate::compose::suggestion_row("x".into(), who).content;
+        let mut height = 0.0;
+        let mut h = Harness::builder().with_size(egui::vec2(320.0, 200.0)).build_ui(|ui| {
+            height = ui.add(egui::Button::selectable(false, content.clone()).min_size(egui::vec2(ui.available_width(), 0.0))).rect.height();
+        });
+        h.run();
+        drop(h);
+        height
+    };
+    let short = row_height("a@b.example", "Vasile Vasile");
+    assert!(short > 0.0);
+    assert!((row_height(&long, "Vasile Vasile") - short).abs() < 0.5, "long address with a name");
+    assert!((row_height(&long, "") - short).abs() < 0.5, "long address alone");
+}

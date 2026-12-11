@@ -13,7 +13,7 @@ use mailcraft_model::Id;
 use serde_json::{Value, json};
 
 use crate::cmd::{bad, fail};
-use crate::{CmdError, CmdResult, Part, Session, p};
+use crate::{CmdError, CmdResult, Session, p};
 
 /// Most bytes handed back as `data` together (the files are base64 in one answer).
 const MAX_DATA: usize = 64 << 20;
@@ -23,7 +23,7 @@ const MAX_TRIES: u32 = 1000;
 /// `mail.saveAllAttachments`.
 pub(super) fn save_all(s: &mut Session, v: &Value) -> CmdResult {
     p::only(v, &["id", "path"])?;
-    let id = p::id_strict(v, "id")?.or(s.sel.focus()).ok_or_else(|| fail("select a message first"))?;
+    let id = p::id_strict(v, "id")?.or(s.reading()).ok_or_else(|| fail("select a message first"))?;
     let m = s.mailbox.message(id).ok_or_else(|| failed!("no message with id {id}", id))?;
     let listed: Vec<(usize, String)> = m.listed_attachments().map(|(i, a)| (i, crate::opening::save_name(&a.name))).collect();
     if listed.is_empty() {
@@ -37,12 +37,12 @@ pub(super) fn save_all(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// The files as base64 `data`, each under its safe name, numbered where two are the same.
-fn as_data(s: &Session, id: Id, listed: &[(usize, String)]) -> CmdResult {
+fn as_data(s: &mut Session, id: Id, listed: &[(usize, String)]) -> CmdResult {
     let mut taken: Vec<String> = Vec::new();
     let mut files = Vec::new();
     let mut total = 0usize;
     for (index, name) in listed {
-        let bytes = s.content(id, Part::Attachment(*index))?;
+        let bytes = s.read_attachment(id, *index)?;
         total = total.saturating_add(bytes.len());
         if total > MAX_DATA {
             return Err(failed!("the attachments are larger than {mb} MB together: save them in a folder", mb = MAX_DATA >> 20));
@@ -55,20 +55,20 @@ fn as_data(s: &Session, id: Id, listed: &[(usize, String)]) -> CmdResult {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn into_folder(s: &Session, id: Id, listed: &[(usize, String)], _folder: &str) -> CmdResult {
+fn into_folder(s: &mut Session, id: Id, listed: &[(usize, String)], _folder: &str) -> CmdResult {
     as_data(s, id, listed)
 }
 
 /// Each file written into `folder`, which must be there already, under a name nothing there has.
 #[cfg(not(target_arch = "wasm32"))]
-fn into_folder(s: &Session, id: Id, listed: &[(usize, String)], folder: &str) -> CmdResult {
+fn into_folder(s: &mut Session, id: Id, listed: &[(usize, String)], folder: &str) -> CmdResult {
     let dir = std::path::Path::new(folder);
     if !dir.is_dir() {
         return Err(fail(format!("{folder}: not a folder")));
     }
     let mut files = Vec::new();
     for (index, name) in listed {
-        let bytes = s.content(id, Part::Attachment(*index))?;
+        let bytes = s.read_attachment(id, *index)?;
         let mut written = None;
         for n in 1..=MAX_TRIES {
             let candidate = numbered(name, n);

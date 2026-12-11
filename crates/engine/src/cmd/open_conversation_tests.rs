@@ -152,6 +152,51 @@ fn a_reply_in_sent_items_is_listed_under_the_conversation_and_selected_in_the_in
 }
 
 #[test]
+fn a_reply_in_sent_items_picked_from_the_reading_pane_opens_the_closed_conversation_and_stays_in_the_inbox() {
+    let (mut s, newer, older, reply) = release_checklist();
+    let inbox = s.view.folder;
+    // The conversation is closed, its row selected: the reading pane lists its messages, and one
+    // of them is in Sent Items.
+    run(&mut s, "mail.select", json!({"id": newer}));
+    assert!(under(&mut s, newer).is_empty());
+    run(&mut s, "mail.select", json!({"id": reply}));
+    // The list stays the Inbox's; the conversation opens to list the reply under its row.
+    assert_eq!(s.view.folder, inbox, "the list went to another folder");
+    assert_eq!((s.sel.messages.clone(), s.sel.focus()), (vec![reply], Some(reply)));
+    assert_eq!(under(&mut s, newer).len(), 3);
+    // The Inbox's own older message, picked next, is as well in the Inbox.
+    run(&mut s, "mail.select", json!({"id": older}));
+    assert_eq!((s.view.folder, s.sel.messages.clone()), (inbox, vec![older]));
+}
+
+/// The Unread tab doesn't list a read reply, so the conversation can't list it under its row: a read
+/// reply of another folder picked there goes to its folder, as it did before (#1956 is about the
+/// All tab; a filtered tab keeps the old behaviour).
+#[test]
+fn a_read_reply_picked_in_the_unread_tab_goes_to_its_folder_as_before() {
+    let (mut s, newer, older, reply) = release_checklist();
+    for (id, read) in [(newer, false), (older, true), (reply, true)] {
+        if let Ok(m) = s.mailbox.message_mut(id) {
+            m.read = read;
+        }
+    }
+    run(&mut s, "view.filter", json!({"value": "unread"}));
+    run(&mut s, "mail.select", json!({"id": newer}));
+    assert!(!s.rows().iter().any(|r| r.id == reply), "the tab doesn't list the read reply");
+    run(&mut s, "mail.select", json!({"id": reply}));
+    assert_eq!((s.view.folder, s.sel.messages.clone()), (folder(&s, FolderKind::Sent), vec![reply]));
+}
+
+/// A pick that is refused changes nothing: the conversation is not opened for it.
+#[test]
+fn a_pick_that_is_refused_leaves_its_conversation_closed() {
+    let (mut s, newer, _, reply) = release_checklist();
+    run(&mut s, "mail.select", json!({"id": newer}));
+    assert!(s.run("mail.select", &json!({"id": reply, "copy": 7})).is_err());
+    assert!(under(&mut s, newer).is_empty(), "opened for a request that was refused");
+}
+
+#[test]
 fn deleting_or_moving_a_message_under_the_open_row_takes_only_that_one() {
     let (mut s, newer, older, reply) = release_checklist();
     let (inbox, sent, deleted, archive) =
@@ -754,7 +799,7 @@ fn another_mailbox_starts_with_every_conversation_closed() {
     run(&mut s, "mail.expandConversation", json!({"id": newer}));
     let folder = s.view.folder;
     // File › Open of a mailbox with the same folder and the same conversation.
-    s.replace_mailbox(s.mailbox.clone());
+    s.replace_mailbox(s.mailbox.clone(), s.path.clone());
     run(&mut s, "folder.select", json!({"id": folder}));
     assert!(s.rows().iter().all(|r| !r.open && r.under.is_none()));
 }
@@ -993,4 +1038,18 @@ fn another_folder_listed_for_an_agent_shows_every_conversation_closed() {
     assert!(items.iter().all(|m| m["open"].is_null() && m["under"].is_null()), "{listed}");
     // The Inbox's stays open in the window.
     assert!(s.rows().iter().any(|r| r.id == newer && r.open));
+}
+
+#[test]
+fn opening_its_own_row_in_a_window_keeps_the_conversation_out_of_the_selection() {
+    // The newest message's own row under the open conversation, opened in a window (#1734's
+    // `open`): the selection stays that one row, so Delete takes only it.
+    let (mut s, newer, older, _) = release_checklist();
+    run(&mut s, "mail.expandConversation", json!({"id": newer}));
+    run(&mut s, "mail.select", json!({"id": newer, "copy": 1}));
+    let (whole, focus) = (s.sel.whole.clone(), s.sel.focus_row);
+    run(&mut s, "mail.select", json!({"id": newer, "open": true}));
+    assert_eq!((s.sel.whole.clone(), s.sel.focus_row), (whole, focus));
+    run(&mut s, "mail.delete", json!({}));
+    assert_eq!(folder_of(&s, older), folder(&s, FolderKind::Inbox));
 }

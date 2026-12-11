@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 
 use mailcraft_model::sync::{CategoriesUp, FlagUp, GraphMessage, MessageChange, MessageChangeDone, MessageOutcome, ServerMessage, same_category};
-use mailcraft_model::{FlagStatus, Folder, FolderKind, Id, Mailbox, Message, Queued};
+use mailcraft_model::{AccountKind, FlagStatus, Folder, FolderKind, Id, Mailbox, Message, Queued};
 use mailcraft_time::{DateTime, Timestamp};
 
 use crate::Session;
@@ -41,16 +41,24 @@ pub fn message_changes(s: &Session, account: Id, limit: usize) -> (Vec<MessageCh
         }
         count += 1;
     };
-    let today = s.zone().instant(DateTime::at_midnight(s.today()));
+    let today = s.instant_of(DateTime::at_midnight(s.today()));
     let now = s.now();
     // What waits in the Outbox is sent, not moved (R3.4.2).
     let outbox = mb.folder_of_kind(account, FolderKind::Outbox);
+    let sent_items = mb.folder_of_kind(account, FolderKind::Sent);
     for m in mb.messages.values().filter(|m| m.account == account && Some(m.folder) != outbox) {
         let Some(server) = m.server.as_ref().filter(|server| !server.gone && !server.id.is_empty()) else { continue };
         if let Some(update) = update_of(m, server, today, now) {
             note(&|| Some(update.clone()));
         }
-        if let Some((to, to_folder)) = destination(mb, account, m.folder).filter(|(to, _)| *to != server.folder) {
+        // A draft sent here as the server's draft is in Sent Items here at once, and Exchange
+        // files it there itself: moved meanwhile, it would be refused while it is being sent and
+        // put back into Drafts here (#1160). Only while the server has it in Drafts still: one it
+        // has anywhere else is moved as any other.
+        let filed_by_server = m.sent_here
+            && Some(m.folder) == sent_items
+            && mb.folder_by_server(account, &server.folder).and_then(|f| mb.folder(f)).is_some_and(|f| f.kind == FolderKind::Drafts);
+        if let Some((to, to_folder)) = destination(mb, account, m.folder).filter(|(to, _)| *to != server.folder && !filed_by_server) {
             note(&|| Some(MessageChange::Move { message: m.id, id: server.id.clone(), to: to.clone(), to_folder }));
         }
     }
@@ -123,8 +131,16 @@ fn same_categories(a: &[String], b: &[String]) -> bool {
 }
 
 /// The properties of `m` changed here since `server` said, as one change.
+/// Whether `m` (of `account`, whatever the server's copy is marked as) has a change here that the
+/// server hasn't heard of: an update of its marks or a move.
+pub(super) fn has_unsent(mb: &Mailbox, account: Id, m: &Message) -> bool {
+    let Some(server) = m.server.as_ref().filter(|server| !server.id.is_empty()) else { return false };
+    update_of(m, server, Timestamp::default(), Timestamp::default()).is_some()
+        || destination(mb, account, m.folder).is_some_and(|(to, _)| to != server.folder)
+}
+
 fn update_of(m: &Message, server: &ServerMessage, today: Timestamp, now: Timestamp) -> Option<MessageChange> {
-    let read = (m.read != server.read).then_some(m.read);
+    let read = (m.read != server.read.unwrap_or(false)).then_some(m.read);
     let flag_changed = m.flag != server.flag || (m.flag == FlagStatus::Flagged && m.flag_due != server.flag_due);
     let flag = flag_changed.then(|| match m.flag {
         FlagStatus::None => FlagUp { status: FlagStatus::None, ..Default::default() },
@@ -286,7 +302,7 @@ pub fn message_done(mb: &mut Mailbox, account: Id, done: &MessageChangeDone, ref
             match &done.outcome {
                 MessageOutcome::Done { categories: now, flag: went, .. } => {
                     if let Some(read) = read {
-                        server.read = *read;
+                        server.read = Some(*read);
                     }
                     if let Some(flag) = went.as_ref().or(flag.as_ref()) {
                         server.flag = flag.status;
@@ -311,8 +327,14 @@ pub fn message_done(mb: &mut Mailbox, account: Id, done: &MessageChangeDone, ref
                 }
                 _ => {
                     // Put back to how the server has it, but for what was changed again here.
+                    // A refusal of the read change itself ends at the unread default the server
+                    // never contradicted: keeping the mark would send it and be refused again,
+                    // forever. A refused DELETE is another matter — there the server refused
+                    // the deletion, not the mark: the put-back keeps the user's read mark
+                    // where the returning copy says no read state at all. A copy that does
+                    // say one wins, as the flag, the importance and the categories always do.
                     if read.is_some_and(|read| m.read == read) {
-                        m.read = server.read;
+                        m.read = server.read.unwrap_or(false);
                     }
                     if flag.as_ref().is_some_and(|f| m.flag == f.status) {
                         (m.flag, m.flag_due) = (server.flag, server.flag_due);
@@ -337,6 +359,12 @@ pub fn message_done(mb: &mut Mailbox, account: Id, done: &MessageChangeDone, ref
         }
         MessageChange::Move { message, id, to, to_folder } => {
             let to_name = folder_name(mb, account, to, *to_folder);
+            let exchange = mb.account(account).is_some_and(|a| a.kind == AccountKind::Exchange);
+            let mut forget = false;
+            // Where the server had it before: a folder of another mailbox (the archive's owner's,
+            // or the archive's) when the move goes between the two (#1834 review).
+            let from_elsewhere =
+                mb.message(*message).and_then(|m| m.server.as_ref()).is_some_and(|s| mb.folder_by_server(account, &s.folder).is_none());
             let Some(m) = mine(mb, account, *message, id) else { return false };
             let Some(server) = m.server.as_mut() else { return false };
             match &done.outcome {
@@ -346,6 +374,13 @@ pub fn message_done(mb: &mut Mailbox, account: Id, done: &MessageChangeDone, ref
                     // (a Microsoft account's ids stay: it says none).
                     if !now.is_empty() {
                         server.id = now.clone();
+                    } else if exchange && from_elsewhere {
+                        // Moved into another mailbox (between the mailbox and its online archive,
+                        // #1818), an Exchange server doesn't say the new id: what is here has none
+                        // that holds, and the next read of the folder brings the message as the
+                        // server has it, once. (Within one mailbox it is kept, as before: the next
+                        // read of its new folder finds it there.)
+                        forget = true;
                     }
                 }
                 MessageOutcome::Gone => {
@@ -366,6 +401,9 @@ pub fn message_done(mb: &mut Mailbox, account: Id, done: &MessageChangeDone, ref
                     }
                 }
             }
+            if forget {
+                let _ = mb.forget_message_moved_away(*message);
+            }
             true
         }
         MessageChange::Copy { copy, id, to, to_folder, .. } => {
@@ -379,7 +417,7 @@ pub fn message_done(mb: &mut Mailbox, account: Id, done: &MessageChangeDone, ref
                     match mb.message_mut(*copy) {
                         Ok(m) if m.account == account => {
                             let base = source.unwrap_or_else(|| ServerMessage {
-                                read: m.read,
+                                read: Some(m.read),
                                 flag: m.flag,
                                 flag_due: m.flag_due,
                                 categories: m.categories.clone(),
@@ -466,11 +504,15 @@ pub(super) fn put_back(mb: &mut Mailbox, account: Id, id: &str, kept: Option<Box
         (Some(kept), Some(server), Some(folder)) => {
             let mut m = *kept;
             (m.folder, m.uid, m.synced, m.moving_out) = (folder, 0, None, None);
-            (m.read, m.flag, m.flag_due, m.importance) = (server.read, server.flag, server.flag_due, server.importance);
+            m.read = server.read.unwrap_or(m.read);
+            (m.flag, m.flag_due, m.importance) = (server.flag, server.flag_due, server.importance);
             m.categories = server.categories.clone();
-            // A size the server didn't say is the one kept (#300), as a delta's is.
+            // A size the server didn't say is the one kept (#300), as a delta's is — and so a
+            // read state it didn't say: dropping it here would silently cancel a mark waiting
+            // to go up, against a last saying the server never retracted.
             let size = if server.size > 0 { server.size } else { m.server.as_ref().map_or(0, |s| s.size) };
-            m.server = Some(ServerMessage { id: id.to_string(), gone: false, size, ..server });
+            let read = server.read.or_else(|| m.server.as_ref().and_then(|s| s.read));
+            m.server = Some(ServerMessage { id: id.to_string(), gone: false, size, read, ..server });
             let _ = mb.add_message(m);
         }
         (None, Some(server), Some(folder)) => {

@@ -47,7 +47,7 @@ fn an_inbox_on_gmail_comes_with_its_categories() {
             (5, Some(GmailCategory::Promotions), GMAIL_IDS + 5)
         ]
     );
-    // And every message of the Inbox's, said once with the piece that ends it.
+    // And every message of the Inbox's in the combined result.
     assert_eq!(inbox.gmail, [sorted(1, GmailCategory::Primary), sorted(2, GmailCategory::Social), sorted(5, GmailCategory::Promotions)]);
     // Four searches of the Inbox, over the messages it lists (6 is marked as deleted, and not
     // asked about); no other folder is asked.
@@ -62,7 +62,12 @@ fn an_inbox_on_gmail_comes_with_its_categories() {
     );
     let projects = delta(&result, "Projects");
     assert!(projects.gmail.is_empty() && projects.new.iter().all(|m| m.gmail_category.is_none() && m.gmail_id == 0));
-    assert_eq!(imap.world().log.iter().filter(|line| line.contains("X-GM-MSGID")).count(), 1, "the Inbox's listing alone");
+    // The Inbox's listing asks for Gmail's ids and labels with the flags, every other folder's for
+    // its labels alone (#1153), each in the one command.
+    let log = imap.world().log.clone();
+    let listings: Vec<&String> = log.iter().filter(|line| line.contains("UID FETCH 1:*")).collect();
+    assert_eq!(listings.iter().filter(|line| line.contains("(UID FLAGS X-GM-MSGID X-GM-LABELS)")).count(), 1, "{listings:?}");
+    assert!(listings.len() > 1 && listings.iter().all(|line| line.contains("X-GM-LABELS)")), "{listings:?}");
 
     // Gmail sorts a message again: the next run says so, for the messages already here.
     let folders = applied(&local_folders(), &result);
@@ -72,6 +77,57 @@ fn an_inbox_on_gmail_comes_with_its_categories() {
     let inbox = delta(&again, "INBOX");
     assert!(inbox.new.is_empty());
     assert_eq!(inbox.gmail, [sorted(1, GmailCategory::Primary), sorted(2, GmailCategory::Updates), sorted(5, GmailCategory::Promotions)]);
+}
+
+#[test]
+fn new_inbox_mail_is_handed_over_before_older_categories_are_refreshed() {
+    check_new_mail_before_history(false);
+    check_new_mail_before_history(true);
+}
+
+fn check_new_mail_before_history(retry_old_uid: bool) {
+    let imap = Fake::imap(gmail_world());
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    let mut folders = applied(&local_folders(), &first);
+    if retry_old_uid {
+        let state = folders.iter_mut().find(|f| f.remote == "INBOX").unwrap();
+        state.known_uids.retain(|uid| *uid != 1);
+        state.failing.insert(1, 1);
+    }
+    {
+        let mut world = imap.world();
+        inbox(&mut world).messages.push(message(7, "", "New message"));
+        world.gmail_categories.retain(|(_, uid, _)| *uid != 2);
+        world.gmail_categories.extend([("INBOX".into(), 2, "updates".into()), ("INBOX".into(), 7, "forums".into())]);
+        world.log.clear();
+    }
+
+    let mut at_delivery = None;
+    let mut later_category_delta = None;
+    let mut result = SyncResult::default();
+    sync_as(&request(account(Some(&imap), None), folders), Limits::in_pieces(), gmail(), &AtomicBool::new(false), &mut |piece| {
+        if let Some(message) = piece.folders.iter().filter(|f| f.remote == "INBOX").flat_map(|f| &f.new).find(|m| m.uid == 7) {
+            at_delivery = Some((message.gmail_category, message.gmail_id, searches(&imap)));
+        }
+        if let Some(delta) = piece.folders.iter().find(|f| f.remote == "INBOX" && f.gmail.contains(&sorted(2, GmailCategory::Updates))) {
+            assert!(at_delivery.is_some(), "historical categories arrived before the new message");
+            later_category_delta = Some((delta.uid_validity, delta.uid_seen, delta.uid_from, delta.complete, delta.new.is_empty()));
+        }
+        result.absorb(piece);
+    });
+
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let (category, id, looked_for) = at_delivery.expect("new Inbox mail arrived");
+    assert_eq!((category, id), (Some(GmailCategory::Forums), GMAIL_IDS + 7));
+    let incoming = if retry_old_uid { "1,7" } else { "7" };
+    let prefix = format!("UID SEARCH UID {incoming} UNDELETED ");
+    assert!(looked_for.len() == GmailCategory::SEARCHED.len() && looked_for.iter().all(|search| search.starts_with(&prefix)), "{looked_for:?}");
+    let inbox = delta(&result, "INBOX");
+    let expected: &[_] = if retry_old_uid { &[1, 7] } else { &[7] };
+    assert_eq!(uids(&inbox.new), expected);
+    assert!(inbox.complete);
+    assert_eq!(inbox.uid_seen, 7);
+    assert_eq!(later_category_delta, Some((inbox.uid_validity, 0, 0, false, true)), "late categorization carries no cursor or completion update");
 }
 
 #[test]
@@ -120,7 +176,7 @@ fn a_large_inbox_is_searched_in_sets_the_answer_fits() {
     let result = whole(&request, Limits::in_pieces(), gmail());
     let sets: Vec<String> =
         searches(&imap).iter().filter(|s| s.ends_with("social\"")).map(|s| s.split(' ').nth(3).unwrap_or("").to_string()).collect();
-    assert_eq!(sets, ["1:5000", "5001:10000", "10001:12001"]);
+    assert_eq!(sets, ["12001", "1:5000", "5001:10000", "10001:12000"]);
     let inbox = delta(&result, "INBOX");
     assert_eq!(inbox.gmail.len(), 12_001);
     assert_eq!(inbox.new.first().map(|m| (m.uid, m.gmail_category)), Some((12_001, Some(GmailCategory::Forums))));
@@ -143,7 +199,7 @@ fn deleted_messages_count_towards_the_sets_and_are_never_sorted() {
     assert_eq!(result.errors, Vec::<String>::new());
     let sets: Vec<String> =
         searches(&imap).iter().filter(|s| s.ends_with("social\"")).map(|s| s.split(' ').nth(3).unwrap_or("").to_string()).collect();
-    assert_eq!(sets, ["1:5000", "5001:6000"]);
+    assert_eq!(sets, ["5999:6000", "1:5000", "5001:5998"]);
     let inbox = delta(&result, "INBOX");
     assert_eq!(inbox.gmail.len(), 3_000, "the messages not marked as deleted, and no other");
     assert!(inbox.gmail.iter().all(|g| g.uid % 2 == 1));
@@ -227,8 +283,6 @@ fn no_request_goes_to_gmails_api_without_moves_or_a_google_sign_in() {
 
 #[test]
 fn switched_off_a_request_with_moves_sends_nothing_to_gmails_api() {
-    // The build's switch, which this crate holds to whatever a request asks.
-    const { assert!(!mailcraft_model::gmail::GMAIL_CATEGORY_MOVES, "ships switched off until Google's review") };
     let imap = Fake::imap(google_world());
     let api = crate::gmail::standin::StandIn::start().unwrap();
     api.state().add(GMAIL_IDS + 2, &["INBOX", "CATEGORY_SOCIAL"]);
@@ -238,11 +292,30 @@ fn switched_off_a_request_with_moves_sends_nothing_to_gmails_api() {
     assert_eq!(result.errors, Vec::<String>::new());
     assert!(result.gmail_moved.is_empty());
     assert!(api.requests().is_empty(), "{:?}", api.requests());
-    // Nor does the client itself, asked directly.
-    let asked = crate::gmail::batch_modify(crate::gmail::standin::TOKEN, &[GMAIL_IDS + 2], GmailCategory::Primary);
-    assert!(matches!(asked, Err(NetError::Config(_))), "{asked:?}");
-    assert!(api.requests().is_empty());
     assert_eq!(api.state().categories(GMAIL_IDS + 2), ["CATEGORY_SOCIAL"]);
+}
+
+#[test]
+fn a_lasting_403_refuses_every_move_left_and_a_rate_limit_403_only_waits() {
+    let imap = Fake::imap(google_world());
+    let api = crate::gmail::standin::StandIn::start().unwrap();
+    for uid in [1u32, 2] {
+        api.state().add(GMAIL_IDS + u64::from(uid), &["INBOX", "CATEGORY_PERSONAL"]);
+    }
+    let _routed = api.route();
+    let moves = vec![moving(30, 1, GmailCategory::Social), moving(31, 2, GmailCategory::Forums)];
+    api.state().reason = "userRateLimitExceeded".into();
+    api.state().faults.push_back(403);
+    let result = whole(&signed_in(&imap, moves.clone()), Limits::in_pieces(), gmail());
+    assert!(result.gmail_refused.is_empty() && result.gmail_moved.is_empty());
+    assert_eq!(api.requests().len(), 1);
+    api.state().reason = "accessNotConfigured".into();
+    api.state().faults.push_back(403);
+    let result = whole(&signed_in(&imap, moves.clone()), Limits::in_pieces(), gmail());
+    assert_eq!(api.requests().len(), 2, "the second batch isn't tried after a lasting 403");
+    assert!(result.gmail_moved.is_empty());
+    assert_eq!(result.gmail_refused.len(), 2);
+    assert!(result.errors.iter().any(|e| e.contains("isn't switched on")), "{:?}", result.errors);
 }
 
 #[test]
@@ -336,7 +409,7 @@ fn the_moves_of_one_message_stay_in_one_half() {
 
 #[test]
 fn a_stop_partway_through_halving_keeps_what_went_and_the_rest_waits() {
-    for status in [401u16, 403, 429, 500, 503] {
+    for status in [401u16, 429, 500, 503] {
         let imap = Fake::imap(google_world());
         let api = crate::gmail::standin::StandIn::start().unwrap();
         let mut moves = all_to(&api, 1..=4, GmailCategory::Primary);

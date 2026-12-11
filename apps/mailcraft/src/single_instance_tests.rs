@@ -330,3 +330,30 @@ fn a_lock_for_a_mailbox_not_opened_goes_and_the_sample_holds_one_without_listeni
     drop((mine, sample));
     let _ = std::fs::remove_dir_all(a.parent().unwrap());
 }
+
+/// The window's lock is the one `mailcraft-cli mcp --file` takes (#2184): it is taken while the
+/// window holds the file, and free once the window lets go.
+#[test]
+fn the_windows_lock_is_the_one_a_headless_server_takes() {
+    let mailbox = temp_mailbox("shared-lock");
+    let guard = first_of(start(&mailbox, &[]));
+    assert!(mailcraft_engine::mailbox_lock::lock(&mailbox).is_err());
+    drop(guard);
+    assert!(mailcraft_engine::mailbox_lock::lock(&mailbox).is_ok_and(|f| f.is_some()));
+    let _ = std::fs::remove_dir_all(mailbox.parent().unwrap());
+}
+
+/// A start through a link to a held mailbox reaches the window, not a missing `.instance` file.
+#[cfg(unix)]
+#[test]
+fn a_start_through_a_link_is_handed_to_the_window_that_has_the_file() {
+    let mailbox = temp_mailbox("linked");
+    std::fs::create_dir_all(mailbox.parent().unwrap()).unwrap();
+    std::fs::write(&mailbox, b"").unwrap();
+    let alias = mailbox.with_file_name("alias.mailcraft");
+    std::os::unix::fs::symlink(&mailbox, &alias).unwrap();
+    let guard = first_of(start(&alias, &[]));
+    assert!(matches!(start_within(&mailbox, &[], Duration::from_secs(5)), Start::Handed));
+    assert!(guard.handed_over().is_some());
+    let _ = std::fs::remove_dir_all(mailbox.parent().unwrap());
+}

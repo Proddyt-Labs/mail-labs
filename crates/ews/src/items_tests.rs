@@ -33,7 +33,7 @@ fn an_item_that_lacks_what_is_not_essential_is_read_with_nothing_said() {
     let got = page(&format!("<t:Create>{}</t:Create><t:Update>{}</t:Update>", bare("ID1"), bare("ID2")), 10).unwrap();
     assert_eq!(got.messages.len(), 2);
     let one = &got.messages[0];
-    assert_eq!((one.server.id.as_str(), one.server.read, one.server.categories.len(), one.subject.as_str()), ("ID1", false, 0, ""));
+    assert_eq!((one.server.id.as_str(), one.server.read, one.server.categories.len(), one.subject.as_str()), ("ID1", None, 0, ""));
     assert!(one.preview.is_empty() && one.to.is_empty() && one.received == 0);
     // An id with any character but a control one is an id (the server's, and opaque).
     let odd = page(&format!("<t:Create>{}</t:Create>", bare("a b&lt;c&gt;/+=-_")), 10).unwrap();
@@ -78,4 +78,111 @@ fn a_page_larger_than_the_model_takes_in_is_no_page() {
     let changes: String =
         (0..mailcraft_model::sync::MAX_EWS_PAGE_MESSAGES + 1).map(|n| format!("<t:Create>{}</t:Create>", bare(&format!("ID{n}")))).collect();
     assert_eq!(page(&changes, 512).unwrap_err(), Error::Unreadable);
+}
+
+/// An item with more recipients or categories than the reader keeps says so (#566): a rule then
+/// can't tell from the listing what was left out.
+#[test]
+fn an_item_with_more_recipients_or_categories_than_are_kept_says_it_cut_them() {
+    let read = |to: usize, categories: usize| {
+        let to: String = (0..to).map(|n| format!("<t:Mailbox><t:EmailAddress>p{n}@example.org</t:EmailAddress></t:Mailbox>")).collect();
+        let categories: String = (0..categories).map(|n| format!("<t:String>C{n}</t:String>")).collect();
+        let item = format!(
+            "<t:Create><t:Message><t:ItemId Id=\"ID1\" ChangeKey=\"CK\"/><t:Categories>{categories}</t:Categories><t:ToRecipients>{to}</t:ToRecipients></t:Message></t:Create>"
+        );
+        page(&item, 10).unwrap().messages.remove(0)
+    };
+    let whole = read(200, 50);
+    assert!(!whole.cut && whole.to.len() == 200 && whole.server.categories.len() == 50);
+    let cut = read(201, 0);
+    assert!(cut.cut && cut.to.len() == 200);
+    let categories = read(0, 51);
+    assert!(categories.categories_cut && !categories.cut && !whole.categories_cut);
+}
+
+/// A listing asks for `IsDeliveryReceiptRequested` and reads it when the server says it.
+/// An element left out is no answer, so a draft already here keeps what it has.
+#[test]
+fn a_listing_reads_whether_a_draft_asks_for_a_delivery_receipt() {
+    for shape in [Shape::Full, Shape::Lean, Shape::Bare] {
+        let request = SyncFolderItems::new("FOLDER", "", 10, shape).element().write();
+        assert_eq!(request.matches("FieldURI=\"message:IsDeliveryReceiptRequested\"").count(), 1, "{request}");
+    }
+    let read = |flag: &str| {
+        let element = if flag.is_empty() { String::new() } else { format!("<t:IsDeliveryReceiptRequested>{flag}</t:IsDeliveryReceiptRequested>") };
+        let item = format!("<t:Create><t:Message><t:ItemId Id=\"ID1\" ChangeKey=\"CK\"/>{element}<t:IsDraft>true</t:IsDraft></t:Message></t:Create>");
+        page(&item, 10).unwrap().messages.remove(0).delivery_receipt
+    };
+    assert_eq!(read("true"), Some(true));
+    assert_eq!(read("false"), Some(false));
+    assert_eq!(read(""), None);
+}
+
+/// A listing names the Message-ID among the fields it asks for, whatever the Default shape holds,
+/// once and in every shape (#1457): mail moved back into a folder on another device comes with a
+/// new item id and is known by its Message-ID (#566).
+#[test]
+fn a_listing_asks_for_the_message_id_by_name() {
+    for shape in [Shape::Full, Shape::Lean, Shape::Bare] {
+        let request = SyncFolderItems::new("FOLDER", "", 10, shape).element().write();
+        assert_eq!(request.matches("FieldURI=\"message:InternetMessageId\"").count(), 1, "{request}");
+    }
+}
+
+/// A recipient the reader can't keep and a subject longer than it keeps make the item cut as well
+/// (#566): a rule can't tell from it what they said.
+#[test]
+fn an_item_that_leaves_a_recipient_or_the_end_of_its_subject_out_says_it_cut_them() {
+    let read = |subject: &str, cc: &str| {
+        let item = format!(
+            "<t:Create><t:Message><t:ItemId Id=\"ID1\" ChangeKey=\"CK\"/><t:Subject>{subject}</t:Subject><t:CcRecipients>{cc}</t:CcRecipients></t:Message></t:Create>"
+        );
+        page(&item, 10).unwrap().messages.remove(0)
+    };
+    let bo = "<t:Mailbox><t:EmailAddress>bo@example.org</t:EmailAddress></t:Mailbox>";
+    let plain = read("Plan", bo);
+    assert!(!plain.cut && plain.cc.len() == 1);
+    let nobody = read("Plan", &format!("{bo}<t:Mailbox></t:Mailbox>"));
+    assert!(nobody.cut && nobody.cc.len() == 1, "{nobody:?}");
+    let long = format!("{} confidential", "a".repeat(1_000));
+    let cut = read(&long, "");
+    assert!(cut.cut && cut.subject.chars().count() == 998);
+    assert!(!read(&"a".repeat(998), "").cut, "a subject that fits is whole");
+}
+
+/// A subject over the 8 KB the XML reader keeps of an element's text comes out empty: the item
+/// says it was cut, as one over 998 characters does (#566).
+#[test]
+fn a_subject_over_the_xml_readers_room_says_it_was_cut() {
+    let item = format!(
+        "<t:Create><t:Message><t:ItemId Id=\"ID1\" ChangeKey=\"CK\"/><t:Subject>{} confidential</t:Subject></t:Message></t:Create>",
+        "a".repeat(9_000)
+    );
+    let m = page(&item, 10).unwrap().messages.remove(0);
+    assert_eq!((m.subject.chars().count(), m.cut), (0, true), "(kept, cut)");
+}
+
+/// A Subject of exactly the 8,192 bytes the XML reader keeps is whole; one byte more is cut (#566).
+#[test]
+fn a_subject_that_exactly_fills_the_xml_readers_room_is_whole() {
+    let read = |subject: &str| {
+        let item = format!("<t:Create><t:Message><t:ItemId Id=\"ID1\" ChangeKey=\"CK\"/><t:Subject>{subject}</t:Subject></t:Message></t:Create>");
+        let m = page(&item, 10).unwrap().messages.remove(0);
+        (m.subject, m.cut)
+    };
+    let fits = format!("a{}b", " ".repeat(8_190));
+    assert_eq!(fits.len(), 8_192);
+    assert_eq!(read(&fits), ("a b".to_string(), false), "exact");
+    assert_eq!(read(&format!("{fits}c")), (String::new(), true), "one byte more");
+}
+
+/// Every page shape names the read state exactly once: no base shape promises it (measured, one
+/// server answers the `Default` base without it, and an answer without it parses as unread), and
+/// a field named twice is a schema risk of its own on the strict validators.
+#[test]
+fn every_shape_names_the_read_state_exactly_once() {
+    for (shape, label) in [(Shape::Full, "the full shape"), (Shape::Lean, "the lean shape"), (Shape::Bare, "the bare shape")] {
+        let xml = SyncFolderItems::new("an-item-id", "", 100, shape).element().write();
+        assert_eq!(xml.matches("message:IsRead").count(), 1, "{label} asked the read state otherwise than once");
+    }
 }

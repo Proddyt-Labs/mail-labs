@@ -222,3 +222,12 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// `secret`'s public key with a new self-signature on its User ID number `user`, made at `at`.
+pub(crate) fn recertified(secret: &SignedSecretKey, key: &mut SignedPublicKey, user: usize, at: u32, extra: Vec<SubpacketData>) {
+    let id = key.details.users[user].id.clone();
+    let sig = config(&secret.primary_key, SignatureType::CertPositive, at, extra)
+        .sign_certification(&secret.primary_key, &key.primary_key, &Password::empty(), pgp::types::Tag::UserId, &id)
+        .unwrap();
+    key.details.users[user].signatures.push(sig);
+}

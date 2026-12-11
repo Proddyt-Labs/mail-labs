@@ -52,9 +52,37 @@ pub struct SignedParts {
 pub fn signed_parts(bytes: &[u8]) -> Option<SignedParts> {
     let (headers, body) = header::split(bytes, true);
     let mut parts = of_part(&headers, body, 0)?;
-    let froms: Vec<&str> = headers.0.iter().filter(|f| f.name.eq_ignore_ascii_case("from")).map(|f| f.value.as_str()).collect();
-    parts.one_from = matches!(froms.as_slice(), [one] if crate::address::parse_list(one).len() == 1);
+    parts.one_from = matches!(sender_of(&headers), Sender::One(_));
     Some(parts)
+}
+
+/// Who the header of a message or entity says sent it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sender {
+    /// It has no From field (as an entity inside an encryption usually hasn't).
+    Missing,
+    /// Exactly one From field, naming one mailbox: its address.
+    One(String),
+    /// Several From fields, or one that doesn't name exactly one mailbox with an address: nobody
+    /// alone.
+    Unclear,
+}
+
+/// Who the header of the message (or entity) `bytes` says sent it. Never fails.
+pub fn sender(bytes: &[u8]) -> Sender {
+    sender_of(&header::split(bytes, true).0)
+}
+
+fn sender_of(headers: &Headers) -> Sender {
+    let froms: Vec<&str> = headers.0.iter().filter(|f| f.name.eq_ignore_ascii_case("from")).map(|f| f.value.as_str()).take(2).collect();
+    match froms.as_slice() {
+        [] => Sender::Missing,
+        [one] => match crate::address::parse_list(one).as_slice() {
+            [mailbox] if !mailbox.email.trim().is_empty() => Sender::One(mailbox.email.clone()),
+            _ => Sender::Unclear,
+        },
+        _ => Sender::Unclear,
+    }
 }
 
 fn of_part(headers: &Headers, body: &[u8], depth: usize) -> Option<SignedParts> {

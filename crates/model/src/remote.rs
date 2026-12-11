@@ -59,6 +59,14 @@ pub struct Origin {
     /// it here. The series leaves that day out, and this event is what happens on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<Date>,
+    /// For one occurrence of a series that the server shows as an event of its own, with no
+    /// series to name (a JMAP account's, whose server expands the series, #1072): when the
+    /// series has it (Unix seconds; for a whole day, midnight UTC of the day), whenever it
+    /// happens now. It is what a `RECURRENCE-ID` names the occurrence by. Also, for an invitation
+    /// to one occurrence and the copy answering it keeps here: the instant its `RECURRENCE-ID`
+    /// names, when that is in UTC or in a zone that says when it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original: Option<Timestamp>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -285,10 +293,10 @@ fn tidy_rule(mut rule: Recurrence) -> Recurrence {
 }
 
 /// Category names from outside: one line each, none empty, none twice, a few at most.
-fn names(list: Vec<String>) -> Vec<String> {
+pub(crate) fn names(list: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for name in list.iter().map(|name| line(name, MAX_NAME)).filter(|name| !name.is_empty()) {
-        if out.len() < MAX_ENTRIES && !out.iter().any(|have| have.eq_ignore_ascii_case(&name)) {
+    for name in list.iter().filter_map(|name| category_name(name)) {
+        if out.len() < MAX_ENTRIES && !out.iter().any(|have| crate::sync::same_category(have, &name)) {
             out.push(name);
         }
     }
@@ -322,9 +330,37 @@ pub struct RemoteContact {
     pub notes: String,
     /// When it was last changed on the server (Unix seconds); 0 when the server didn't say.
     pub modified: Timestamp,
+    /// Its categories, by name; `None` when the server didn't say (they stay as they are here).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub categories: Option<Vec<String>>,
 }
 
 impl RemoteContact {
+    /// A contact of the mailbox as a server is told it: its fields that a server keeps, and
+    /// what the server calls it ([`Origin`]).
+    pub fn of(c: &crate::Contact) -> RemoteContact {
+        RemoteContact {
+            id: c.origin.id.clone(),
+            change_key: c.origin.change_key.clone(),
+            display_name: c.display_name.clone(),
+            first: c.first.clone(),
+            middle: c.middle.clone(),
+            last: c.last.clone(),
+            nickname: c.nickname.clone(),
+            company: c.company.clone(),
+            title: c.title.clone(),
+            department: c.department.clone(),
+            emails: c.emails.clone(),
+            phones: c.phones.clone(),
+            addresses: c.addresses.clone(),
+            websites: c.websites.clone(),
+            birthday: c.birthday,
+            notes: c.notes.clone(),
+            modified: 0,
+            categories: Some(c.categories.clone()),
+        }
+    }
+
     /// Cut everything to the size the mailbox keeps, as [`RemoteEvent::tidy`] does: names are
     /// one line, an e-mail address is one or it is left out, empty entries go, lists are capped.
     pub fn tidy(&mut self) {
@@ -376,6 +412,7 @@ impl RemoteContact {
             .filter(|site| !site.is_empty())
             .take(MAX_ENTRIES)
             .collect();
+        self.categories = self.categories.take().map(names);
     }
 }
 
@@ -441,6 +478,21 @@ pub struct ContactsDownload {
     /// Every contact the server has is here. When not, nothing is removed for not being here.
     pub complete: bool,
     pub contacts: Vec<RemoteContact>,
+    /// The contacts folder they are of; `None` for the account's own main one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<crate::contact_sync::RemoteContactFolder>,
+    /// Contacts the server says are deleted (what it calls them): a list of changes says so.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
+    /// Where the server's list of changes is read up to after this, kept with the folder
+    /// ([`crate::contact_sync::ContactFolder::delta`]); empty leaves it as it is.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub delta: String,
+    /// When the host started reading it from the server (Unix seconds, this computer's clock);
+    /// 0 when not said. Only a list read after a new contact was answered can say the server
+    /// didn't make it ([`crate::contact_sync::ContactChange::unconfirmed`]).
+    #[serde(skip_serializing_if = "is_zero_time")]
+    pub read_at: Timestamp,
 }
 
 impl ContactsDownload {
@@ -532,6 +584,10 @@ pub struct EventChange {
     pub series: String,
     #[serde(skip_serializing_if = "is_zero_time")]
     pub occurrence: Timestamp,
+    /// For such a change to one occurrence: the server's mark of the version of the series it was
+    /// made to ([`Origin::change_key`] of the series), which a server that keeps one checks.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub change_key: String,
     /// The owner said yes to the mail this makes the server send: invitations to a new meeting,
     /// an update or a cancellation to the people invited, an answer to the organizer. A change
     /// that would make the server write to anybody is not sent without it.
@@ -653,8 +709,8 @@ pub struct EventFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wall: Option<EventWall>,
     /// With `time`, for a timed event that has zones of its own ([`Event::start_zone`]): their
-    /// names, for the server to keep the event in. `None` for an event without: it is told as
-    /// it always was (instants, and for a series the clock here).
+    /// names, for the server to keep the event in. `None` for an event without: it is told by
+    /// the clock here ([`EventsUpload::zone`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zones: Option<EventZones>,
     /// How it repeats: for a new series, and for one whose rule or first day changed.
@@ -795,6 +851,11 @@ pub struct EventOp {
     /// What the server calls the event, for a change or a deletion.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub remote: String,
+    /// The server's mark of the version of the event the change was made to
+    /// ([`Origin::change_key`]), for a change, a deletion or an answer: a server that keeps one
+    /// (Exchange Web Services) takes the change only while it still has that version.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub change_key: String,
     /// The mark a new event is made with ([`EventChange::token`]).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub token: String,
@@ -815,7 +876,10 @@ pub struct EventOp {
     /// off, with `comment` for them to read, rather than just deleted.
     #[serde(skip_serializing_if = "is_false")]
     pub cancel: bool,
-    /// For an answer: what it is, and whether the organizer is told (with `comment`).
+    /// For an answer: what it is, and whether the organizer is told (with `comment`). For a new
+    /// event, a change or a deletion: the owner said yes to the mail it makes the server send to
+    /// the people invited ([`EventChange::send`]); a server that is told whether to send it
+    /// (Exchange Web Services) sends nothing without it.
     #[serde(skip_serializing_if = "is_no_response")]
     pub response: Response,
     #[serde(skip_serializing_if = "is_false")]
@@ -832,12 +896,17 @@ pub struct EventOp {
     /// organizes it. A server may write to them for any change of it.
     #[serde(skip_serializing_if = "is_false")]
     pub meeting: bool,
+    /// How many times it was tried before and didn't come back done: a new event may be on the
+    /// server already (the answer to its making lost), and is looked for before it is made again.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tries: u32,
 }
 
 impl EventOp {
     /// Cut to size, as everything from outside is: an id that can't be one is none.
     pub fn tidy(&mut self) {
         self.remote = key(&self.remote);
+        self.change_key = key(&self.change_key);
         self.token = mark(&self.token);
         self.series = key(&self.series);
         self.calendar = key(&self.calendar);
@@ -880,11 +949,17 @@ pub struct EventsUpload {
     pub email: String,
     pub ops: Vec<EventOp>,
     /// The zone the calendar is shown in, by its name (`Europe/Berlin`): the zone the days of a
-    /// whole-day event are days in, and the zone whose clock a series without a zone of its own
-    /// is told by ([`EventFields::wall`]). Empty when it has no name; whoever carries the upload
-    /// out then uses what it knows of this computer's zone.
+    /// whole-day event are days in, and the zone whose clock an event without a zone of its own
+    /// is told by (a series by its clock times, [`EventFields::wall`]). Empty when it has no
+    /// name; whoever carries the upload out then uses what it knows of this computer's zone.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub zone: String,
+    /// A category renamed here, for the events on the server that aren't kept here (#851): after
+    /// the changes, the server is asked for the events of the account's own calendars that carry
+    /// the old name and each is given the new one ([`crate::Mailbox::events_rename`]). Never for
+    /// a shared mailbox's calendars.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rename: Option<CategoryRename>,
 }
 
 /// What a server made of one [`EventOp`].
@@ -950,6 +1025,11 @@ pub struct EventOutcome {
     /// changed, and took the rest of the change without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_times: Option<bool>,
+    /// For a change this account made to a series (or to one day of it) that was done: the
+    /// series' version on the server once this change was made, when the server said it. What
+    /// else waits to be done to that series, made to the version before, is then made to it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub series_key: String,
 }
 
 impl EventOutcome {
@@ -958,6 +1038,7 @@ impl EventOutcome {
         self.op.tidy();
         self.remote = key(&self.remote);
         self.change_key = key(&self.change_key);
+        self.series_key = key(&self.series_key);
         self.uid = line(&self.uid, MAX_KEY);
         self.error = line(&self.error, MAX_WHY);
         self.join_url = OnlineMeeting::clean_link(&self.join_url).unwrap_or_default();
@@ -978,6 +1059,9 @@ pub struct EventsUploaded {
     /// The server stopped taking the sign-in part-way: a new one is needed for the rest.
     #[serde(skip_serializing_if = "is_false")]
     pub token_refused: bool,
+    /// What the server made of the upload's rename of a category ([`EventsUpload::rename`], #851).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<CategoryRenamed>,
 }
 
 impl EventsUpload {
@@ -1090,6 +1174,15 @@ pub fn opened_address(id: &str) -> Option<String> {
     crate::mailbox_address(id.strip_prefix(OPENED_PREFIX)?)
 }
 
+/// The id a Microsoft 365 group (a unified group) has in Microsoft Graph, when `id` is one: a GUID
+/// written as Graph writes it (`4f2a9c1e-7b3d-4e8a-9c5f-2d6b8e1a3c7f`, lower or upper case), so
+/// that it can stand as one segment of a path, `/groups/{id}/…` (#2353). `None` for anything else.
+pub fn group_id(id: &str) -> Option<String> {
+    let id = id.trim();
+    let fits = id.len() == 36 && id.bytes().enumerate().all(|(at, b)| if matches!(at, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
+    fits.then(|| id.to_ascii_lowercase())
+}
+
 /// Why a calendar that was asked for by address couldn't be read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1104,6 +1197,13 @@ pub enum OpenedWhy {
     NoPermission,
     /// It couldn't be asked just now (no connection, busy): nothing is known.
     Unreachable,
+    /// The address is a group's (Graph's `ErrorGroupIsUsedInNonGroupURI`) that isn't a Microsoft
+    /// 365 group with a calendar of its own: a distribution list, say (#2353).
+    IsGroup,
+    /// The address is a Microsoft 365 group's, and the account's sign-in doesn't carry the
+    /// permission to read groups (`Group.Read.All`), which an organisation's administrator gives
+    /// (#2353). It is kept, and read once the permission is there.
+    GroupPermission,
 }
 
 /// A calendar opened by address that the server wouldn't give, and why.
@@ -1141,6 +1241,10 @@ pub struct RemoteCalendar {
     /// The services a meeting in it may be held online with, when the server said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online_providers: Option<Vec<OnlineProvider>>,
+    /// For a calendar opened by the address of a Microsoft 365 group (#2353): the group's id in
+    /// Graph ([`group_id`]), which its calendar is read through. Empty for every other calendar.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group_id: String,
 }
 
 /// An account's calendars, as its server lists them.
@@ -1155,8 +1259,8 @@ pub struct CalendarsDownload {
     pub complete: bool,
     pub calendars: Vec<RemoteCalendar>,
     /// Calendars the owner opened by address that the server wouldn't give (#70): one that was
-    /// never read is taken off the list of those opened, with the reason said; one that was
-    /// read before stays as it is.
+    /// never read is taken off the list of those opened, with the reason said, unless it waits
+    /// for a permission or the server couldn't be asked; one that was read before stays as it is.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<OpenedRefusal>,
 }
@@ -1183,9 +1287,15 @@ impl CalendarsDownload {
                 continue;
             }
             seen.push(calendar.id.clone());
-            calendar.name = line(&calendar.name, MAX_NAME);
-            calendar.group = line(&calendar.group, MAX_NAME);
+            // (A server knows a calendar by its id: its names are kept as names are, #454.)
+            calendar.name = crate::clean_name(&calendar.name).unwrap_or_default();
+            calendar.group = crate::clean_name(&calendar.group).unwrap_or_default();
             calendar.owner = calendar.owner.as_ref().and_then(|owner| owner.cleaned());
+            // (A group's id only on a calendar opened by address, and only one that is an id.)
+            calendar.group_id = match opened_address(&calendar.id) {
+                Some(_) => group_id(&calendar.group_id).unwrap_or_default(),
+                None => String::new(),
+            };
             if let Some(allowed) = &mut calendar.online_providers {
                 allowed.dedup();
                 allowed.truncate(8);
@@ -1205,6 +1315,9 @@ pub struct CategoriesDownload {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub email: String,
     pub categories: Vec<Category>,
+    /// Every category the server has is here. When not (a list longer than
+    /// [`MAX_REMOTE_CATEGORIES`]), none is taken for deleted there for not being here.
+    pub complete: bool,
 }
 
 impl CategoriesDownload {
@@ -1215,16 +1328,261 @@ impl CategoriesDownload {
         self
     }
 
-    /// Cut to size: names are one line, none is empty or there twice, the list is capped.
+    /// Cut to size: names are one line, none is empty or there twice, the list is capped (and is
+    /// then not the server's whole list).
     pub fn tidy(&mut self) {
         let mut kept: Vec<Category> = Vec::new();
         for category in std::mem::take(&mut self.categories) {
-            let name = line(&category.name, MAX_NAME);
-            if !name.is_empty() && kept.len() < MAX_REMOTE_CATEGORIES && !kept.iter().any(|have| have.name.eq_ignore_ascii_case(&name)) {
-                kept.push(Category { name, color: category.color });
+            let Some(name) = category_name(&category.name) else { continue };
+            if kept.iter().any(|have| crate::sync::same_category(&have.name, &name)) {
+                continue;
             }
+            if kept.len() >= MAX_REMOTE_CATEGORIES {
+                self.complete = false;
+                break;
+            }
+            kept.push(Category { name, color: category.color });
         }
         self.categories = kept;
+    }
+}
+
+/// Most changes to a list of categories that one job tells its server (#661).
+pub const MAX_CATEGORY_CHANGES: usize = 100;
+
+/// Most renames of one account's categories that wait for the items on its server at once
+/// ([`crate::Mailbox::category_sweeps`]); the oldest gives way to one more.
+pub const MAX_CATEGORY_SWEEPS: usize = 32;
+/// Most items one run gives a renamed category's new name on a server; the rest go with later runs.
+pub const MAX_RENAMED_ITEMS: usize = 2_000;
+/// Most calendars one run asks for the events that carry a renamed category.
+pub const MAX_RENAMED_CALENDARS: usize = 64;
+
+/// A category renamed here whose old name items on the account's server may still carry (#851):
+/// mail and events that aren't kept on this computer, which the server is asked for and gives the
+/// new name. The old name is deleted from the server's list only after them
+/// ([`crate::Mailbox::category_upload`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CategorySweep {
+    /// The old name, as the server has it.
+    pub from: String,
+    pub to: String,
+    /// The account's mail on its server has the new name (or can't be given it).
+    #[serde(skip_serializing_if = "is_false")]
+    pub mail_done: bool,
+    /// So have the events of its own calendars.
+    #[serde(skip_serializing_if = "is_false")]
+    pub events_done: bool,
+    /// Runs in a row that changed none of its mail (of its events) while the server answered "not
+    /// now" for some of them, or failed at the question: after [`MAX_RENAME_TRIES`] it is given up.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mail_tries: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub events_tries: u32,
+    /// Some of its mail or events on the server keep the old name for good (the server wouldn't
+    /// change them or say which they are, or they were left as they are): the old name isn't
+    /// deleted from the server's list, and is put back on the list here once both parts ended.
+    #[serde(skip_serializing_if = "is_false")]
+    pub kept: bool,
+    /// The owner was told that its events wait for the calendar's permission.
+    #[serde(skip_serializing_if = "is_false")]
+    pub events_told: bool,
+    /// How many of its messages (of its events) on the server the runs before gave the new name:
+    /// a rename of more than a run changes is said with all of them once it is done.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mail_changed: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub events_changed: u32,
+}
+
+/// How many runs in a row may change nothing of a renamed category's items, the server answering
+/// "not now" for them or failing at the question each time, before those items are left with the
+/// old name. (A busy server and a lost connection are no such runs: they are waited out.)
+pub const MAX_RENAME_TRIES: u32 = 10;
+
+/// What a server is asked to do for a [`CategorySweep`]: give every item that carries `from` the
+/// name `to` in its place. For mail, the whole mailbox; for events, the account's main calendar
+/// and `calendars`, by what the server calls them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CategoryRename {
+    pub from: String,
+    pub to: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calendars: Vec<String>,
+}
+
+impl CategoryRename {
+    /// Cut to size: names are one line, the calendars are capped and are ids a server could give.
+    pub fn tidy(&mut self) {
+        self.from = line(&self.from, MAX_NAME);
+        self.to = line(&self.to, MAX_NAME);
+        self.calendars.truncate(MAX_RENAMED_CALENDARS);
+        for calendar in &mut self.calendars {
+            *calendar = clean_key(calendar);
+        }
+        self.calendars.retain(|calendar| !calendar.is_empty());
+    }
+}
+
+/// What a server made of a [`CategoryRename`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CategoryRenamed {
+    pub from: String,
+    pub to: String,
+    /// Nothing on the server carries the old name any more, but what it wouldn't change
+    /// (`skipped`) and what was left as it is (`passed`). Without it the rest goes with a later run.
+    #[serde(skip_serializing_if = "is_false")]
+    pub done: bool,
+    /// The sign-in doesn't cover it: asking again changes nothing.
+    #[serde(skip_serializing_if = "is_false")]
+    pub denied: bool,
+    /// The server wouldn't say which items carry the name: asking again changes nothing.
+    #[serde(skip_serializing_if = "is_false")]
+    pub refused: bool,
+    /// How many items were given the new name, and how many the server wouldn't change.
+    pub changed: u32,
+    pub skipped: u32,
+    /// How many it answered "not now" for (changed there meanwhile, its own trouble), or gave no
+    /// answer for when asked to change them: they wait for a later run.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub stuck: u32,
+    /// How many were left as they are, no change asked for: the change writes an item's whole
+    /// list of categories, and theirs is longer than is taken in, or holds what isn't a plain
+    /// name. They keep the old name.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub passed: u32,
+    /// The server failed at the question itself (its own trouble, a refusal part-way through
+    /// a list, or a run's fill listed of which none was changed and some were gone): not done, and unlike a busy server or a connection lost while the lists are read it counts as a try.
+    #[serde(skip_serializing_if = "is_false")]
+    pub failed: bool,
+    /// How many of the lists asked (calendars) the server wouldn't say it for, while it did for
+    /// others: their items keep the old name.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub lists_refused: u32,
+    /// Done without the lists having been read to their ends: a run's fill was listed and none
+    /// of it could be changed, so more items than are counted may keep the old name.
+    #[serde(skip_serializing_if = "is_false")]
+    pub more: bool,
+}
+
+impl CategoryRenamed {
+    /// Cut to size: names are one line.
+    pub fn tidy(&mut self) {
+        self.from = line(&self.from, MAX_NAME);
+        self.to = line(&self.to, MAX_NAME);
+    }
+}
+
+/// What a change to an account's list of categories does on its server (#661).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CategoryChangeKind {
+    /// Make the category, in its colour. One the server has already is given that colour.
+    #[default]
+    Create,
+    /// Give the category its colour.
+    Color,
+    /// Delete the category (what carries it keeps the name).
+    Delete,
+}
+
+/// One change to tell a server of its list of categories, by name: a server knows a category by
+/// its name, and changes nothing of it but its colour.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CategoryChange {
+    pub kind: CategoryChangeKind,
+    pub name: String,
+    pub color: Rgb,
+}
+
+/// What an account's server is to be told of its list of categories ([`crate::Mailbox::category_upload`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CategoriesUpload {
+    pub account: Id,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub email: String,
+    pub changes: Vec<CategoryChange>,
+}
+
+impl CategoriesUpload {
+    /// Cut to size: names are one line and not empty, the list is capped.
+    pub fn tidy(&mut self) {
+        let mut kept = Vec::new();
+        for mut change in std::mem::take(&mut self.changes) {
+            change.name = line(&change.name, MAX_NAME);
+            if !change.name.is_empty() && kept.len() < MAX_CATEGORY_CHANGES {
+                kept.push(change);
+            }
+        }
+        self.changes = kept;
+    }
+}
+
+/// What a server did with one change to its list of categories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CategoryResult {
+    /// Taken (or nothing to do: a category it has made again, one it hasn't deleted again).
+    Done,
+    /// The account may not change its list (the sign-in doesn't cover it).
+    Denied,
+    /// Not now: try again later.
+    #[default]
+    Failed,
+    /// Refused for good.
+    Refused,
+}
+
+/// What a server said of one change to its list of categories.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CategoryOutcome {
+    pub kind: CategoryChangeKind,
+    pub name: String,
+    /// The colour it has there now (a creation, a change of colour).
+    pub color: Rgb,
+    pub result: CategoryResult,
+    /// The server's reason, in a few words, for a refusal.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    /// A creation the server had a category of that name for already (#661): [`CategoryResult::Done`]
+    /// with what was there, which is the server's own and not made by this one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub found: bool,
+}
+
+/// What a server did with a [`CategoriesUpload`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CategoriesUploaded {
+    pub account: Id,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub email: String,
+    pub outcomes: Vec<CategoryOutcome>,
+    /// The server wouldn't take the sign-in: what wasn't told goes with the next job.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub token_refused: bool,
+}
+
+impl CategoriesUploaded {
+    pub fn for_account(mut self, account: &Account) -> CategoriesUploaded {
+        self.account = account.id;
+        self.email = account.email.trim().to_string();
+        self
+    }
+
+    /// Cut to size: names and reasons are one line, outcomes are capped.
+    pub fn tidy(&mut self) {
+        self.outcomes.truncate(MAX_CATEGORY_CHANGES);
+        for outcome in &mut self.outcomes {
+            outcome.name = line(&outcome.name, MAX_NAME);
+            outcome.error = line(&outcome.error, MAX_NAME);
+        }
     }
 }
 
@@ -1306,7 +1664,8 @@ impl FavoritesDownload {
         }
         for mut folder in listed {
             let deep = folder.path.len() > MAX_FAVORITE_DEPTH;
-            folder.path = folder.path.iter().map(|name| line(name, MAX_NAME)).collect();
+            // (Each name as the folder's own is kept, so that the folder is found by it, #454.)
+            folder.path = folder.path.iter().map(|name| crate::listed_folder_name(name).unwrap_or_default()).collect();
             // The special folders are found by what they are; any other by where it is.
             let nowhere = folder.path.is_empty() || folder.path.iter().any(String::is_empty) || deep;
             if nowhere && folder.kind == FolderKind::Custom {
@@ -1429,6 +1788,22 @@ pub(crate) fn key(text: &str) -> String {
     if text.len() > MAX_KEY || text.chars().any(|c| c.is_control() || c.is_whitespace()) { String::new() } else { text.to_string() }
 }
 
+/// A category's name as it is kept here, typed or as a server lists it: one line (a control
+/// character becomes a space), trimmed, at most [`MAX_NAME`] characters; `None` when nothing is
+/// left. A server finds a category by its name, so nothing else of it is changed: two spaces,
+/// or a character that shows nothing, stay as the server has them, which a name of a folder
+/// loses ([`crate::clean_name`]). A change sent there finds the category by this too (#661).
+pub fn category_name(name: &str) -> Option<String> {
+    let name = line(name, MAX_NAME);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether [`category_name`] cuts `name`: as one line, trimmed, it is longer than [`MAX_NAME`]
+/// characters.
+pub fn is_category_name_cut(name: &str) -> bool {
+    line(name, usize::MAX).chars().nth(MAX_NAME).is_some()
+}
+
 /// One line of text from outside: line breaks and control characters read as spaces, and it is
 /// at most `max` characters long.
 pub(crate) fn line(text: &str, max: usize) -> String {
@@ -1446,7 +1821,7 @@ pub(crate) fn text(text: &str, max: usize) -> String {
 
 /// An e-mail address from outside, or nothing when it isn't one (a server may name people of its
 /// own directory in other ways).
-fn mailbox(email: &str) -> String {
+pub(crate) fn mailbox(email: &str) -> String {
     let email = email.trim();
     let shaped = email.split_once('@').is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty() && !domain.contains('@'));
     let plain = email.len() <= 254 && !email.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"'));
@@ -1470,10 +1845,10 @@ pub fn forward_recipients(list: Vec<Address>) -> Vec<Address> {
     recipients(list)
 }
 
-/// Somebody an event names: with a name of one line and an address that is one. `None` when
-/// neither is left.
+/// Somebody an event names: with a name as names are kept ([`mailcraft_names::incoming`], #454)
+/// and an address that is one. `None` when neither is left.
 fn person(address: Address) -> Option<Address> {
-    let person = Address { name: line(&address.name, MAX_LINE), email: mailbox(&address.email) };
+    let person = Address { name: mailcraft_names::incoming(&address.name, MAX_LINE).unwrap_or_default(), email: mailbox(&address.email) };
     (!person.name.is_empty() || !person.email.is_empty()).then_some(person)
 }
 
@@ -1505,8 +1880,15 @@ mod tests {
 
     #[test]
     fn where_an_item_came_from_is_kept_with_it() {
-        let origin =
-            Origin { account: 3, id: "AAMk-1=".into(), change_key: "ck/1==".into(), series: "AAMk-0=".into(), guest: false, occurrence: None };
+        let origin = Origin {
+            account: 3,
+            id: "AAMk-1=".into(),
+            change_key: "ck/1==".into(),
+            series: "AAMk-0=".into(),
+            guest: false,
+            occurrence: None,
+            original: None,
+        };
         let event = Event { id: 7, title: "Review".into(), origin: origin.clone(), ..Default::default() };
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains(r#""origin":{"account":3,"id":"AAMk-1=","changeKey":"ck/1==","series":"AAMk-0="}"#), "{json}");

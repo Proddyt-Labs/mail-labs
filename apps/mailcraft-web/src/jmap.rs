@@ -47,6 +47,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use crate::fetch::Fetch;
 use crate::jmap_rules::{Next, PageAccount, again, named, redirect_line, stopped};
+use crate::push::Later;
 
 /// The most accounts a page may name.
 const MAX_ACCOUNTS: usize = 50;
@@ -108,13 +109,14 @@ impl Hook {
             return None;
         }
         let asked = self.secret.as_ref()?.call2(&self.hook, &JsValue::from_str(email), &JsValue::from_str(session.trim())).ok()?;
-        // (A value, a promise or anything with a `then`; and not for ever.)
+        // (A value, a promise or anything with a `then`; and not for ever. The timer is cleared once the
+        // page has answered: a watch asks before every opening.)
         let window = web_sys::window()?;
-        let late = js_sys::Promise::new(&mut |resolve, _| {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, PAGE_ANSWERS_MS);
-        });
-        let answer = js_sys::Promise::race(&js_sys::Array::of2(&js_sys::Promise::resolve(&asked), &late));
-        JsFuture::from(answer).await.ok()?.as_string().filter(|secret| !secret.is_empty())
+        let late = Later::ms(&window, PAGE_ANSWERS_MS);
+        let answer = js_sys::Promise::race(&js_sys::Array::of2(&js_sys::Promise::resolve(&asked), &late.promise));
+        let answer = JsFuture::from(answer).await;
+        drop(late);
+        answer.ok()?.as_string().filter(|secret| !secret.is_empty())
     }
 
     /// Add the page's accounts that aren't in the mailbox yet. One that can't be added is said in
@@ -167,7 +169,7 @@ fn credentials(email: &str, bearer: bool, secret: &str) -> Option<Credentials> {
 
 /// The page's credential for the account at `email` on `session`'s server, when there is a page
 /// and it holds one.
-async fn asked(hook: Option<&Hook>, email: &str, session: &str) -> Option<String> {
+pub(crate) async fn asked(hook: Option<&Hook>, email: &str, session: &str) -> Option<String> {
     hook?.secret(email, session).await
 }
 

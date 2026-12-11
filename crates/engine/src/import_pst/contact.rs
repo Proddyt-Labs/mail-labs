@@ -323,8 +323,8 @@ pub fn build<R: Read + Seek>(pst: &mut Pst<R>, m: &mailcraft_pst::Message, named
     c.birthday = r.lid_time(BIRTHDAY_LOCAL).or_else(|| r.p.time(0x3A42)).and_then(day);
 
     if let Some(id) = named.keywords {
-        for name in r.text.list(r.p, id).iter().filter_map(|s| mailcraft_model::clean_name(s)) {
-            if c.categories.len() < MAX_VALUES && !c.categories.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
+        for name in r.text.list(r.p, id).iter().filter_map(|s| mailcraft_model::remote::category_name(s)) {
+            if c.categories.len() < MAX_VALUES && !c.categories.iter().any(|o| mailcraft_model::sync::same_category(o, &name)) {
                 c.categories.push(name);
             }
         }

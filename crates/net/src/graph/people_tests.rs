@@ -31,7 +31,14 @@ fn on_me(server: &StandIn) -> Vec<String> {
 }
 
 fn query(address: &str) -> EventsQuery {
-    EventsQuery { calendar: opened_id(address), from: NOW - 86_400, to: NOW + 7 * 86_400, series: Vec::new(), shared: String::new() }
+    EventsQuery {
+        calendar: opened_id(address),
+        from: NOW - 86_400,
+        to: NOW + 7 * 86_400,
+        series: Vec::new(),
+        shared: String::new(),
+        group: String::new(),
+    }
 }
 
 #[test]
@@ -91,6 +98,19 @@ fn a_refusal_says_why() {
 }
 
 #[test]
+fn a_microsoft_365_groups_address_is_said_to_be_a_group_whatever_the_status() {
+    let server = StandIn::start().unwrap();
+    server.state().add_person("team@example.org", "Team", Access::Read);
+    for status in [400, 404, 403] {
+        server.state().fail_next.push(("GET".into(), status, "ErrorGroupIsUsedInNonGroupURI".into()));
+        assert_eq!(opened(&server, "team@example.org"), Opened::Refused(OpenedWhy::IsGroup), "{status}");
+    }
+    // Nothing else was asked: not the schedule, as a 403 that is a person's would be.
+    assert_eq!(server.state().requests.len(), 3);
+    assert!(on_me(&server).is_empty());
+}
+
+#[test]
 fn an_address_that_isnt_one_asks_nothing() {
     let server = StandIn::start().unwrap();
     let before = server.state().requests.len();
@@ -111,7 +131,14 @@ fn an_address_that_isnt_one_asks_nothing() {
         let events = events_in_at(
             &server.url(),
             TOKEN,
-            &EventsQuery { calendar: format!("user:{hostile}"), from: NOW, to: NOW + 3_600, series: Vec::new(), shared: String::new() },
+            &EventsQuery {
+                calendar: format!("user:{hostile}"),
+                from: NOW,
+                to: NOW + 3_600,
+                series: Vec::new(),
+                shared: String::new(),
+                group: String::new(),
+            },
         );
         assert!(events.is_err(), "{hostile}");
         let create = EventOp {
@@ -233,6 +260,7 @@ fn the_blocks_of_a_wide_stretch_are_asked_for_in_stretches() {
         to: now + 366 * 86_400,
         series: Vec::new(),
         shared: String::new(),
+        group: String::new(),
     };
     let download = events_in_at(&server.url(), TOKEN, &wide).unwrap();
     assert_eq!(download.events.len(), 1);

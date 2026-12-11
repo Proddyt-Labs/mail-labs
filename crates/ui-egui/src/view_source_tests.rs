@@ -59,6 +59,30 @@ fn view_source_opens_its_window_for_the_owner_only() {
 }
 
 #[test]
+fn details_open_their_own_window_with_the_summary_above_the_header_lines() {
+    let mut a = app();
+    let id = first(&mut a);
+    // The sample message says where it came from: a server line the summary reads.
+    let m = a.session.mailbox.message_mut(id).unwrap();
+    m.headers.push(("Return-Path".into(), "sender@example.org".into()));
+    m.headers.push(("Received".into(), "from relay.example.net (203.0.113.7) by mx.example.org".into()));
+    let mut h = window(a);
+    h.state_mut().run("mail.details", json!({"id": id})).unwrap();
+    h.run_steps(3);
+    let Some(Dialog::ViewSource(source)) = h.state().dialog.as_ref() else { panic!("Details isn't open") };
+    assert!(source.details);
+    assert!(source.summary.iter().any(|(key, value)| key == "returnPath" && value == "sender@example.org"), "{:?}", source.summary);
+    assert!(h.query_by_label("Return path").is_some());
+    assert!(h.query_by_label("sender@example.org").is_some());
+    assert!(h.query_by_label("Copy").is_some());
+    // (Closed with Escape: a click on Close is not delivered to it in this harness once the
+    // summary has chips, though it is in the window itself.)
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none());
+}
+
+#[test]
 fn save_all_asks_for_a_folder() {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = asked.clone();

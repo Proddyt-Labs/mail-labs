@@ -10,12 +10,12 @@
 //! over a cap is left and said. The engine reads a directory only where there is a file system
 //! (`path`); the browser build and agents hand the files over as `entries`.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use mailcraft_model::{AccountKind, FolderKind, Id, Mailbox, Message};
 use serde_json::{Value, json};
 
+use crate::cmd::imported_dupes::Twins;
 use crate::cmd::{base64_decode, fail};
 use crate::{CmdError, Session, p};
 
@@ -74,8 +74,9 @@ impl Progress {
 pub struct ParsedFile {
     dirs: Vec<String>,
     name: String,
-    /// Every message's Message-ID, in order ("" when it has none).
-    ids: Vec<String>,
+    /// What makes every message the same mail as another, in order (`None` when it has no
+    /// Message-ID or no date: never taken for another; [`crate::cmd::imported_dupes::identity`]).
+    ids: Vec<Option<crate::cmd::imported_dupes::Key>>,
     /// The messages themselves; empty when only counting (a preview).
     messages: Vec<Message>,
 }
@@ -98,7 +99,7 @@ enum Source {
     File(std::path::PathBuf),
 }
 
-/// An mbox file found: the names of the folders above it, its own name, and its bytes.
+/// An mbox file found: the names on disk of the folders above it, its own name, and its bytes.
 struct Found {
     dirs: Vec<String>,
     name: String,
@@ -140,26 +141,102 @@ pub fn looks_like_mbox(head: &[u8]) -> bool {
 /// size at a character boundary. `None` when nothing is left.
 pub fn tidy_name(raw: &str) -> String {
     let s: String = raw.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\') { ' ' } else { c }).take(MAX_FOLDER_NAME).collect();
-    let s = s.trim();
-    if s.is_empty() || s.chars().all(|c| c == '.') {
-        return "Folder".to_string();
+    // (Dots are looked at once it is cleaned: a character that shows nothing between two goes
+    // with the cleaning, #454.)
+    match mailcraft_model::clean_name(&s) {
+        Some(name) if !name.chars().all(|c| c == '.') => name,
+        _ => "Folder".to_string(),
     }
-    mailcraft_model::clean_name(s).unwrap_or_else(|| "Folder".to_string())
 }
 
-/// The folder name a directory on disk stands for: `Inbox.sbd` holds the subfolders of `Inbox`.
-fn dir_name(raw: &str) -> String {
-    let stem = raw.get(raw.len().saturating_sub(4)..).filter(|e| e.eq_ignore_ascii_case(".sbd")).and_then(|_| raw.get(..raw.len() - 4));
-    tidy_name(stem.unwrap_or(raw))
+/// The folder a directory on disk stands for, by its name there: `Inbox.sbd` holds the
+/// subfolders of `Inbox`.
+fn dir_stem(raw: &str) -> &str {
+    raw.get(raw.len().saturating_sub(4)..).filter(|e| e.eq_ignore_ascii_case(".sbd")).and_then(|_| raw.get(..raw.len() - 4)).unwrap_or(raw)
 }
 
-/// The folder name a file stands for: its name, without `.mbox`/`.mbx`.
-fn file_name(raw: &str) -> String {
-    let stem = raw
-        .rsplit_once('.')
+/// The folder a file stands for, by its name there: its name, without `.mbox`/`.mbx`.
+fn file_stem(raw: &str) -> &str {
+    raw.rsplit_once('.')
         .filter(|(stem, ext)| !stem.is_empty() && (ext.eq_ignore_ascii_case("mbox") || ext.eq_ignore_ascii_case("mbx")))
-        .map_or(raw, |(stem, _)| stem);
-    tidy_name(stem)
+        .map_or(raw, |(stem, _)| stem)
+}
+
+/// The folder name a directory on disk stands for.
+fn dir_name(raw: &str) -> String {
+    tidy_name(dir_stem(raw))
+}
+
+/// The folder name a file stands for.
+fn file_name(raw: &str) -> String {
+    tidy_name(file_stem(raw))
+}
+
+/// The names the folders of a tree are given: each name on disk is one folder (a file and the
+/// `.sbd` directory of its name are one), and two side by side whose names are one once tidied
+/// (`Team  Projects` and `Team Projects`, `Inbox` and `inbox`) stay two, the second `name (2)`,
+/// as a .pst's do (#454). Only within the tree: what the mailbox has already is the folder a
+/// second import of it comes into.
+#[derive(Default)]
+struct Names {
+    /// (the folder above, as named here; a name on disk) → its name here.
+    given: std::collections::HashMap<(Vec<String>, String), String>,
+    /// (the folder above, as named here; a name here, lowered) taken.
+    used: std::collections::HashSet<(Vec<String>, String)>,
+    /// The next number to try for a name taken side by side, so that thousands of one name are
+    /// not each tried from (2) up.
+    next: std::collections::HashMap<(Vec<String>, String), usize>,
+}
+
+impl Names {
+    /// The folder names, from the top, of the file `name` in the directories `dirs` (names on disk).
+    fn of(&mut self, dirs: &[String], name: &str) -> (Vec<String>, String) {
+        let mut here = Vec::with_capacity(dirs.len());
+        for d in dirs {
+            let named = self.name(&here, dir_stem(d));
+            here.push(named);
+        }
+        let named = self.name(&here, file_stem(name));
+        (here, named)
+    }
+
+    fn name(&mut self, above: &[String], stem: &str) -> String {
+        let key = (above.to_vec(), stem.to_string());
+        if let Some(had) = self.given.get(&key) {
+            return had.clone();
+        }
+        let base = tidy_name(stem);
+        let lower = base.to_lowercase();
+        let named = if self.used.insert((above.to_vec(), lower.clone())) {
+            base
+        } else {
+            let n = self.next.entry((above.to_vec(), lower)).or_insert(1);
+            loop {
+                *n = n.saturating_add(1);
+                // Cut to leave room for the number: kept whole, it would be cut off again.
+                let number = format!(" ({n})");
+                let room = MAX_FOLDER_NAME.saturating_sub(number.chars().count());
+                let cut: String = base.chars().take(room).collect();
+                let name = format!("{}{number}", cut.trim_end());
+                if self.used.insert((above.to_vec(), name.to_lowercase())) || *n == usize::MAX {
+                    break name;
+                }
+            }
+        };
+        self.given.insert(key, named.clone());
+        named
+    }
+}
+
+/// Where a file comes in the order its folders are named: side by side, the folders of one name
+/// once tidied together, the one already called so (`Team Projects`) before the others
+/// (`Team  Projects`), which are numbered.
+fn order_key(f: &Found) -> Vec<(String, bool, String)> {
+    let part = |stem: &str| {
+        let tidy = tidy_name(stem);
+        (tidy.to_lowercase(), tidy != stem, stem.to_string())
+    };
+    f.dirs.iter().map(|d| part(dir_stem(d))).chain(std::iter::once(part(file_stem(&f.name)))).collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -175,10 +252,11 @@ fn walk_dir(root: &std::path::Path, w: &mut Walk, progress: &Progress) -> Result
     while let Some((dir, dirs, depth)) = stack.pop() {
         progress.check()?;
         progress.folders.fetch_add(1, Ordering::Relaxed);
+        let above = dirs.iter().map(|d| dir_name(d)).collect::<Vec<_>>().join("/");
         let mut names: Vec<std::ffi::OsString> = match std::fs::read_dir(&dir) {
             Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect(),
             Err(_) => {
-                w.skip(dirs.join("/"), "can't be read");
+                w.skip(above, "can't be read");
                 continue;
             }
         };
@@ -193,7 +271,7 @@ fn walk_dir(root: &std::path::Path, w: &mut Walk, progress: &Progress) -> Result
                 return Ok(());
             }
             let name = os.to_string_lossy().to_string();
-            let shown = if dirs.is_empty() { name.clone() } else { format!("{}/{name}", dirs.join("/")) };
+            let shown = if dirs.is_empty() { name.clone() } else { format!("{above}/{name}") };
             let path = dir.join(&os);
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 w.skip(shown, "can't be read");
@@ -207,7 +285,7 @@ fn walk_dir(root: &std::path::Path, w: &mut Walk, progress: &Progress) -> Result
                     w.skip(shown, "nested too deeply");
                 } else {
                     let mut below = dirs.clone();
-                    below.push(dir_name(&name));
+                    below.push(name.clone());
                     subdirs.push((path, below, depth + 1));
                 }
             } else if kind.is_file() {
@@ -271,7 +349,7 @@ fn from_entries(list: &[Value], w: &mut Walk, progress: &Progress) -> Result<(),
         } else {
             w.bytes += bytes.len() as u64;
             progress.files.fetch_add(1, Ordering::Relaxed);
-            w.found.push(Found { dirs: dirs.iter().map(|d| dir_name(d)).collect(), name: (*name).to_string(), source: Source::Bytes(bytes) });
+            w.found.push(Found { dirs: dirs.iter().map(|d| (*d).to_string()).collect(), name: (*name).to_string(), source: Source::Bytes(bytes) });
         }
     }
     Ok(())
@@ -336,15 +414,15 @@ fn child(mb: &mut Mailbox, account: Id, parent: Option<Id>, name: &str, create: 
 /// Read and parse what the walk found. This is the heavy part (every file is read and every
 /// message parsed), which is why it takes no `Session`: a host runs it on a thread.
 fn parse_found(mut w: Walk, top: String, count_only: bool, progress: &Progress) -> Result<Parsed, CmdError> {
-    w.found.sort_by(|a, b| (&a.dirs, &a.name).cmp(&(&b.dirs, &b.name)));
+    w.found.sort_by_cached_key(order_key);
+    let mut names = Names::default();
     let found = std::mem::take(&mut w.found);
     let mut files = Vec::new();
     let mut messages_total = 0usize;
     let mut stopped = false;
     for f in found {
         progress.check()?;
-        let fname = file_name(&f.name);
-        let shown = f.dirs.iter().map(String::as_str).chain(std::iter::once(fname.as_str())).collect::<Vec<_>>().join("/");
+        let shown = f.dirs.iter().map(|d| dir_name(d)).chain(std::iter::once(file_name(&f.name))).collect::<Vec<_>>().join("/");
         if messages_total >= MAX_TREE_MESSAGES {
             stopped = true;
             w.skip(shown, "over the number of messages one import takes");
@@ -362,24 +440,29 @@ fn parse_found(mut w: Walk, top: String, count_only: bool, progress: &Progress) 
         let mut ids = Vec::new();
         let mut messages = Vec::new();
         let mut more = false;
-        for m in mailcraft_mime_model::mbox_messages(&bytes) {
+        for mut m in mailcraft_mime_model::mbox_messages(&bytes) {
             if ids.len() >= limit {
                 more = true;
                 break;
             }
             progress.check()?;
             progress.messages.fetch_add(1, Ordering::Relaxed);
-            ids.push(m.message_id.clone());
+            ids.push(crate::cmd::imported_dupes::identity(&m));
+            // No server of the owner's read it: its hops may all be the file's giver's (#2059).
+            m.hops_kept = false;
+            m.results_ends_kept = false;
             if !count_only {
                 messages.push(m);
             }
         }
+        let (dirs, name) = names.of(&f.dirs, &f.name);
         if more {
             stopped = true;
+            let shown = dirs.iter().chain(std::iter::once(&name)).map(String::as_str).collect::<Vec<_>>().join("/");
             w.notes.push(format!("{shown}: stopped after {limit} messages"));
         }
         messages_total += ids.len();
-        files.push(ParsedFile { dirs: f.dirs, name: fname, ids, messages });
+        files.push(ParsedFile { dirs, name, ids, messages });
     }
     Ok(Parsed { top, files, skipped: w.skipped, notes: w.notes, stopped, count_only })
 }
@@ -457,7 +540,7 @@ pub fn finish(s: &mut Session, parsed: Parsed, dry: bool) -> Result<Value, CmdEr
         Some(account) => child(&mut s.mailbox, account, None, &top, !dry, &mut made)?,
         None => None,
     };
-    let mut have: std::collections::HashMap<Option<Id>, HashSet<String>> = std::collections::HashMap::new();
+    let mut have: std::collections::HashMap<Option<Id>, Twins> = std::collections::HashMap::new();
     for f in files {
         let mut names: Vec<String> = vec![top.clone()];
         names.extend(f.dirs.iter().cloned());
@@ -495,9 +578,10 @@ pub fn finish(s: &mut Session, parsed: Parsed, dry: bool) -> Result<Value, CmdEr
             w.skip(shown, "its folder couldn't be made");
             continue;
         }
-        let ids = have.entry(at).or_insert_with(|| {
-            at.map(|f| s.mailbox.messages_in(f).map(|m| m.message_id.clone()).filter(|i| !i.is_empty()).collect()).unwrap_or_default()
-        });
+        // What the folder holds already, whole, and what this import put in it (a file read
+        // twice), compared by what it is (#1401). Only that folder: the same mail in two of the
+        // tree's folders, or elsewhere in the mailbox, comes into both, as it was kept.
+        let ids = have.entry(at).or_insert_with(|| at.map(|f| Twins::of(&s.mailbox, &[f])).unwrap_or_default());
         let slot = match tallies.iter().position(|t| t.path == shown) {
             Some(i) => i,
             None => {
@@ -510,9 +594,20 @@ pub fn finish(s: &mut Session, parsed: Parsed, dry: bool) -> Result<Value, CmdEr
         for id in f.ids {
             found_n += 1;
             let m = messages.next();
-            if !id.is_empty() && !ids.insert(id) {
+            // Compared whole when the message is here; a preview keeps only what it is by key.
+            let there = match (&m, &id) {
+                (Some(m), _) => ids.holds(m),
+                (None, Some(key)) => ids.may_hold(key),
+                (None, None) => false,
+            };
+            if there {
                 dups += 1;
                 continue;
+            }
+            match (&m, id) {
+                (Some(m), _) => ids.add(m),
+                (None, Some(key)) => ids.add_key(key),
+                (None, None) => {}
             }
             added += 1;
             if let (false, Some(folder), Some(mut m)) = (dry, at, m) {
@@ -540,6 +635,10 @@ pub fn finish(s: &mut Session, parsed: Parsed, dry: bool) -> Result<Value, CmdEr
     }
     let added: usize = tallies.iter().map(|t| t.added).sum();
     let duplicates: usize = tallies.iter().map(|t| t.duplicates).sum();
+    if !dry {
+        // What came in, for the log: never a name, an address or a subject.
+        log::info!("import: folder of mbox files, {added} imported, {duplicates} already there, into this computer");
+    }
     let listed: Vec<Value> = w.skipped.iter().take(MAX_LISTED).map(|(path, why)| json!({"path": path, "why": why})).collect();
     let folders: Vec<Value> = tallies
         .iter()

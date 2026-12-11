@@ -3,7 +3,9 @@
 //! The system's clipboard with HTML on it, for the body of a message being written
 //! ([`mailcraft_ui_egui::Services::clipboard`]): a copy puts the selection there as HTML of the
 //! set and as text, and a paste takes HTML when the clipboard has some (the engine reduces it to
-//! the set: nothing in it runs or is fetched). egui's own clipboard carries text only. Paste in a
+//! the set: nothing in it runs or is fetched; the one exception is a GIF picked in Windows' emoji
+//! panel, which the clipboard names by its web address and a paste downloads, `download_picture`).
+//! egui's own clipboard carries text only. Paste in a
 //! text's menu, for which no key press has the system hand over its text, reads the text here.
 //!
 //! Through `arboard`, which egui's window layer already uses: the Windows clipboard ("HTML
@@ -14,7 +16,10 @@
 //! Under Wayland in the Flatpak neither of those is there (no data-control protocol, no X11), so
 //! HTML, pictures and text are read through winit's own `wl_data_device`, the one the window
 //! already uses for its text and file drops: the types asked for and the caps are in
-//! `clipboard_mime`. `arboard` is the way back when that has nothing to say (#1217).
+//! `clipboard_mime`. Text is written through that same device when `arboard` cannot open a
+//! clipboard; an in-process HTML copy is retained for a matching text paste (#1217). A successful
+//! native HTML read invalidates that copy, since another application has replaced the clipboard's
+//! HTML offer.
 //!
 //! One clipboard is opened at the first copy or paste and kept: on X11 and Wayland what was
 //! copied is served from this program for as long as it holds the clipboard.
@@ -32,8 +37,14 @@ use crate::clipboard_mime::{HTML_MIMES, IMAGE_MIMES, MAX_HTML_BYTES, MAX_PICTURE
 /// The most HTML one paste takes, in bytes (the engine's own limit).
 const MAX_HTML: usize = 4 << 20;
 
+/// How long the download of the GIF a clipboard names by its web address goes on, on a thread of
+/// its own while the window runs: a picture of a few megabytes takes a moment, a server that
+/// doesn't answer is let go of (the still frame stays).
+const PASTE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The system's clipboard. `display` is the window's `wl_display` when it runs under Wayland.
 pub fn board(display: Option<std::ptr::NonNull<std::ffi::c_void>>) -> Option<Box<dyn RichClipboard>> {
+    #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(unused_mut))]
     let mut board = Board::default();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
@@ -53,12 +64,42 @@ pub fn wayland_display(window: &impl winit::raw_window_handle::HasDisplayHandle)
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+#[derive(Default)]
+struct FallbackHtml(RefCell<Option<(String, String)>>);
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+impl FallbackHtml {
+    fn remember(&self, text: &str, html: &str) {
+        *self.0.borrow_mut() = Some((text.to_string(), html.to_string()));
+    }
+
+    fn matching(&self, text: &str) -> Option<String> {
+        let cached = self.0.borrow().clone();
+        match cached {
+            Some((cached_text, html)) if cached_text == text => Some(html),
+            Some(_) => {
+                self.clear();
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn clear(&self) {
+        *self.0.borrow_mut() = None;
+    }
+}
+
 #[derive(Default)]
 struct Board {
     open: RefCell<Option<arboard::Clipboard>>,
     /// Winit's clipboard on the compositor's `wl_data_device`, under Wayland.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     wayland: Option<WaylandBoard>,
+    /// HTML accompanying text written through winit, whose Wayland API only writes text.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fallback_html: FallbackHtml,
 }
 
 impl Board {
@@ -72,13 +113,64 @@ impl Board {
             None => Err("no clipboard".into()),
         }
     }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn write(&self, primary: Result<(), String>, text: &str) -> (Result<(), String>, bool) {
+        let Some(wayland) = &self.wayland else { return (primary, false) };
+        let fallback_used = primary.is_err() && !text.is_empty();
+        (finish_wayland_write(primary, text, |text| wayland.store_text(text.to_owned()).map_err(|e| e.to_string())), fallback_used)
+    }
 }
 
 impl RichClipboard for Board {
     fn put(&self, html: &str, text: &str) -> Result<(), String> {
-        let r = self.with(|b| b.set().html(html, Some(text)));
+        let primary = self.with(|b| b.set().html(html, Some(text)));
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let (r, fallback_used) = self.write(primary, text);
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let r = primary;
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if r.is_ok() && self.wayland.is_some() {
+            if fallback_used {
+                self.fallback_html.remember(text, html);
+            } else {
+                self.fallback_html.clear();
+            }
+        }
         if let Err(e) = &r {
-            log::warn!("the clipboard took no HTML: {e}");
+            log::warn!("the clipboard took no HTML or text: {e}");
+        }
+        r
+    }
+
+    fn put_text(&self, text: &str) -> Result<(), String> {
+        let primary = self.with(|b| b.set_text(text.to_owned()));
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let (r, _) = self.write(primary, text);
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let r = primary;
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if r.is_ok() {
+            self.fallback_html.clear();
+        }
+        if let Err(e) = &r {
+            log::warn!("the clipboard took no text: {e}");
+        }
+        r
+    }
+
+    fn put_image(&self, bytes: &[u8]) -> Result<(), String> {
+        // Decoded only by the reading pane's guarded decoder: what is on a message is hostile.
+        let (width, height, pixels) = mailcraft_ui_egui::picture_rgba(bytes).ok_or("the picture can't be copied")?;
+        let data = arboard::ImageData { width, height, bytes: std::borrow::Cow::Owned(pixels) };
+        let r = self.with(|b| b.set_image(data));
+        // HTML kept beside an earlier text no longer belongs to what the clipboard holds.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if r.is_ok() {
+            self.fallback_html.clear();
+        }
+        if let Err(e) = &r {
+            log::warn!("the clipboard took no picture: {e}");
         }
         r
     }
@@ -87,12 +179,24 @@ impl RichClipboard for Board {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Some(wayland) = &self.wayland {
             match wayland.load_mime(&HTML_MIMES, MAX_HTML_BYTES) {
-                Ok((_, bytes)) => return html_of(&decode_html(&bytes)),
+                Ok((_, bytes)) => {
+                    self.fallback_html.clear();
+                    return html_of(&decode_html(&bytes));
+                }
                 // Nothing of that kind offered: `arboard` may still have some.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 // The owner didn't answer in time: asking it again through `arboard` would wait as long.
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return None,
                 Err(e) => log::debug!("the Wayland clipboard gave no HTML: {e}"),
+            }
+            match wayland.load_text() {
+                Ok(text) => {
+                    if let Some(html) = self.fallback_html.matching(&text) {
+                        return html_of(&html);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return None,
+                Err(_) => {}
             }
         }
         let html = self.with(|b| b.get().html()).ok()?;
@@ -129,6 +233,12 @@ impl RichClipboard for Board {
         png(image.width, image.height, &image.bytes)
     }
 
+    /// Windows only: its emoji panel is the one place a GIF comes on the clipboard as its web
+    /// address beside a still frame (`mailcraft_ui_egui` `web_gif`). Elsewhere nothing is downloaded.
+    fn picture_downloader(&self) -> Option<mailcraft_ui_egui::PictureDownloader> {
+        cfg!(windows).then(|| std::sync::Arc::new(download_gif) as mailcraft_ui_egui::PictureDownloader)
+    }
+
     fn has_image(&self) -> bool {
         // Winit says from the types on offer, without a read; when it can't, read as before.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -138,6 +248,42 @@ impl RichClipboard for Board {
             return true;
         }
         self.image().is_some()
+    }
+}
+
+/// The GIF at `url`, which the person picked in the emoji panel and pasted: on a thread of its own,
+/// given [`PASTE_PATIENCE`] and no more, and let go of when that goes by.
+fn download_gif(url: &str) -> Option<Vec<u8>> {
+    use mailcraft_net::pictures::{Cancel, fetch_secure_cancellable};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let cancel = Cancel::new();
+    let (finished, finish) = channel::<()>();
+    let timer = std::thread::Builder::new()
+        .spawn({
+            let cancel = cancel.clone();
+            move || {
+                if finish.recv_timeout(PASTE_PATIENCE) == Err(RecvTimeoutError::Timeout) {
+                    cancel.cancel();
+                }
+            }
+        })
+        // No timer, no download: a fetch nothing could stop would hold on for the default 30 s.
+        .map_err(|e| log::debug!("the GIF on the clipboard was not downloaded: no timer to stop it: {e}"))
+        .ok()?;
+    // Secure addresses alone, a redirect to `http://` included: what is asked for is never sent in the clear.
+    let got = fetch_secure_cancellable(url, &cancel);
+    // Dropping the sender wakes the timer, which then has nothing to cancel.
+    drop(finished);
+    let _ = timer.join();
+    got.map_err(|e| log::debug!("the GIF on the clipboard was not downloaded: {e}")).ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn finish_wayland_write(primary: Result<(), String>, text: &str, fallback: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+    match primary {
+        Ok(()) => Ok(()),
+        Err(primary) if !text.is_empty() => fallback(text).map_err(|fallback| format!("{primary}; Wayland text fallback failed: {fallback}")),
+        Err(primary) => Err(primary),
     }
 }
 
@@ -166,44 +312,5 @@ fn fragment(html: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use mailcraft_ui_egui::MAX_PICTURE_SIDE as MAX_SIDE;
-
-    #[test]
-    fn a_picture_on_the_clipboard_is_kept_as_png() {
-        let png = png(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
-        assert!(png.starts_with(b"\x89PNG"));
-        assert_eq!(super::png(2, 2, &[0; 8]), None);
-        assert_eq!(super::png(0, 0, &[]), None);
-        assert_eq!(super::png(MAX_SIDE + 1, 1, &[0; 4 * (MAX_SIDE + 1)]), None);
-    }
-
-    #[test]
-    fn the_html_is_taken_out_of_what_windows_hands_over() {
-        assert_eq!(fragment("<b>x</b>"), "<b>x</b>");
-        let windows = "Version:0.9\r\nStartHTML:00000097\r\nEndHTML:00000170\r\n<html><body>\r\n<!--StartFragment--><ul><li>a</li></ul><!--EndFragment-->\r\n</body></html>";
-        assert_eq!(fragment(windows), "<ul><li>a</li></ul>");
-        assert_eq!(fragment("Version:0.9\r\nStartHTML:1\r\n<p>y</p>"), "<p>y</p>");
-        assert_eq!(fragment("Version:0.9\r\n<!--StartFragment-->no end"), "<!--StartFragment-->no end");
-        assert_eq!(fragment("Version:"), "");
-    }
-
-    /// The real clipboard of the machine the test runs on: HTML put there comes back, and its
-    /// text is there for programs that take text. Run by hand, in each kind of session
-    /// (`WAYLAND_DISPLAY` unset for X11): `cargo test -p mailcraft clipboard -- --ignored`.
-    #[test]
-    #[ignore = "uses the system's clipboard"]
-    fn html_goes_on_the_system_clipboard_and_comes_back() {
-        let board = Board::default();
-        board.put("<ul><li>one<ul><li>two</li></ul></li></ul>", "- one\n   - two").unwrap();
-        // Another clipboard of this program reads it through the system.
-        let other = Board::default();
-        assert_eq!(other.html().as_deref(), Some("<ul><li>one<ul><li>two</li></ul></li></ul>"));
-        let text = arboard::Clipboard::new().unwrap().get_text().unwrap();
-        assert_eq!(text, "- one\n   - two");
-        // Text alone on the clipboard: no HTML to paste.
-        arboard::Clipboard::new().unwrap().set_text("plain").unwrap();
-        assert_eq!(other.html(), None);
-    }
-}
+#[path = "clipboard_tests.rs"]
+mod clipboard_tests;

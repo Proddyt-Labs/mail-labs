@@ -154,6 +154,13 @@ pub(crate) fn weak_key(key: &impl KeyDetails) -> Option<&'static str> {
     }
 }
 
+/// Whether `key` is ECDH on a curve other than P-256, P-384, P-521 and Curve25519: the ones rPGP
+/// encrypts to and `decrypt` reads (#2421).
+fn other_curve(key: &impl KeyDetails) -> bool {
+    use pgp::types::EcdhPublicParams as E;
+    matches!(key.public_params(), PublicParams::ECDH(p) if !matches!(p, E::Curve25519Legacy { .. } | E::P256 { .. } | E::P384 { .. } | E::P521 { .. }))
+}
+
 /// A revocation of a key or subkey (RFC 9580 §5.2.3.31): a hard one (compromised, or no reason
 /// a reader knows) undoes every signature the key made; a soft one (superseded, retired) only
 /// those made at or after it.
@@ -214,7 +221,48 @@ pub struct PublicKey {
     address_until: Vec<Option<u64>>,
     /// The primary key first, then each subkey that may sign.
     pub(crate) signing: Vec<Signing>,
+    /// The keys of it that may be encrypted to (#30 part 7): the primary key when its flags
+    /// allow, and each subkey with a binding signature that checks and says so.
+    pub(crate) encrypting: Vec<Encrypting>,
+    /// What its owner prefers to be encrypted with, from its newest self-signature.
+    pub(crate) prefs: Prefs,
 }
+
+/// One key of a [`PublicKey`] that may be encrypted to: the primary key or a subkey.
+#[derive(Clone, Debug)]
+pub(crate) struct Encrypting {
+    /// `None` for the primary key, else the subkey's place in the key.
+    pub(crate) subkey: Option<usize>,
+    pub(crate) version: KeyVersion,
+    pub(crate) algorithm: PublicKeyAlgorithm,
+    pub(crate) created: u32,
+    /// When it stops being valid (its own expiry or its binding signature's); `None` when never.
+    pub(crate) expires: Option<u64>,
+    /// It, or the key it belongs to, has a revocation that checks.
+    pub(crate) revoked: bool,
+    pub(crate) weak: Option<&'static str>,
+    /// An ECDH key on a curve rPGP doesn't encrypt to, nor decrypt reads (brainpool, secp256k1).
+    pub(crate) other_curve: bool,
+    /// What a subkey's binding signature says it reads, when it says (RFC 9580 §12.2: preferences
+    /// may be given there too, and are kept to with the key's own): `None` for the primary key,
+    /// and for a binding that says nothing.
+    pub(crate) prefs: Option<Prefs>,
+}
+
+/// What a key's owner says it can be encrypted with (RFC 9580 §5.2.3.14, §5.2.3.32).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Prefs {
+    pub(crate) symmetric: Vec<pgp::crypto::sym::SymmetricKeyAlgorithm>,
+    /// Its Features subpacket says it reads the older kind of encrypted message (SEIPD version 1,
+    /// RFC 9580 §5.2.3.32): needed to put a version 6 key in a message made for version 4 keys.
+    pub(crate) seipd_v1: bool,
+    /// Its Preferred AEAD Ciphersuites (RFC 9580 §5.2.3.15): what a version 6 message to it may
+    /// be encrypted with, besides AES-128 in OCB mode, which every such key reads.
+    pub(crate) aead: Vec<(pgp::crypto::sym::SymmetricKeyAlgorithm, pgp::crypto::aead::AeadAlgorithm)>,
+}
+
+/// How many of a key's Preferred AEAD Ciphersuites are kept.
+const MAX_AEAD_PREFS: usize = 16;
 
 /// How many signature checks one call that reads keys may cost in all ([`PublicKey::parse`],
 /// [`crate::keys_in_message`]).
@@ -335,6 +383,9 @@ impl PublicKey {
             consider(sig, &mut newest);
         }
         let (mut addresses, mut address_until, mut users) = (Vec::new(), Vec::new(), Vec::new());
+        // The self-signatures of the User IDs that hold: what each says it reads (below).
+        let mut held_by_users: Vec<&Signature> = Vec::new();
+        let mut newest_revoked: Option<&Signature> = None;
         for user in &key.details.users {
             // Every check of a User ID hashes all of it: a longer one than anybody's is left
             // out with its signatures, unhashed.
@@ -364,17 +415,28 @@ impl PublicKey {
                 users.push(SignedUser::new(user.id.clone(), certified.into_iter().chain(user_revocation).cloned().collect()));
             }
             let Some(cert) = certified else { continue };
-            consider(cert, &mut newest);
             // RFC 9580 §5.2.3.31: the newest self-signature on a User ID is what holds, so a
             // certification after its revocation takes it back (one at the same second doesn't).
             let revoked = user_revocation.is_some_and(|r| created(r) >= created(cert));
             let address = mime::address(&String::from_utf8_lossy(user.id.id()));
+            // (A revoked User ID's says nothing of the key while another holds: CodeRabbit on
+            // #1116. A key whose every User ID is revoked is still read, with no address.)
+            if revoked {
+                consider(cert, &mut newest_revoked);
+            } else {
+                consider(cert, &mut newest);
+                held_by_users.push(cert);
+            }
             if !revoked && !address.is_empty() && !addresses.contains(&address) {
                 addresses.push(address);
                 address_until.push(signature_until(cert));
             }
         }
-        let newest = newest?;
+        // A version 6 key's key-wide validity, flags and preferences are its Direct Key
+        // signature's alone (RFC 9580 §5.2.3.10, §10.1.2): without one it is no key to trust
+        // (CodeRabbit on #1116).
+        let v6 = primary.version() == KeyVersion::V6;
+        let newest = if v6 { direct? } else { newest.or(newest_revoked)? };
         let primary_created = primary.created_at().as_secs();
         let mut signing = vec![Signing {
             subkey: None,
@@ -388,6 +450,61 @@ impl PublicKey {
             may_sign: flags(newest).is_none_or(|f| f.sign()),
             weak: weak_key(primary),
         }];
+        let mut encrypting = Vec::new();
+        let primary_revoked = key_revocation.is_some();
+        let may_encrypt = flags(newest).map_or(
+            matches!(
+                primary.algorithm(),
+                PublicKeyAlgorithm::RSA
+                    | PublicKeyAlgorithm::RSAEncrypt
+                    | PublicKeyAlgorithm::ECDH
+                    | PublicKeyAlgorithm::X25519
+                    | PublicKeyAlgorithm::X448
+            ),
+            |f| f.encrypt_comms() || f.encrypt_storage(),
+        );
+        if may_encrypt {
+            encrypting.push(Encrypting {
+                subkey: None,
+                version: primary.version(),
+                algorithm: primary.algorithm(),
+                created: primary_created,
+                expires: earlier(expiry(primary_created, newest), signature_until(newest)),
+                revoked: primary_revoked,
+                weak: weak_key(primary),
+                other_curve: other_curve(primary),
+                prefs: None,
+            });
+        }
+        // What it reads: a version 6 key's, its Direct Key signature's; a version 4 key's, what
+        // every User ID that holds says it reads, as the mail may go to any of them (RFC 9580
+        // §5.2.3.10 scopes these to a User ID; one that says only AES-128 is never sent AES-256
+        // because a newer one says so, CodeRabbit on #1116).
+        let prefs = if v6 || held_by_users.is_empty() {
+            Prefs {
+                symmetric: newest.preferred_symmetric_algs().to_vec(),
+                seipd_v1: newest.features().is_some_and(|f| f.seipd_v1()),
+                aead: newest.preferred_aead_algs().iter().take(MAX_AEAD_PREFS).copied().collect(),
+            }
+        } else {
+            let first = held_by_users.first().copied().unwrap_or(newest);
+            Prefs {
+                symmetric: first
+                    .preferred_symmetric_algs()
+                    .iter()
+                    .filter(|a| held_by_users.iter().all(|s| s.preferred_symmetric_algs().contains(a)))
+                    .copied()
+                    .collect(),
+                seipd_v1: held_by_users.iter().all(|s| s.features().is_some_and(|f| f.seipd_v1())),
+                aead: first
+                    .preferred_aead_algs()
+                    .iter()
+                    .filter(|a| held_by_users.iter().all(|s| s.preferred_aead_algs().contains(a)))
+                    .take(MAX_AEAD_PREFS)
+                    .copied()
+                    .collect(),
+            }
+        };
         let mut subkeys = Vec::new();
         for sub in &key.public_subkeys {
             if !matches!(sub.key.version(), KeyVersion::V4 | KeyVersion::V6) {
@@ -414,6 +531,25 @@ impl PublicKey {
             let Some(binding) = binding else { continue };
             let place = subkeys.len();
             subkeys.push(SignedPublicSubKey::new(sub.key.clone(), std::iter::once(binding).chain(sub_revocation).cloned().collect()));
+            if flags(binding).is_some_and(|f| f.encrypt_comms() || f.encrypt_storage()) {
+                let sub_created = sub.key.created_at().as_secs();
+                encrypting.push(Encrypting {
+                    subkey: Some(place),
+                    version: sub.key.version(),
+                    algorithm: sub.key.algorithm(),
+                    created: sub_created,
+                    expires: earlier(expiry(sub_created, binding), signature_until(binding)),
+                    revoked: primary_revoked || sub_revocation.is_some(),
+                    weak: weak_key(&sub.key),
+                    other_curve: other_curve(&sub.key),
+                    // (Only what the binding says: its absence leaves the key's own.)
+                    prefs: (!binding.preferred_symmetric_algs().is_empty() || !binding.preferred_aead_algs().is_empty()).then(|| Prefs {
+                        symmetric: binding.preferred_symmetric_algs().to_vec(),
+                        seipd_v1: true,
+                        aead: binding.preferred_aead_algs().iter().take(MAX_AEAD_PREFS).copied().collect(),
+                    }),
+                });
+            }
             if !flags(binding).is_some_and(|f| f.sign()) {
                 continue;
             }
@@ -443,7 +579,7 @@ impl PublicKey {
         }
         let details = SignedKeyDetails::new(key_revocation.into_iter().cloned().collect(), direct.into_iter().cloned().collect(), users, Vec::new());
         let kept = SignedPublicKey::new(key.primary_key.clone(), details, subkeys);
-        Some(PublicKey { fingerprint: Fingerprint::of(&key.fingerprint()), key: kept, addresses, address_until, signing })
+        Some(PublicKey { fingerprint: Fingerprint::of(&key.fingerprint()), key: kept, addresses, address_until, signing, encrypting, prefs })
     }
 
     /// The primary key's fingerprint: what the owner compares, and marks Verified.
@@ -667,7 +803,12 @@ fn merge(old: &SignedPublicKey, new: &SignedPublicKey) -> SignedPublicKey {
 fn revocations_only(key: &SignedPublicKey) -> SignedPublicKey {
     let mut only = key.clone();
     only.details.direct_signatures.clear();
-    only.details.users.clear();
+    // (A User ID's own revocation too: without it, the other copy's certification would make the
+    // address the key's again, CodeRabbit on #2236.)
+    for user in &mut only.details.users {
+        user.signatures.retain(|s| s.typ() == Some(SignatureType::CertRevocation));
+    }
+    only.details.users.retain(|u| !u.signatures.is_empty());
     only.details.user_attributes.clear();
     for sub in &mut only.public_subkeys {
         sub.signatures.retain(|s| s.typ() == Some(SignatureType::SubkeyRevocation));
@@ -699,6 +840,22 @@ impl KeyRing {
         };
         let recheck = |merged: SignedPublicKey| crate::guard(|| PublicKey::checked(merged, &mut Budget::new(MAX_CHECKS_PER_CALL))).flatten();
         let merged = recheck(merge(&old.key, &key.key)).or_else(|| recheck(merge(&old.key, &revocations_only(&key.key))));
+        match merged {
+            Some(merged) if merged.to_bytes() != old.to_bytes() => {
+                *old = merged;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes in only the revocations `key` carries, for a key already here with the same
+    /// fingerprint (for when the whole of both would be too large to keep, #2222). Whether the
+    /// ring changed; a key not here isn't added.
+    pub fn insert_revocations(&mut self, key: &PublicKey) -> bool {
+        let Some(old) = self.keys.iter_mut().find(|k| k.fingerprint == key.fingerprint) else { return false };
+        let merged =
+            crate::guard(|| PublicKey::checked(merge(&old.key, &revocations_only(&key.key)), &mut Budget::new(MAX_CHECKS_PER_CALL))).flatten();
         match merged {
             Some(merged) if merged.to_bytes() != old.to_bytes() => {
                 *old = merged;

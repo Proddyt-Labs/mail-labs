@@ -34,6 +34,56 @@ pub struct EwsServer {
     /// of the settings leaves it as it is, and it is never checked as one.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hierarchy: String,
+    /// The folder list has been read whole since the folder above each folder is asked for: until
+    /// it has, `hierarchy` isn't gone on from, and the next run reads the list afresh. (A version
+    /// before asked for no parents, and Exchange gave none: every folder was at the top, and a
+    /// list that goes on from where it was would never bring them.) Not a setting.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub parents: bool,
+    /// A fingerprint ([`crate::sync::fingerprint`]) of the HTML and the text of the signature the
+    /// server last gave and MailCraft took in (#484), 0 for none yet: the server's signature is
+    /// taken in again only when its words are not these, so that what the owner changed here stays
+    /// until the server's own change. (Whether the server adds it to new mail and replies is left
+    /// out: that is read only the first time, and a change of it alone is no new signature.) Not a
+    /// setting: an edit of the settings leaves it as it is.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub signature_seen: u64,
+    /// What the signature taken in from the server (#484) is called here, empty before there is
+    /// one. Only the signature of this name is ever written by what the server gives, so one the
+    /// owner made is never written over, whatever it is called; renaming it here follows it, and
+    /// removing it empties this. Not a setting.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub signature_name: String,
+    /// The owner hid the mailbox's online archive (#1818): it isn't shown, and the server isn't
+    /// asked about it. The owner's choice: kept until they show it again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archive_hidden: bool,
+    /// How many runs in a row the server said the mailbox has no online archive: the archive goes
+    /// only after two, so that one odd answer doesn't take it away. Not a setting.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub archive_absent: u8,
+    /// The automatic setup said the mailbox's online archive is kept in Exchange Online (a hybrid
+    /// setup): it would need a Microsoft sign-in, so it isn't shown, and nothing is sent there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cloud_archive: bool,
+    /// The owner was told once why that archive isn't shown.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cloud_archive_told: bool,
+    /// The owner asked to show an archive the setup found in Exchange Online
+    /// (`account.archive.show`, #1834 review): the next run asks the account's own server once.
+    /// One there is shown (the setup was wrong, or the archive was moved back); none, and it is
+    /// taken to be in Exchange Online again, and the owner is told why once more. Not a setting.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cloud_recheck: bool,
+    /// The owner asked to show the online archive (`account.archive.show`, #1834 review): the
+    /// next run asks the server about it even when it is a light one that lists no folders, until
+    /// the server has answered. Not a setting.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archive_recheck: bool,
+}
+
+fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
 }
 
 /// The address, the name and the fingerprint stay out of debug output, which may reach a log.
@@ -44,6 +94,14 @@ impl std::fmt::Debug for EwsServer {
             .field("username", &!self.username.is_empty())
             .field("trusted", &!self.trusted.is_empty())
             .field("hierarchy", &!self.hierarchy.is_empty())
+            .field("parents", &self.parents)
+            .field("signature_seen", &(self.signature_seen != 0))
+            .field("signature_name", &!self.signature_name.is_empty())
+            .field("archive_hidden", &self.archive_hidden)
+            .field("archive_absent", &self.archive_absent)
+            .field("cloud_archive", &self.cloud_archive)
+            .field("cloud_recheck", &self.cloud_recheck)
+            .field("archive_recheck", &self.archive_recheck)
             .finish()
     }
 }
@@ -150,6 +208,27 @@ fn is_microsoft_consumer_domain(domain: &str) -> bool {
 /// consumer domains. Nothing is sent to it.
 pub fn is_microsoft_domain(domain: &str) -> bool {
     is_exchange_online(domain) || is_microsoft_consumer_domain(domain)
+}
+
+/// Hosts that are Google's: the mail, calendar and contacts services and the hosts they answer
+/// from (Google's CalDAV is at `apidata.googleusercontent.com`, its CardDAV at
+/// `www.googleapis.com`): a name and every name under it. Fixed, as [`EXCHANGE_ONLINE`] is.
+const GOOGLE: [&str; 7] = ["google.com", "googleapis.com", "googleusercontent.com", "googlemail.com", "gmail.com", "gstatic.com", "googlegroups.com"];
+
+/// Whether `host` (or a domain: an address's, say) is, or is under, one of Google's names
+/// ([`GOOGLE`]). A password is never sent there by a program that is not Google's: a Google
+/// account signs in on Google's page, with a token (spec C3.7).
+pub fn is_google_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    GOOGLE.iter().any(|google| is_within(&host, google))
+}
+
+/// Whether `host` is Microsoft's ([`is_exchange_online`], every one of its clouds) or Google's
+/// ([`is_google_host`]): mail servers whose sign-in comes from their own provider, so a token
+/// from the owner's own identity provider is never sent there, and an account that signs in with
+/// one never names them (#1844 review).
+pub fn is_microsoft_or_google_host(host: &str) -> bool {
+    is_exchange_online(host.trim()) || is_google_host(host)
 }
 
 /// Whether `host` is `domain` or a name under it (`mail.example.org` is within `example.org`;
