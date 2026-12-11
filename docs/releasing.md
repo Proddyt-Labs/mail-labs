@@ -1,6 +1,6 @@
 # Releasing MailCraft
 
-> **Last reviewed:** 2026-10-18 · **Last updated:** 2026-11-07 · **Change:** minor · **Status:** releases v0.1.0 to v0.5.0 were built and published by `release.yml` and `package.yml` on GitHub's runners, for every platform in the table below; v0.5.0 is the first with MailCraft's own release signature (`SHA256SUMS.txt.sig`, verified by the in-use key), and none is signed by the operating systems' signatures yet (gap #18).
+> **Last reviewed:** 2026-10-18 · **Last updated:** 2026-12-10 · **Change:** minor · **Status:** releases v0.1.0 to v0.16.0 were built and published by `release.yml` and `package.yml` on GitHub's runners, for every platform in the table below; v0.5.0 is the first with MailCraft's own release signature (`SHA256SUMS.txt.sig`, verified by the in-use key), and none is signed by the operating systems' signatures yet (gap #18).
 
 This file is MailCraft's release recipe. The scripts in `packaging/` are WordCraft's with MailCraft's
 names, and differ from them only where the program does (what it opens, its description, its
@@ -33,54 +33,135 @@ WordCraft does.
    has neither, and holding the line exactly as it reads under the heading (`- …`, more than one
    if it needs). So two pull requests never conflict over the notes. `cargo xtask release-notes`
    prints the notes with every fragment joined in, newest first, and changes nothing; `cargo xtask
-   ci` checks that they join. Before tagging, `cargo xtask release-notes --write` puts the
-   fragments' lines at the top of their sections and removes the fragments, in the release's own
-   pull request: what is tagged is what is released, and `release.yml` reads the file as before.
-   **In short** and the closing paragraphs are written in the file itself.
+   ci` checks that they join. A release run builds the draft's notes this way, from the commit
+   it builds, and changes nothing in the repository: the notes are not public until the release
+   is published (step 5). **In short** is written on the draft. After Publish, a pull request
+   puts the published text into `packaging/release-notes.md` and removes the fragments it holds
+   (step 6).
 
    The documents' tables are joined the same way: a pull request adds its row of a document's
    **Revision history** (or of `ROADMAP.md`'s **Progress log**) as a file of its own,
    `docs/log.d/<document without .md>/revisions/<name>.md` (`progress/` for the progress log;
    [`docs/log.d/README.md`](log.d/README.md)). `cargo xtask docs-log` prints the documents with
-   the rows joined in and changes nothing; `cargo xtask ci` checks them. In the same release
-   pull request, `cargo xtask docs-log --write` puts the rows into their tables by date,
-   newest first, and removes the fragments. Then set the status line of each document that got
-   rows: **Last updated** is its newest row's date, and **Change** is the largest kind among
+   the rows joined in and changes nothing; `cargo xtask ci` checks them. In the pull request
+   after Publish (step 6), `cargo xtask docs-log --write` puts the rows into their tables by
+   date, newest first, and removes the fragments. Then set the status line of each document that
+   got rows: **Last updated** is its newest row's date, and **Change** is the largest kind among
    them. Pull requests don't touch status lines, so this is the only place they change.
-2. Bump the version: `cargo xtask version set 0.2.0` (the one source of truth is
-   `[workspace.package] version`; the app shows it in `--version` and About, with the commit from
-   `MAILCRAFT_BUILD_SHA`), commit, and get `cargo xtask ci` green.
-3. Tag that commit `v0.2.0` and push the tag. The workflow refuses a tag that isn't the version in
-   `Cargo.toml`, then builds:
+2. Bump the version in a pull request of its own: `cargo xtask version set 0.2.0` (the one source
+   of truth is `[workspace.package] version`; the app shows it in `--version` and About, with the
+   commit from `MAILCRAFT_BUILD_SHA`) and `Cargo.lock`, nothing else, so it says nothing about the
+   release but its number (a minor version for new features, a patch for fixes alone). It merges
+   through the queue like any other.
+3. Start the release run on `main`:
+   `gh workflow run release.yml --ref main -f kind=release -f sha=$(git rev-parse origin/main)`
+   (after a `git fetch`; or Actions › Release › Run workflow, kind `release`, with the commit in
+   `sha`). Only someone on the allow-list in `packaging/ci/release-gate.sh` may start one:
+   `benandez`, `James-Chapman`, `Jeremy8776` (compared without regard to case). It builds the
+   top of `main` at that moment; with `sha` given, it refuses unless that top is the commit you
+   checked, so a pull request merged in between doesn't ship unannounced. The first job
+   (`version`) refuses the run unless it is on `main`, `ci-ok` passed on its commit (below), the
+   person who started it is on the list, and the version in `Cargo.toml` has neither a published
+   release nor a tag yet. Each job that signs then waits in the `release` environment for one of
+   its required reviewers (the same three people) to approve it: Actions › the run › Review
+   deployments › `release` › Approve and deploy. The person who started the run may approve it.
+   The jobs reach the environment at different times (Windows and macOS once they are built,
+   Android, then the draft), so approve each as it comes. Then it builds:
 
 | Platform | Artifacts | Signing |
 |---|---|---|
 | macOS | universal `MailCraft.app` in a `.dmg`, universal CLI zip | Developer ID + notarization (`APPLE_*` secrets) |
 | Windows | x64, x86 and arm64 `.msi` + portable `.zip` | Azure Artifact Signing (`AZURE_*` secrets, OIDC sign-in) or a certificate (`WINDOWS_CERTIFICATE*`) |
 | Linux | x86_64 and aarch64 `.AppImage` (+ `.zsync` for AppImageUpdate), `.flatpak` bundle, `.deb`, `.rpm`, `.tar.gz` | checksums |
-| FreeBSD | x86_64 `.tar.gz` (built in a FreeBSD VM; on a tag always, on a dry run only when asked for) | checksums |
+| FreeBSD | x86_64 `.tar.gz` (built in a FreeBSD VM; tried on every release run, on a test build only when asked for; when the VM build fails, the release goes out without it and the run shows a warning) | checksums |
 | Web | `mailcraft-web-<version>.zip` (static site: `index.html`, wasm, glue) | none |
 
-4. The run makes ONE **draft** GitHub release, `MailCraft v<version>` on that tag, with every file
-   and a `SHA256SUMS.txt` (`sha256sum` format; `packaging/release-notes.md` is its text). Running
-   the same tag again replaces the files of that draft; a release that is already published is
-   never changed by the workflow (the run fails instead). A version with a suffix
-   (`0.2.0-rc.1`) is marked as a pre-release.
-5. A maintainer checks the draft (files, names, checksums, notes) and publishes it by hand:
-   Releases › the draft › Edit › Publish release, or `gh release edit v0.2.0 --draft=false`.
-   Nothing is public until then.
-6. Announce it to the testers: a comment on [#11](https://github.com/UCS-Care-Group/mailcraft/issues/11)
+4. The run makes ONE **draft** GitHub release, `MailCraft v<version>`, at the commit it built,
+   with every file and a `SHA256SUMS.txt` (`sha256sum` format). The draft has **no tag**: GitHub
+   makes the tag `v<version>` when the draft is published. Its notes are
+   `packaging/release-notes.md` with every fragment of that commit joined in, so they start
+   from the previous release's text with the new lines at the top of each section. Starting the
+   run again for the same version makes a new draft at the new commit with the new files
+   ("Re-run failed jobs" keeps the old commit) and **never deletes or changes the earlier
+   draft**. The new draft starts with the earlier draft's **notes**, which may have been edited:
+   when they differ from the new commit's, the run says so in a warning, and any new lines
+   (`cargo xtask release-notes` at that commit) go in by hand. It is named apart from the
+   earlier one, `MailCraft v<version> (new draft, run <n> at <commit>)`, and the run's summary
+   names the earlier draft's id: compare the two drafts' notes (an edit made to the earlier one
+   while the run uploaded is only there), bring any edit across, delete the earlier draft by
+   hand, and rename the new one `MailCraft v<version>` before publishing. With two drafts of the
+   version left, the next run stops until one is deleted. The workflow works on its own draft by
+   its id alone and never changes a published release: when the version is already published,
+   or is published while the run uploads, the run deletes its own draft (only while it is still
+   a draft) and fails, and says so. A version with a suffix
+   (`0.2.0-rc.1`) is marked as a pre-release. Once the draft holds every file, the run's
+   artifacts are deleted, all but `android-signed-aab` (not in the draft; kept its day for a
+   Google Play upload by hand). When the Android run failed, none is deleted: "Re-run failed
+   jobs" runs Android and the draft job again, and the draft job needs them. A deletion that
+   fails is a warning: the artifact expires after its day anyway. On a failure they all expire
+   after a day, so "Re-run failed jobs" works within that day; after it, start a new run.
+5. Check the draft, and **publish nothing while a release run is still going** (it may be
+   uploading to a new draft). Check its files, names and checksums, the Windows signature lines
+   in the log, the APK. Write **In short** into its notes and take out the previous release's
+   lines (those below the new ones in each section). Right before publishing, check again what
+   anyone with write access could have changed since: the draft's target is the commit the run
+   built (the run's summary names it); its files match `SHA256SUMS.txt` and the signature
+   (`gh release download v0.2.0 -D check && cd check && sha256sum -c SHA256SUMS.txt`, and
+   Checking by hand, below); and no tag `v0.2.0` exists yet (`git ls-remote --tags origin
+   v0.2.0` prints nothing; Publish would otherwise take that tag's commit). Then a repository
+   admin publishes it: Releases › the draft › Edit › Publish release, or `gh release edit v0.2.0
+   --draft=false`. Only an admin can, because publishing makes the `v*` tag and the **Release
+   tags** ruleset lets only admins make one (Repository settings, below). With immutable
+   releases on, nothing of a published release (its files, its tag) can be changed afterwards.
+   The tag and the notes are not public until Publish; the run's log and step summary (the
+   version, the file names, the checksums) are public on a public repository, and so are its
+   artifacts, for at most a day (below). The update check and the website read published
+   releases only.
+6. Right after Publish, a documentation-only pull request **through the queue** (not merged past
+   it, which would leave the top of `main` without the `ci-ok` the next release run needs) brings the
+   repository up to date, with only what the released commit held: `packaging/release-notes.md`
+   becomes the published text (`gh release view v0.2.0 --json body --jq .body`, with the
+   repository's name turned back into `GITHUB_REPOSITORY`), the release-note fragments of the
+   released commit are removed (`git ls-tree -r --name-only <commit> packaging/release-notes.d`),
+   and `cargo xtask docs-log --write` joins the document rows, with any fragment added after the
+   released commit set aside while it runs. The tagged commit's own notes file is therefore the
+   previous release's; the binaries are what was tagged.
+7. Announce it to the testers: a comment on [#11](https://github.com/UCSLabs/mailcraft/issues/11)
    headed `## MailCraft v<version> is out`, with the download link and the release's headlines
    (the tester welcome promises it): the notes' **in short** list. Add anyone who signed up since to #11's Testers table.
 
-A pushed tag builds and signs only if its commit is on `main` and `ci-ok` passed on it: the first
-job of `release.yml` (`version`) checks both and every other job needs it, so a tag on a branch
-commit, or on a commit that CI never passed, stops before any signing secret is in reach. The
-merge commit of a pull request that was up to date with `main` (as the release's own pull request
-is) can be tagged as soon as it is merged: it holds the very tree the pull request's `ci-ok`
-passed on, and that check stands for it, so the release doesn't wait for CI to run again on
-`main`. Any other commit is tagged once CI on `main` is green (a documentation-only commit runs
-no `ci-ok` and can't be tagged). Building and signing are separate jobs. The Windows and macOS
+A run of `release.yml` builds only on `main`, and only a commit `ci-ok` passed on: the first job
+(`version`) checks both and every other job needs it, so a run on a branch, or on a commit that
+CI never passed, stops before anything is built. Only CI's own run for `main` counts: the
+`ci-ok` of `.github/workflows/ci.yml` on a push to `main` or in the merge queue, both of which run
+the whole suite, on that very commit. A pull request's `ci-ok` (which may have run only the tests
+of the packages it changed) and a job named `ci-ok` in any other workflow don't, and when any of
+CI's `ci-ok` checks on the commit failed or is still running, the run is refused. Every pull
+request merged through the queue gets one, documentation alone included, so the bump's merge
+commit can be released as soon as it is merged. A pull request merged by an admin past the queue
+gets none when it changes documentation alone (the push run skips it): merge the next one through
+the queue, or start the release once a commit with CI's `ci-ok` is at the top of `main`. This is
+a quality gate, not a security boundary: whoever can merge to `main` decides what CI runs. The
+boundary is the `release` environment's required reviewers (below).
+
+Who may start a release run is the allow-list in `packaging/ci/release-gate.sh`. The `version`
+job runs that gate, and so does every job that signs, as its first step after the checkout:
+each stops unless the run was started by hand (`workflow_dispatch`) with kind `release`, on
+`main`, by someone on the list, and, for a re-run, re-run by someone on it too. Logins are
+compared without regard to case, as GitHub treats them. The list is repository code, which
+anything merged to `main` can change, so it is a second check, not the boundary: the boundary is
+the `release` environment's required reviewers, the same people, which GitHub enforces whatever
+the repository's code says (below). A change to the list changes the reviewers too. The `version` job
+says `release=true` only after all its checks, and only then do the jobs that sign start.
+`cargo xtask workflows` fails when a workflow can be started by a tag, when a job that holds
+signing material doesn't run the gate first (with no `if:`, no `continue-on-error`, in bash or
+pwsh, after a checkout of this commit alone), sets `SIGN` to anything but its own `sign` input or
+holds its environment in a test build, runs a step with `always()`, `failure()` or
+`cancelled()` that holds a secret or a signing script, names its environment by any expression
+but the signing one, or (in `release.yml`) doesn't wait for `version`'s `release`; when the
+`version` job takes a `ci-ok` from anything but CI; and when a release run's artifacts are kept
+longer than a day (three on a test build) or the draft job doesn't delete them. It is a check
+against mistakes in reviewed code, not against someone who can change it. Building and signing are separate jobs. The Windows and macOS
 programs are compiled in jobs that hold no signing secret and name no environment
 (`package.ps1 -BuildOnly`, `package.sh --build-only`); each hands its binaries on as an artifact
 with a list of their SHA-256 and gives that list's digest as a job output
@@ -93,7 +174,9 @@ release file comes with the digest of the job that made it, and the job that mak
 checks them all before it makes `SHA256SUMS.txt`, which it signs with the runner's OpenSSL, not
 with anything compiled from this repository. `cargo xtask workflows` (part of `cargo xtask ci`)
 fails when a job with a signing secret, an Azure sign-in, a keychain import or the `release`
-environment runs cargo, rustup or a built program. Release builds use no build cache
+environment runs cargo, rustup or a built program. Its one exception is the Google Play
+uploader (below): built in a job without secrets and handed on by digest, it may run in a job
+whose only secret is the Play key, and nothing else built may run there. Release builds use no build cache
 (`Swatinem/rust-cache` is for CI only). The Google desktop client (`MAILCRAFT_GOOGLE_CLIENT_ID`,
 `MAILCRAFT_GOOGLE_CLIENT_SECRET`) is read by the build jobs, which name no environment, so it is
 a secret of the repository, not of the `release` environment.
@@ -103,11 +186,60 @@ environment, not of the repository. Windows signing with Azure Artifact Signing 
 secret: the job signs in with GitHub's OIDC token (`azure/login`), which the app registration's
 federated credential accepts only from the `release` environment; its secrets are
 `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT` and
-`AZURE_CERT_PROFILE`. That environment accepts version tags (`v*`) only and waits
-for a maintainer's approval; the Windows and macOS jobs that sign, and the job that makes the
-draft, run in it, and only for a pushed version tag. Without the secrets the builds are unsigned
+`AZURE_CERT_PROFILE`. Keep that credential's subject `environment:release`: never widen it to
+`ref:refs/heads/main`, which would let a test build's Windows job (which runs on `main`, with
+`id-token: write` and no environment) sign in to Azure. That environment accepts the branch
+`main` only, and each job in it waits for one of its required reviewers (`benandez`,
+`James-Chapman`, `Jeremy8776`; whoever started the run may approve it) to approve it: anything
+merged to `main` can change the workflows and the allow-list, so the approval, which GitHub
+enforces outside the repository, is what keeps the signing keys from a change nobody on the list
+saw. The Windows and macOS jobs that sign, the Android signing and Google Play jobs, and the job
+that makes the draft run in it, and only on a release run. Publishing is a repository admin's
+alone (the **Release tags** ruleset), and immutable releases keep a published release as it was.
+What a stolen account could still do: one of the three can start a run and approve it itself, so
+with one of those accounts someone could sign a draft of whatever is on `main` (which that
+account may have merged); only an admin's account could then publish it. Run artifacts on a public repository can be downloaded by anyone signed in to GitHub
+while they exist: a release run's are kept a day and deleted as soon as the draft holds the
+files, so they are there for about as long as the run takes; when the Android run failed, or the
+run failed before the draft, they stay their day, and `android-signed-aab` always does. Without the secrets the builds are unsigned
 (ad-hoc on macOS) and the scripts say so, so forks still build. None is set yet, so every
 release so far is unsigned. There is no riscv64 Linux build, and no Flathub manifest is published.
+
+### Repository settings
+
+The settings a release depends on, which an admin changes by hand (Settings, on GitHub), in this
+order. The order keeps a required reviewer on the `release` environment at every moment:
+
+1. **Immutable releases:** Settings › General › Releases › tick **Enable release immutability**.
+   A published release's files and tag can then no longer be changed or moved.
+2. **Release tags ruleset:** Settings › Rules › Rulesets › **Release tags** (target `refs/tags/v*`;
+   creating, updating and deleting restricted) › Bypass list: remove **Maintain**, keep
+   **Repository admin** only. Save. Publishing a draft makes its tag, so only an admin can publish.
+3. **Required reviewers:** Settings › Environments › `release` › Deployment protection rules: tick
+   **Required reviewers** and add `benandez`, `James-Chapman` and `Jeremy8776` (the allow-list);
+   leave **Prevent self-review** unticked; leave **Allow administrators to bypass configured
+   protection rules** unticked. Save protection rules. (Keep the tag rule for now: the reviewer is
+   there before anything else changes.)
+4. Merge the pull request that moved releases to `main` (#2606).
+5. **Deployment branches:** Settings › Environments › `release` › Deployment branches and tags ›
+   Selected branches and tags: in the same edit, add the rule `main` (type **Branch**) and delete
+   the `v*` tag rule. Until this step a release run is refused by the environment, so no release
+   is made between steps 4 and 5.
+6. Read it all back:
+   - `gh api repos/UCSLabs/mailcraft/environments/release`: `required_reviewers` lists the three,
+     `prevent_self_review` is `false`, `can_admins_bypass` is `false`;
+   - `gh api repos/UCSLabs/mailcraft/environments/release/deployment-branch-policies`: one policy,
+     `main`, type `branch`;
+   - `gh api repos/UCSLabs/mailcraft/rulesets --jq '.[] | select(.name == "Release tags") | .id'`,
+     then `gh api repos/UCSLabs/mailcraft/rulesets/<id> --jq .bypass_actors`: the admin role (5)
+     alone;
+   - `gh api repos/UCSLabs/mailcraft/immutable-releases`: `enabled` is `true`.
+7. A test build, then the first release run: each signing job waits for a reviewer; a maintainer
+   who isn't an admin cannot publish the draft; publishing starts no workflow.
+
+When the allow-list in `packaging/ci/release-gate.sh` changes, change the reviewers in step 3 to
+match, in the same sitting. The Azure federated credential keeps its subject
+`environment:release`.
 
 ## Google Desktop OAuth release readiness
 
@@ -230,7 +362,7 @@ nothing; the `.msi`, installed by Windows Installer, isn't affected.
 
 Every file of a release also gets a build provenance attestation (`actions/attest-build-provenance`):
 a signed statement, kept by GitHub outside the release, of the workflow run and commit that made
-it. Check a download with `gh attestation verify <file> -R UCS-Care-Group/mailcraft`.
+it. Check a download with `gh attestation verify <file> -R UCSLabs/mailcraft`.
 
 What the build fetches is pinned: every action by full commit SHA (Dependabot moves them, a week
 after their release), the shared workflows of `storytold/craft-common-actions` by full commit SHA
@@ -245,18 +377,93 @@ packages' hashes have been checked). trunk and wasm-bindgen come pinned through
 wasm-bindgen version in `package.yml` follows the one in `Cargo.lock`. To move a tool, change
 its version and its sha256 together, taken from the file itself.
 
-Dry run: `gh workflow run release.yml --ref <branch>` builds everything on any branch, unsigned,
-and keeps the files as workflow artifacts (FreeBSD only when asked for: it is slow), and their
-`SHA256SUMS.txt` as `dry-run-sums` (the signing step says "unsigned"). It goes through the same
-jobs as a tag's run (build, then package, then check), checks every file against the digest of
-the job that made it, and checks that OpenSSL and xtask sign alike with a throwaway key. A dry run names
-no environment, is given no secrets and publishes nothing.
+Test build (dry run): `gh workflow run release.yml --ref main` (kind `dry-run`, the default)
+builds everything on `main`, unsigned, and keeps the files as workflow artifacts for three days
+(FreeBSD only when asked for, `-f freebsd=true`: it is slow), and their `SHA256SUMS.txt` as
+`dry-run-sums` (the signing step says "unsigned"). Any maintainer may start one. It goes through
+the same jobs as a release run (build, then package, then check), checks every file against the
+digest of the job that made it, and checks that OpenSSL and xtask sign alike with a throwaway
+key. A test build names no environment, is given no secrets and publishes nothing; the Android
+emulator run happens on test builds, not on release runs.
 
 
 Each release also carries `mailcraft-<version>.intoto.jsonl`: the build provenance GitHub attests
 (which workflow run, at which commit, made each file), as a file, so it can be checked without
-GitHub's command line (`gh attestation verify <file> -R UCS-Care-Group/mailcraft` does the same
+GitHub's command line (`gh attestation verify <file> -R UCSLabs/mailcraft` does the same
 online).
+## The Android release
+
+**On again from 0.17.0:** `release.yml`'s `android` and `android-e2e` jobs run only when the
+repository variable `ANDROID_RELEASE` is `true` (it was off from 0.14.0 to 0.16.0, so those
+releases have no APK). It is set, with the secrets below, before 0.17.0 is tagged. Google Play
+takes a new app's first build only by hand: 0.17.0's signed AAB (version code 170099) was
+uploaded in Play Console, so the release run's upload of the same version code is refused, which
+is a warning, not a failed release. From the next release the AAB goes up as below. Before a
+release with Android is published, check that the draft has the signed APK and that its notes
+say no more about Google Play than is true that day.
+
+The same release run builds the Android app (`.github/workflows/android.yml`, called from
+`release.yml` beside `package.yml`). It has the desktop's shape:
+
+1. **Build, no secrets.** cargo-ndk builds the Rust library, Gradle makes the unsigned release APK
+   and AAB (`versionName` is the release's version; `versionCode` comes from `cargo xtask version-code`:
+   `major*1000000 + minor*10000 + patch*100 + N`, N being a release candidate's number, 1 to 98,
+   and 99 for the release, so `1.2.3-rc.1` < `1.2.3-rc.2` < `1.2.3` each have their own code and
+   Play takes them in turn; minor and patch stay under 100, major under 2100, and a version
+   without a code, another kind of prerelease among them, stops the build), and the files are
+   handed on by digest. The release build passes `-Pmailcraft.release=true`, so the screenshot-test
+   plugin (Paparazzi, tests only) is neither resolved nor applied. Gradle resolves its plugins in
+   a `help` run first, retried up to three times, and runs with `--info`: a failure prints the
+   log's tail and keeps the whole log as the artifact `gradle-info-log` for a day.
+2. **Sign, in the `release` environment, on a release run only.** The job runs the release gate
+   first, checks the
+   digest, decodes the upload keystore into the runner's temp folder, signs the APK (`zipalign`
+   with 16 KB alignment, `apksigner`) and the AAB (`jarsigner`) with the Android SDK's own tools,
+   verifies both and deletes the keystore (also when a step fails). Passwords are read from the
+   environment by the tools and are never on a command line or in a log. No Gradle, cargo or built
+   program runs in this job, so the signing configuration is not in the Gradle build at all
+   (`cargo xtask workflows` checks the shape).
+3. **Release.** The signed APK is `mailcraft-<version>-android.apk` in the GitHub release, in
+   `SHA256SUMS.txt` and the provenance like every other file. `release.yml`'s `publish` takes it
+   only when the Android run succeeded: an Android failure never blocks the desktop release.
+4. **Google Play.** The signed AAB goes to the **internal** testing track as a draft with our own
+   uploader, `cargo xtask play-upload` (`xtask/src/play_upload.rs`); no third party's action
+   holds the Play key. A job without secrets builds it and hands it on by digest; the `play` job,
+   in the `release` environment with `PLAY_SERVICE_ACCOUNT_JSON` as its only secret, checks the
+   digests of the uploader and of the signed AAB and runs it. It makes Google's five requests
+   (Android Publisher API v3) with the runner's `curl`, HTTPS only: an access token for the
+   service account (a JWT signed RS256 with its key, scope `androidpublisher`, from
+   `oauth2.googleapis.com/token`), `edits.insert`, `edits.bundles.upload`, `edits.tracks.update`
+   (`internal`, status `draft`, the version code Play read from the bundle) and `edits.commit`.
+   The service account's JSON is read from the environment only, and it, its key and the access
+   token are never on a command line, in a file or in a log: curl reads each request from its
+   standard input, and an error names the step and the HTTP status alone. The release is promoted
+   by hand in Play Console. A failed upload is a warning, not a failed release: the `play` job may
+   fail without failing the Android run. The Gradle Play Publisher plugin isn't used: it would add
+   a build dependency (and a hash entry in `gradle/verification-metadata.xml`) to the app's own
+   tree for something only the release job does.
+
+**Secrets the owner adds** (in the `release` environment, none anywhere else):
+
+| Secret | What |
+|---|---|
+| `ANDROID_UPLOAD_KEYSTORE_BASE64` | the upload keystore, `base64 -w0 upload.keystore` |
+| `ANDROID_UPLOAD_KEYSTORE_PASSWORD` | its password |
+| `ANDROID_UPLOAD_KEY_ALIAS` | the key's alias |
+| `ANDROID_UPLOAD_KEY_PASSWORD` | the key's password (optional: the store's is used when it is absent) |
+| `PLAY_SERVICE_ACCOUNT_JSON` | the Play service account's JSON (needs release rights on the app) |
+
+The upload key is not the app signing key: Play keeps the app signing key and re-signs what is
+uploaded. Without the first three secrets the Android files stay **unsigned**, a notice says so,
+and they are kept as the workflow artifact `android-unsigned` (on a release run, until the draft
+is made; nothing goes to the release or to Play). Without `PLAY_SERVICE_ACCOUNT_JSON` the signed AAB is kept as `android-signed-aab` and
+not uploaded (for a day, on a release run). A test build builds unsigned and holds no secret.
+
+**Release-note lines for a phone app** are fragments named with a platform marker:
+`packaging/release-notes.d/new/<issue>.android.md` (or `.ios.md`, `fixes/` too). Joining puts
+`**Android:**` (or `**iOS:**`) after each line's dash; a fragment without a marker is the
+desktop's (or everyone's) and is joined as written. An unknown marker fails `cargo xtask ci`.
+
 ## ArtCraft Launcher
 
 The launcher installs a Craft app from its GitHub releases, finding the right file by name
@@ -265,7 +472,7 @@ MailCraft, and where each part stands:
 
 | Needs | State |
 |---|---|
-| One release per version with Craft file names and `SHA256SUMS.txt` | The workflow above produces it; seven have been published, v0.1.0 to v0.4.1 |
+| One release per version with Craft file names and `SHA256SUMS.txt` | The workflow above produces it; twenty-five have been published, v0.1.0 to v0.16.0 |
 | An icon in the Craft style: an engraved animal in black ink and cream on one flat app colour, in the rounded tile (`rx` 112 of 512, the figure clipped 6 units in) | MailCraft's icon is its own instead (an envelope that is also a calendar page, on a blue tile): `cargo xtask icon` builds every size from `assets/app-icon/source/mailcraft.svg`. The launcher takes its 128 px PNG as it is |
 | A row in the launcher's catalog (`crates/core/src/catalog.rs` in `storytold/craft-launcher`): id, name, tagline, what it is like, colours, `owner/repo`; for an app outside the organisation also its own reverse-DNS id and publisher (the "community apps" group) | A pull request on that repository, after the first release; the 128 px icon goes with it |
 
@@ -320,7 +527,13 @@ Both write to `dist/release/`. Also: `packaging/macos/package.sh --arch universa
 Every workflow that builds MailCraft (CI, the packages, the release, FreeBSD) uses one pinned Rust
 version, **1.98.1**, not whatever `stable` is that day, so a release built again from its tag uses
 the same compiler, with `Cargo.lock` pinning the crates and the actions pinned by commit. Fuzzing
-alone uses nightly, as cargo-fuzz needs. Moving to a newer Rust is a change of its own: replace the
+alone uses nightly, as cargo-fuzz needs, and a dated one (`NIGHTLY` at the top of
+`.github/workflows/fuzz.yml`), so its build cache's key changes only when the date does. A
+maintainer moves it by hand, when moving the pinned Rust (or sooner, when `fuzz/`'s lock needs a
+newer compiler): set it to a recent date whose `channel-rust-nightly.toml` lists
+`x86_64-unknown-linux-gnu`, and run the Fuzz workflow on the pull request (changing `fuzz.yml`
+fuzzes every target). The first weekly run after the merge writes the cache for the new date.
+Moving to a newer Rust is a change of its own: replace the
 version in `.github/workflows/ci.yml`, `package.yml` and `release.yml` together, and run
 `cargo xtask ci` with it first. There is no `rust-toolchain.toml`: the workflows say the version,
 and a contributor's own toolchain is theirs to choose (`rust-version` in `Cargo.toml` is the floor).
@@ -370,6 +583,20 @@ and in the Flatpak (which is granted `org.freedesktop.secrets` for it).
 
 | Date | Change |
 |---|---|
+| 2026-12-10 | #2606: the release gate runs under the macOS runner's Bash 3.2 (`cargo xtask workflows` checks the scripts it runs); notes edited in the earlier draft while a run uploads are kept: that draft stays and the run fails, to be re-run |
+| 2026-12-10 | #2606: a release run never deletes an earlier draft: its new draft carries the earlier notes and is named apart, and the summary asks the maintainer to compare, delete the earlier one by hand and rename the new one (replaces keeping the earlier draft only when its notes were edited during the run) |
+| 2026-12-09 | #2606: a release starts by hand on `main` (`kind=release`, the allow-list in `packaging/ci/release-gate.sh`, compared without regard to case, and an optional `sha`), not by a pushed tag; each signing job waits for a required reviewer of the `release` environment, which accepts `main` only; only CI's own `ci-ok` on the commit counts; the draft has no tag until an admin publishes it, each run makes a new draft by id and keeps the earlier draft's notes, its notes are built from the fragments, the run's artifacts are deleted once the draft holds the files (kept when Android failed); the repository settings and the order to change them; the notes and document rows go into the repository in a pull request after Publish |
+| 2026-12-09 | The Android release build leaves out the screenshot-test plugin, resolves Gradle plugins with up to three tries and keeps a `--info` log of a failed build |
+| 2026-12-09 | The Android release is on again from 0.17.0; the first Play build goes up by hand |
+| 2026-12-08 | Twenty-five releases published, v0.1.0 to v0.16.0, in the status line and the checklist |
+| 2026-12-07 | Fuzzing uses a dated nightly (`NIGHTLY` in `fuzz.yml`); who moves it, how, and when its build cache follows |
+| 2026-11-29 | Twenty-four releases published, v0.1.0 to v0.15.0, in the status line and the checklist |
+| 2026-11-22 | Twenty-three releases published, v0.1.0 to v0.14.0, in the status line and the checklist |
+| 2026-11-20 | The Android jobs in `release.yml` are kept off by the repository variable `ANDROID_RELEASE` instead of `if: false`, which actionlint refuses |
+| 2026-11-19 | Android left out of releases for now: `release.yml`'s `android` and `android-e2e` jobs are off |
+| 2026-11-16 | MB4.2: the Android release (signed APK in the release, signed AAB to Play's internal track with our own uploader, `cargo xtask play-upload`, which `cargo xtask workflows` lets run beside the Play key alone), its secrets, each version and release candidate its own rising Android version code (`cargo xtask version-code`), and platform markers on release-note fragments |
+| 2026-11-16 | Tagging a merge commit on its pull request's `ci-ok` holds for a pull request that ran the whole suite (the release's always does); otherwise wait for CI on `main` |
+| 2026-11-15 | Releases published: twenty-two, v0.1.0 to v0.13.0 |
 | 2026-11-07 | AU3-04: release programs are built in jobs without signing material and handed on by digest; the jobs that sign never run cargo or a built program, the programs are run in check jobs without secrets, the checksums are signed with OpenSSL, and `cargo xtask workflows` checks the shape |
 | 2026-11-06 | Pull requests leave status lines alone; the release pull request sets each one from the rows it joins in |
 | 2026-11-04 | The rows of the documents' revision histories and of the progress log are fragments, `docs/log.d/<document>/{revisions,progress}/<name>.md`, joined into their tables by `cargo xtask docs-log --write` in the release's pull request, beside the release notes' |

@@ -50,7 +50,8 @@ impl Flow {
         app.autosave = false;
         app.services.graph = Some(Box::new(move |request: GraphRequest| {
             let (tx, rx) = std::sync::mpsc::channel();
-            let _ = tx.send(super::graph_in_with(request, "UTC", &renew));
+            let _ =
+                tx.send(super::graph_in_with(request, "UTC", &renew, &|_, _| Err(mailcraft_net::NetError::ConsentNeeded("no groups here".into()))));
             rx
         }));
         let added = app.execute(

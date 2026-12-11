@@ -47,7 +47,15 @@ fn a_result_round_trips_and_pieces_are_absorbed_in_order() {
         account: 3,
         email: ME.into(),
         url: URL.into(),
-        folders: Some(EwsFolderDeltas { changed: vec![inbox], deleted: vec!["F0".into()], afresh: true, well_known: vec!["F1".into()] }),
+        folders: Some(EwsFolderDeltas {
+            changed: vec![inbox],
+            deleted: vec!["F0".into()],
+            afresh: true,
+            unreadable_in: vec![String::new()],
+            unreadable_anywhere: false,
+            well_known: vec!["F1".into()],
+            ..Default::default()
+        }),
         hierarchy: "H1".into(),
         pages: vec![EwsMessagePage { folder: "F1".into(), state: "S1".into(), ..Default::default() }],
         errors: vec!["one".into()],
@@ -56,7 +64,12 @@ fn a_result_round_trips_and_pieces_are_absorbed_in_order() {
     };
     let last = EwsMailResult {
         account: 3,
-        folders: Some(EwsFolderDeltas { deleted: vec!["F9".into()], ..Default::default() }),
+        folders: Some(EwsFolderDeltas {
+            deleted: vec!["F9".into()],
+            unreadable_in: vec!["F7".into()],
+            unreadable_anywhere: true,
+            ..Default::default()
+        }),
         pages: vec![EwsMessagePage { folder: "F1".into(), from: "S1".into(), state: "S2".into(), ..Default::default() }],
         whole: true,
         ..Default::default()
@@ -72,6 +85,8 @@ fn a_result_round_trips_and_pieces_are_absorbed_in_order() {
     let folders = all.folders.unwrap();
     assert_eq!((folders.changed.len(), folders.deleted, folders.afresh), (1, vec!["F0".to_string(), "F9".to_string()], true));
     assert_eq!(folders.well_known, ["F1"], "the server's own folders are kept from the piece that named them (#779)");
+    assert_eq!(folders.unreadable_in, ["", "F7"], "where the folders a list passed over lie is kept from every piece (#1108)");
+    assert!(folders.unreadable_anywhere);
 }
 
 fn page() -> EwsMessagePage {
@@ -116,6 +131,10 @@ fn whole_result() -> EwsMailResult {
     }
 }
 
+fn cleared() -> crate::sync::ClearCopies {
+    crate::sync::ClearCopies { marker: "mailcraft-draft-ab12cd34-7-9".into(), taken: vec!["AAMk-1".into()], ..Default::default() }
+}
+
 /// The caps are checked, one at a time: each of these results is refused, and the sound one is not.
 #[test]
 fn a_result_beyond_the_caps_is_refused() {
@@ -148,9 +167,20 @@ fn a_result_beyond_the_caps_is_refused() {
         ("a long problem", Box::new(|r| r.errors[0] = "e".repeat(MAX_EWS_ERROR + 1))),
         ("a fingerprint that is none", Box::new(|r| r.untrusted = "nope".into())),
         ("a long url", Box::new(|r| r.url = "u".repeat(3000))),
+        ("too many looks for clear copies", Box::new(|r| r.cleared = vec![cleared(); crate::sync::MAX_CLEAR_MARKERS + 1])),
+        ("too many clear copies taken", Box::new(|r| r.cleared[0].taken = vec!["T".into(); MAX_EWS_PAGE_MESSAGES + 1])),
+        ("a long marker", Box::new(|r| r.cleared[0].marker = "m".repeat(257))),
+        ("an empty marker", Box::new(|r| r.cleared[0].marker = String::new())),
+        ("a long id of a copy taken", Box::new(|r| r.cleared[0].taken = vec![long_id.clone()])),
+        ("too many sends held unsigned", Box::new(|r| r.unsigned = vec![crate::signing::Unsigned::default(); MAX_EWS_PAGE_MESSAGES + 1])),
     ];
+    // (A sound look is taken in.)
+    let mut sound = whole_result();
+    sound.cleared = vec![cleared()];
+    assert_eq!(sound.check(), Ok(()));
     for (what, change) in refused {
         let mut r = whole_result();
+        r.cleared = vec![cleared()];
         change(&mut r);
         assert!(r.check().is_err(), "{what}");
     }
@@ -183,4 +213,43 @@ fn debug_output_is_counts_only() {
     for secret in [ME, "secret-host", "S-ONE", "F-ONE", "H-STATE", "ababab"] {
         assert!(!text.contains(secret), "{secret} in {text}");
     }
+}
+
+/// A calendar read with more events than the mailbox takes is taken as far as it goes (and not
+/// as whole), never refused with what became of the changes sent before it.
+#[test]
+fn a_calendar_read_too_big_never_costs_what_became_of_the_changes() {
+    let many =
+        crate::remote::EventsDownload { events: vec![crate::remote::RemoteEvent::default(); crate::remote::MAX_EVENTS + 1], ..Default::default() };
+    let result = EwsDirectoryResult {
+        account: 3,
+        email: ME.into(),
+        events: vec![many],
+        uploaded: Some(crate::remote::EventsUploaded::default()),
+        ..Default::default()
+    };
+    assert_eq!(result.check(), Ok(()));
+}
+
+/// A calendar read names the account as a mail run does, counted in characters: an address or a
+/// user name the account's settings take is never one every calendar read is refused for, and a
+/// user name past them is refused (#2416).
+#[test]
+fn a_calendar_read_counts_names_as_a_mail_run_does() {
+    let at = "@example.org";
+    let wide = format!("{}{at}", "é".repeat(crate::EwsServer::MAX_USERNAME - at.len()));
+    assert!(wide.len() > crate::EwsServer::MAX_USERNAME);
+    let result = EwsDirectoryResult { account: 3, email: wide.clone(), username: wide, ..Default::default() };
+    assert_eq!(result.check(), Ok(()));
+    let long = EwsDirectoryResult { account: 3, email: ME.into(), username: "u".repeat(crate::EwsServer::MAX_USERNAME + 1), ..Default::default() };
+    assert!(long.check().is_err());
+}
+
+/// #2424: pieces absorbed keep the sends each held unsigned, with why.
+#[test]
+fn absorbing_keeps_the_sends_held_unsigned() {
+    let held = |message| crate::signing::Unsigned { message, why: "the smartcard needs its PIN".into(), encrypting: false };
+    let mut all = EwsMailResult { unsigned: vec![held(1)], ..Default::default() };
+    all.absorb(EwsMailResult { unsigned: vec![held(2)], ..Default::default() });
+    assert_eq!(all.unsigned, vec![held(1), held(2)]);
 }

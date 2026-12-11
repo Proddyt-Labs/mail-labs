@@ -6,6 +6,14 @@ use mailcraft_model::sync::Tokens;
 
 use super::{GraphRequest, GraphResult};
 
+#[cfg(test)]
+mod contacts_tests;
+mod groups;
+#[cfg(test)]
+mod groups_tests;
+
+pub use groups::RenewGroups;
+
 /// How far back and ahead of today the calendar is brought down (seconds).
 const CALENDAR_BEHIND: i64 = 31 * 86_400;
 const CALENDAR_AHEAD: i64 = 366 * 86_400;
@@ -52,22 +60,204 @@ fn log_outcome(outcome: &mailcraft_model::remote::EventOutcome) {
 /// the Outbox, and bring the calendar and the contacts down. Nothing here stops the mail: every
 /// trouble is a line in the answer.
 pub fn graph(request: GraphRequest) -> GraphResult {
+    if request.account.goa.is_some() {
+        return GraphResult {
+            account: request.account.id,
+            errors: vec!["This GNOME link cannot use Microsoft Graph in this build.".into()],
+            ..Default::default()
+        };
+    }
     graph_in(request, &local_zone())
 }
 
 /// [`graph`], with the owner's time zone as `zone` (a name Microsoft Graph knows).
 pub fn graph_in(request: GraphRequest, zone: &str) -> GraphResult {
-    graph_in_with(request, zone, &mailcraft_net::oauth::refresh_graph_opened_calendars)
+    graph_in_with(request, zone, &mailcraft_net::oauth::refresh_graph_opened_calendars, &mailcraft_net::oauth::refresh_graph_group_calendars)
 }
 
 /// [`graph_in`], with how a token that covers other people's calendars is had as `renew_calendars`
-/// (the tests' own, which asks nobody).
+/// and one that may read groups (#2353) as `renew_groups` (the tests' own, which ask nobody).
 pub fn graph_in_with(
     request: GraphRequest,
     zone: &str,
     renew_calendars: &dyn Fn(&mailcraft_model::OAuth, &str) -> Result<mailcraft_net::oauth::GraphTokens, mailcraft_net::NetError>,
+    renew_groups: RenewGroups<'_>,
 ) -> GraphResult {
+    let mail = crate::tasks::mail_resource(&request.account);
+    let renew_contacts =
+        move |oauth: &mailcraft_model::OAuth, refresh: &str, shared: bool| mailcraft_net::oauth::refresh_graph_contacts(oauth, refresh, shared, mail);
+    graph_in_contacts(request, zone, renew_calendars, renew_groups, &renew_contacts)
+}
+
+/// How a job gets a token that may change contacts (#1917): from the sign-in settings and the
+/// refresh token, with what the shared mailboxes' contacts take when `shared`.
+pub type RenewContacts<'a> = &'a dyn Fn(&mailcraft_model::OAuth, &str, bool) -> Result<mailcraft_net::oauth::GraphTokens, mailcraft_net::NetError>;
+
+/// [`graph_in_with`], with how a token that may change contacts is had as `renew_contacts` (the
+/// tests' own). The contacts go last: what waits to go up is told first, then the folders come
+/// down ([`contacts_part`]).
+pub fn graph_in_contacts(
+    mut request: GraphRequest,
+    zone: &str,
+    renew_calendars: &dyn Fn(&mailcraft_model::OAuth, &str) -> Result<mailcraft_net::oauth::GraphTokens, mailcraft_net::NetError>,
+    renew_groups: RenewGroups<'_>,
+    renew_contacts: RenewContacts<'_>,
+) -> GraphResult {
+    let contacts = request.contacts.take();
+    let (account, oauth, refresh, signer) = (request.account.clone(), request.oauth.clone(), request.refresh.clone(), request.signer.clone());
+    let (mut out, handed) = graph_in_calendar(request, zone, renew_calendars, renew_groups);
+    let Some(ask) = contacts else { return out };
+    // Nothing more when the run went no further, or with somebody else's sign-in.
+    let foreign = signer.as_ref().is_some_and(|s| crate::job_sign_in::foreign_sign_in(s, out.tokens.as_ref()).is_some());
+    if out.consent_needed || out.sign_in_refused || out.token_refused || foreign || account.is_shared() {
+        return out;
+    }
+    // (Tokens with a refresh token only, the groups' newest: the job used the one it was handed.)
+    let access = out.tokens.as_ref().map(|t| t.access.clone()).filter(|a| !a.is_empty()).unwrap_or(handed);
+    let renew = |shared: bool| {
+        // (The newest refresh token there is: the run's own, when it got one.)
+        let newest = out.tokens.as_ref().map(|t| t.refresh.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| refresh.clone());
+        if newest.is_empty() { Err(mailcraft_net::NetError::Config("no sign-in to renew".into())) } else { renew_contacts(&oauth, &newest, shared) }
+    };
+    let got = contacts_part(&ask, &access, &renew, signer.as_ref());
+    // The newest refresh token goes back to the window: on the run's own tokens, or (a run that
+    // used the token it was handed) with the contacts' token, which covers Graph as well.
+    keep_newest(&mut out.tokens, got.tokens);
+    out.contacts_consent_needed = got.consent_needed;
+    out.contacts_uploaded = got.uploaded.map(|u| u.for_account(&account));
+    out.errors.extend(got.errors);
+    out.token_refused |= got.token_refused;
+    out.sign_in_refused |= got.sign_in_refused;
+    for download in got.downloads {
+        let download = download.for_account(&account);
+        if download.folder.is_none() && out.contacts.is_none() {
+            out.contacts = Some(download);
+        } else {
+            out.more_contacts.push(download);
+        }
+    }
+    out
+}
+
+/// `folders` as the read after an upload is to take them: somebody else's folder that refused a
+/// change just now (403) is one that can only be read, so the read doesn't say otherwise.
+fn refused_folders(
+    folders: &[mailcraft_model::contact_sync::ContactFolder],
+    uploaded: Option<&mailcraft_model::contact_sync::ContactsUploaded>,
+) -> Vec<mailcraft_model::contact_sync::ContactFolder> {
+    use mailcraft_model::contact_sync::{ContactFolder, ContactResult};
+    let denied = |f: &ContactFolder| {
+        uploaded.into_iter().flat_map(|u| &u.outcomes).any(|o| o.result == ContactResult::Denied && o.op.folder == f.remote && o.op.owner == f.owner)
+    };
+    folders.iter().map(|f| ContactFolder { writable: f.writable && (f.owner.is_own() || !denied(f)), ..f.clone() }).collect()
+}
+
+/// The run's `kept` tokens given the refresh token of `newer` (the contacts' own), or `newer`
+/// whole when the run has none, or only a refresh token ([`groups::hand_back`]).
+fn keep_newest(kept: &mut Option<Tokens>, newer: Option<Tokens>) {
+    match (kept.as_mut(), newer) {
+        // (Only a refresh token kept: `newer` whole, with that refresh token when it has none.)
+        (Some(kept), Some(mut newer)) if kept.access.is_empty() => {
+            if newer.refresh.is_empty() {
+                newer.refresh = std::mem::take(&mut kept.refresh);
+            }
+            *kept = newer;
+        }
+        (Some(kept), Some(newer)) if !newer.refresh.is_empty() => kept.refresh = newer.refresh,
+        (None, Some(newer)) => *kept = Some(newer),
+        _ => {}
+    }
+}
+
+/// What [`contacts_part`] came to.
+#[derive(Default)]
+struct ContactsGot {
+    uploaded: Option<mailcraft_model::contact_sync::ContactsUploaded>,
+    downloads: Vec<mailcraft_model::remote::ContactsDownload>,
+    consent_needed: bool,
+    /// The tokens got for changing contacts: their refresh token is the account's newest.
+    tokens: Option<Tokens>,
+    errors: Vec<String>,
+    /// The sign-in itself was refused when a token for changing contacts was asked for.
+    sign_in_refused: bool,
+    /// Graph stopped taking a token: the run's own, or the one for changing contacts.
+    token_refused: bool,
+}
+
+/// The contacts of a calendar job (#1917): a token that may change them when something waits to
+/// go up or a shared mailbox's are to be read (`renew`), what waits told to the server, then the
+/// folders read. Without that token nothing goes up (every change waits, as for a server that is
+/// busy) and only the account's own folders are read, with the run's `access`; when the sign-in
+/// doesn't cover it, the answer says the owner is to be asked. Nothing of a contact is logged.
+fn contacts_part(
+    ask: &crate::graph::ContactsAsk,
+    access: &str,
+    renew: &dyn Fn(bool) -> Result<mailcraft_net::oauth::GraphTokens, mailcraft_net::NetError>,
+    signer: Option<&mailcraft_model::Account>,
+) -> ContactsGot {
+    use mailcraft_model::contact_sync::ContactResult;
+    use mailcraft_net::graph;
+    let mut got = ContactsGot::default();
+    let shared = !ask.mailboxes.is_empty() || ask.folders.iter().any(|f| !f.owner.is_own());
+    let mut write: Option<String> = None;
+    if !ask.upload.ops.is_empty() || (ask.read && shared) {
+        match renew(shared) {
+            Ok(renewed) if signer.is_some_and(|s| crate::job_sign_in::foreign_sign_in(s, Some(&renewed.tokens)).is_some()) => {
+                log::warn!("contacts: the renewed sign-in is another account's; nothing sent or read");
+                return got;
+            }
+            Ok(renewed) => {
+                write = Some(renewed.tokens.access.clone());
+                got.tokens = Some(renewed.tokens);
+            }
+            Err(e) if e.is_consent_needed() => {
+                log::info!("contacts: the sign-in doesn't cover changing contacts; the changes wait for the owner's permission");
+                got.consent_needed = true;
+            }
+            // A sign-in the server no longer takes: the owner is to sign in again.
+            Err(e) if e.is_refused_sign_in() => {
+                log::info!("contacts: the sign-in was refused; the changes wait");
+                got.sign_in_refused = true;
+            }
+            // (Said as the job's error: the next job waits out the back-off.)
+            Err(e) => got.errors.push(format!("Contact changes wait: no token for changing them ({e})")),
+        }
+    }
+    // Without that token nothing goes up and nothing is answered: not one of them may have
+    // reached the server, and each waits as it was.
+    if let Some(token) = write.as_deref().filter(|_| !ask.upload.ops.is_empty()) {
+        let uploaded = graph::push_contacts(token, &ask.upload);
+        let done = uploaded.outcomes.iter().filter(|o| o.result == ContactResult::Done).count();
+        log::info!("contacts: {} of {} changes answered, {done} taken by the server", uploaded.outcomes.len(), ask.upload.ops.len());
+        got.token_refused = uploaded.token_refused;
+        got.uploaded = Some(uploaded);
+    }
+    if ask.read {
+        // (Without the token that covers them, the shared mailboxes' and other people's folders
+        // aren't read.)
+        let (token, known, mailboxes) = match &write {
+            Some(token) => (token.as_str(), refused_folders(&ask.folders, got.uploaded.as_ref()), ask.mailboxes.clone()),
+            None => (access, ask.folders.iter().filter(|f| f.owner.is_own()).cloned().collect(), Vec::new()),
+        };
+        let read = graph::read_contacts(token, &known, &mailboxes);
+        got.token_refused |= read.token_refused;
+        got.errors.extend(read.errors);
+        got.downloads = read.downloads;
+    }
+    got
+}
+
+/// [`graph_in_with`] without the contacts: the run, and the Graph token it was handed (after a
+/// token of its own for other people's calendars, when it got one). The calendars of Microsoft 365
+/// groups opened by address are read last, apart, with a token of their own (#2353).
+fn graph_in_calendar(
+    mut request: GraphRequest,
+    zone: &str,
+    renew_calendars: &dyn Fn(&mailcraft_model::OAuth, &str) -> Result<mailcraft_net::oauth::GraphTokens, mailcraft_net::NetError>,
+    renew_groups: RenewGroups<'_>,
+) -> (GraphResult, String) {
     use mailcraft_net::oauth;
+    let groups = groups::GroupsAsk::take(&mut request);
     // A token for everything Graph is asked for, and for reading the Favorites of Outlook when
     // the window wants that too (it stops wanting it for the day once it was told no).
     // (An account kept in step through Graph has its token asked for with its mail, R3.)
@@ -91,17 +281,26 @@ pub fn graph_in_with(
     };
     // (And for sending from a shared mailbox, when it has mail to send: #70.)
     let (request, opened) = opened_token(request, shared, renew_calendars);
-    // (And a shared mailbox's calendar change that makes the server send mail from it.)
+    if let Some(refused) = refused_for_sign_in(&request, opened.tokens.as_ref()) {
+        return (refused, String::new());
+    }
+    let handed = request.access.clone();
+    // (And a shared mailbox's calendar change that makes the server send mail from it.) The
+    // groups' calendars come down after the rest, in room kept for them.
+    let reserved = groups.reserved();
     let mut out = if shared_calendars {
-        graph_sending_with(request, zone, renew, &oauth::refresh_graph_shared_calendars_send)
+        graph_sending_reserving(request, zone, renew, &oauth::refresh_graph_shared_calendars_send, reserved)
     } else {
-        graph_sending_with(request, zone, renew, &oauth::refresh_graph_shared_send)
+        graph_sending_reserving(request, zone, renew, &oauth::refresh_graph_shared_send, reserved)
     };
     out.shared_calendars_consent_needed = opened.consent_needed;
     if out.tokens.is_none() {
         out.tokens = opened.tokens;
     }
-    out
+    // (The groups' token gives back its refresh token alone: it reads groups, nothing else.)
+    let renewed = groups::read_groups(&mut out, groups, renew_groups);
+    groups::hand_back(&mut out.tokens, renewed);
+    (out, handed)
 }
 
 /// What [`opened_token`] found out.
@@ -148,6 +347,17 @@ fn opened_token(
     (request, found)
 }
 
+/// The answer of a run whose renewed sign-in names somebody else than [`GraphRequest::signer`]:
+/// nothing done, and only those tokens, for the caller to say whose they were and refuse them
+/// whole ([`crate::calendar_job::CalendarJobs::poll`]). `None` when the run may go on: no signer
+/// to check, no token renewed, or the signer's own. (Logged without naming anybody.)
+fn refused_for_sign_in(request: &GraphRequest, tokens: Option<&Tokens>) -> Option<GraphResult> {
+    let signer = request.signer.as_ref()?;
+    crate::job_sign_in::foreign_sign_in(signer, tokens)?;
+    log::warn!("graph: the renewed sign-in is another account's; nothing sent or read");
+    Some(GraphResult { account: request.account.id, tokens: tokens.cloned(), ..Default::default() })
+}
+
 /// How a job gets a token for Microsoft Graph when the window handed it none: from the sign-in
 /// settings and the refresh token, and whether one that is good for the Favorites is wanted.
 pub type Renew<'a> = &'a dyn Fn(&mailcraft_model::OAuth, &str, bool) -> Result<mailcraft_net::oauth::GraphTokens, mailcraft_net::NetError>;
@@ -174,7 +384,13 @@ pub type RenewSend<'a> = &'a dyn Fn(&mailcraft_model::OAuth, &str) -> Result<mai
 
 /// [`graph_in`], with the token coming from `renew` when the request brings none, and from
 /// `renew_send` for a shared mailbox's run that has mail to send.
-pub fn graph_sending_with(mut request: GraphRequest, zone: &str, renew: Renew<'_>, renew_send: RenewSend<'_>) -> GraphResult {
+pub fn graph_sending_with(request: GraphRequest, zone: &str, renew: Renew<'_>, renew_send: RenewSend<'_>) -> GraphResult {
+    graph_sending_reserving(request, zone, renew, renew_send, 0)
+}
+
+/// [`graph_sending_with`], bringing down `reserved` fewer of the account's other calendars than
+/// may come down in one job: that room is kept for calendars read after it (the groups').
+fn graph_sending_reserving(mut request: GraphRequest, zone: &str, renew: Renew<'_>, renew_send: RenewSend<'_>, reserved: usize) -> GraphResult {
     use mailcraft_model::remote::{FavoritesDownload, FavoritesOutcome};
     use mailcraft_net::{NetError, graph};
     let mut out = GraphResult { account: request.account.id, ..Default::default() };
@@ -265,6 +481,11 @@ pub fn graph_sending_with(mut request: GraphRequest, zone: &str, renew: Renew<'_
             }
         }
     }
+    // Every token this run is to use is had by now: when it is somebody else's, nothing goes up
+    // and nothing is read with it.
+    if let Some(refused) = refused_for_sign_in(&request, out.tokens.as_ref()) {
+        return refused;
+    }
     let shared_address = request.account.shared_mailbox();
     let mut refused = false;
     for message in &request.outbox {
@@ -273,10 +494,26 @@ pub fn graph_sending_with(mut request: GraphRequest, zone: &str, renew: Renew<'_
             out.held.push(message.id);
             continue;
         }
-        match graph::send(&access, message, &graph::SendOptions::default()) {
+        let mut went = Vec::new();
+        let sent = graph::send_recorded(&access, message, &graph::SendOptions::default(), &mut went);
+        // Those Bcc recipients who had their message are remembered, and a retry gives them no more.
+        let went_already = sent.is_err() && !went.is_empty();
+        if went_already {
+            out.blind_sent.push((message.id, went));
+        }
+        match sent {
             Ok(()) => out.sent.push(message.id),
             // Not allowed to send this way: the mail server gets its turn in this run.
-            Err(NetError::Forbidden(_)) => {}
+            // (Unless Bcc copies of an Encrypted message went already: the mail server would send them
+            // again. It is held, and goes with the next run, to the rest alone.)
+            Err(NetError::Forbidden(_)) if !went_already => {}
+            Err(NetError::Forbidden(_)) => {
+                out.held.push(message.id);
+                out.errors.push(format!(
+                    "Couldn't finish sending \"{}\" through Microsoft: it isn't allowed to",
+                    message.subject.trim().replace(['"', '\\'], "'")
+                ));
+            }
             Err(e) if e.is_refused_sign_in() => {
                 refused = true;
                 out.held.push(message.id);
@@ -306,12 +543,18 @@ pub fn graph_sending_with(mut request: GraphRequest, zone: &str, renew: Renew<'_
         // computer slept), one new one from the refresh token, the newest there is (#306).
         let renewed: std::cell::RefCell<Option<mailcraft_model::sync::Tokens>> = std::cell::RefCell::new(None);
         let refresh = out.tokens.as_ref().map(|t| t.refresh.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| request.refresh.clone());
+        // A token renewed part-way that is somebody else's: nothing more goes with it.
+        let foreign: std::cell::RefCell<Option<mailcraft_model::sync::Tokens>> = std::cell::RefCell::new(None);
         let again = || {
             let got = if mail.shared && !mail.sends.is_empty() {
                 renew_send(&request.oauth, &refresh)?
             } else {
                 renew(&request.oauth, &refresh, request.favorites_scopes)?
             };
+            if refused_for_sign_in(&request, Some(&got.tokens)).is_some() {
+                *foreign.borrow_mut() = Some(got.tokens);
+                return Err(NetError::Config("the renewed sign-in is another account's".into()));
+            }
             let access = got.tokens.access.clone();
             *renewed.borrow_mut() = Some(got.tokens);
             Ok(access)
@@ -343,6 +586,12 @@ pub fn graph_sending_with(mut request: GraphRequest, zone: &str, renew: Renew<'_
             );
             out.mail = Some(result);
         }
+        // Somebody else's sign-in part-way: the run ends here, with only those tokens for the
+        // caller to refuse (what came before it came with the account's own).
+        if let Some(tokens) = foreign.into_inner() {
+            out.tokens = Some(tokens);
+            return out;
+        }
         // A token renewed part-way is the one kept, and the one the rest of the run shows.
         if let Some(tokens) = renewed.into_inner() {
             access = tokens.access.clone();
@@ -351,7 +600,7 @@ pub fn graph_sending_with(mut request: GraphRequest, zone: &str, renew: Renew<'_
     }
     // What was made, moved, changed or deleted in the calendar here goes up before the calendar
     // comes down: what comes down then is what the server has after it.
-    if let Some(changes) = request.changes.as_ref().filter(|changes| !changes.ops.is_empty() && !refused) {
+    if let Some(changes) = request.changes.as_ref().filter(|changes| (!changes.ops.is_empty() || changes.rename.is_some()) && !refused) {
         log::info!("calendar: {} changes go to the server", changes.ops.len());
         let uploaded =
             graph::push_events(&access, changes, &graph::EventOptions { zone: zone.to_string(), shared: shared_address.clone().unwrap_or_default() });
@@ -421,7 +670,7 @@ pub fn graph_sending_with(mut request: GraphRequest, zone: &str, renew: Renew<'_
         let shared = shared_address.clone().unwrap_or_default();
         // (A shared mailbox's main calendar when it is ticked.)
         let wants_main = shared_address.is_none() || request.asks.iter().any(|ask| ask.calendar.is_empty());
-        let main = graph::EventsQuery { calendar: String::new(), from, to, series: expected(""), shared: shared.clone() };
+        let main = graph::EventsQuery { calendar: String::new(), from, to, series: expected(""), shared: shared.clone(), group: String::new() };
         let days = |instant: i64| mailcraft_time::DateTime::from_timestamp(instant, 0).date.iso();
         match wants_main.then(|| graph::events_in(&access, &main)) {
             None => {}
@@ -440,13 +689,14 @@ pub fn graph_sending_with(mut request: GraphRequest, zone: &str, renew: Renew<'_
             Some(Err(e)) => out.errors.push(format!("Couldn't bring the calendar down: {e}")),
         }
         // Those opened by address come first (the owner asked for them by name): they count
-        // within the same cap as the account's other calendars.
+        // within the same cap as the account's other calendars, less the room kept for groups'.
         others.sort_by_key(|calendar| !calendar.starts_with(mailcraft_model::remote::OPENED_PREFIX));
-        for calendar in others.iter().take(MAX_OTHER_CALENDARS) {
+        for calendar in others.iter().take(MAX_OTHER_CALENDARS.saturating_sub(reserved)) {
             if refused {
                 break;
             }
-            let query = graph::EventsQuery { calendar: calendar.clone(), from, to, series: expected(calendar), shared: shared.clone() };
+            let query =
+                graph::EventsQuery { calendar: calendar.clone(), from, to, series: expected(calendar), shared: shared.clone(), group: String::new() };
             match graph::events_in(&access, &query) {
                 Ok(events) => {
                     log::info!(
@@ -461,13 +711,6 @@ pub fn graph_sending_with(mut request: GraphRequest, zone: &str, renew: Renew<'_
                 // A calendar that is gone, or may not be read: the list says so the next time.
                 Err(e) => log::debug!("one of the account's other calendars didn't come down: {e}"),
             }
-        }
-    }
-    if request.directory && !refused && shared_address.is_none() {
-        match graph::contacts(&access) {
-            Ok(contacts) => out.contacts = Some(contacts.for_account(&request.account)),
-            Err(e) if e.is_refused_sign_in() => refused = true,
-            Err(e) => out.errors.push(format!("Couldn't bring the contacts down: {e}")),
         }
     }
     // The mailbox's own categories and their colours: an extra that an older sign-in doesn't

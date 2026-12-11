@@ -6,6 +6,11 @@
 
 use std::str::FromStr;
 
+thread_local! {
+    /// How many times [`sha256`] has hashed on this thread: what a chain's walk costs, counted.
+    pub(super) static HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 use x509_cert::der::asn1::{BitString, Ia5String, ObjectIdentifier, OctetString};
 use x509_cert::der::{Any, Decode, Encode, Reader, SliceReader, Tag};
 use x509_cert::ext::Extension;
@@ -1236,4 +1241,183 @@ mod pkcs11 {
         let refused = holder.sign_digest(&[0; 32], SignatureScheme::RsaPkcs1v15, DigestAlgorithm::Sha256, &[0; 32], Some((&gone, &pin())));
         assert_eq!(refused, Err(KeyHolderError::TokenChanged));
     }
+}
+
+/// A certificate named `name`, an authority's when `ca`, issued by `issuer` (self-signed without).
+fn issued(
+    name: &str,
+    ca: bool,
+    key: &rcgen::KeyPair,
+    issuer: Option<(&rcgen::CertificateParams, &rcgen::KeyPair)>,
+) -> (rcgen::CertificateParams, Vec<u8>) {
+    let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.distinguished_name = rcgen::DistinguishedName::new();
+    p.distinguished_name.push(rcgen::DnType::CommonName, name);
+    if ca {
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    }
+    let der = match issuer {
+        Some((params, issuer_key)) => p.signed_by(key, &rcgen::Issuer::new(params.clone(), issuer_key)).unwrap().der().to_vec(),
+        None => p.self_signed(key).unwrap().der().to_vec(),
+    };
+    (p, der)
+}
+
+fn new_key() -> rcgen::KeyPair {
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap()
+}
+
+/// Security review of #1036: an S/MIME signature carries the authorities between the signer's
+/// certificate and its root (RFC 8551 §2.4.1), found by name among what the store holds: only
+/// authorities, never the root, bounded however the store is laid out.
+#[test]
+fn a_signers_chain_is_its_authorities_up_to_the_root() {
+    use super::certificate::{MAX_AUTHORITIES, chain, gather};
+    let (root_key, inter_key, leaf_key) = (new_key(), new_key(), new_key());
+    let (root, root_der) = issued("Example Root", true, &root_key, None);
+    let (inter, inter_der) = issued("Example Intermediate", true, &inter_key, Some((&root, &root_key)));
+    let (_, leaf_der) = issued("Owner", false, &leaf_key, Some((&inter, &inter_key)));
+    let (_, other_der) = issued("Somebody Else", false, &new_key(), Some((&root, &root_key)));
+    assert_eq!(chain(&leaf_der, &[root_der.clone(), other_der.clone(), b"junk".to_vec(), inter_der.clone()], 8), vec![inter_der.clone()]);
+    assert!(chain(&leaf_der, &[root_der.clone(), other_der], 8).is_empty(), "no intermediate in the store: none carried");
+    assert!(chain(b"not a certificate", std::slice::from_ref(&inter_der), 8).is_empty());
+    // A certificate that has the authority's name but isn't an authority's isn't taken.
+    let (_, impostor) = issued("Example Intermediate", false, &new_key(), Some((&root, &root_key)));
+    assert!(chain(&leaf_der, &[impostor], 8).is_empty());
+
+    // Two authorities that name each other: it ends where it would go round, and at `max`.
+    let (a_key, b_key) = (new_key(), new_key());
+    let (b_params, _) = issued("B", true, &b_key, None);
+    let (a_params, a_der) = issued("A", true, &a_key, Some((&b_params, &b_key)));
+    let (_, b_der) = issued("B", true, &b_key, Some((&a_params, &a_key)));
+    let (_, leaf_der) = issued("Owner", false, &new_key(), Some((&a_params, &a_key)));
+    assert_eq!(chain(&leaf_der, &[a_der.clone(), b_der.clone()], 8), vec![a_der.clone(), b_der]);
+    assert_eq!(chain(&leaf_der, std::slice::from_ref(&a_der), 1), vec![a_der]);
+
+    // The pool is capped in number and size.
+    let mut pool = Vec::new();
+    for i in 0..MAX_AUTHORITIES {
+        assert!(gather(&mut pool, vec![u8::try_from(i % 251).unwrap(), u8::try_from(i / 251).unwrap()]));
+    }
+    assert!(!gather(&mut pool, vec![1, 2, 3]), "full");
+    assert_eq!(pool.len(), MAX_AUTHORITIES);
+    let mut pool = Vec::new();
+    assert!(gather(&mut pool, vec![0; MAX_CERTIFICATE_LEN + 1]));
+    assert!(pool.is_empty(), "too large to be a certificate");
+}
+
+/// [`issued`], with the authority key identifier that names the issuer's key (RFC 5280 §4.2.1.1).
+fn issued_by_key(
+    name: &str,
+    ca: bool,
+    key: &rcgen::KeyPair,
+    issuer: Option<(&rcgen::CertificateParams, &rcgen::KeyPair)>,
+) -> (rcgen::CertificateParams, Vec<u8>) {
+    let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.distinguished_name = rcgen::DistinguishedName::new();
+    p.distinguished_name.push(rcgen::DnType::CommonName, name);
+    p.use_authority_key_identifier_extension = true;
+    if ca {
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    }
+    let der = match issuer {
+        Some((params, issuer_key)) => p.signed_by(key, &rcgen::Issuer::new(params.clone(), issuer_key)).unwrap().der().to_vec(),
+        None => p.self_signed(key).unwrap().der().to_vec(),
+    };
+    (p, der)
+}
+
+/// Review of #1036: of two authorities with one name, the chain takes the one whose key issued
+/// the certificate; and an authority's older key's certificate for its newer one (a rollover,
+/// the same name) is carried, while the root it ends at isn't.
+#[test]
+fn a_chain_follows_the_issuers_key_and_carries_a_rollover() {
+    use super::certificate::chain;
+    let (old_root_key, new_root_key) = (new_key(), new_key());
+    let (old_root, old_root_der) = issued_by_key("Example Root", true, &old_root_key, None);
+    let (new_root, new_root_der) = issued_by_key("Example Root", true, &new_root_key, None);
+    let (_, rollover_der) = issued_by_key("Example Root", true, &new_root_key, Some((&old_root, &old_root_key)));
+    let (old_inter_key, inter_key) = (new_key(), new_key());
+    let (_, old_inter_der) = issued_by_key("Example Intermediate", true, &old_inter_key, Some((&new_root, &new_root_key)));
+    let (inter, inter_der) = issued_by_key("Example Intermediate", true, &inter_key, Some((&new_root, &new_root_key)));
+    let (_, leaf_der) = issued_by_key("Owner", false, &new_key(), Some((&inter, &inter_key)));
+    // The intermediate with the other key comes first, and isn't taken.
+    let pool = [old_inter_der.clone(), inter_der.clone(), new_root_der.clone(), old_root_der.clone()];
+    assert_eq!(chain(&leaf_der, &pool, 8), vec![inter_der.clone()]);
+    // With the rollover in the store: carried, up to the old root.
+    let pool = [old_inter_der, inter_der.clone(), new_root_der, rollover_der.clone(), old_root_der];
+    assert_eq!(chain(&leaf_der, &pool, 8), vec![inter_der, rollover_der]);
+}
+
+/// Review of #1036: of two certificates for one authority (one name, one key) from different
+/// issuers, one from an authority the store hasn't, the chain takes the path that reaches a root
+/// the store has, whichever comes first; with no such path, the first as far as it goes.
+#[test]
+fn a_dead_end_cross_certificate_doesnt_hide_a_whole_chain() {
+    use super::certificate::chain;
+    let (root_key, missing_key, inter_key) = (new_key(), new_key(), new_key());
+    let (root, root_der) = issued_by_key("Example Root", true, &root_key, None);
+    let (missing, _) = issued_by_key("Elsewhere Root", true, &missing_key, None);
+    let (_, cross_der) = issued_by_key("Example Intermediate", true, &inter_key, Some((&missing, &missing_key)));
+    let (inter, inter_der) = issued_by_key("Example Intermediate", true, &inter_key, Some((&root, &root_key)));
+    let (_, leaf_der) = issued_by_key("Owner", false, &new_key(), Some((&inter, &inter_key)));
+    let pool = [cross_der.clone(), inter_der.clone(), root_der.clone()];
+    assert_eq!(chain(&leaf_der, &pool, 8), vec![inter_der.clone()]);
+    // Without the root, neither path is whole: the first, as before.
+    assert_eq!(chain(&leaf_der, &[cross_der.clone(), inter_der], 8), vec![cross_der]);
+}
+
+/// Review of #1036: a path from the first cross-certificate that runs to `max` without reaching
+/// a root of the store is only the fallback: a later one that reaches a root is taken.
+#[test]
+fn a_capped_path_without_a_root_doesnt_hide_a_whole_chain() {
+    use super::certificate::chain;
+    let (root_key, missing_key, mid_key, inter_key) = (new_key(), new_key(), new_key(), new_key());
+    let (root, root_der) = issued_by_key("Example Root", true, &root_key, None);
+    let (missing, _) = issued_by_key("Elsewhere Root", true, &missing_key, None);
+    let (mid, mid_der) = issued_by_key("Elsewhere Middle", true, &mid_key, Some((&missing, &missing_key)));
+    let (_, cross_der) = issued_by_key("Example Intermediate", true, &inter_key, Some((&mid, &mid_key)));
+    let (inter, inter_der) = issued_by_key("Example Intermediate", true, &inter_key, Some((&root, &root_key)));
+    let (_, leaf_der) = issued_by_key("Owner", false, &new_key(), Some((&inter, &inter_key)));
+    let pool = [cross_der.clone(), mid_der.clone(), inter_der.clone(), root_der];
+    assert_eq!(chain(&leaf_der, &pool, 2), vec![inter_der.clone()]);
+    // With no root anywhere: the first path, as far as `max` lets it go.
+    assert_eq!(chain(&leaf_der, &[cross_der.clone(), mid_der.clone(), inter_der], 2), vec![cross_der, mid_der]);
+}
+
+/// #2414: a store full of large authorities of two long names, each name with one key, that
+/// name each other and lead to no root, makes the walk take every step it may; each certificate
+/// is hashed and each name compared as a number once, not again at each step, so signing
+/// doesn't wait on it.
+#[test]
+fn a_store_of_look_alike_authorities_is_walked_quickly() {
+    use super::certificate::{MAX_AUTHORITIES, MAX_AUTHORITY_BYTES, chain};
+    let params = |name: String| {
+        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.distinguished_name = rcgen::DistinguishedName::new();
+        p.distinguished_name.push(rcgen::DnType::CommonName, name);
+        p.use_authority_key_identifier_extension = true;
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 55555, 1], vec![0x04; 6_000])];
+        p
+    };
+    let (a_key, b_key) = (new_key(), new_key());
+    let (a, b) = (params(format!("A {}", "Example ".repeat(500))), params(format!("B {}", "Example ".repeat(500))));
+    let pool: Vec<Vec<u8>> = (0..MAX_AUTHORITIES)
+        .map(|i| {
+            let (p, key, by, by_key) = if i % 2 == 0 { (&a, &a_key, &b, &b_key) } else { (&b, &b_key, &a, &a_key) };
+            p.clone().signed_by(key, &rcgen::Issuer::new(by.clone(), by_key)).unwrap().der().to_vec()
+        })
+        .collect();
+    assert!(pool.iter().map(Vec::len).sum::<usize>() <= MAX_AUTHORITY_BYTES);
+    let (_, leaf_der) = issued_by_key("Owner", false, &new_key(), Some((&a, &a_key)));
+    HASHES.with(|n| n.set(0));
+    let started = std::time::Instant::now();
+    let found = chain(&leaf_der, &pool, 8);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+    // Each certificate of the store once, and the signer's.
+    assert_eq!(HASHES.with(std::cell::Cell::get), MAX_AUTHORITIES + 1);
+    // No root: the first path, as far as `max` lets it go.
+    let at: Vec<Option<usize>> = found.iter().map(|der| pool.iter().position(|p| p == der)).collect();
+    assert_eq!(at, (0..8).map(Some).collect::<Vec<_>>());
 }

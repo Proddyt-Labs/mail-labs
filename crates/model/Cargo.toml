@@ -19,9 +19,14 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 mailcraft-charset = { workspace = true }
+<<<<<<< HEAD
 # Proddyt Labs fork: a Google Keep sign-in secret is overwritten when dropped (`keep::Secret`). No
 # std, builds for the browser, and already in the tree (the S/MIME crate and the window use it).
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+=======
+# Which body the reading pane shows, for everything that reads a message's text (`shown`).
+mailcraft-html = { workspace = true }
+>>>>>>> upstream/main
 
 [dev-dependencies]
 mailcraft-i18n = { workspace = true, features = ["test-support"] }

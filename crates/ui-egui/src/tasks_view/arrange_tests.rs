@@ -13,6 +13,8 @@ fn arranged_by_categories_a_task_is_under_each() {
     use crate::people_view::testing;
     let mut w = testing::window("view.tasks");
     let ctx = w.state().ctx.clone().unwrap();
+    // The tasks alone: the flagged messages of the To-Do List are tested in `todo_tests` (#2369).
+    w.state_mut().execute("view.todoList", json!({"value": false})).unwrap();
     w.state_mut().execute("view.taskFilter", json!({"value": "all"})).unwrap();
     // The sample's tasks, found by title: overdue, today, the day after tomorrow, no date.
     let titled = |w: &egui_kittest::Harness<'_, MailApp>, title: &str| {

@@ -97,6 +97,30 @@ fn a_refusal_adds_nothing_and_a_calendar_that_was_read_before_stays() {
 }
 
 #[test]
+fn a_microsoft_365_groups_calendar_keeps_its_id_on_the_list_and_waits_for_the_permission() {
+    const ID: &str = "4f2a9c1e-7b3d-4e8a-9c5f-2d6b8e1a3c7f";
+    let (mut s, account) = served();
+    open(&mut s, "team@example.org").unwrap();
+    // Without the permission to read groups: it stays on the list, said as waiting.
+    let said = list(&mut s, account, vec![], vec![OpenedRefusal { address: "team@example.org".into(), why: OpenedWhy::GroupPermission }]);
+    assert_eq!((said["refused"][0]["removed"].as_bool(), said["refused"][0]["why"].as_str()), (Some(false), Some("groupPermission")));
+    assert_eq!(s.mailbox.account(account).unwrap().opened_calendars.len(), 1);
+    // With it, the group's calendar comes with its id, which the list keeps beside the address.
+    let group = RemoteCalendar { group_id: ID.to_uppercase(), ..opened("team@example.org", "Team", Rights::Read) };
+    list(&mut s, account, vec![group], vec![]);
+    assert_eq!(s.mailbox.account(account).unwrap().opened_calendars[0].group, ID);
+    assert_eq!(named(&s, "Team").map(|c| c.rights), Some(Rights::Read));
+    // An id that isn't one, or one on a calendar that wasn't opened by address, is kept nowhere.
+    let hostile = RemoteCalendar { group_id: "../me".into(), ..opened("team@example.org", "Team", Rights::Read) };
+    list(&mut s, account, vec![hostile], vec![]);
+    assert_eq!(s.mailbox.account(account).unwrap().opened_calendars[0].group, ID, "the kept id stays as it was");
+    // A group that has no calendar comes off the list, as any refusal of one never read does.
+    open(&mut s, "list@example.org").unwrap();
+    let said = list(&mut s, account, vec![], vec![OpenedRefusal { address: "list@example.org".into(), why: OpenedWhy::IsGroup }]);
+    assert_eq!(said["refused"][0]["removed"], true);
+}
+
+#[test]
 fn a_list_that_leaves_an_opened_calendar_out_removes_nothing_and_a_servers_list_cannot_bring_one() {
     let (mut s, account) = served();
     open(&mut s, "cy@example.org").unwrap();
@@ -144,10 +168,29 @@ fn removing_one_takes_its_events_with_it_and_nothing_else() {
     assert_eq!(answer["removed"], "cy@example.org");
     assert!(named(&s, "Cy").is_none() && named(&s, "Dee").is_some());
     assert_eq!(s.mailbox.account(account).unwrap().opened_calendars.len(), 1);
+    // Its events coming down late, after it was removed, bring nothing back.
+    let late = RemoteEvent { id: "e-late".into(), title: "Late".into(), start: NOW + 3_600, end: NOW + 7_200, ..Default::default() };
+    let download = EventsDownload {
+        account,
+        email: OWNER.into(),
+        calendar: opened_id("cy@example.org"),
+        from: NOW,
+        to: NOW + 86_400,
+        complete: true,
+        events: vec![late],
+        ..Default::default()
+    };
+    remote::take_in_events(&mut s, &download).unwrap();
+    assert!(named(&s, "Cy").is_none() && titles(&s) == ["Dee's lunch"]);
+    // Nor do events make one that the list hasn't brought (it would be writable by default).
+    open(&mut s, "eve@example.org").unwrap();
+    remote::take_in_events(&mut s, &EventsDownload { calendar: opened_id("eve@example.org"), ..download }).unwrap();
+    assert!(!s.mailbox.calendars.iter().any(|c| c.origin.id == opened_id("eve@example.org")) && titles(&s) == ["Dee's lunch"]);
     // By address, case apart.
     s.run("calendar.removeShared", &json!({"address": "DEE@example.org"})).unwrap();
     assert!(named(&s, "Dee").is_none());
-    assert!(s.mailbox.account(account).unwrap().opened_calendars.is_empty());
+    let left: Vec<String> = s.mailbox.account(account).unwrap().opened_calendars.iter().map(|o| o.address.clone()).collect();
+    assert_eq!(left, ["eve@example.org"], "only the one never read is left");
     // And the account's own calendar is never one that can be removed this way.
     let own = s.mailbox.calendars.iter().find(|c| c.origin.account == account && c.origin.id.is_empty()).map(|c| c.id).unwrap();
     assert!(s.run("calendar.removeShared", &json!({"id": own})).is_err());
@@ -371,4 +414,58 @@ fn keeping_both_is_remembered_and_closing_the_shared_mailbox_forgets_it() {
     assert!(has_copy(&s));
     s.run("account.addSharedMailbox", &json!({"address": OPS})).unwrap();
     assert_eq!(list(&mut s, account, vec![ops_copy()], vec![])["listedTwice"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn on_an_account_added_by_an_alias_its_own_main_address_opened_is_a_copy_under_shared_calendars() {
+    // Added by an alias: its server names the mailbox's main address as the owner of its
+    // calendars, the main one's too (#661). That address opened by hand is not counted twice.
+    const ALIAS: &str = "a.lovelace@example.org";
+    let mut s = Session::at(crate::sample::mailbox(NOW, 0), NOW, 0);
+    let added = s.run("account.add", &json!({"email": ALIAS, "kind": "microsoft", "provider": "microsoft", "tenant": "organizations"})).unwrap();
+    let account = added["id"].as_u64().unwrap();
+    open(&mut s, OWNER).unwrap();
+    let me = Some(CalendarOwner { address: OWNER.into(), name: "Ada".into() });
+    let calendars = vec![RemoteCalendar { owner: me, ..main_calendar() }, opened(OWNER, "Ada", Rights::Read)];
+    remote::apply_calendars(&mut s, &CalendarsDownload { account, email: ALIAS.into(), complete: true, calendars, refused: vec![] }).unwrap();
+    let copy = named(&s, "Ada").unwrap();
+    assert!(!remote::is_own_calendar(&s.mailbox, &copy), "not reminded of twice, nor sent as the account's own");
+    let groups = crate::cmd::calendar_settings::calendar_groups(&s);
+    let shared = groups.iter().find(|g| g.title == "Shared Calendars").expect("a group of Shared Calendars");
+    assert_eq!(shared.calendars, [copy.id]);
+}
+
+#[test]
+fn an_address_the_server_couldnt_be_asked_about_stays_on_the_list_unread() {
+    let (mut s, account) = served();
+    // A group waiting for its permission, then a run that couldn't ask (the token for groups
+    // didn't come): it still waits, as does a person's never read.
+    open(&mut s, "team@example.org").unwrap();
+    list(&mut s, account, vec![], vec![OpenedRefusal { address: "team@example.org".into(), why: OpenedWhy::GroupPermission }]);
+    open(&mut s, "cy@example.org").unwrap();
+    let unreachable = |address: &str| OpenedRefusal { address: address.into(), why: OpenedWhy::Unreachable };
+    let said = list(&mut s, account, vec![], vec![unreachable("team@example.org"), unreachable("cy@example.org")]);
+    assert_eq!((said["refused"][0]["removed"].as_bool(), said["refused"][1]["removed"].as_bool()), (Some(false), Some(false)));
+    let left: Vec<String> = s.mailbox.account(account).unwrap().opened_calendars.iter().map(|o| o.address.clone()).collect();
+    assert_eq!(left, ["team@example.org", "cy@example.org"]);
+}
+
+#[test]
+fn events_for_an_opened_calendar_with_spaces_around_its_id_make_no_calendar() {
+    let (mut s, account) = served();
+    open(&mut s, "eve@example.org").unwrap();
+    let event = RemoteEvent { id: "e-eve".into(), title: "Eve's".into(), start: NOW + 3_600, end: NOW + 7_200, ..Default::default() };
+    let download = EventsDownload {
+        account,
+        email: OWNER.into(),
+        calendar: format!(" {} ", opened_id("eve@example.org")),
+        from: NOW,
+        to: NOW + 86_400,
+        complete: true,
+        events: vec![event],
+        ..Default::default()
+    };
+    remote::take_in_events(&mut s, &download).unwrap();
+    assert!(!s.mailbox.calendars.iter().any(|c| c.origin.id.eq_ignore_ascii_case(&opened_id("eve@example.org"))));
+    assert!(!s.mailbox.events.values().any(|e| e.title == "Eve's"));
 }

@@ -36,7 +36,7 @@ use crate::Session;
 /// whole, its body and files read in when they are kept on disk), and how many there are.
 pub fn place_changes(s: &Session, account: Id, limit: usize) -> (Vec<PlaceUp>, usize) {
     let mb = &s.mailbox;
-    let today = s.zone().instant(DateTime::at_midnight(s.today()));
+    let today = s.instant_of(DateTime::at_midnight(s.today()));
     let now = s.now();
     let outbox = mb.folder_of_kind(account, FolderKind::Outbox);
     let (mut out, mut count, mut spent) = (Vec::new(), 0usize, 0u64);
@@ -217,7 +217,7 @@ pub fn place_done(mb: &mut Mailbox, account: Id, done: &PlaceDone, refusals: &mu
             m.server = Some(ServerMessage {
                 id: made,
                 folder,
-                read: change.read,
+                read: Some(change.read),
                 flag: flag.status,
                 flag_start: flag.start,
                 flag_due: flag.due,
@@ -317,7 +317,7 @@ fn goes_back(mb: &mut Mailbox, id: Id, copy: bool, from: Option<Id>) {
             let server = ServerMessage {
                 id: out.id,
                 folder: out.folder,
-                read: m.read,
+                read: out.read,
                 flag: m.flag,
                 flag_due: m.flag_due,
                 categories: m.categories.clone(),

@@ -10,6 +10,8 @@ static site in `mailcraft-web-<version>/`:
 | `mailcraft-web-<hash>_bg.wasm` | The app, about 13 MB, or 5 MB with compression |
 | `NotoSansGeorgian-Regular.ttf` | Georgian letters, about 35 KB; the page fetches it only when the interface language is Georgian |
 | `OFL-NotoSansGeorgian.txt` | The font's licence (SIL OFL 1.1), kept beside it |
+| `NOTICE` | Third-party notices, including the US English spelling dictionary |
+| `LICENSE-en_US-dictionary.txt` | That dictionary's copyright notice (SCOWL `en_US`, unmodified README) |
 | `_headers`, `.htaccess` | Sample header rules for Netlify/Cloudflare Pages and Apache |
 
 There is no server-side code. Upload the folder's contents anywhere that serves static files.
@@ -19,8 +21,9 @@ There is no server-side code. Upload the folder's contents anywhere that serves 
 All URLs in `index.html` are relative (`public_url = "./"` in `apps/mailcraft-web/Trunk.toml`),
 so the site works at a domain root (`https://example.com/`), under a prefix
 (`https://example.com/tools/mailcraft/`) and from a CDN bucket. The `.wasm`, `.js` and `.css` names carry a
-content hash, so they can be cached forever. `index.html`, `NotoSansGeorgian-Regular.ttf` and
-`OFL-NotoSansGeorgian.txt` have no hash and need revalidation.
+content hash, so they can be cached forever. `index.html`, `NotoSansGeorgian-Regular.ttf`,
+`OFL-NotoSansGeorgian.txt`, `NOTICE` and `LICENSE-en_US-dictionary.txt` have no hash and need
+revalidation.
 
 ## Required server settings
 
@@ -80,7 +83,7 @@ Local test: `python3 -m http.server 8765` inside the folder, then open http://lo
 ## JMAP accounts
 
 The browser build reads JMAP accounts
-([docs/jmap.md](https://github.com/UCS-Care-Group/mailcraft/blob/main/docs/jmap.md)). Their mail
+([docs/jmap.md](https://github.com/UCSLabs/mailcraft/blob/main/docs/jmap.md)). Their mail
 server has to answer the site's origin (CORS: `Authorization`, `Content-Type` and `Accept` allowed
 in the preflight of `GET` and `POST`, and `Retry-After` exposed), and an account names the address
 of its session resource itself: a page follows no redirect, so a `/.well-known/jmap` that sends the

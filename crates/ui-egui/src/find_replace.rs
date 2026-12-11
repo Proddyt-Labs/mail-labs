@@ -41,6 +41,11 @@ impl FindReplace {
 
     /// The dialog's contents; whether it is done.
     pub fn show(&mut self, app: &mut MailApp, ui: &mut Ui, enter: bool) -> bool {
+        // Captions start at the right edge in Hebrew.
+        crate::rtl::body(ui, |ui| self.contents(app, ui, enter))
+    }
+
+    fn contents(&mut self, app: &mut MailApp, ui: &mut Ui, enter: bool) -> bool {
         let t = Tokens::get(ui.ctx());
         let mut done = false;
         ui.label(tl!("Find what"));

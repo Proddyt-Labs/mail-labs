@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tasks: to-do items.
 
-use mailcraft_model::{AccountChoice, Id, Importance, Mailbox, Message, Origin, Task, clean_name};
+use mailcraft_model::{AccountChoice, Id, Importance, Mailbox, Message, Origin, Task};
 use mailcraft_time::Date;
 use serde_json::{Value, json};
 
@@ -124,7 +124,7 @@ fn place_of_new(s: &Session, v: &Value) -> Result<Option<Id>, CmdError> {
 
 /// Where a to-do made from a message goes: that message's account when it keeps to-dos, else
 /// where a new one goes.
-fn place_of_message(s: &Session, message: &Message) -> Option<Id> {
+pub(crate) fn place_of_message(s: &Session, message: &Message) -> Option<Id> {
     if keeps_tasks(&s.mailbox, message.account) { Some(message.account) } else { new_task_place(s) }
 }
 
@@ -135,7 +135,7 @@ pub fn place_of(s: &Session, id: &str, v: &Value) -> Result<Option<Id>, CmdError
     match id {
         "tasks.new" if v.get("title").is_some_and(|title| !title.is_null()) => Ok(place_of_new(s, v).ok().flatten()),
         "tasks.fromMessage" => {
-            let Some(message) = p::message_strict(v)?.or(s.sel.focus()).and_then(|m| s.mailbox.message(m)) else { return Ok(None) };
+            let Some(message) = p::message_strict(v)?.or(s.reading()).and_then(|m| s.mailbox.message(m)) else { return Ok(None) };
             let made = s.mailbox.tasks.values().any(|t| t.message == Some(message.id));
             Ok(if made { None } else { place_of_message(s, message) })
         }
@@ -185,6 +185,24 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
     let id = s.mailbox.add_task(t);
     s.sel.task = Some(id);
     Ok(json!({"id": id, "account": account, "keptAt": kept_at}))
+}
+
+/// What `tasks.new` or `tasks.edit` with `v` does to a to-do's categories, read as the commands
+/// read it, for the agent gate (#661): the account whose list it uses, the names given and the
+/// names it had. `None` when it gives none, or the command would refuse the call.
+pub(crate) fn categories_given(s: &Session, id: &str, v: &Value) -> Option<(Id, Vec<String>, Vec<String>)> {
+    let given = p::strings(v, "categories")?;
+    match id {
+        "tasks.new" if p::str(v, "title").is_some_and(|t| !t.trim().is_empty()) => Some((place_of_new(s, v).ok()?.unwrap_or(0), given, Vec::new())),
+        "tasks.edit" => {
+            let t = s.mailbox.task(target(s, v).ok()?)?;
+            if v.get("account").is_some_and(|account| account.as_u64() != Some(t.origin.account)) {
+                return None;
+            }
+            Some((t.origin.account, given, t.categories.clone()))
+        }
+        _ => None,
+    }
 }
 
 fn edit(s: &mut Session, v: &Value) -> CmdResult {
@@ -270,7 +288,7 @@ pub fn sorted(s: &Session, filter: TaskFilter) -> Vec<Id> {
     sorted_of(s, filter, shown_account(s))
 }
 
-fn sorted_of(s: &Session, filter: TaskFilter, account: AccountChoice) -> Vec<Id> {
+pub(super) fn sorted_of(s: &Session, filter: TaskFilter, account: AccountChoice) -> Vec<Id> {
     let today = s.today();
     let mut v: Vec<&Task> = s
         .mailbox
@@ -320,6 +338,7 @@ fn list(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"filter": filter, "account": account.code(), "tasks": items}))
 }
 
+<<<<<<< HEAD
 /// Proddyt Labs fork: a column of the Tasks board. An open task is in the column of its first
 /// status category ([`mailcraft_model::STATUS_CATEGORIES`]), else in To do; a completed one in
 /// Done, whatever its categories say.
@@ -405,15 +424,28 @@ fn set_status(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn categorize(s: &mut Session, v: &Value) -> CmdResult {
+=======
+/// What a Categorize call does, as its params say: the to-do, the category, the account whose
+/// list the to-do uses, and whether it is put on. The agent gate reads them through this too
+/// (#661), so that the two never differ.
+pub(crate) fn categorizing(s: &Session, v: &Value) -> Result<(Id, String, Id, bool), CmdError> {
+>>>>>>> upstream/main
     let id = target(s, v)?;
-    let name = clean_name(p::req_str(v, "category")?).ok_or_else(|| bad("`category` is empty"))?;
-    let t = s.mailbox.task_mut(id)?;
-    let (account, has) = (t.origin.account, t.categories.iter().any(|x| x.eq_ignore_ascii_case(&name)));
-    let on = p::bool(v, "value").unwrap_or(!has);
+    let name = mailcraft_model::remote::category_name(p::req_str(v, "category")?).ok_or_else(|| bad("`category` is empty"))?;
+    let t = s.mailbox.task(id).ok_or_else(|| failed!("no task with id {id}", id))?;
+    let (account, has) = (t.origin.account, t.categories.iter().any(|x| mailcraft_model::sync::same_category(x, &name)));
+    Ok((id, name, account, p::bool(v, "value").unwrap_or(!has)))
+}
+
+fn categorize(s: &mut Session, v: &Value) -> CmdResult {
+    let (id, name, account, on) = categorizing(s, v)?;
     // The to-do takes the spelling of its account's list; a new name joins that list.
     let spelling = super::category::spelled(s, account, &name, on)?;
+    if on && let Some(t) = s.mailbox.task(id).filter(|t| super::category::has_own_spelling(&t.categories, &name)) {
+        return Ok(json!({"id": id, "categories": t.categories}));
+    }
     let t = s.mailbox.task_mut(id)?;
-    t.categories.retain(|x| !x.eq_ignore_ascii_case(&name));
+    t.categories.retain(|x| !mailcraft_model::sync::same_category(x, &name));
     if on {
         t.categories.push(spelling);
     }
@@ -421,7 +453,7 @@ fn categorize(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn from_message(s: &mut Session, v: &Value) -> CmdResult {
-    let mid = p::message_strict(v)?.or(s.sel.focus()).ok_or_else(|| fail("select a message first"))?;
+    let mid = p::message_strict(v)?.or(s.reading()).ok_or_else(|| fail("select a message first"))?;
     let due = p::date(v, "due")?;
     let m = s.mailbox.message(mid).ok_or_else(|| failed!("no message with id {id}", id = mid))?;
     // One to-do per message.
@@ -433,7 +465,7 @@ fn from_message(s: &mut Session, v: &Value) -> CmdResult {
     let place = place_of_message(s, m);
     let mut task = Task {
         title: m.topic(),
-        notes: format!("From {}: {}", m.from.display(), crate::list::preview(m, 300)),
+        notes: format!("From {}: {}", m.from.display(), crate::list::shown_preview(s, m, 300)),
         due,
         message: Some(mid),
         importance: m.importance,

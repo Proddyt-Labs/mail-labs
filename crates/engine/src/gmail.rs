@@ -11,8 +11,8 @@
 //! The owner may move mail from one to another (`mail.setGmailCategory`), for an account that
 //! signs in with Google ([`moves_offered`], [`why_not_movable`]): the move is made here at once,
 //! like a read mark, and goes to Gmail through its API at the next Send/Receive
-//! (`SyncRequest::gmail_moves`). That ships switched off until Google has reviewed MailCraft's
-//! use of the API ([`GMAIL_CATEGORY_MOVES`]).
+//! (`SyncRequest::gmail_moves`). The build can switch it off
+//! ([`GMAIL_CATEGORY_MOVES`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ pub use mailcraft_model::gmail::GMAIL_CATEGORY_MOVES;
 
 /// Why moves between Gmail's categories aren't there while they are switched off. (The reasons
 /// are written out where they are given, so that they are translated; these are for comparing.)
-pub const MOVES_NOT_YET: &str = "comes once Google has reviewed MailCraft";
+pub const MOVES_NOT_YET: &str = "is switched off in this build";
 /// Why an account signed in with an app password can't move mail between Gmail's categories.
 pub const NEEDS_GOOGLE_SIGN_IN: &str = "needs Google sign-in";
 
@@ -36,7 +36,7 @@ pub const NEEDS_GOOGLE_SIGN_IN: &str = "needs Google sign-in";
 /// signs in with Google; else why not.
 pub fn moves_offered(s: &Session) -> Option<&'static str> {
     if !s.gmail_category_moves {
-        return Some("comes once Google has reviewed MailCraft");
+        return Some("is switched off in this build");
     }
     if cfg!(target_arch = "wasm32") {
         return Some("can't be done in the browser");
@@ -85,7 +85,8 @@ pub fn offered(s: &Session) -> Option<&'static str> {
 /// is tabs (`view.gmailCategories`), Mail is in front, and the folder in view is a Gmail Inbox
 /// whose categories are listed ([`listed_under`]). The folder pane then lists none under it.
 pub fn tabs_shown(s: &mut Session) -> bool {
-    s.view.gmail_tabs && s.view.module == crate::Module::Mail && listed_under(s, s.view.folder)
+    // (Not over every account's Inbox, #625: the tabs are one account's.)
+    s.view.gmail_tabs && s.view.module == crate::Module::Mail && crate::unified::of(s).is_none() && listed_under(s, s.view.folder)
 }
 
 /// Whether the folder pane lists the five under `folder`: [`has_categories`], and Gmail put at

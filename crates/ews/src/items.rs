@@ -15,7 +15,7 @@ use mailcraft_model::sync::{GraphMessage, ReadState, ServerMessage, ThreadOf};
 use mailcraft_model::{Address, FlagStatus, Importance};
 
 use crate::b64;
-use crate::error::Error;
+use crate::error::{Error, ResponseCode};
 use crate::folder::valid_id;
 use crate::reply::Reply;
 use crate::soap::{Element, MESSAGES, TYPES};
@@ -35,6 +35,22 @@ const MAX_PEOPLE: usize = 200;
 const MAX_CATEGORIES: usize = 50;
 const MAX_CATEGORY: usize = 255;
 
+/// What a list shows of an item that the `Default` shape doesn't give of every kind of item,
+/// asked for by name in every shape (#1457). Of a meeting request, response or cancellation
+/// (`MeetingRequest`, `MeetingResponse`, `MeetingCancellation`: [MS-OXWSMTGS]) Exchange Server
+/// 2019 gives no time, size, sender, importance or `Message-ID` in that shape, and of a message
+/// not the time it arrived or its importance; without them a meeting request was listed as sent
+/// and received at no time, by nobody, at the bottom of the Inbox and the last to be fetched.
+const LISTED: [&str; 7] = [
+    "item:DateTimeReceived",
+    "item:DateTimeSent",
+    "item:Size",
+    "item:Importance",
+    "message:From",
+    "message:InternetMessageId",
+    "message:IsDeliveryReceiptRequested",
+];
+
 /// Which properties `SyncFolderItems` asks for besides the default ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
@@ -43,8 +59,17 @@ pub enum Shape {
     /// itself, [`GetItemConversations`].)
     Full,
     /// The recipients and the categories alone: for a server that doesn't know the preview and the
-    /// flag (it answers `ErrorInvalidPropertyRequest`, say), which are then left out.
+    /// flag (it answers `ErrorInvalidPropertyRequest`, or a schema fault), which are then left out.
     Lean,
+    /// The categories alone: for a server that won't give the recipients in `SyncFolderItems`
+    /// (Exchange 2007 and 2010 answer `ErrorInvalidPropertyForOperation`, #1349). The recipients
+    /// are then asked with `GetItem` ([`GetItemRecipients`]), where Microsoft documents them.
+    Bare,
+    /// The ids alone: for a server whose `SyncFolderItems` leaves an item's `ItemId` out when any
+    /// other property is asked for (Zimbra's EWS does, in the `Default` and `AllProperties`
+    /// shapes; it gives the id in `IdOnly`, with nothing else asked). What a list shows is then
+    /// asked item by item with `GetItem` ([`GetItemListed`]).
+    Ids,
 }
 
 /// The request `SyncFolderItems` of one folder.
@@ -93,26 +118,43 @@ impl std::fmt::Debug for ItemsPage {
 }
 
 impl SyncFolderItems {
+    /// The operation's own name: the ask carries it, and the run's too-large arms are said
+    /// against it (the page-halving exception of #1783 is exactly this request).
+    pub(crate) const NAME: &'static str = "m:SyncFolderItems";
+
     /// Reads folder `folder` (its server id) from `state` (empty: from its start), `max` changes
     /// at the most (1 to 512).
     pub fn new(folder: &str, state: &str, max: u32, shape: Shape) -> Self {
         Self { folder: folder.to_owned(), state: state.to_owned(), max: max.clamp(1, MAX_CHANGES), shape }
     }
 
-    /// The operation as the schema has it: `ItemShape`, `SyncFolderId`, `SyncState`,
-    /// `MaxChangesReturned`, `SyncScope`.
+    /// The operation as the schema has it: `ItemShape` (the `Default` shape and what a list
+    /// shows that it may lack, [`LISTED`]), `SyncFolderId`, `SyncState`, `MaxChangesReturned`,
+    /// `SyncScope`.
     pub fn element(&self) -> Element {
         let uri = |name: &str| Element::new("t:FieldURI").attr("FieldURI", name);
-        let mut extra = Element::new("t:AdditionalProperties")
-            .child(uri("message:ToRecipients"))
-            .child(uri("message:CcRecipients"))
-            .child(uri("item:Categories"));
+        let mut extra = LISTED.iter().fold(Element::new("t:AdditionalProperties"), |all, name| all.child(uri(name)));
+        // (The read state is named in every shape, not left to the base: one server answers the
+        // `Default` base without it (measured), and an answer without it parses as unread — so a
+        // folder read afresh in a shape that left it out turns read messages unread by the
+        // folderful (#1783, where the fallback shapes met a heavy folder). Naming it is free
+        // where the base already brings it; the named field is what the measured servers that
+        // leave it out of the base still answer, the ask apart from which shape asks.)
+        extra = extra.child(uri("message:IsRead"));
+        if self.shape != Shape::Bare {
+            extra = extra.child(uri("message:ToRecipients")).child(uri("message:CcRecipients"));
+        }
+        extra = extra.child(uri("item:Categories"));
         if self.shape == Shape::Full {
             extra = extra.child(uri("item:Preview")).child(uri("item:Flag"));
         }
-        let shape = Element::new("m:ItemShape").child(Element::new("t:BaseShape").text("Default")).child(extra);
+        let shape = if self.shape == Shape::Ids {
+            Element::new("m:ItemShape").child(Element::new("t:BaseShape").text("IdOnly"))
+        } else {
+            Element::new("m:ItemShape").child(Element::new("t:BaseShape").text("Default")).child(extra)
+        };
         let folder = Element::new("m:SyncFolderId").child(Element::new("t:FolderId").attr("Id", &self.folder));
-        let mut operation = Element::new("m:SyncFolderItems").child(shape).child(folder);
+        let mut operation = Element::new(Self::NAME).child(shape).child(folder);
         if !self.state.is_empty() {
             operation = operation.child(Element::new("m:SyncState").text(&self.state));
         }
@@ -188,6 +230,20 @@ fn time(node: &Node, name: &str) -> i64 {
     node.child_in(TYPES, name).and_then(|n| mailcraft_time::iso_to_timestamp(n.text.trim(), 0)).unwrap_or(0)
 }
 
+/// The read state an element says, if it says one: an answer that leaves the field out is
+/// nothing said, which keeps the mailbox's own state rather than claiming unread (#1783 —
+/// one server leaves it out of some shapes, and a folder read afresh that way turned its
+/// whole self unread).
+fn read_said(node: &Node, name: &str) -> Option<bool> {
+    node.child_in(TYPES, name).and_then(|n| match n.text.trim() {
+        t if t.eq_ignore_ascii_case("true") || t == "1" => Some(true),
+        t if t.eq_ignore_ascii_case("false") || t == "0" => Some(false),
+        // An empty or a token that says neither is nothing said — never a claim of unread,
+        // which is the whole point of this field's three values (#1783).
+        _ => None,
+    })
+}
+
 fn flag(node: &Node, name: &str) -> bool {
     node.child_in(TYPES, name).is_some_and(|n| n.text.trim().eq_ignore_ascii_case("true"))
 }
@@ -220,9 +276,15 @@ pub(crate) fn conversation_of(item: &Node) -> String {
 
 /// The message in an item element, when it has an id.
 fn read_item(item: &Node) -> Option<GraphMessage> {
-    let id_node = item.child_in(TYPES, "ItemId")?;
-    let id = id_node.attribute("Id").filter(|id| valid_id(id))?;
-    let change_key = id_node.attribute("ChangeKey").filter(|key| valid_id(key)).unwrap_or_default();
+    read_item_as(item, None)
+}
+
+/// [`read_item`], the item taken to be `known` when it doesn't say its own id: one asked for by
+/// that id with `GetItem`, answered in the order asked ([`GetItemListed`]).
+fn read_item_as(item: &Node, known: Option<&str>) -> Option<GraphMessage> {
+    let id_node = item.child_in(TYPES, "ItemId");
+    let id = id_node.and_then(|n| n.attribute("Id")).filter(|id| valid_id(id)).or(known.filter(|id| valid_id(id)))?;
+    let change_key = id_node.and_then(|n| n.attribute("ChangeKey")).filter(|key| valid_id(key)).unwrap_or_default();
     let importance = match item.child_in(TYPES, "Importance").map_or("", |n| n.text.trim()) {
         "Low" => Importance::Low,
         "High" => Importance::High,
@@ -240,10 +302,21 @@ fn read_item(item: &Node) -> Option<GraphMessage> {
         .map(|c| c.children.iter().take(MAX_CATEGORIES).map(|s| line(&s.text, MAX_CATEGORY)).filter(|s| !s.is_empty()).collect())
         .unwrap_or_default();
     let message_id = line(item.child_in(TYPES, "InternetMessageId").map_or("", |n| n.text.as_str()), MAX_SUBJECT);
+    // Past what is kept of a list, or a recipient left out, what it said is left out; and so is the
+    // end of a subject past what is kept of one (#566).
+    let listed = |name: &str| item.child_in(TYPES, name).map_or(0, |list| list.children.len());
+    let (to, cc) = (people(item, "ToRecipients"), people(item, "CcRecipients"));
+    // (A subject longer than the XML reader keeps of a text comes with none.)
+    let (subject, subject_cut) = item.child_in(TYPES, "Subject").map_or(("", false), |n| (n.text.as_str(), n.text_cut));
+    let cut = to.len() < listed("ToRecipients")
+        || cc.len() < listed("CcRecipients")
+        || subject_cut
+        || line(subject, MAX_SUBJECT + 1).chars().count() > MAX_SUBJECT;
+    let categories_cut = listed("Categories") > MAX_CATEGORIES;
     Some(GraphMessage {
         server: ServerMessage {
             id: id.to_owned(),
-            read: flag(item, "IsRead"),
+            read: read_said(item, "IsRead"),
             flag: status,
             categories,
             importance,
@@ -256,16 +329,210 @@ fn read_item(item: &Node) -> Option<GraphMessage> {
             ..ServerMessage::default()
         },
         message_id: message_id.trim_start_matches('<').trim_end_matches('>').to_owned(),
-        subject: line(item.child_in(TYPES, "Subject").map_or("", |n| n.text.as_str()), MAX_SUBJECT),
+        subject: line(subject, MAX_SUBJECT),
         from: people(item, "From").into_iter().next().unwrap_or_default(),
-        to: people(item, "ToRecipients"),
-        cc: people(item, "CcRecipients"),
+        to,
+        cc,
         sent: time(item, "DateTimeSent"),
         received: time(item, "DateTimeReceived"),
         preview: line(item.child_in(TYPES, "Preview").map_or("", |n| n.text.as_str()), MAX_PREVIEW),
-        has_attachments: flag(item, "HasAttachments"),
+        // Nothing said (an element left out) is no answer, as with Graph and JMAP (#575).
+        has_attachments: item.child_in(TYPES, "HasAttachments").map(|_| flag(item, "HasAttachments")),
         draft: item.child_in(TYPES, "IsDraft").map(|n| n.text.trim().eq_ignore_ascii_case("true")),
+        // Absent when the element is left out, so a draft already here keeps what it has.
+        delivery_receipt: item.child_in(TYPES, "IsDeliveryReceiptRequested").map(|n| n.text.trim().eq_ignore_ascii_case("true")),
+        cut,
+        categories_cut,
     })
+}
+
+/// Most items one `GetItem` asks the recipients of.
+pub const MAX_RECIPIENTS_ASKED: usize = 100;
+
+/// The people a message was sent to, as [`GetItemRecipients`] reads them.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Recipients {
+    /// The item's id.
+    pub id: String,
+    /// `ToRecipients`.
+    pub to: Vec<Address>,
+    /// `CcRecipients`.
+    pub cc: Vec<Address>,
+    /// Some of them were left out, past what is kept of a list or as a recipient that can't be
+    /// kept: a rule can't tell from them who it was sent to (#566).
+    pub cut: bool,
+}
+
+impl std::fmt::Debug for Recipients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recipients").field("to", &self.to.len()).field("cc", &self.cc.len()).field("cut", &self.cut).finish()
+    }
+}
+
+/// A `GetItem` of the items with these ids in the `IdOnly` shape, with these properties asked for
+/// by name: what [`GetItemRecipients`] and [`GetItemListed`] send.
+fn get_item_by_ids(ids: &[String], fields: &[&str]) -> Element {
+    let extra = fields.iter().fold(Element::new("t:AdditionalProperties"), |all, name| all.child(Element::new("t:FieldURI").attr("FieldURI", name)));
+    let shape = Element::new("m:ItemShape").child(Element::new("t:BaseShape").text("IdOnly")).child(extra);
+    let ids = ids.iter().fold(Element::new("m:ItemIds"), |all, id| all.child(Element::new("t:ItemId").attr("Id", id)));
+    Element::new("m:GetItem").child(shape).child(ids)
+}
+
+/// The first `most` of `ids` that are ids.
+fn ids_to_ask(ids: &[String], most: usize) -> Vec<String> {
+    ids.iter().filter(|id| valid_id(id)).take(most).cloned().collect()
+}
+
+/// What a `GetItem` answered of one item.
+enum Answered<'n> {
+    Item(&'n Node),
+    /// `ErrorItemNotFound`: it went after it was listed.
+    Gone,
+    /// Another error of its own, or an answer with no item in it.
+    Unanswered,
+}
+
+/// What a `GetItem` answered of each of `ids`, in the order asked. A busy server is
+/// [`Error::Busy`] for the lot.
+fn answered<'i, 'n>(ids: &'i [String], reply: &'n Reply) -> Result<Vec<(&'i str, Answered<'n>)>, Error> {
+    let messages = reply.messages("GetItem")?;
+    let mut out = Vec::with_capacity(ids.len());
+    for (id, message) in ids.iter().zip(&messages) {
+        let answer = match message.ok() {
+            Ok(node) => node
+                .child_in(MESSAGES, "Items")
+                .and_then(|items| items.children.iter().find(|c| *c.namespace == *TYPES))
+                .map_or(Answered::Unanswered, Answered::Item),
+            Err(busy @ Error::Busy { .. }) => return Err(busy),
+            Err(Error::Server(ResponseCode::ItemNotFound)) => Answered::Gone,
+            Err(_) => Answered::Unanswered,
+        };
+        out.push((id.as_str(), answer));
+    }
+    Ok(out)
+}
+
+/// The request `GetItem` for the recipients of several items: for a server whose `SyncFolderItems`
+/// won't give them ([`Shape::Bare`], #1349), or leaves them out (Exchange 2013 to 2019, #1151).
+#[derive(Clone, PartialEq, Eq)]
+pub struct GetItemRecipients {
+    ids: Vec<String>,
+}
+
+impl std::fmt::Debug for GetItemRecipients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetItemRecipients").field("ids", &self.ids.len()).finish()
+    }
+}
+
+impl GetItemRecipients {
+    /// Asks for the items with these ids, the first [`MAX_RECIPIENTS_ASKED`] of them that are ids.
+    pub fn new(ids: &[String]) -> Self {
+        Self { ids: ids_to_ask(ids, MAX_RECIPIENTS_ASKED) }
+    }
+
+    /// Whether there is nothing to ask.
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The operation as the schema has it: `ItemShape` (`IdOnly` and the two lists), `ItemIds`.
+    pub fn element(&self) -> Element {
+        get_item_by_ids(&self.ids, &["message:ToRecipients", "message:CcRecipients"])
+    }
+
+    /// The recipients of each item the server answered for, in the order asked; an item it answered
+    /// with an error of its own (gone since, say) is left out. A busy server is [`Error::Busy`] for
+    /// the lot.
+    pub fn answer(&self, reply: &Reply) -> Result<Vec<Recipients>, Error> {
+        let found = answered(&self.ids, reply)?.into_iter().filter_map(|(id, answer)| {
+            let Answered::Item(item) = answer else { return None };
+            let listed = |name: &str| item.child_in(TYPES, name).map_or(0, |list| list.children.len());
+            let (to, cc) = (people(item, "ToRecipients"), people(item, "CcRecipients"));
+            let cut = to.len() < listed("ToRecipients") || cc.len() < listed("CcRecipients");
+            Some(Recipients { id: id.to_owned(), to, cc, cut })
+        });
+        Ok(found.collect())
+    }
+}
+
+/// Most items one `GetItem` asks for what a list shows of ([`GetItemListed`]).
+pub const MAX_LISTED_ASKED: usize = 100;
+
+/// What [`GetItemListed`] read: the messages the server answered for, and the ids it said are gone.
+#[derive(Default)]
+pub struct Listed {
+    /// The messages the server answered for, in the order asked.
+    pub messages: Vec<GraphMessage>,
+    /// The ids it answered `ErrorItemNotFound` for: gone since they were listed.
+    pub gone: Vec<String>,
+}
+
+/// The request `GetItem` for what a list shows of several items (their subject, sender, times,
+/// size, read and draft state, recipients and categories): for a server that gives only their ids
+/// in a folder's changes ([`Shape::Ids`]). `IdOnly` and the properties by name, so that no body
+/// comes with them, and only what Exchange 2010's schema has (no preview, no flag).
+#[derive(Clone, PartialEq, Eq)]
+pub struct GetItemListed {
+    ids: Vec<String>,
+    preview: bool,
+}
+
+impl std::fmt::Debug for GetItemListed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetItemListed").field("ids", &self.ids.len()).field("preview", &self.preview).finish()
+    }
+}
+
+impl GetItemListed {
+    /// Asks for the items with these ids, the first [`MAX_LISTED_ASKED`] of them that are ids.
+    pub fn new(ids: &[String]) -> Self {
+        Self { ids: ids_to_ask(ids, MAX_LISTED_ASKED), preview: false }
+    }
+
+    /// Asks for the preview and the flag too: of a server that knows them (Exchange 2013 and
+    /// later), which would otherwise be left out of what the list shows.
+    pub fn with_preview(self, preview: bool) -> Self {
+        Self { preview, ..self }
+    }
+
+    /// Whether there is nothing to ask.
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The operation as the schema has it: `ItemShape` (`IdOnly` and what a list shows, with the
+    /// preview and the flag when [`GetItemListed::with_preview`]), `ItemIds`.
+    pub fn element(&self) -> Element {
+        const NAMED: [&str; 7] = [
+            "item:Subject",
+            "message:IsRead",
+            "item:IsDraft",
+            "item:HasAttachments",
+            "message:ToRecipients",
+            "message:CcRecipients",
+            "item:Categories",
+        ];
+        let preview: &[&str] = if self.preview { &["item:Preview", "item:Flag"] } else { &[] };
+        let fields: Vec<&str> = LISTED.iter().chain(NAMED.iter()).chain(preview).copied().collect();
+        get_item_by_ids(&self.ids, &fields)
+    }
+
+    /// The messages the server answered for, in the order asked, each by the id it was asked by
+    /// when it doesn't say its own, and the ids it said are gone (`ErrorItemNotFound`). One it
+    /// answered with another error of its own is in neither. A busy server is [`Error::Busy`] for
+    /// the lot.
+    pub fn answer(&self, reply: &Reply) -> Result<Listed, Error> {
+        let mut out = Listed::default();
+        for (id, answer) in answered(&self.ids, reply)? {
+            match answer {
+                Answered::Item(item) => out.messages.extend(read_item_as(item, Some(id))),
+                Answered::Gone => out.gone.push(id.to_owned()),
+                Answered::Unanswered => {}
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Most items one `GetItem` asks the conversation of.

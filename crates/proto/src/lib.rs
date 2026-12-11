@@ -17,6 +17,10 @@ use mailcraft_i18n::{Arg, Text, said};
 
 pub mod imap;
 mod line;
+mod oauthbearer;
+pub use line::DamagedStream;
+pub use oauthbearer::SaslFailure;
+pub(crate) use oauthbearer::{FAILURE_ANSWER, oauthbearer};
 pub mod smtp;
 
 #[cfg(test)]
@@ -51,6 +55,13 @@ impl ProtoError {
             ProtoError::Rejected(why) => said!("the server said: {reason}", reason = Arg::said(why.clone())),
             ProtoError::Auth(why) => said!("sign-in failed: {reason}", reason = Arg::said(why.clone())),
         }
+    }
+
+    /// Whether the server refused a token sign-in because the token doesn't cover mail (RFC 7628
+    /// §3.2.2's `insufficient_scope`): a renewed token won't either, only a fresh sign-in that
+    /// allows it. Told by our own words, never by anything the server wrote.
+    pub fn is_scope_missing(&self) -> bool {
+        matches!(self, ProtoError::Auth(why) if why.template == oauthbearer::scope_missing_said().template)
     }
 
     /// Why, without the kind of trouble before it.

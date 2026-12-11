@@ -25,7 +25,8 @@
 //!    complete listing matches it by path (a special folder by its kind, any other by its name
 //!    under the folder it is in, as `graph_mail::adopt` does), so its favourite mark and the
 //!    rules that file into it stay. It is never made on the server; one that the listing doesn't
-//!    have goes ([`sweep_unlisted`]).
+//!    have goes ([`sweep_unlisted`]), and so does one whose name, cleaned, is more than one
+//!    folder's in its place, on the server or here (#454): which one it was can't be told.
 
 use std::collections::HashSet;
 
@@ -54,7 +55,9 @@ fn has_imap_microsoft(s: &Session) -> Option<&'static str> {
 /// message held in the Outbox waits for its owner, not for a run.
 pub fn waiting(s: &Session, account: Id) -> usize {
     let mb = &s.mailbox;
-    let outbox = mb.folder_of_kind(account, FolderKind::Outbox).map_or(0, |f| mb.messages_in(f).filter(|m| m.held.is_empty()).count());
+    let now = s.now();
+    let outbox =
+        mb.folder_of_kind(account, FolderKind::Outbox).map_or(0, |f| mb.messages_in(f).filter(|m| m.held.is_empty() && !m.waits_until(now)).count());
     outbox.saturating_add(left_behind(s, account))
 }
 
@@ -241,13 +244,18 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
     done.dropped = drop.len();
     // The drafts: in Drafts, waiting to go up as the server's (made there with a marker of their own).
     done.drafts = unsent.len();
+    let tag = mb.draft_tag();
     for id in &unsent {
         let m = mb.message_mut(*id).map_err(|e| fail(e.to_string()))?;
         if let Some(d) = drafts {
             m.folder = d;
         }
-        m.server_draft =
-            Some(mailcraft_model::sync::ServerDraft { marker: super::graph_drafts::marker(*id, now), pending: true, saves: 1, ..Default::default() });
+        m.server_draft = Some(mailcraft_model::sync::ServerDraft {
+            marker: super::graph_drafts::marker(&tag, *id, now),
+            pending: true,
+            saves: 1,
+            ..Default::default()
+        });
     }
     // What only is here, in a local folder.
     let in_leaving = mb.messages.values().filter(|m| leaving.contains(&m.folder)).count();
@@ -260,7 +268,7 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
         for folder in mb.folders.iter_mut().filter(|f| leaving.contains(&f.id)) {
             folder.account = kept.account;
             if tops.contains(&folder.id) {
-                folder.parent = Some(kept.folder);
+                folder.set_parent(Some(kept.folder));
             }
         }
         for m in mb.messages.values_mut().filter(|m| m.folder == kept.folder || leaving.contains(&m.folder)) {
@@ -277,6 +285,7 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
         f.uid_validity = 0;
         f.uid_seen = 0;
         f.uid_from = 0;
+        f.uid_gaps.clear();
         f.server = None;
         f.awaiting_listing = f.kind == FolderKind::Custom && was_on_server;
     }
@@ -285,7 +294,12 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
     let a = mb.account_mut(account).map_err(|e| fail(e.to_string()))?;
     a.kind = AccountKind::Microsoft;
     (a.incoming, a.outgoing) = (None, None);
+    // (Microsoft keeps its calendars through Graph: no calendar and contacts server of its own.
+    // What one gave is kept as the mailbox's own, #2280 review.)
+    let dav_collections: Vec<String> = a.dav.take().into_iter().flat_map(|d| d.collections).map(|c| c.href).collect();
     a.graph_switch = GraphSwitch::NotAsked;
+    mb.keep_dav_as_own(account, &dav_collections);
+    super::dav_sync::forget_server(s, account);
     // What the session kept of the messages that went.
     let mb = &s.mailbox;
     s.sel.messages.retain(|id| mb.messages.contains_key(id));
@@ -307,26 +321,48 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
 }
 
 /// Where the local folder for what only was here of `of` is.
-struct Kept {
-    account: Id,
-    folder: Id,
+pub(super) struct Kept {
+    pub(super) account: Id,
+    pub(super) folder: Id,
 }
 
 /// The local folder `Kept from <address>` at the top of the first account on this computer (one
-/// called "On this computer" is made when the mailbox has none), made for the switch.
-fn kept_folder(mb: &mut Mailbox, of: &Account) -> Result<Kept, CmdError> {
+/// called "On this computer" is made when the mailbox has none), made for the switch, and for what
+/// only is here in an Exchange server account's folder that its list leaves out (#747).
+pub(super) fn kept_folder(mb: &mut Mailbox, of: &Account) -> Result<Kept, CmdError> {
     let local = mb.local_account();
-    let base = clean_name(&format!("Kept from {}", if of.email.trim().is_empty() { of.name.as_str() } else { of.email.trim() }))
-        .unwrap_or_else(|| "Kept from the switch".into());
-    // (A slash parts names of a folder on this computer; an address has none, a name may.)
-    let base = base.replace('/', "-");
-    let taken = |mb: &Mailbox, name: &str| mb.folders.iter().any(|f| f.account == local && f.parent.is_none() && f.name.eq_ignore_ascii_case(name));
+    let base = kept_name(of);
+    let taken = |mb: &Mailbox, name: &str| mb.folders.iter().any(|f| f.account == local && f.parent.is_none() && same_name(&f.name, name));
     let name = (1..=100)
         .map(|n| if n == 1 { base.clone() } else { format!("{base} ({n})") })
         .find(|name| !taken(mb, name))
         .ok_or_else(|| fail("there is no free name for a local folder"))?;
     let folder = mb.add_folder(local, None, &name).map_err(|e| fail(e.to_string()))?;
     Ok(Kept { account: local, folder })
+}
+
+/// [`kept_folder`], but one already at the top of the local account under that name is used again
+/// (#747: an Exchange server account's Outbox may be left out of its list more than once).
+pub(super) fn kept_folder_again(mb: &mut Mailbox, of: &Account) -> Result<Kept, CmdError> {
+    let local = mb.local_account();
+    let base = kept_name(of);
+    match mb.folders.iter().find(|f| f.account == local && f.parent.is_none() && same_name(&f.name, &base)) {
+        Some(f) => Ok(Kept { account: local, folder: f.id }),
+        None => kept_folder(mb, of),
+    }
+}
+
+/// Two folder names that are one to the mailbox: Unicode case aside, as `Mailbox::name_taken` has it.
+fn same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
+/// `Kept from <address>` (or the account's name), as a folder on this computer may be called.
+fn kept_name(of: &Account) -> String {
+    let base = clean_name(&format!("Kept from {}", if of.email.trim().is_empty() { of.name.as_str() } else { of.email.trim() }))
+        .unwrap_or_else(|| "Kept from the switch".into());
+    // (A slash parts names of a folder on this computer; an address has none, a name may.)
+    base.replace('/', "-")
 }
 
 /// After a complete listing of `account`: a folder that was on its IMAP server and that the

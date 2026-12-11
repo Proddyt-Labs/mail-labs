@@ -131,6 +131,13 @@ impl State {
                 }
                 continue;
             };
+            if self.exchange2010 && id.attribute("ChangeKey").is_none_or(str::is_empty) {
+                messages.push_str(&error_message("UpdateItem", "ErrorChangeKeyRequiredForWriteOperations"));
+                if first.is_empty() {
+                    first = "ErrorChangeKeyRequiredForWriteOperations".into();
+                }
+                continue;
+            }
             if resolution == "NeverOverwrite"
                 && let Some(key) = id.attribute("ChangeKey")
                 && self.items.get(at).is_some_and(|i| i.change_key != key)
@@ -180,6 +187,9 @@ impl State {
                         item.importance = v;
                     }
                     "item:Flag" => {
+                        if self.exchange2010 {
+                            return Err(invalid("the schema has no item:Flag"));
+                        }
                         if self.lacks_flag {
                             messages.push_str(&error_message("UpdateItem", "ErrorInvalidPropertyForOperation"));
                             if first.is_empty() {
@@ -230,6 +240,14 @@ impl State {
                             _ => return Err(invalid("IsReadReceiptRequested is true or false")),
                         };
                     }
+                    "message:IsDeliveryReceiptRequested" => {
+                        let v = value("IsDeliveryReceiptRequested").ok_or_else(|| invalid("IsDeliveryReceiptRequested is missing"))?;
+                        item.delivery_receipt = match v.text.trim() {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(invalid("IsDeliveryReceiptRequested is true or false")),
+                        };
+                    }
                     other => return Err(invalid(format!("{other} is no property this stand-in updates"))),
                 }
             }
@@ -252,6 +270,20 @@ impl State {
             }
         }
         Ok((200, first, response("UpdateItem", &messages)))
+    }
+
+    /// Whether the folder `id` is in the mailbox's archive (#1818): under its `archiveroot`.
+    fn in_archive(&self, id: &str) -> bool {
+        let mut at = id.to_owned();
+        // (Bounded: a stand-in's folders could be made to loop.)
+        for _ in 0..64 {
+            let Some(folder) = self.folders.iter().find(|f| f.id == at) else { return false };
+            if folder.distinguished == "archiveroot" {
+                return true;
+            }
+            at.clone_from(&folder.parent);
+        }
+        false
     }
 
     /// Moves the item at `at` into `folder` under a new id, as the service does.
@@ -283,10 +315,14 @@ impl State {
             Check::is(r, MESSAGES, "ReturnNewItemIds", &[])?;
         }
         let Some(folder) = self.folder_of(to)? else { return no(name, "ErrorFolderNotFound") };
+        let into_archive = self.in_archive(&folder.id);
         let mut messages = String::new();
         let mut first = String::new();
         for (id, _) in ids {
+            // (Into another mailbox, between the mailbox and its archive, Exchange says no new id.)
+            let across = self.at(&id).and_then(|at| self.items.get(at)).is_some_and(|item| self.in_archive(&item.folder) != into_archive);
             let (code, inner) = match self.at(&id).and_then(|at| self.relocate(at, &folder, name == "CopyItem")) {
+                Some(_) if across => ("NoError", ok_message(name, "<m:Items/>")),
                 Some(item) => ("NoError", ok_message(name, &format!("<m:Items><t:Message>{}</t:Message></m:Items>", item_id_xml(&item)))),
                 None => ("ErrorItemNotFound", error_message(name, "ErrorItemNotFound")),
             };
@@ -376,6 +412,7 @@ impl State {
             cc: Vec::new(),
             reply_to: Vec::new(),
             read_receipt: false,
+            delivery_receipt: false,
             received: "2026-10-14T16:00:00Z".into(),
             sent: "2026-10-14T16:00:00Z".into(),
             read: true,
@@ -393,6 +430,7 @@ impl State {
             files: Vec::new(),
             mime: Vec::new(),
             conversation: String::new(),
+            element: "Message".into(),
         };
         if let Some(mime) = message.child_in(TYPES, "MimeContent") {
             let bytes = crate::b64::decode(&mime.text, 64 << 20).ok_or_else(|| invalid("MimeContent is Base64"))?;
@@ -405,6 +443,13 @@ impl State {
             item.subject = header("Subject");
             item.message_id = header("Message-ID");
             item.mime = bytes;
+            if let Some(flag) = message.child_in(TYPES, "IsDeliveryReceiptRequested") {
+                item.delivery_receipt = match flag.text.trim() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(invalid("IsDeliveryReceiptRequested is true or false")),
+                };
+            }
         } else {
             let order = [
                 "Subject",
@@ -416,6 +461,7 @@ impl State {
                 "CcRecipients",
                 "BccRecipients",
                 "IsReadReceiptRequested",
+                "IsDeliveryReceiptRequested",
                 "ReplyTo",
             ];
             let parts = Check::children(message, TYPES, &order)?;
@@ -450,7 +496,12 @@ impl State {
                 Some("true") => true,
                 Some(_) => return Err(invalid("IsReadReceiptRequested is true or false")),
             };
-            item.reply_to = parts.get(9).copied().flatten().map(people_of).unwrap_or_default();
+            item.delivery_receipt = match parts.get(9).copied().flatten().map(|n| n.text.trim()) {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => return Err(invalid("IsDeliveryReceiptRequested is true or false")),
+            };
+            item.reply_to = parts.get(10).copied().flatten().map(people_of).unwrap_or_default();
             item.preview = item.body.1.chars().take(200).collect();
             item.message_id = format!("<{}@example.org>", self.issued.saturating_add(1));
         }
@@ -466,6 +517,10 @@ impl State {
             let out = if item.mime.is_empty() { format!("Subject: {}\r\n\r\n{}", item.subject, item.body.1).into_bytes() } else { item.mime.clone() };
             self.outgoing.push(out);
             item.draft = false;
+        }
+        if disposition == "SendOnly" {
+            // Sent and not kept: no copy in Sent Items.
+            return yes("CreateItem", "<m:Items/>");
         }
         let xml = item_id_xml(&item);
         self.item_log.push(ItemLog { rev: self.rev, folder: folder.id, id: item.id.clone(), kind: ItemChange::Create });

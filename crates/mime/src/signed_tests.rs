@@ -5,7 +5,7 @@
 
 use proptest::prelude::*;
 
-use crate::{SignedKind, signed_parts};
+use crate::{Sender, SignedKind, sender, signed_parts};
 
 const DETACHED: &[u8] = include_bytes!("../../smime/testdata/detached.eml");
 const OPAQUE: &[u8] = include_bytes!("../../smime/testdata/opaque.eml");
@@ -88,6 +88,12 @@ fn several_senders_are_told() {
     assert!(!signed_parts(both.as_bytes()).unwrap_or_else(|| panic!("signed")).one_from);
     let twice = String::from_utf8_lossy(DETACHED).replacen("From: alice@smime.example", "From: alice@smime.example\r\nFrom: mallory@example.org", 1);
     assert!(!signed_parts(twice.as_bytes()).unwrap_or_else(|| panic!("signed")).one_from);
+    // #2420: who sent a message, or an entity inside an encryption, which usually names nobody.
+    assert_eq!(sender(DETACHED), Sender::One("alice@smime.example".into()));
+    assert_eq!(sender(both.as_bytes()), Sender::Unclear);
+    assert_eq!(sender(twice.as_bytes()), Sender::Unclear);
+    assert_eq!(sender(b"Content-Type: text/plain\r\n\r\nFrom: alice@smime.example\r\n"), Sender::Missing);
+    assert_eq!(sender(b"From: \r\n\r\n"), Sender::Unclear);
 }
 
 const OPAQUE_FILES: &[u8] = include_bytes!("../../smime/testdata/opaque-files.eml");
@@ -184,6 +190,7 @@ proptest! {
     #[test]
     fn any_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
         let _ = signed_parts(&bytes);
+        let _ = sender(&bytes);
     }
 
     #[test]

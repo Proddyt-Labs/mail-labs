@@ -10,12 +10,14 @@ use std::sync::Arc;
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 use mailcraft_engine::list::Row;
 use mailcraft_engine::{Drawn, Filter, Pane, SortBy};
-use mailcraft_model::{FlagStatus, FolderKind, Id, Importance, Message};
+use mailcraft_model::{FlagStatus, Id, Importance, Message};
 use serde_json::json;
 
 use crate::theme::{Tokens, paint_clipped, regular, semibold};
+use crate::widgets::{OVERLAY_SCROLL_INSET, overlay_scroll_style, scroll_ink};
 use crate::{MailApp, icons};
 
+pub(crate) mod columns;
 mod server_rows;
 
 /// What a drag out of the message list carries: the messages to file in the folder they are
@@ -57,11 +59,6 @@ const SCROLL_TRACK: f32 = 17.0;
 const SCROLL_MARGIN: f32 = 5.0;
 /// The scroll bar's handle, in the middle of its lane.
 const SCROLL_HANDLE: f32 = 9.0;
-/// Where scroll bars float over what they scroll (a Mac's): the handle, a little wider while the
-/// pointer is on it, and how far it keeps from the list's right edge.
-const OVERLAY_HANDLE: f32 = 7.0;
-const OVERLAY_HANDLE_HOVERED: f32 = 9.0;
-const OVERLAY_MARGIN: f32 = 2.0;
 /// The ends of the lane, each with an arrow in it: the handle travels between them.
 const SCROLL_END: f32 = 19.0;
 /// The time ends this far from a row's right end. What is right of it is the flag's column.
@@ -132,22 +129,35 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
     }
     let frame = egui::Frame::NONE.fill(t.surface).stroke(Stroke::new(1.0, t.border));
     if pane == Pane::Bottom {
-        let h = (ui.available_height() * 0.42).clamp(140.0, 520.0);
-        egui::Panel::top("message_list")
-            .default_size(h)
-            .size_range(120.0..=(ui.available_height() - 140.0).max(160.0))
+        let max = (ui.available_height() - 140.0).max(160.0);
+        let h = if app.ui.list_height > 0.0 { app.ui.list_height } else { (ui.available_height() * 0.42).clamp(140.0, 520.0) };
+        // The splitter under the list: egui names a panel's resize handle after the panel.
+        let splitter = ui.scope_id().with_salt(egui::IdSalt::new("message_list")).with("__resize");
+        let shown = egui::Panel::top("message_list")
+            .default_size(h.min(max))
+            .size_range(120.0..=max)
             .resizable(true)
             .frame(frame)
             .show(ui, |ui| list(app, ui));
+        app.hit.add("messageList", 0, shown.response.rect);
+        // Only the owner's resize of the splitter changes the height kept, by a drag (its last frame
+        // included) or through assistive technology: a window too short for it lays the list out
+        // shorter, and that isn't kept (#1372).
+        let dragged = ui.ctx().read_response(splitter).is_some_and(|r| r.dragged() || r.drag_stopped());
+        if dragged || splitter_asked(ui, splitter) {
+            app.ui.list_height = shown.response.rect.height();
+        }
     } else {
         let max = (ui.available_width() - 260.0).max(260.0);
+        restore_pane_width(ui, "message_list", app.ui.list_width.min(max));
         let shown = egui::Panel::left("message_list")
             .default_size(app.ui.list_width.min(max))
             .size_range(240.0..=max)
             .resizable(true)
             .frame(frame)
             .show(ui, |ui| list(app, ui));
-        app.ui.list_width = shown.response.rect.width();
+        app.hit.add("messageList", 0, shown.response.rect);
+        keep_pane_width(ui, "message_list", &mut app.ui.list_width, shown.response.rect.width());
     }
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.surface)).show(ui, |ui| {
         if composing {
@@ -161,11 +171,42 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
     // Enter on a selected draft goes on writing it (#651). Only a new press that is the main
     // window's, with nothing focused: not a text field's, nor a dialog's.
     if !composing && app.session.sel.messages.len() == 1 {
-        let draft = app.session.sel.focus().and_then(|id| app.session.mailbox.messages.get(&id)).is_some_and(|m| m.draft);
+        let draft = app.session.reading().and_then(|id| app.session.mailbox.messages.get(&id)).is_some_and(|m| m.draft);
         if draft && crate::keys::take_enter_alone(ui.ctx(), ui.layer_id()) {
             let _ = app.run("mail.editDraft", json!({}));
         }
     }
+}
+
+/// Before a left pane is shown: if the window has squeezed it narrower than the width the owner
+/// chose (`kept`), forget egui's own memory of its width, so the pane starts again from `kept`
+/// (limited for drawing by its range and the room there is) and grows back with the window.
+pub(crate) fn restore_pane_width(ui: &Ui, panel: &'static str, kept: f32) {
+    let id = ui.scope_id().with_salt(egui::IdSalt::new(panel));
+    let dragging = ui.ctx().read_response(id.with("__resize")).is_some_and(|r| r.dragged());
+    let drawn = ui.data(|d| d.get_temp::<f32>(id.with("__drawn")));
+    if !dragging && drawn.is_some_and(|w| (w - kept).abs() > 0.5) {
+        ui.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(id));
+    }
+}
+
+/// After a left pane is shown, `drawn` wide: only the owner's resize (a drag, its last frame
+/// included, or assistive technology) changes the width kept; a window too small for it draws the
+/// pane narrower, and that isn't kept.
+pub(crate) fn keep_pane_width(ui: &Ui, panel: &'static str, kept: &mut f32, drawn: f32) {
+    let id = ui.scope_id().with_salt(egui::IdSalt::new(panel));
+    let resize = id.with("__resize");
+    if ui.ctx().read_response(resize).is_some_and(|r| r.dragged() || r.drag_stopped()) || splitter_asked(ui, resize) {
+        *kept = drawn;
+    }
+    ui.data_mut(|d| d.insert_temp(id.with("__drawn"), drawn));
+}
+
+/// Whether assistive technology asked the splitter `id` this frame to move (AccessKit's Increment,
+/// Decrement or SetValue, which egui's panel answers by resizing).
+fn splitter_asked(ui: &Ui, id: egui::Id) -> bool {
+    use egui::accesskit::Action;
+    ui.input(|i| [Action::Increment, Action::Decrement, Action::SetValue].into_iter().any(|a| i.has_accesskit_action_request(id, a)))
 }
 
 /// A row and the line under it: 72 with one line of preview (15 clear above the sender's
@@ -178,6 +219,19 @@ fn row_height(preview_lines: u8) -> f32 {
         n => ROW_H + f32::from(n - 1) * PREVIEW_PITCH,
     }
 }
+
+/// How far down a row's two lines go when there is nothing to preview: half the room the preview
+/// lines would have had, so that the sender and the subject sit in the middle of the row.
+fn empty_preview_drop(preview_lines: u8) -> f32 {
+    match preview_lines.min(3) {
+        0 => 0.0,
+        n => (PREVIEW_FIRST + f32::from(n - 1) * PREVIEW_PITCH) / 2.0,
+    }
+}
+
+/// How long, in seconds, a row's two lines take to move when its preview comes or goes, as when a
+/// message's body arrives.
+const EMPTY_PREVIEW_EASE: f32 = 0.2;
 
 /// A row of the single-line list: the sender, the subject, the marks and the time on one line.
 const ONE_LINE_H: f32 = 32.0;
@@ -205,6 +259,24 @@ fn tightening(tight: bool, one_line: bool) -> f32 {
     }
 }
 
+/// What a row gives up in a dense look ([`Tokens::dense`], Classic Light, #1203), on top of
+/// tighter spacing and in the same way: half above the sender and half under the last line.
+const DENSE_ONE_LINE: f32 = 4.0;
+const DENSE_ROWS: f32 = 8.0;
+
+/// How wide the bar in the accent is down a selected row's left edge ([`Tokens::row_bar`]).
+const ROW_BAR_W: f32 = 3.0;
+
+/// How much shorter a row is in all: tighter spacing (`tight`) and a dense look (`dense`).
+fn row_tightening(tight: bool, dense: bool, one_line: bool) -> f32 {
+    let look = match (dense, one_line) {
+        (false, _) => 0.0,
+        (true, true) => DENSE_ONE_LINE,
+        (true, false) => DENSE_ROWS,
+    };
+    tightening(tight, one_line) + look
+}
+
 /// A group heading of the list in the interface language: the engine's dates (`Today`) are
 /// names the catalogue has, and so is the heading of what is pinned.
 /// The owner's category names are drawn as they are spelt, never through the catalogue.
@@ -220,6 +292,56 @@ fn group_name(group: &str, category: bool) -> &str {
     }
 }
 
+/// A group's heading on the list (#929): a chevron that shows whether the group is open, its
+/// name, and for a collapsed group how many messages it has. The heading is the switch for its
+/// group and nothing else: a click anywhere on it turns it over, by the pointer or from the
+/// keyboard, and it selects no message. A collapsed group's row is drawn selected while the
+/// keyboard is on it, which is what Right expands.
+#[allow(clippy::too_many_arguments)]
+fn group_heading(app: &mut MailApp, ui: &mut Ui, row: &Row, group: &str, gr: Rect, drawn: &Drawn, focus: Option<(Id, u16)>, t: &Tokens) {
+    let name = group_name(group, row.category);
+    // A heading is a switch only where the groups collapse (#929): with them turned off, under
+    // categories (a message is listed under each of its own) and during a search, a click would
+    // send a command the engine refuses, so the heading is drawn and left alone. Pinned and
+    // "No category" carry no category of their own and would otherwise look clickable there.
+    if row.category || !app.session.groups_collapse() {
+        paint_clipped(ui.painter(), pos2(gr.min.x + 16.0, gr.center().y + 3.0), gr.width() - 22.0, name, semibold(GROUP_TEXT), t.group_label);
+        return;
+    }
+    // (Collapsed, it says how many messages it has: `folded` counts the list's rows.)
+    let label = match row.folded.map(|_| row.members.len()) {
+        Some(n) => crate::i18n::fmt(&tln!(n, "{name} ({n} message)", "{name} ({n} messages)"), &[("name", name), ("n", &n.to_string())]),
+        None => name.to_string(),
+    };
+    let resp = ui.interact(gr, ui.scope_id().with(("group_heading", row.id, row.copy)), Sense::click());
+    let folded = row.folded.is_some();
+    if folded && drawn.shows(row) {
+        ui.painter().rect_filled(gr, 4.0, if focus == Some((row.id, row.copy)) { t.selection } else { t.selection_unfocused });
+    } else if resp.hovered() {
+        // A heading is the switch for its group whether the group is open or collapsed (#929),
+        // so it lights under the pointer either way.
+        ui.painter().rect_filled(gr, 4.0, t.hover);
+    }
+    // Reached with Tab or the arrow keys (Enter or Space turns it over): where the keyboard is.
+    if resp.has_focus() {
+        ui.painter().rect_stroke(gr, 4.0, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    }
+    let c = pos2(gr.min.x + 8.0, gr.center().y + 2.0);
+    crate::nav::chevron(ui.painter(), c, 3.5, !folded, t.group_label);
+    paint_clipped(ui.painter(), pos2(gr.min.x + 16.0, gr.center().y + 3.0), gr.width() - 22.0, &label, semibold(GROUP_TEXT), t.group_label);
+    app.hit.add("groupHeading", row.id, gr);
+    // For a screen reader: the group, and whether it is open.
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_expanded(!folded));
+    // A heading is the switch for its group and nothing else (#929): a click anywhere on it, by
+    // the pointer or from the keyboard and a screen reader, turns it over. A double-click, as
+    // classic Outlook has it, turns it over once: the second press of it is left alone.
+    if resp.clicked() && !resp.double_clicked() {
+        let id = if folded { "view.expandGroup" } else { "view.collapseGroup" };
+        let _ = app.run(id, json!({"group": group}));
+    }
+}
+
 /// What the arrangement is called in the list's header, in the interface language.
 fn sort_label(sort: SortBy) -> &'static str {
     match sort {
@@ -229,6 +351,8 @@ fn sort_label(sort: SortBy) -> &'static str {
         SortBy::Size => tl!("By Size"),
         SortBy::Importance => tl!("By Importance"),
         SortBy::Categories => tl!("By Categories"),
+        SortBy::Attachments => tl!("By Attachments"),
+        SortBy::Flag => tl!("By Flag"),
     }
 }
 
@@ -243,6 +367,8 @@ fn direction_label(sort: SortBy, descending: bool) -> &'static str {
         (SortBy::Size, false) => tl!("Smallest on top"),
         (SortBy::Importance, true) => tl!("High on top"),
         (SortBy::Importance, false) => tl!("Low on top"),
+        (SortBy::Attachments | SortBy::Flag, true) => tl!("Marked on top"),
+        (SortBy::Attachments | SortBy::Flag, false) => tl!("Unmarked on top"),
     }
 }
 
@@ -263,7 +389,7 @@ fn list_header(app: &mut MailApp, ui: &mut Ui) {
     if arrow_resp.hovered() {
         ui.painter().rect_filled(arrow, 4.0, t.hover);
     }
-    paint_direction(ui.painter(), arrow.center(), descending == sort.starts_high(), t.text);
+    paint_direction(ui.painter(), arrow.center(), direction_up(sort, descending), t.text);
     if arrow_resp.clicked() {
         let _ = app.run("view.reverseSort", json!({}));
     }
@@ -346,6 +472,12 @@ fn list_header(app: &mut MailApp, ui: &mut Ui) {
     }
 }
 
+/// Which way the arrows that say how the list runs point: up while it starts where its
+/// arrangement naturally starts, down once it is turned over.
+fn direction_up(sort: SortBy, descending: bool) -> bool {
+    descending == sort.starts_high()
+}
+
 /// The arrow that says which way the list runs: a stem with a head, 7 wide and 12 tall.
 fn paint_direction(p: &egui::Painter, c: egui::Pos2, up: bool, color: Color32) {
     let line = Stroke::new(1.2, color);
@@ -355,43 +487,10 @@ fn paint_direction(p: &egui::Painter, c: egui::Pos2, up: bool, color: Color32) {
     p.line(vec![c + vec2(-3.5, barb), c + vec2(0.0, tip), c + vec2(3.5, barb)], line);
 }
 
-/// The colour of the scroll bar's handle and arrows: half way from the list to its text.
-fn scroll_ink(t: &Tokens) -> Color32 {
-    t.surface.lerp_to_gamma(t.text, 0.53)
-}
-
 /// How much of the list's right edge its scroll bar keeps for itself: the lane, or nothing where
 /// scroll bars float over what they scroll ([`MailApp::overlay_scroll_bars`]).
 fn lane_width(app: &MailApp) -> f32 {
     if app.overlay_scroll_bars { 0.0 } else { SCROLL_LANE }
-}
-
-/// The list's scroll bar where scroll bars float over what they scroll, as a Mac's do: a slim
-/// rounded handle over the rows' right end, there while the list is scrolled or the pointer is
-/// over it and gone when it is left alone, with no lane and no arrows.
-fn overlay_scroll_style(ui: &mut Ui, t: &Tokens) {
-    let style = ui.style_mut();
-    style.spacing.scroll = egui::style::ScrollStyle {
-        bar_width: OVERLAY_HANDLE_HOVERED,
-        floating_width: OVERLAY_HANDLE,
-        bar_inner_margin: 0.0,
-        bar_outer_margin: OVERLAY_MARGIN,
-        handle_min_length: 24.0,
-        foreground_color: false,
-        dormant_background_opacity: 0.0,
-        active_background_opacity: 0.0,
-        interact_background_opacity: 0.0,
-        dormant_handle_opacity: 0.0,
-        active_handle_opacity: 0.85,
-        interact_handle_opacity: 1.0,
-        ..egui::style::ScrollStyle::floating()
-    };
-    let ink = scroll_ink(t);
-    let round = egui::CornerRadius::same(5);
-    let widgets = &mut style.visuals.widgets;
-    (widgets.inactive.bg_fill, widgets.inactive.corner_radius) = (ink, round);
-    (widgets.hovered.bg_fill, widgets.hovered.corner_radius) = (ink.lerp_to_gamma(t.text, 0.35), round);
-    (widgets.active.bg_fill, widgets.active.corner_radius) = (ink.lerp_to_gamma(t.text, 0.6), round);
 }
 
 /// The list's scroll bar: a slim rounded handle that is always there while the list is longer
@@ -481,8 +580,14 @@ fn search_bar(app: &mut MailApp, ui: &mut Ui, found: usize) {
     let t = Tokens::get(ui.ctx());
     let mb = &app.session.mailbox;
     let folder = mb.folder(app.session.view.folder);
+    let unified = mailcraft_engine::unified::of(&app.session);
     let scope = match app.session.view.scope {
         mailcraft_engine::Scope::Everywhere => tl!("All Mailboxes").to_string(),
+        // Every account's folder of a kind in view (#625): those folders, or those mailboxes.
+        mailcraft_engine::Scope::Mailbox if unified.is_some() => tl!("All Accounts").to_string(),
+        mailcraft_engine::Scope::Folder | mailcraft_engine::Scope::Subfolders if let Some(kind) = unified => {
+            crate::nav::unified_name(kind).to_string()
+        }
         // The account in view, by the name the folder pane gives it (#493).
         mailcraft_engine::Scope::Mailbox => folder
             .and_then(|f| mb.account(f.account))
@@ -523,11 +628,25 @@ fn search_bar(app: &mut MailApp, ui: &mut Ui, found: usize) {
 }
 
 fn list(app: &mut MailApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     list_header(app, ui);
     // Gmail's categories, when they are tabs above a Gmail Inbox's list (#911).
     crate::gmail_tabs::row(app, ui);
+    list_notices(app, ui);
+    // Columns only where all of them fit, as the target falls back to its compact rows; the choice
+    // stays on, and they come back when the list is wide enough. Decided here, for this frame's
+    // width, so that the heading and every row agree.
+    let room = ui.available_width();
+    let lane = lane_width(app);
+    let in_columns = app.session.prefs.columns.enabled && columns::fits(&app.session.prefs.columns, room, lane);
+    if in_columns {
+        columns::header(app, ui, room, lane);
+    }
+    list_body(app, ui, in_columns);
+}
+
+fn list_notices(app: &mut MailApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
     let rows = app.session.rows();
     search_bar(app, ui, mailcraft_engine::list::listed(&rows));
     // A search covers what is here: of a message not fetched yet, its headers and preview (R3.2).
@@ -553,24 +672,30 @@ fn list(app: &mut MailApp, ui: &mut Ui) {
         paint_clipped(ui.painter(), pos2(r.min.x + 10.0, r.min.y + 4.0), r.width() - 20.0, text, regular(11.5), t.text_dim);
         app.hit.add("stillIndexing", 0, r);
     }
-    // A search that reads the text of messages goes as far into older mail as its time allows,
-    // and says how far that was.
+    // A search that reads the text of messages goes as far into older mail as its time (and the
+    // reading it may do) allows, and says how far that was: one it didn't get to is never taken
+    // for one that doesn't match.
     if app.session.unsearched > 0 && !app.session.view.search.trim().is_empty() {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
         ui.painter().rect_filled(r, 0.0, t.panel);
         let n = app.session.unsearched;
         let text = tln!(
             n,
-            "{n} older message wasn't searched: its text isn't loaded yet",
-            "{n} older messages weren't searched: their text isn't loaded yet"
+            "{n} older message wasn't searched: there wasn't time to read it",
+            "{n} older messages weren't searched: there wasn't time to read them"
         );
         paint_clipped(ui.painter(), pos2(r.min.x + 10.0, r.min.y + 4.0), r.width() - 20.0, &text, regular(11.5), t.text_dim);
     }
-    let one_line = app.session.prefs.one_line;
+}
+
+fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
+    let t = Tokens::get(ui.ctx());
+    let rows = app.session.rows();
+    let one_line = app.session.prefs.one_line || in_columns;
     // The rows of a search on the server keep the height the preview lines ask for.
-    let server_h = row_height(app.session.prefs.preview_lines);
+    let server_h = if in_columns { ONE_LINE_H } else { row_height(app.session.prefs.preview_lines) };
     let row_h = if one_line { ONE_LINE_H } else { server_h };
-    let row_h = row_h - tightening(app.session.prefs.tight_spacing, one_line);
+    let row_h = row_h - row_tightening(app.session.prefs.tight_spacing, t.dense, one_line);
     // Below the local results of a search: More results on the server, and what came (R6.2).
     let searching = !app.session.view.search.trim().is_empty();
     let local: std::collections::HashSet<Id> =
@@ -578,8 +703,13 @@ fn list(app: &mut MailApp, ui: &mut Ui) {
     let below = if searching { server_rows::height(app, &local, server_h) } else { 0.0 };
     let overlay = app.overlay_scroll_bars;
     let lane_w = lane_width(app);
+    let swipe_scope = crate::swipe::Scope { opening: app.session.openings(), folder: app.session.view.folder, list: ui.scope_id() };
     if rows.is_empty() {
+        crate::swipe::reconcile(ui, swipe_scope, |_, _| false);
         let r = ui.available_rect_before_wrap();
+        // Painting the placeholder alone takes no space: keep the panel at its chosen size,
+        // including while its splitter is dragged in an empty folder or search.
+        ui.expand_to_include_rect(r);
         let msg = if searching {
             tl!("Nothing matches the search.")
         } else if app.session.view.filter != Filter::All {
@@ -591,28 +721,45 @@ fn list(app: &mut MailApp, ui: &mut Ui) {
         if below > 0.0 {
             let room = Rect::from_min_max(pos2(r.min.x, r.min.y + 90.0), r.max);
             ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
+                let plain = ui.style().clone();
+                if overlay {
+                    overlay_scroll_style(ui, &t);
+                }
                 egui::ScrollArea::vertical().id_salt("message_list_server").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+                    ui.set_style(plain);
                     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), below), Sense::hover());
-                    let width = (area.width() - lane_w).max(0.0);
-                    server_rows::show(app, ui, &local, area.min.x, area.min.y, width, server_h, viewport.translate(area.min.to_vec2()));
+                    let (left, width) = (area.min.x, (area.width() - lane_w).max(0.0));
+                    server_rows::show(app, ui, &local, left, area.min.y, width, server_h, viewport.translate(area.min.to_vec2()), in_columns);
                 });
             });
         }
         return;
     }
-    // Where each row starts: rows are the same height, group headings add theirs.
+    // Where each row starts: rows are the same height, group headings add theirs. With View ›
+    // Shade Alternate Rows, which of them wear the band: every other one, the first under each
+    // heading plain (#1657).
     let mut tops = Vec::with_capacity(rows.len());
+    let mut shaded = Vec::with_capacity(rows.len());
     let mut y = 0.0f32;
+    let mut nth = 0usize;
     for row in rows.iter() {
         if row.group.is_some() {
             y += GROUP_H;
+            nth = 0;
         }
         tops.push(y);
-        y += row_h;
+        shaded.push(app.session.prefs.shade_rows && nth % 2 == 1);
+        // A collapsed group is its heading alone (#929).
+        if row.folded.is_none() {
+            nth = nth.wrapping_add(1);
+            y += row_h;
+        }
     }
     let rows_end = y;
     let total = y + below;
     let reveal = std::mem::take(&mut app.reveal_selection);
+    // After a new arrangement the selected row goes to the middle of the list (#1511).
+    let centered = std::mem::take(&mut app.reveal_centered);
     // The row the focus is on: the one clicked or stepped to, else the message's first (#503: a
     // newer message of its open conversation came, and its own row there is another), and for one
     // picked as its conversation, the conversation's row.
@@ -657,11 +804,19 @@ fn list(app: &mut MailApp, ui: &mut Ui) {
             && let (Some(top), Some(row)) = (tops.get(i).copied(), rows.get(i))
         {
             let above = if row.group.is_some() { GROUP_H } else { 0.0 };
-            let rect = Rect::from_min_max(pos2(origin.x, origin.y + top - above), pos2(origin.x + width, origin.y + top + row_h));
-            ui.scroll_to_rect(rect, None);
+            let below = if row.folded.is_some() { 0.0 } else { row_h };
+            let rect = Rect::from_min_max(pos2(origin.x, origin.y + top - above), pos2(origin.x + width, origin.y + top + below));
+            ui.scroll_to_rect(rect, centered.then_some(egui::Align::Center));
         }
         // Only the rows in view are laid out.
         let first = tops.partition_point(|top| top + row_h < viewport.min.y).saturating_sub(1);
+        crate::swipe::reconcile(ui, swipe_scope, |id, copy| {
+            rows.iter()
+                .enumerate()
+                .skip(first)
+                .take_while(|(i, _)| tops.get(*i).is_some_and(|top| *top <= viewport.max.y))
+                .any(|(i, row)| row.id == id && row.copy == copy && tops.get(i).is_some_and(|top| *top + row_h > viewport.min.y))
+        });
         for (i, row) in rows.iter().enumerate().skip(first) {
             let Some(top) = tops.get(i).copied() else { break };
             if top - GROUP_H > viewport.max.y {
@@ -670,20 +825,16 @@ fn list(app: &mut MailApp, ui: &mut Ui) {
             if let Some(group) = &row.group {
                 // Text on the list itself: no bar, no box.
                 let gr = Rect::from_min_max(pos2(origin.x + ROW_INSET, origin.y + top - GROUP_H), pos2(origin.x + width, origin.y + top));
-                paint_clipped(
-                    ui.painter(),
-                    pos2(gr.min.x + 16.0, gr.center().y + 3.0),
-                    gr.width() - 22.0,
-                    group_name(group, row.category),
-                    semibold(GROUP_TEXT),
-                    t.group_label,
-                );
+                group_heading(app, ui, row, group, gr, &drawn, focus, &t);
             }
-            let rect = Rect::from_min_size(pos2(origin.x, origin.y + top), vec2(width, row_h));
-            message_row(app, ui, row, rect, &drawn, focus);
+            if row.folded.is_none() {
+                let rect = Rect::from_min_size(pos2(origin.x, origin.y + top), vec2(width, row_h));
+                let shade = shaded.get(i).copied().unwrap_or(false);
+                message_row(app, ui, row, rect, Look { drawn: &drawn, focus, shade, in_columns }, swipe_scope);
+            }
         }
         if below > 0.0 {
-            server_rows::show(app, ui, &local, origin.x, origin.y + rows_end, width, server_h, viewport.translate(origin.to_vec2()));
+            server_rows::show(app, ui, &local, origin.x, origin.y + rows_end, width, server_h, viewport.translate(origin.to_vec2()), in_columns);
         }
     });
     if arrows {
@@ -698,6 +849,51 @@ const FOLDER_W: f32 = TEXT_RIGHT - TIME_RIGHT;
 /// in `text_dim` (4.5:1 or more on every row's background, selected, flagged or under the
 /// pointer, in both palettes), ending at `end` and cut short with an ellipsis to the column's
 /// width. Where it starts.
+/// Most of a message's Gmail labels a row of the list shows (#1153), and the widest one's tag.
+const LIST_LABELS: usize = 2;
+const LIST_LABEL_MAX: f32 = 80.0;
+/// How much of the line they are on a row's tags leave, at the least, from the text's left.
+const PREVIEW_KEPT: f32 = 60.0;
+
+/// The Gmail labels a row shows (#1153): the first [`LIST_LABELS`] of those shown, and how many
+/// more there are.
+fn list_labels<'a>(s: &'a mailcraft_engine::Session, m: &'a Message) -> (Vec<&'a str>, usize) {
+    let folder = s.mailbox.folder(m.folder).map(|f| f.remote.as_str()).unwrap_or_default();
+    let labels: Vec<&str> = m.shown_gmail_labels(folder).take(LIST_LABELS).collect();
+    let more = if labels.is_empty() { 0 } else { m.shown_gmail_labels(folder).count().saturating_sub(labels.len()) };
+    (labels, more)
+}
+
+/// A row's Gmail label tags as they fit in `room` points: each laid out, how many more are said as
+/// "+N", and the width of the lot with the gap after it (0 when nothing is shown).
+#[derive(Default)]
+struct TagPlan {
+    tags: Vec<std::sync::Arc<egui::Galley>>,
+    more: usize,
+    width: f32,
+}
+
+/// The tags of `labels` (and `more` besides) that fit in `room`: the last tags go into "+N" first,
+/// and when not even that fits, nothing is shown.
+fn plan_tags(p: &egui::Painter, labels: &[&str], more: usize, room: f32) -> TagPlan {
+    if labels.is_empty() || room <= 0.0 {
+        return TagPlan::default();
+    }
+    let mut tags: Vec<std::sync::Arc<egui::Galley>> =
+        labels.iter().map(|label| crate::widgets::label_tag_text(p, mailcraft_model::gmail::label_leaf(label), 10.0, LIST_LABEL_MAX)).collect();
+    let plus = |n: usize| if n == 0 { 0.0 } else { p.layout_no_wrap(format!("+{n}"), regular(10.0), egui::Color32::WHITE).size().x + 4.0 };
+    loop {
+        let more_now = more.saturating_add(labels.len().saturating_sub(tags.len()));
+        let width = tags.iter().map(|t| crate::widgets::label_tag_width(t) + 4.0).sum::<f32>() + plus(more_now);
+        if width <= room {
+            return TagPlan { tags, more: more_now, width };
+        }
+        if tags.pop().is_none() {
+            return TagPlan::default();
+        }
+    }
+}
+
 fn paint_result_folder(p: &egui::Painter, end: egui::Pos2, label: &str, t: &Tokens) -> f32 {
     const ICON: f32 = 12.0;
     const GAP: f32 = 3.0;
@@ -734,10 +930,14 @@ fn shows_folder(s: &mailcraft_engine::Session) -> bool {
     s.view.scope != mailcraft_engine::Scope::Folder && !mailcraft_model::search::Query::parse(&s.view.search).is_empty()
 }
 
-/// Whether the list may hold mail of more than one account: a search of every mailbox, with more
-/// than one account to search. Its rows then wear their accounts' colours (#893); elsewhere the
+/// Whether the list may hold mail of more than one account: every account's Inbox and the like
+/// (#625), or a search of every mailbox, with more than one account to search. Its rows then wear their accounts' colours (#893); elsewhere the
 /// owner knows whose mail it is, and the rows stay as they were.
 fn mixes_accounts(s: &mailcraft_engine::Session) -> bool {
+    // (Or every account's folder of a kind, #625.)
+    if mailcraft_engine::unified::of(s).is_some() {
+        return true;
+    }
     s.view.scope == mailcraft_engine::Scope::Everywhere
         && s.mailbox.accounts.len() > 1
         && !mailcraft_model::search::Query::parse(&s.view.search).is_empty()
@@ -755,7 +955,15 @@ fn account_stripe(s: &mailcraft_engine::Session, m: &Message) -> Option<mailcraf
 struct Previews {
     /// Per message: what its line was made from, and the line.
     lines: std::collections::HashMap<Id, (PreviewOf, Arc<str>)>,
+    /// The pass of the window the lines below were read in, and how many bodies were read from
+    /// disk for lines in it ([`MAX_PREVIEW_READS`]).
+    pass: u64,
+    reads: usize,
 }
+
+/// Most lines a pass of the window makes from a body read from disk: the rest wait a pass or two,
+/// blank, so that a list scrolled into old mail doesn't stop to read a screenful of bodies at once.
+const MAX_PREVIEW_READS: usize = 4;
 
 /// What a preview was made from: the message, held weakly, and how much was asked for. A
 /// message is never written on in place while it is held so (`Arc::make_mut` moves it), and its
@@ -766,9 +974,12 @@ type PreviewOf = (std::sync::Weak<Message>, usize);
 /// Most previews kept: a few screens of rows.
 const MAX_PREVIEWS: usize = 512;
 
-/// The first words of `m` for its row: [`mailcraft_engine::list::preview`], remembered.
-fn preview(ui: &Ui, m: &Arc<Message>, max_chars: usize) -> Arc<str> {
-    ui.data_mut(|data| {
+/// The first words of `m` for its row, as `make` makes them ([`mailcraft_engine::list::row_preview`],
+/// which reads a body kept on disk), remembered.
+fn preview(ui: &Ui, m: &Arc<Message>, max_chars: usize, make: impl FnOnce(&Message, usize) -> String) -> Arc<str> {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mut later = false;
+    let line = ui.data_mut(|data| {
         let kept = data.get_temp_mut_or_default::<Previews>(egui::Id::unique("message_list_previews"));
         // Kept through changes to the mailbox: a line is made again when its message isn't the
         // one it was made from (a change to the mailbox every minute, as mail is
@@ -779,12 +990,26 @@ fn preview(ui: &Ui, m: &Arc<Message>, max_chars: usize) -> Arc<str> {
         match kept.lines.get(&m.id) {
             Some(((made_of, chars), line)) if std::ptr::eq(made_of.as_ptr(), Arc::as_ptr(m)) && *chars == max_chars => line.clone(),
             _ => {
-                let line: Arc<str> = mailcraft_engine::list::preview(m, max_chars).into();
+                if m.body_is_kept() {
+                    if kept.pass != pass {
+                        (kept.pass, kept.reads) = (pass, 0);
+                    }
+                    if kept.reads >= MAX_PREVIEW_READS {
+                        later = true;
+                        return Arc::from("");
+                    }
+                    kept.reads += 1;
+                }
+                let line: Arc<str> = make(m, max_chars).into();
                 kept.lines.insert(m.id, ((Arc::downgrade(m), max_chars), line.clone()));
                 line
             }
         }
-    })
+    });
+    if later {
+        ui.ctx().request_repaint();
+    }
+    line
 }
 
 /// Where a message's follow-up flag stands, as its row in the list shows it.
@@ -805,16 +1030,6 @@ impl FollowUp {
             (FlagStatus::Flagged, _) => FollowUp::Flagged,
             (FlagStatus::Complete | FlagStatus::None, _) => FollowUp::None,
         }
-    }
-}
-
-/// What a row is filled with, under the pointer's shade: a selected row's colour, a flagged
-/// one's tint, or nothing (the list shows through).
-pub(crate) fn row_fill(t: &Tokens, follow_up: FollowUp, selected: bool, focus: bool) -> Option<Color32> {
-    match (selected, follow_up) {
-        (true, _) => Some(if focus { t.selection } else { t.selection_unfocused }),
-        (false, FollowUp::Flagged | FollowUp::Overdue) => Some(t.flagged_row),
-        (false, FollowUp::None) => None,
     }
 }
 
@@ -839,7 +1054,62 @@ fn drawn_selection(app: &mut MailApp, rows: &Arc<Vec<Row>>) -> Arc<Drawn> {
     drawn
 }
 
-fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Drawn, focus: Option<(Id, u16)>) {
+/// How a row of the list is drawn, besides what its message says: what is drawn selected, the
+/// row the focus is on, and whether it wears the band of a shaded row (#1657).
+#[derive(Clone, Copy)]
+struct Look<'a> {
+    drawn: &'a Drawn,
+    focus: Option<(Id, u16)>,
+    shade: bool,
+    /// Whether the list is in columns (#344).
+    in_columns: bool,
+}
+
+fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, look: Look<'_>, scope: crate::swipe::Scope) {
+    let over = ui.rect_contains_pointer(rect) && egui::DragAndDrop::payload::<MessageDrag>(ui.ctx()).is_none();
+    let swipe = crate::swipe::input(ui, scope, (row.id, row.copy), &row.members, over, rect.width(), (app.ui.swipe_left, app.ui.swipe_right));
+    if let Some((action, members)) = swipe.completed
+        && let Some(command) = action.command()
+    {
+        let _ = app.run(command, json!({"ids": members}));
+        return;
+    }
+    if swipe.offset.abs() < 0.1 {
+        return message_row_content(app, ui, row, rect, look);
+    }
+    let t = Tokens::get(ui.ctx());
+    let (background, ink) = if swipe.action == crate::swipe::Action::Delete {
+        (t.red, if ui.visuals().dark_mode { t.ink_on_light } else { Color32::WHITE })
+    } else {
+        (t.accent, t.on_accent)
+    };
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    p.rect_filled(rect, 0.0, background);
+    let left = swipe.offset > 0.0;
+    let edge = if left { rect.min.x } else { rect.max.x };
+    let center = pos2(edge + if left { 28.0 } else { -28.0 }, rect.center().y);
+    let icon_rect = Rect::from_center_size(center, vec2(20.0, 20.0));
+    icons::paint(&p, icon_rect, swipe.action.code(), ink, ink);
+    if swipe.offset.abs() > 90.0 {
+        let x = edge + if left { 46.0 } else { -46.0 };
+        p.text(
+            pos2(x, rect.center().y),
+            if left { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER },
+            swipe.action.label(),
+            regular(LIST_TEXT),
+            ink,
+        );
+    }
+    let moved = rect.translate(vec2(swipe.offset, 0.0));
+    p.rect_filled(moved, 0.0, t.surface);
+    ui.scope(|ui| {
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        message_row_content(app, ui, row, moved, look);
+    });
+}
+
+fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, look: Look<'_>) {
+    let Look { drawn, focus, shade, in_columns } = look;
     let t = Tokens::get(ui.ctx());
     // The shared pointer, not a copy of the message.
     let Some(m) = app.session.mailbox.messages.get(&row.id).cloned() else { return };
@@ -850,22 +1120,49 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
     let unread = row.unread > 0;
     // The strip down the left edge is a switch between read and unread. It sits on top of the
     // row, so a click there changes the mark and leaves the selection alone.
+    let read_switch = |ui: &mut Ui, at: Rect, tag: &'static str| {
+        ui.interact(at, ui.scope_id().with((tag, key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if unread {
+            tl!("Mark as read")
+        } else {
+            tl!("Mark as unread")
+        })
+    };
     let strip = Rect::from_min_max(rect.min, pos2(rect.min.x + READ_STRIP, rect.max.y));
-    let read_resp = ui
-        .interact(strip, ui.scope_id().with(("msg_read", key)), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if unread { tl!("Mark as read") } else { tl!("Mark as unread") });
+    let read_resp = read_switch(ui, strip, "msg_read");
     app.hit.add("messageRead", row.id, strip);
-    let one = app.session.prefs.one_line;
+    let one = app.session.prefs.one_line || in_columns;
     let line1 = if one { rect.center().y } else { rect.min.y + SENDER_Y };
     let line2 = if one { rect.center().y } else { rect.min.y + SUBJECT_Y };
-    // With tighter spacing a row's lines move up by half of what it gave up (`view.density`).
-    let lift = tightening(app.session.prefs.tight_spacing, one) / 2.0;
+    // With tighter spacing a row's lines move up by half of what it gave up (`view.density`), and
+    // in a dense look by half of what that takes too.
+    let lines = if one { 0 } else { app.session.prefs.preview_lines.min(3) };
+    let said = (lines > 0).then(|| preview(ui, &m, usize::from(lines) * 200, |m, n| mailcraft_engine::list::row_preview(&app.session, m, n)));
+    // A message with nothing to preview (one not downloaded yet) has its two lines in the middle
+    // of its row, not at the top with the preview's room left blank under them: that blank looked
+    // like the gap between messages and put the next sender with this subject (#1657).
+    // When the body arrives, the lines ease up to make room for its preview rather than jump
+    // (at once with Animations off). The ease is kept per number of preview lines, so changing
+    // that moves every row at once rather than sliding the empty ones.
+    let nothing_said = said.as_ref().is_some_and(|s| s.trim().is_empty());
+    let drop = if nothing_said { empty_preview_drop(lines) } else { 0.0 };
+    let drop = if lines == 0 {
+        drop
+    } else {
+        let ease = crate::motion::fade(ui, EMPTY_PREVIEW_EASE);
+        ui.ctx().animate_value_with_time(ui.scope_id().with(("messageEmptyDrop", key, lines)), drop, ease)
+    };
+    let lift = row_tightening(app.session.prefs.tight_spacing, t.dense, one) / 2.0 - drop;
     let (line1, line2) = if one { (line1, line2) } else { (line1 - lift, line2 - lift) };
-    // A conversation's row has an arrow between the read switch and the text (#503): a click opens
-    // or closes it, as Right and Left do.
+    // The unread dot (8.5..15.5 from the row's edge) extends a few points past `strip` (0..12), so
+    // clicking or hovering its right half works as the read switch too while staying clear of a
+    // conversation's arrow (17..29, #2475).
+    let dot_resp = read_switch(ui, Rect::from_min_max(pos2(strip.max.x, line1 - 11.0), pos2(rect.min.x + 16.5, line1 + 11.0)), "msg_read_dot");
+    let read_hovered = read_resp.hovered() || dot_resp.hovered();
+    let read_clicked = read_resp.clicked() || dot_resp.clicked();
+    // A conversation's row has an arrow centered between the unread dot and the text (#503, #2475):
+    // a click opens or closes it, as Right and Left do.
     let conversation = row.conversation();
-    let arrow_rect = Rect::from_min_max(pos2(strip.max.x, line1 - 11.0), pos2(rect.min.x + TEXT_LEFT, line1 + 11.0));
+    let arrow_rect = Rect::from_min_max(pos2(rect.min.x + 17.0, line1 - 11.0), pos2(rect.min.x + 29.0, line1 + 11.0));
     let arrow = conversation.then(|| {
         let tip = if row.open { tl!("Hide the messages of this conversation") } else { tl!("Show the messages of this conversation") };
         app.hit.add("conversationArrow", row.id, arrow_rect);
@@ -879,18 +1176,22 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
     let over = ui.rect_contains_pointer(rect) && egui::DragAndDrop::payload::<MessageDrag>(ui.ctx()).is_none();
     // Wide enough to hit without aiming, a gap between them, and short enough to stay off the
     // time on the subject's line.
-    let flag_rect = Rect::from_center_size(pos2(rect.max.x - QUICK_TARGET.x / 2.0, line1), QUICK_TARGET);
-    let delete_rect = flag_rect.translate(vec2(-(QUICK_TARGET.x + QUICK_GAP), 0.0));
+    let quick_inset = if app.overlay_scroll_bars { OVERLAY_SCROLL_INSET } else { 0.0 };
+    let flag_target = Rect::from_center_size(pos2(rect.max.x - quick_inset - QUICK_TARGET.x / 2.0, line1), QUICK_TARGET);
+    let delete_rect = flag_target.translate(vec2(-(QUICK_TARGET.x + QUICK_GAP), 0.0));
     let flagged = m.flag == FlagStatus::Flagged;
+    // A completed message keeps its check mark under the pointer, and a click clears it rather
+    // than flagging it again (#2001).
+    let complete = m.flag == FlagStatus::Complete;
     let quick = over.then(|| {
         let delete = ui.interact(delete_rect, ui.scope_id().with(("msg_delete", key)), Sense::click()).on_hover_text(tl!("Delete"));
-        let flag = ui.interact(flag_rect, ui.scope_id().with(("msg_flag", key)), Sense::click()).on_hover_text(if flagged {
+        let flag = ui.interact(flag_target, ui.scope_id().with(("msg_flag", key)), Sense::click()).on_hover_text(if flagged || complete {
             tl!("Clear flag")
         } else {
             tl!("Flag for follow-up")
         });
         app.hit.add("messageDelete", row.id, delete_rect);
-        app.hit.add("messageFlag", row.id, flag_rect);
+        app.hit.add("messageFlag", row.id, flag_target);
         (delete, flag)
     });
     // What Delete takes is what is drawn selected: an open conversation's row when it was picked
@@ -902,48 +1203,70 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
     // The row is what is above the line under it; its content starts a little in from the list's edge.
     let body = Rect::from_min_max(pos2(rect.min.x + ROW_INSET, rect.min.y), pos2(rect.max.x, rect.max.y - 1.0));
     let follow_up = FollowUp::of(&m, &app.session);
-    let fill = row_fill(&t, follow_up, selected, focus);
+    let flag_tint = matches!(follow_up, FollowUp::Flagged | FollowUp::Overdue);
+    let hovered = resp.hovered() || read_hovered || arrow.as_ref().is_some_and(egui::Response::hovered) || quick.is_some();
+    // The row's layers, bottom up; its coloured text (an unread sender in the accent's colour, an
+    // overdue one in red, "[Draft]") is fitted to what they make, which no one colour of the
+    // palette is (#1657).
+    let layers = t.list_row_layers(shade, flag_tint, selected.then_some(focus), hovered);
+    // A shaded row's band is laid under everything else, from the list's edge to the row's end.
+    if let Some(band) = layers.band {
+        p.rect_filled(Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - 1.0)), 0.0, band);
+        app.hit.add("messageShade", row.id, body);
+    }
     // A selected row is a rounded card a little in from the list's edges: its fill and an
     // accent edge (quieter while the list has no focus); a flag's tint is laid first, so it shows
-    // through the selection rather than being replaced by it.
-    let card = body.shrink2(vec2(4.0, 1.0));
-    let flag_tint = matches!(follow_up, FollowUp::Flagged | FollowUp::Overdue);
-    if flag_tint {
-        if selected {
-            p.rect_filled(card, 6.0, t.flagged_row);
-        } else {
-            p.rect_filled(card, 6.0, t.flagged_row);
+    // through the selection rather than being replaced by it; the pointer's shade goes over the
+    // tint of a row that is not selected.
+    // (With a bar in the accent instead of the outline, #1203, the card runs to the list's edge.)
+    let card = if t.row_bar { body.shrink2(vec2(0.0, 1.0)) } else { body.shrink2(vec2(4.0, 1.0)) };
+    // Where mail of several accounts is listed together, its account's colour (#893): painted below.
+    let stripe_color = account_stripe(&app.session, &m);
+    let corner = f32::from(t.control_radius);
+    if let Some(tint) = layers.flag {
+        p.rect_filled(card, corner, tint);
+        if !selected {
             app.hit.add("messageFlagShade", row.id, body);
         }
     }
-    if let (true, Some(fill)) = (selected, fill) {
-        p.rect_filled(card, 6.0, if flag_tint { fill.gamma_multiply(0.72) } else { fill });
+    if let Some(fill) = layers.selection {
+        p.rect_filled(card, corner, fill);
         let edge = if focus { t.selection_edge } else { t.selection_edge_unfocused };
-        p.rect_stroke(card, 6.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        if t.row_bar {
+            // (Beside the account's stripe when there is one, never over it.)
+            let left = if stripe_color.is_some() { (rect.min.x + 2.0 + ACCOUNT_STRIPE).max(card.min.x) } else { card.min.x };
+            let bar = Rect::from_min_max(pos2(left, card.min.y), pos2(left + ROW_BAR_W, card.max.y));
+            p.rect_filled(bar, corner.min(ROW_BAR_W / 2.0), edge);
+            app.hit.add("messageSelectionBar", row.id, bar);
+        } else {
+            p.rect_stroke(card, corner, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        }
     }
-    if !selected && (resp.hovered() || read_resp.hovered() || arrow.as_ref().is_some_and(egui::Response::hovered) || quick.is_some()) {
-        // The pointer's shade goes over a flagged row's tint.
-        p.rect_filled(card, 6.0, t.hover_subtle);
+    if let Some(pointer) = layers.hover {
+        p.rect_filled(card, corner, pointer);
     }
+    let under = layers.under();
     // Past its due date, its text is red.
     let overdue = follow_up == FollowUp::Overdue;
     if overdue {
         app.hit.add("messageOverdue", row.id, body);
     }
     // Unread wears a dot in the accent; under the pointer a read message shows a ring, so the
-    // switch can be found.
-    let dot = pos2(body.min.x + 13.0, line1);
+    // switch can be found. Placed at body.min.x + 10 (8.5..15.5 from the row's edge) so it clears
+    // both the left card/selection bar (<= 8) and a conversation's arrow (17..29, #2475).
+    let dot = pos2(body.min.x + 10.0, line1);
     if unread {
-        p.circle_filled(dot, 4.0, t.accent);
-    } else if read_resp.hovered() {
-        p.circle_stroke(dot, 3.5, Stroke::new(1.2, t.selection_edge_unfocused));
+        p.circle_filled(dot, 3.5, t.accent);
+        app.hit.add("messageUnreadDot", row.id, Rect::from_center_size(dot, vec2(7.0, 7.0)));
+    } else if read_hovered {
+        p.circle_stroke(dot, 3.0, Stroke::new(1.2, t.selection_edge_unfocused));
     }
     if !selected {
-        p.line_segment([pos2(body.min.x + 12.0, rect.max.y - 0.5), pos2(rect.max.x - 10.0, rect.max.y - 0.5)], Stroke::new(1.0, t.border_faint));
+        p.line_segment([pos2(body.min.x + 12.0, rect.max.y - 0.5), pos2(rect.max.x - 10.0, rect.max.y - 0.5)], Stroke::new(1.0, t.rule));
     }
     // Where mail of several accounts is listed together, a stripe of its account's colour down
     // the row's left edge (#893), left of the selection's card so that it shows on a selected row too.
-    if let Some(color) = account_stripe(&app.session, &m) {
+    if let Some(color) = stripe_color {
         let stripe = Rect::from_min_max(pos2(rect.min.x + 1.0, rect.min.y + 3.0), pos2(rect.min.x + 1.0 + ACCOUNT_STRIPE, rect.max.y - 3.0));
         p.rect_filled(stripe, 1.5, crate::theme::c32(color));
         // (In High Contrast an edge in the text's colour, so that a mid-tone stays in sight.)
@@ -952,34 +1275,169 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
         }
         app.hit.add("messageAccountColor", row.id, stripe);
     }
-    // What is in the row is laid out from its top as in a row of the full height, moved up with
-    // its lines (the background and the line under it are the row's own, above).
+    // What is in the row is laid out from its top as in a row of the full height, moved with its
+    // lines: up with tighter spacing and in a dense look, down with nothing to preview (the
+    // background and the line under it are the row's own, above). (Where the row really ends stays
+    // where it is: the preview may come down to it.)
+    let row_bottom = rect.max.y - 1.0;
     let rect = if one { rect } else { rect.translate(vec2(0.0, -lift)) };
     if let Some(arrow) = &arrow {
         let at = Rect::from_center_size(arrow_rect.center(), vec2(12.0, 12.0));
         icons::paint(p, at, if row.open { "expanded" } else { "collapsed" }, if arrow.hovered() { t.text } else { t.icon }, t.accent);
     }
 
-    // Sent, drafts and outbox show who it went to rather than who wrote it; a message under its
-    // conversation only in a list of those, so a reply in Sent Items listed in the Inbox says who
-    // wrote it, and so does mail that came in, listed in Sent Items (#503).
-    let outgoing_folder =
-        |folder| app.session.mailbox.folder(folder).is_some_and(|f| matches!(f.kind, FolderKind::Sent | FolderKind::Drafts | FolderKind::Outbox));
-    let outgoing = outgoing_folder(m.folder) && (row.under.is_none() || outgoing_folder(app.session.view.folder));
-    let who = if outgoing {
+    if in_columns {
+        // The count is the conversation's in every folder, as the row's lines give it (#503).
+        let count = if row.conversation() { row.size() } else { 1 };
+        columns::paint(app, ui, &m, rect, unread, count, row.under.is_some(), false);
+        if let Some((delete, flag)) = &quick {
+            let flag_icon = if complete { "complete" } else { "flag" };
+            for (resp, at, icon) in [(delete, delete_rect, "delete"), (flag, flag_target, flag_icon)] {
+                if resp.hovered() {
+                    p.rect_filled(at, 4.0, t.pressed);
+                }
+                let ink = if icon != "delete" && (flagged || complete) { t.icon } else { t.text_dim };
+                icons::paint(p, Rect::from_center_size(at.center(), vec2(16.0, 16.0)), icon, ink, t.accent);
+            }
+        }
+    } else {
+        row_lines(
+            app,
+            ui,
+            m.clone(),
+            row,
+            rect,
+            &LineLook {
+                unread,
+                overdue,
+                one,
+                line1,
+                line2,
+                flagged,
+                flag_target,
+                delete_rect,
+                quick: &quick,
+                preview_lines: lines,
+                said,
+                nothing_said,
+                row_bottom,
+                under,
+            },
+        );
+    }
+
+    // Quick actions over the row under the pointer.
+    if resp.hovered() && !selected {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+    }
+    // Dragging a row carries it to a folder: the whole selection when the row is part of it,
+    // otherwise just what the row stands for.
+    if resp.drag_started() {
+        let mut ids: Vec<Id> = if selected { app.session.acting_on() } else { row.members.clone() };
+        // The row grabbed first: what a drop on the module bar opens (#873).
+        if let Some(at) = ids.iter().position(|id| *id == row.id) {
+            ids[..=at].rotate_right(1);
+        }
+        resp.dnd_set_drag_payload(MessageDrag(ids));
+    }
+    if let Some((delete, flag)) = &quick {
+        if delete.clicked() {
+            let _ = app.run("mail.delete", json!({"ids": row.members}));
+            return;
+        }
+        if flag.clicked() {
+            let command = if complete { "mail.clearFlag" } else { "mail.toggleFlag" };
+            let _ = app.run(command, json!({"ids": [row.id]}));
+        }
+    }
+    if let Some(arrow) = &arrow
+        && arrow.clicked()
+    {
+        let command = if row.open { "mail.collapseConversation" } else { "mail.expandConversation" };
+        let _ = app.run(command, json!({"id": row.id}));
+        return;
+    }
+    if read_clicked {
+        // A conversation is read once all of it is; its newest message makes it unread again.
+        let (command, ids) = if unread { ("mail.markRead", row.members.clone()) } else { ("mail.markUnread", vec![row.id]) };
+        let _ = app.run(command, json!({"ids": ids}));
+    }
+    clicks(app, ui, &resp, row, &m, selected);
+}
+
+/// Whether a row names who its message went to rather than who wrote it: sent, drafts and outbox;
+/// a message under its conversation only in a list of those, so a reply in Sent Items listed in
+/// the Inbox says who wrote it, and so does mail that came in, listed in Sent Items (#503).
+fn outgoing(s: &mailcraft_engine::Session, m: &Message, under: bool) -> bool {
+    let outgoing_folder = |folder| s.mailbox.folder(folder).is_some_and(mailcraft_engine::columns::is_outgoing);
+    outgoing_folder(m.folder) && (!under || outgoing_folder(s.view.folder))
+}
+
+/// Who a row names (see [`outgoing`]).
+fn who(s: &mailcraft_engine::Session, m: &Message, under: bool) -> String {
+    if outgoing(s, m, under) {
         let names: Vec<&str> = m.to.iter().map(|a| a.display()).collect();
         if names.is_empty() { tl!("(no recipients)").to_string() } else { names.join("; ") }
     } else {
         m.from.display().to_string()
-    };
+    }
+}
+
+/// Where a row's lines go and what they show, worked out by [`message_row`].
+struct LineLook<'a> {
+    unread: bool,
+    overdue: bool,
+    one: bool,
+    line1: f32,
+    line2: f32,
+    flagged: bool,
+    flag_target: Rect,
+    delete_rect: Rect,
+    quick: &'a Option<(egui::Response, egui::Response)>,
+    /// How many lines of preview, the preview's text (none for a message that has none yet), and
+    /// whether it was empty (#1657).
+    preview_lines: u8,
+    said: Option<Arc<str>>,
+    nothing_said: bool,
+    /// The row's bottom before its lines were moved, and the ground the ink is read on.
+    row_bottom: f32,
+    under: Color32,
+}
+
+/// The row's lines: who, the subject, the time, the marks and the preview (not in columns, #344).
+fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: Rect, look: &LineLook) {
+    let LineLook {
+        unread,
+        overdue,
+        one,
+        line1,
+        line2,
+        flagged,
+        flag_target,
+        delete_rect,
+        quick,
+        preview_lines,
+        said,
+        nothing_said,
+        row_bottom,
+        under,
+    } = look;
+    let (unread, overdue, one, line1, line2, flagged, flag_target, delete_rect, preview_lines, nothing_said, row_bottom, under) =
+        (*unread, *overdue, *one, *line1, *line2, *flagged, *flag_target, *delete_rect, *preview_lines, *nothing_said, *row_bottom, *under);
+    // A completed message keeps its check mark under the pointer (#2001).
+    let complete = m.flag == FlagStatus::Complete;
+    let t = Tokens::get(ui.ctx());
+    let ink = |c: Color32| t.text_ink_on(c, under);
+    let p = ui.painter();
+    let who = who(&app.session, &m, row.under.is_some());
     // The picture (or the initials) of who wrote it, or of who it went to.
     let pictured = app.ui.sender_images && !one;
     // A message under its open conversation starts a step further in (#503).
     let text_left = TEXT_LEFT + if row.under.is_some() { UNDER_INDENT } else { 0.0 };
     if pictured {
-        let who = if outgoing { m.to.first().unwrap_or(&m.from) } else { &m.from };
+        let pictured_who = if outgoing(&app.session, &m, row.under.is_some()) { m.to.first().unwrap_or(&m.from) } else { &m.from };
         let center = pos2(rect.min.x + text_left + AVATAR_RADIUS, rect.min.y + AVATAR_Y);
-        crate::sender_images::avatar(app, ui, center, AVATAR_RADIUS, &m, who);
+        crate::sender_images::avatar(app, ui, center, AVATAR_RADIUS, &m, pictured_who);
     }
     let left = rect.min.x + text_left + if pictured { 2.0 * AVATAR_RADIUS + AVATAR_GAP } else { 0.0 };
     // Where the time ends, and where the text of every line does.
@@ -988,18 +1446,21 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
 
     // The sender's line. On its right, the marks: the flag in its own column at the row's end
     // (the quick actions take that place while the pointer is over the row), the others before it.
-    let mut x = time_end;
+    let flag_mark = Rect::from_center_size(flag_target.center(), vec2(12.0, 12.0));
+    let sender_line_end = if m.flag == FlagStatus::None { time_end } else { time_end.min(flag_mark.min.x - 2.0) };
+    let mut x = sender_line_end;
     let date =
         crate::dates::list_label(mailcraft_engine::list::when(&m), app.session.now(), app.session.offset_at(m.date), app.session.prefs.twelve_hour);
     let (date_font, date_color) = match (unread, overdue) {
         (true, false) => (semibold(LIST_TEXT), t.text),
-        (true, true) => (semibold(LIST_TEXT), t.overdue),
-        (false, _) => (regular(LIST_TEXT), if overdue { t.overdue } else { t.text }),
+        (true, true) => (semibold(LIST_TEXT), ink(t.overdue)),
+        (false, _) => (regular(LIST_TEXT), if overdue { ink(t.overdue) } else { t.text }),
     };
     if let Some((delete, flag)) = &quick {
-        for (resp, at, icon, color) in
-            [(delete, delete_rect, "delete", t.text_dim), (flag, flag_rect, "flag", if flagged { t.icon } else { t.text_dim })]
-        {
+        for (resp, at, icon, color) in [
+            (delete, delete_rect, "delete", t.text_dim),
+            (flag, flag_target, if complete { "complete" } else { "flag" }, if flagged || complete { t.icon } else { t.text_dim }),
+        ] {
             if resp.hovered() {
                 p.rect_filled(at, 4.0, t.pressed);
             }
@@ -1008,10 +1469,9 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
         // The marks keep clear of delete, so a click meant for the row doesn't land on it.
         x = delete_rect.min.x - QUICK_GAP;
     } else {
-        let flag = Rect::from_center_size(flag_rect.center(), vec2(12.0, 12.0));
         match m.flag {
-            FlagStatus::Flagged => icons::paint(p, flag, "flag", t.icon, t.accent),
-            FlagStatus::Complete => icons::paint(p, flag, "complete", t.icon, t.accent),
+            FlagStatus::Flagged => icons::paint(p, flag_mark, "flag", t.icon, t.accent),
+            FlagStatus::Complete => icons::paint(p, flag_mark, "complete", t.icon, t.accent),
             FlagStatus::None => {}
         }
     }
@@ -1019,8 +1479,8 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
     // while the pointer is over the row.
     let mut one_date_w = 0.0;
     if one && quick.is_none() {
-        one_date_w = p.text(pos2(time_end, line1), Align2::RIGHT_CENTER, &date, date_font.clone(), date_color).width();
-        x = time_end - one_date_w - 10.0;
+        one_date_w = p.text(pos2(sender_line_end, line1), Align2::RIGHT_CENTER, &date, date_font.clone(), date_color).width();
+        x = sender_line_end - one_date_w - 10.0;
     }
     // The server says its sender's checks failed, or its name hides another address (#508): the
     // first of the marks, where it is seen.
@@ -1071,14 +1531,35 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
         .map(|label| p.layout_no_wrap(label, regular(LIST_TEXT), t.text_dim))
         .filter(|g| !one || x - 4.0 - (g.size().x + 6.0) >= left + ONE_LINE_SENDER_MIN);
     let size_room = if one { size.as_ref().map_or(0.0, |g| g.size().x + 6.0) } else { 0.0 };
+    // A Gmail account's labels of it (#1153), as tags at the tail: what is painted after them
+    // there (the folder in a search of every mailbox, the category marks and the size of a
+    // conversation) is kept room for, and in a single line the sender's name keeps its least
+    // width, as for the size; tags that don't fit go into "+N", and that too when it doesn't.
+    let (labels, labels_more) = list_labels(&app.session, &m);
+    let elsewhere = row.under.is_some() && m.folder != app.session.view.folder;
+    // In every account's Inbox (#625), the account it is in, where a search names the folder.
+    let unified = mailcraft_engine::unified::of(&app.session).is_some();
+    let shown_folder = (shows_folder(&app.session) || elsewhere || unified).then(|| app.session.mailbox.folder(m.folder)).flatten();
+    let tail_after = shown_folder.map_or(0.0, |_| FOLDER_W + 6.0)
+        + m.categories.len().min(4) as f32 * 13.0
+        + if row.conversation() { row.size().to_string().len() as f32 * 6.5 + 15.0 } else { 0.0 };
+    let one_tags =
+        if one { plan_tags(p, &labels, labels_more, x - 4.0 - size_room - tail_after - (left + ONE_LINE_SENDER_MIN)) } else { TagPlan::default() };
     let who_font = if unread { semibold(SENDER_TEXT) } else { regular(SENDER_TEXT) };
-    let who_end = if one { (left + one_line_sender_width(time_end - left)).min(x - 4.0 - size_room) } else { text_end.min(x - 4.0) };
+    let who_end = if one { (left + one_line_sender_width(time_end - left)).min(x - 4.0 - size_room - one_tags.width) } else { text_end.min(x - 4.0) };
     let mut who_x = left;
     if m.draft {
-        let w = paint_clipped(p, pos2(left, line1), (who_end - left).max(0.0), tl!("[Draft]"), regular(SENDER_TEXT), t.red);
+        let w = paint_clipped(p, pos2(left, line1), (who_end - left).max(0.0), tl!("[Draft]"), regular(SENDER_TEXT), ink(t.red));
         who_x += w + 5.0;
     }
-    let w = paint_clipped(p, pos2(who_x, line1), (who_end - who_x).max(0.0), &who, who_font, if overdue { t.overdue } else { t.text });
+    // An unread sender is in the accent's text colour as well as heavier, so that unread mail
+    // stands out from read mail down the list (#1657).
+    let who_color = match (overdue, unread) {
+        (true, _) => ink(t.overdue),
+        (false, true) => ink(t.accent_text),
+        (false, false) => t.text,
+    };
+    let w = paint_clipped(p, pos2(who_x, line1), (who_end - who_x).max(0.0), &who, who_font, who_color);
     app.hit.add("messageSender", row.id, Rect::from_min_max(pos2(left, line1 - 7.0), pos2(who_x + w, line1 + 7.0)));
 
     // The subject's line, with the time at its end.
@@ -1087,12 +1568,13 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
 
     // The size; in a search of every mailbox the folder it is in; then category marks and the
     // size of a conversation: at the right of the preview's first line, under the time, before
-    // the time when no preview is shown, or before the marks in a single line.
-    let lines = if one { 0 } else { app.session.prefs.preview_lines.min(3) };
+    // the time when no preview is shown or there is nothing to preview (so they move down with
+    // the subject, #1657), or before the marks in a single line.
     let preview_y = rect.min.y + PREVIEW_TOP + PREVIEW_PITCH / 2.0 + 0.5;
+    let tail_on_subject = preview_lines == 0 || nothing_said;
     let (mut sx, tail_y) = if one {
         (x, line1)
-    } else if lines > 0 {
+    } else if !tail_on_subject {
         (time_end, preview_y)
     } else {
         (time_end - date_w - 8.0, line2)
@@ -1104,12 +1586,31 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
         sx = at.min.x - 6.0;
     }
     // (And under an open conversation, a message of another folder: a reply in Sent Items, #503.)
-    let elsewhere = row.under.is_some() && m.folder != app.session.view.folder;
-    if let Some(folder) = (shows_folder(&app.session) || elsewhere).then(|| app.session.mailbox.folder(m.folder)).flatten() {
-        let label = crate::nav::result_folder_label(&app.session.mailbox, folder);
+    if let Some(folder) = shown_folder {
+        let mb = &app.session.mailbox;
+        let label = match mb.account(folder.account).filter(|_| unified && !elsewhere && !shows_folder(&app.session)) {
+            Some(a) => crate::nav::account_label(a),
+            None => crate::nav::result_folder_label(mb, folder),
+        };
         let end = sx;
         sx = paint_result_folder(p, pos2(end, tail_y), &label, &t) - 6.0;
         app.hit.add("messageFolder", row.id, Rect::from_min_max(pos2(sx + 6.0, tail_y - 7.0), pos2(end, tail_y + 7.0)));
+    }
+    // The labels' tags: planned above in a single line; otherwise in what is left of their line
+    // (the preview's first, or the subject's) down to a little of it (never over the picture at
+    // the row's left).
+    let after_folder = tail_after - shown_folder.map_or(0.0, |_| FOLDER_W + 6.0);
+    let tags = if one { one_tags } else { plan_tags(p, &labels, labels_more, sx - after_folder - (left + PREVIEW_KEPT)) };
+    if tags.more > 0 {
+        let w = p.text(pos2(sx, tail_y), Align2::RIGHT_CENTER, format!("+{}", tags.more), regular(10.0), t.text_dim).width();
+        sx -= w + 4.0;
+    }
+    for text in tags.tags.into_iter().rev() {
+        let w = crate::widgets::label_tag_width(&text);
+        let start = sx - w;
+        crate::widgets::paint_label_tag(p, pos2(start, tail_y), text, 14.0);
+        app.hit.add("messageGmailLabel", row.id, Rect::from_min_max(pos2(start, tail_y - 7.0), pos2(sx, tail_y + 7.0)));
+        sx = start - 4.0;
     }
     for c in m.categories.iter().take(4) {
         let color = crate::theme::c32(app.session.mailbox.category_color_of(m.account, c));
@@ -1117,7 +1618,7 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
         sx -= 13.0;
     }
     // How many messages the conversation has, in every folder: what opens under it (#503).
-    if conversation {
+    if row.conversation() {
         let n = row.size().to_string();
         let w = n.len() as f32 * 6.5 + 10.0;
         let br = Rect::from_min_max(pos2(sx - w, tail_y - 7.0), pos2(sx, tail_y + 7.0));
@@ -1125,66 +1626,41 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, drawn: &Dr
         p.text(br.center(), Align2::CENTER_CENTER, n, regular(10.0), t.text_dim);
         sx -= w + 5.0;
     }
-    if lines == 0 {
+    if tail_on_subject {
         subject_end = subject_end.min(sx - 6.0);
     }
     let subject = if m.subject.trim().is_empty() { tl!("(no subject)") } else { m.subject.as_str() };
     let (sfont, scolor) = match (unread, overdue) {
         (true, false) => (semibold(LIST_TEXT), t.text),
-        (true, true) => (semibold(LIST_TEXT), t.overdue),
-        (false, _) => (regular(LIST_TEXT), if overdue { t.overdue } else { t.text }),
+        (true, true) => (semibold(LIST_TEXT), ink(t.overdue)),
+        (false, _) => (regular(LIST_TEXT), if overdue { ink(t.overdue) } else { t.text }),
     };
     let subject_x = if one { who_end + 10.0 } else { left };
     paint_clipped(p, pos2(subject_x, line2), (subject_end - subject_x).max(0.0), subject, sfont, scolor);
 
     // Then the preview: whole words, as many lines as asked for, and no mark where it stops.
     let preview_end = text_end.min(sx - 6.0);
-    if lines > 0 && preview_end - left > 4.0 {
-        let said = preview(ui, &m, usize::from(lines) * 200);
+    if let Some(said) = said.as_deref().filter(|s| !s.trim().is_empty())
+        && preview_end - left > 4.0
+    {
         let format =
             egui::text::TextFormat { font_id: regular(LIST_TEXT), color: t.text_dim, line_height: Some(PREVIEW_PITCH), ..Default::default() };
         let mut job = egui::text::LayoutJob::default();
-        job.append(&said, 0.0, format);
-        job.wrap =
-            egui::text::TextWrapping { max_width: preview_end - left, max_rows: usize::from(lines), break_anywhere: false, overflow_character: None };
+        job.append(said, 0.0, format);
+        job.wrap = egui::text::TextWrapping {
+            max_width: preview_end - left,
+            max_rows: usize::from(preview_lines),
+            break_anywhere: false,
+            overflow_character: None,
+        };
         let galley = p.layout_job(job);
-        // A word too long for the column runs on: it stops at the column's edge.
-        let clip = Rect::from_min_max(pos2(left, rect.min.y), pos2(preview_end, rect.max.y - 1.0)).intersect(p.clip_rect());
+        // A word too long for the column runs on: it stops at the column's edge. It stops above
+        // the line under the row, not above where that line would be in a row moved with its
+        // lines: in a row short enough the preview would lose its lower part, and while the lines
+        // ease up after a body arrives it would run past the row's line.
+        let clip = Rect::from_min_max(pos2(left, rect.min.y), pos2(preview_end, row_bottom)).intersect(p.clip_rect());
         p.with_clip_rect(clip).galley(pos2(left, rect.min.y + PREVIEW_TOP), galley, t.text_dim);
     }
-
-    // Quick actions over the row under the pointer.
-    if resp.hovered() && !selected {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
-    }
-    // Dragging a row carries it to a folder: the whole selection when the row is part of it,
-    // otherwise just what the row stands for.
-    if resp.drag_started() {
-        let ids: Vec<Id> = if selected { app.session.acting_on() } else { row.members.clone() };
-        resp.dnd_set_drag_payload(MessageDrag(ids));
-    }
-    if let Some((delete, flag)) = &quick {
-        if delete.clicked() {
-            let _ = app.run("mail.delete", json!({"ids": row.members}));
-            return;
-        }
-        if flag.clicked() {
-            let _ = app.run("mail.toggleFlag", json!({"ids": [row.id]}));
-        }
-    }
-    if let Some(arrow) = &arrow
-        && arrow.clicked()
-    {
-        let command = if row.open { "mail.collapseConversation" } else { "mail.expandConversation" };
-        let _ = app.run(command, json!({"id": row.id}));
-        return;
-    }
-    if read_resp.clicked() {
-        // A conversation is read once all of it is; its newest message makes it unread again.
-        let (command, ids) = if unread { ("mail.markRead", row.members.clone()) } else { ("mail.markUnread", vec![row.id]) };
-        let _ = app.run(command, json!({"ids": ids}));
-    }
-    clicks(app, ui, &resp, row, &m, selected);
 }
 
 fn clicks(app: &mut MailApp, ui: &Ui, resp: &egui::Response, row: &Row, m: &Message, selected: bool) {
@@ -1199,9 +1675,11 @@ fn clicks(app: &mut MailApp, ui: &Ui, resp: &egui::Response, row: &Row, m: &Mess
         let _ = app.run("ui.openWindow", json!({"message": id}));
     }
     // A right click on a row outside the selection acts on that row (a conversation's row and
-    // its newest message's own row under it are two rows, #503).
-    if resp.secondary_clicked() && !selected {
-        let _ = app.execute("mail.select", json!({"id": id, "copy": copy}));
+    // its newest message's own row under it are two rows, #503), shown as a click shows it (#727).
+    // When the row can't be selected (the message being written can't be saved), no menu opens:
+    // its Delete would act on the selection as it was.
+    if resp.secondary_clicked() && !selected && app.run("mail.select", json!({"id": id, "copy": copy})).is_err() {
+        return;
     }
     let (read, flagged, pinned) = (m.read, m.flag == FlagStatus::Flagged, m.pinned);
     let sent = app.session.mailbox.folder(m.folder).is_some_and(|f| f.kind == mailcraft_model::FolderKind::Sent);
@@ -1224,9 +1702,22 @@ fn clicks(app: &mut MailApp, ui: &Ui, resp: &egui::Response, row: &Row, m: &Mess
         mi(ui, app, "Forward", "mail.forward", json!({}));
         mi(ui, app, "Forward as Attachment", "mail.forwardAsAttachment", json!({}));
         ui.separator();
-        mi(ui, app, if read { "Mark as Unread" } else { "Mark as Read" }, if read { "mail.markUnread" } else { "mail.markRead" }, json!({}));
-        mi(ui, app, if flagged { "Clear Flag" } else { "Follow Up" }, if flagged { "mail.clearFlag" } else { "mail.flag" }, json!({}));
-        mi(ui, app, if pinned { "Unpin" } else { "Pin" }, "mail.pin", json!({}));
+        mi(
+            ui,
+            app,
+            if read { tl_later!("Mark as Unread") } else { tl_later!("Mark as Read") },
+            if read { "mail.markUnread" } else { "mail.markRead" },
+            json!({}),
+        );
+        mi(
+            ui,
+            app,
+            if flagged { tl_later!("Clear Flag") } else { tl_later!("Follow Up") },
+            if flagged { "mail.clearFlag" } else { "mail.flag" },
+            json!({}),
+        );
+        crate::ribbon::follow_up_items(ui, app);
+        mi(ui, app, if pinned { tl_later!("Unpin") } else { tl_later!("Pin") }, "mail.pin", json!({}));
         ui.menu_button(tl!("Categorize"), |ui| {
             let ids = app.session.sel.messages.clone();
             let accounts = crate::ribbon::selected_accounts(app);
@@ -1246,11 +1737,13 @@ fn clicks(app: &mut MailApp, ui: &Ui, resp: &egui::Response, row: &Row, m: &Mess
         let movable = app.session.enabled("mail.move");
         ui.add_enabled_ui(movable, |ui| {
             ui.menu_button(tl!("Move"), |ui| {
-                crate::ribbon::folder_menu(ui, app, |app, folder| {
+                crate::ribbon::folder_menu_all(ui, app, |app, folder| {
                     let _ = app.run("mail.move", json!({"folder": folder}));
                 });
             });
         });
+        // Create Rule… and Always Move for this row's message, as Home › Rules has them (#2257).
+        ui.menu_button(tl!("Rules"), |ui| crate::ribbon::rules_menu(ui, app, Some(id)));
         // Gmail's categories, for mail of a Gmail Inbox, where moves between them are on (#911).
         crate::gmail_move::menu(app, ui);
         mi(ui, app, "Archive", "mail.archive", json!({}));
@@ -1261,13 +1754,30 @@ fn clicks(app: &mut MailApp, ui: &Ui, resp: &egui::Response, row: &Row, m: &Mess
         mi(ui, app, "Add Sender to Contacts", "people.fromMessage", json!({}));
         mi(ui, app, "Find Related Messages", "mail.findRelated", json!({}));
         mi(ui, app, "Messages from Sender", "mail.findFromSender", json!({"id": id}));
+        // Only when it can be done: the bar above the message says the same (#1207). With several
+        // messages selected, each sender of theirs once.
+        let picked = app.session.sel.messages.clone();
+        if picked.len() > 1 {
+            // With the engine's own check, as the bar; kept while nothing changes.
+            let lists = crate::reading::unsubscribe::any_offered(app, &picked);
+            if lists {
+                mi(ui, app, "Unsubscribe from Their Lists", "ui.unsubscribeMany", json!({}));
+            }
+        } else if crate::reading::unsubscribe::offered(app, m) {
+            mi(ui, app, "Unsubscribe", "ui.unsubscribe", json!({"message": id}));
+        }
         mi(ui, app, "Save Message As…", "file.exportMessage", json!({}));
+        mi(ui, app, "Print…", "file.print", json!({}));
+        mi(ui, app, "Save as PDF…", "file.saveAsPdf", json!({}));
         mi(ui, app, "View Source", "mail.viewSource", json!({}));
+        mi(ui, app, "Details", "mail.details", json!({"id": id}));
     });
 }
 
 #[cfg(test)]
 mod account_stripe_tests;
+#[cfg(test)]
+mod complete_quick_tests;
 #[cfg(test)]
 mod density_tests;
 #[cfg(test)]
@@ -1279,9 +1789,17 @@ mod from_sender_menu_tests;
 #[cfg(test)]
 mod hidden_selection_tests;
 #[cfg(test)]
+mod list_height_tests;
+#[cfg(test)]
 mod open_conversation_tests;
 #[cfg(test)]
 mod overlay_scroll_tests;
+#[cfg(test)]
+mod pane_width_tests;
+#[cfg(test)]
+mod readability_tests;
+#[cfg(test)]
+mod wheel_scroll_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1295,12 +1813,17 @@ mod tests {
     /// Wednesday 2026-10-14 16:00 UTC.
     const NOW: i64 = 1_791_993_600;
 
+    /// A row's line of a message whose body is in memory.
+    fn list_preview(m: &Message, n: usize) -> String {
+        mailcraft_engine::list::preview(m, n)
+    }
+
     type Window = egui_kittest::Harness<'static, MailApp>;
 
     fn app() -> MailApp {
         let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
         app.autosave = false;
-        app.auto_sync = false;
+        app.session.driver.set_auto_sync(false);
         // The lane and its arrows, on a Mac too (`overlay_scroll_tests` has the bar that floats).
         app.overlay_scroll_bars = false;
         app
@@ -1708,6 +2231,27 @@ mod tests {
         assert_eq!(kept(&harness, id).as_deref(), Some("Plain words now."));
     }
 
+    /// Lines of bodies kept on disk are made a few a pass, the others blank until a later pass.
+    #[test]
+    fn few_lines_a_pass_read_a_body_from_disk() {
+        let kept = |id: u64| {
+            let r = mailcraft_model::ContentRef { sha256: [id as u8; 32], len: 64 };
+            let kept = Box::new(mailcraft_model::KeptBody { text: Some(r), ..Default::default() });
+            Arc::new(Message { id, kept: Some(kept), ..Default::default() })
+        };
+        let messages: Vec<Arc<Message>> = (1..=10).map(kept).collect();
+        let made = std::cell::Cell::new(0);
+        egui::__run_test_ui(|ui| {
+            for m in &messages {
+                let _ = preview(ui, m, 40, |_, _| {
+                    made.set(made.get() + 1);
+                    "Words".into()
+                });
+            }
+        });
+        assert_eq!(made.get(), MAX_PREVIEW_READS);
+    }
+
     /// Lines are remembered for the rows in view, not for a mailbox's worth of scrolling.
     #[test]
     fn remembered_previews_are_few() {
@@ -1716,22 +2260,22 @@ mod tests {
             .collect();
         egui::__run_test_ui(|ui| {
             for m in &messages {
-                assert_eq!(&*preview(ui, m, 40), format!("Message number {} says hello", m.id).as_str());
+                assert_eq!(&*preview(ui, m, 40, list_preview), format!("Message number {} says hello", m.id).as_str());
             }
             let kept = ui.data(|data| data.get_temp::<Previews>(egui::Id::unique("message_list_previews"))).unwrap();
             assert!(kept.lines.len() <= MAX_PREVIEWS + 1, "{}", kept.lines.len());
             // Asked again, the same line; asked for less, a shorter one; after a change, a new one.
             let first = messages.last().unwrap();
-            assert!(Arc::ptr_eq(&preview(ui, first, 40), &preview(ui, first, 40)));
-            assert_eq!(preview(ui, first, 14).chars().count(), 15);
+            assert!(Arc::ptr_eq(&preview(ui, first, 40, list_preview), &preview(ui, first, 40, list_preview)));
+            assert_eq!(preview(ui, first, 14, list_preview).chars().count(), 15);
             let changed = Arc::new(Message { body: Body { text: "Other words".into(), html: None }, ..(**first).clone() });
-            assert_eq!(&*preview(ui, &changed, 40), "Other words");
+            assert_eq!(&*preview(ui, &changed, 40, list_preview), "Other words");
             // Replaced while off screen, and the message the line was made from let go of: one
             // with a body of the same length, wherever it is put, has its own line.
             drop(changed);
             for words in ["Fresh words", "Third words"] {
                 let again = Arc::new(Message { body: Body { text: words.into(), html: None }, ..(**first).clone() });
-                assert_eq!(&*preview(ui, &again, 40), words);
+                assert_eq!(&*preview(ui, &again, 40, list_preview), words);
             }
         });
     }
@@ -1766,9 +2310,12 @@ mod tests {
         assert_eq!(look(&harness, ids[0]), (false, true));
         // The tint is neither the list, the selection nor the pointer's shade, in either palette.
         for t in [Tokens::light(), Tokens::dark()] {
-            assert_eq!(row_fill(&t, FollowUp::Flagged, false, false), Some(t.flagged_row));
-            assert_eq!(row_fill(&t, FollowUp::Overdue, true, true), Some(t.selection));
-            assert_eq!(row_fill(&t, FollowUp::None, false, false), None);
+            let flagged = t.list_row_layers(false, true, None, false);
+            assert_eq!((flagged.flag, flagged.selection), (Some(t.flagged_row), None));
+            let picked = t.list_row_layers(false, true, Some(true), false);
+            assert_eq!(picked.selection, Some(t.selection.gamma_multiply(crate::theme::LIST_FLAGGED_SELECTION)));
+            let plain = t.list_row_layers(false, false, None, false);
+            assert_eq!((plain.band, plain.flag, plain.selection, plain.hover), (None, None, None, None));
             assert!(![t.surface, t.selection, t.hover].contains(&t.flagged_row));
         }
     }
@@ -1789,7 +2336,7 @@ mod tests {
         let projects = mb.folders.iter().find(|f| f.name == "Projects").unwrap().id;
         assert_eq!(crate::nav::result_folder_label(mb, mb.folder(first).unwrap()), "Inbox", "one account: the name alone");
         let work = mb.add_account(mailcraft_model::Account { name: "Work".into(), email: "me@work.example".into(), ..Default::default() });
-        let second = mb.folders.iter().find(|f| f.account == work && f.kind == FolderKind::Inbox).unwrap().id;
+        let second = mb.folders.iter().find(|f| f.account == work && f.kind == mailcraft_model::FolderKind::Inbox).unwrap().id;
         assert_eq!(crate::nav::result_folder_label(mb, mb.folder(second).unwrap()), "Inbox - Work");
         assert!(crate::nav::result_folder_label(mb, mb.folder(first).unwrap()).starts_with("Inbox - "));
         assert_eq!(crate::nav::result_folder_label(mb, mb.folder(projects).unwrap()), "Projects", "a name only one has");

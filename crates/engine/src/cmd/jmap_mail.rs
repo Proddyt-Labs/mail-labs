@@ -11,11 +11,12 @@
 //!
 //! **Up first, then down.** A run takes up the changes of messages made here since the server
 //! last said ([`super::jmap_up`]: marks, moves between the server's mailboxes, deletions for good),
-//! then lists the server's mailboxes and reads a window of each, its newest messages. What became
-//! of the changes comes back with the run, in a piece of its own or with the listing, and is taken
-//! in before anything read. The changes of folders (a rename, a move, a deletion) and what is
-//! written in a draft don't go up yet ([`mailcraft_model::Mailbox::folder_stays_on_server`]), and
-//! nothing is sent from such an account ([`AccountKind::sends_mail`]).
+//! sends what waits in the account's Outbox ([`super::graph_send`], as a Microsoft account's is
+//! sent), then lists the server's mailboxes and reads a window of each, its newest messages. What
+//! became of the changes and of the mail sent comes back with the run, in a piece of its own or
+//! with the listing, and is taken in before anything read. The changes of folders (a rename, a
+//! move, a deletion) and what is written in a draft don't go up yet
+//! ([`mailcraft_model::Mailbox::folder_stays_on_server`]).
 //!
 //! **What comes back is hostile** (a host may hand over anything): every list and string of a
 //! result is held to a size before it is taken in, ids are held to the JMAP alphabet (RFC 8620
@@ -32,11 +33,19 @@
 //! date and no "complete": [`super::graph_down`]). A folder whose mailbox the server no longer lists goes with its
 //! mail, but not a standard folder, nor one holding mail only this computer has
 //! ([`jmap_down::keep_what_is_only_here`]).
+//!
+//! **Calendars** (#1072) are read with a run, after the contacts, when the server offers them: a month
+//! back and a year ahead, every quarter of an hour at the most ([`CALENDARS_EVERY`]). They are taken in
+//! as a Microsoft account's are (`sync.applyCalendars`, `sync.applyEvents`), and only ever read: every
+//! calendar of a JMAP account can only be read here, and none is where an event made without saying
+//! where goes ([`super::remote::server_calendar`]).
 
 use std::collections::HashSet;
 
+use mailcraft_model::contact_sync::ContactChangeKind;
 use mailcraft_model::sync::{
-    GraphFetchResult, JmapFetchRequest, JmapMailRequest, JmapMailResult, JmapOutcome, JmapScope, MAX_JMAP_WINDOW, SyncPhase,
+    GraphFetchResult, JmapCalendarsRequest, JmapContactPlace, JmapContactsRequest, JmapFetchRequest, JmapMailRequest, JmapMailResult, JmapOutcome,
+    JmapScope, MAX_JMAP_WINDOW, SendOutcome, SyncPhase,
 };
 use mailcraft_model::{AccountKind, FolderKind, Id, JmapServer, Mailbox};
 use serde_json::{Value, json};
@@ -103,6 +112,7 @@ fn window_of(s: &Session) -> u32 {
 ///
 /// - **Changes.** What was done to the account's messages here since the server last said, in a
 ///   run of any scope: [`MAX_JMAP_CHANGES`] at the most, the rest with the next run.
+/// - **Sends.** What waits in the account's Outbox and isn't held, each message whole.
 /// - **Scope.** `light`: the Inbox and the folder on screen, for a run nobody waits on;
 ///   otherwise every mailbox ([`JmapScope::All`]).
 /// - **The listing** of the server's mailboxes comes with a run that reads every mailbox, with
@@ -111,7 +121,6 @@ fn window_of(s: &Session) -> u32 {
 /// - **Known.** For each mailbox read, the server ids of the messages here that the server last
 ///   said lie there, the newest first and no more than a window: those come with their marks
 ///   alone, the others whole.
-/// - Nothing to send: nothing is sent from such an account yet.
 pub fn jmap_mail_request(s: &Session, account: Id, light: bool) -> Result<JmapMailRequest, CmdError> {
     let (a, server) = jmap_account(&s.mailbox, account)?;
     let mb = &s.mailbox;
@@ -140,19 +149,71 @@ pub fn jmap_mail_request(s: &Session, account: Id, light: bool) -> Result<JmapMa
         scope,
         known: jmap_down::known(mb, account, read.as_deref(), usize::try_from(window).unwrap_or(usize::MAX)),
         changes: jmap_up::changes(mb, account, MAX_JMAP_CHANGES).0,
+        sends: super::graph_send::sends(s, account),
         // The thread ids of mail listed before they were asked for, in a run of every mailbox (#795).
         threads: if light { Vec::new() } else { super::thread_ids::to_ask(mb, account) },
+        contacts: Some(contacts_request(s, account)?),
+        calendars: calendars_request(s, account),
         ..Default::default()
     })
 }
 
+/// How often a JMAP account's calendars are read, at the most (seconds).
+pub const CALENDARS_EVERY: i64 = 900;
+
+/// The calendars part of a JMAP run of `account` (#1072), when it is due: never read in this session,
+/// or last read [`CALENDARS_EVERY`] ago. The stretch is the one a Microsoft account's calendar is read
+/// for (a month back, a year ahead), and an event with no zone of its own is read in the zone the
+/// calendar is shown in.
+fn calendars_request(s: &Session, account: Id) -> Option<JmapCalendarsRequest> {
+    use crate::sync_driver::calendar::{WIDE_AHEAD, WIDE_BEHIND};
+    let now = s.now();
+    let due = s.jmap_calendars_read.get(&account).is_none_or(|read| now.saturating_sub(*read) >= CALENDARS_EVERY || *read > now);
+    due.then(|| JmapCalendarsRequest { from: now.saturating_sub(WIDE_BEHIND), to: now.saturating_add(WIDE_AHEAD), zone: s.zone().id() })
+}
+
+/// How long a new contact whose answer was lost waits for a read to say whether it was made (seconds).
+const UNCONFIRMED_FOR: i64 = 86_400;
+
+/// The contacts part of a JMAP run of `account` (#1068, #1076): the changes due to go up, and for
+/// each owner of the account's contacts folders where they were read up to. JMAP keeps one state
+/// for all of an account's cards, so an owner's folders are read from it only when every one of
+/// them was read up to the same; otherwise they are read whole.
+fn contacts_request(s: &Session, account: Id) -> Result<JmapContactsRequest, CmdError> {
+    let mut places: Vec<JmapContactPlace> = Vec::new();
+    for f in s.mailbox.contact_folders.iter().filter(|f| f.account == account) {
+        match places.iter_mut().find(|p| p.owner == f.owner) {
+            Some(place) => {
+                if place.state != f.delta {
+                    place.state.clear();
+                }
+                place.books.push(f.remote.clone());
+            }
+            None => places.push(JmapContactPlace { owner: f.owner.clone(), state: f.delta.clone(), books: vec![f.remote.clone()] }),
+        }
+        // A new contact that may have been made, its answer lost: only a whole read says whether
+        // it was (changes may not show it), before it goes up again.
+        let unsure = s.mailbox.contact_changes.iter().any(|c| c.folder == f.id && c.kind == ContactChangeKind::Create && c.unconfirmed != 0);
+        if unsure && let Some(place) = places.iter_mut().find(|p| p.owner == f.owner) {
+            place.state.clear();
+        }
+    }
+    Ok(JmapContactsRequest { ops: super::contacts_remote::contact_upload(s, account)?.ops, places })
+}
+
 fn request(s: &mut Session, v: &Value) -> CmdResult {
     let account = named_account(s, v)?;
+    super::graph_send::hold_kept_encrypted(s, account);
+    // What goes up for a message is the same at every run (`graph_send::date_undated`).
+    let now = s.now();
+    super::graph_send::date_undated(&mut s.mailbox, account, now);
     let mut request = jmap_mail_request(s, account, p::bool(v, "light").unwrap_or(false))?;
     // A run begins: what one that never came to its end read is no part of it, and neither is
     // what such a run was refused (it would be said at this run's end as if it were its own).
+    // Only this account's lines: an Exchange push beside this run keeps its own.
     s.jmap_read.remove(&account);
-    s.graph_said.clear();
+    s.jmap_said.remove(&account);
+    s.jmap_noted.remove(&account);
     request.background = p::bool(v, "background").unwrap_or(false);
     serde_json::to_value(request).map_err(|e| fail(e.to_string()))
 }
@@ -171,7 +232,7 @@ pub fn jmap_fetch_request(s: &Session, account: Id, message: Option<Id>, most: u
                 .ok_or_else(|| failed!("no message with id {id} in {name}", id, name = a.name))?;
             m.server
                 .as_ref()
-                .filter(|server| graph_down::still_to_fetch(&s.mailbox, m) && jmap_down::is_id(&server.id))
+                .filter(|server| (graph_down::still_to_fetch(&s.mailbox, m) || s.asked_for_save(id)) && jmap_down::is_id(&server.id))
                 .map(|server| vec![server.id.clone()])
                 .unwrap_or_default()
         }
@@ -225,20 +286,22 @@ fn receiving(mb: &Mailbox, account: Id, email: &str, session: &str) -> Result<St
 }
 
 /// Take in a piece of what a JMAP run brought back (pieces come in the order the run made them,
-/// each whole in itself): what became of the changes, the listing, then the
+/// each whole in itself): what became of the changes and of the mail sent, the listing, then the
 /// windows, and at the end of a run that went well, the messages that complete windows left out
 /// are removed. Not an undo step: the server is the source of truth, but for what was changed here
 /// since it last said. The undo history stays: undoing a change that reached the server is another
 /// change, which the next run sends ([`crate::undo`]).
 ///
 /// A change the server made is settled; one it refused is put back to how the server has it and
-/// said once, here in `errors` and in the status at the run's end ([`jmap_up::change_done`]).
+/// said once, here in `errors` and in the status at the run's end ([`jmap_up::change_done`]). A
+/// message that went leaves the Outbox; one that didn't, or may have, is held there with what
+/// happened ([`super::graph_send::send_done`]).
 ///
 /// The piece is held to sizes first ([`jmap_down::bounded`]); a piece that had to be cut, a run
 /// that went wrong, was stopped, or follows a listing that was cut short, removes nothing.
 ///
 /// Answers what it changed, with the keys a Graph run's answer has (`pushed` changes the server
-/// made; `added`, `updated` and `removed` folders; `new`, `changed`, `gone` and
+/// made, `sent` messages; `added`, `updated` and `removed` folders; `new`, `changed`, `gone` and
 /// `removedMessages` messages; `errors`, `busyFor`, `complete`, `summary`), `authRefused` when the server turned the secret down, and at
 /// the end of a run `refused`, how many lines its pieces said of what the server wouldn't do (a
 /// run that went well otherwise still has those to show).
@@ -254,7 +317,7 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     let name = receiving(&s.mailbox, account, &result.email, &result.session)?;
     let result = jmap_down::bounded(result);
     let mut taken = Taken::default();
-    let mut down = Down::default();
+    let mut down = Down::of_run(s, account);
     // What became of the changes: the marks before the moves, since a move may give a message a
     // new id, by which an answer about its marks would no longer find it.
     let mut told = Told::default();
@@ -276,7 +339,19 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
             s.graph_index = Default::default();
         }
     }
-    let refused = told.lines();
+    let mut refused = told.lines();
+    // What was sent: gone from the Outbox, or held there with what happened.
+    // A delivery-receipt notice is said with the refusals and is not one of them: the send went.
+    let mut notices = Vec::new();
+    let mut sent = 0;
+    for done in &result.sent {
+        let sent_at = s.now();
+        if super::graph_send::send_done_at(&mut s.mailbox, account, done, s.interface_language, &mut refused, &mut notices, Some(sent_at)) {
+            sent += usize::from(matches!(done.outcome, SendOutcome::Sent));
+            taken.updated += 1;
+            s.graph_index = Default::default();
+        }
+    }
     if let Some(listing) = &result.listing {
         down.removed = jmap_down::keep_what_is_only_here(&mut s.mailbox, account, listing);
         graph_mail::take_listing(&mut s.mailbox, account, listing, &mut taken);
@@ -286,6 +361,36 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
             s.graph_listed_short.insert(account);
         }
     }
+    // The contacts (#1068, #1076): what became of the changes sent, then each address book read.
+    let mut contacts_changed = false;
+    if let Some(sent) = &result.contacts_sent {
+        match super::contacts_remote::apply_contact_outcomes(s, sent) {
+            Ok(applied) => refused.extend(applied.messages),
+            Err(e) => refused.push(e.to_string()),
+        }
+    }
+    for download in result.contacts.iter().take(mailcraft_model::contact_sync::MAX_CONTACT_FOLDERS) {
+        match super::contacts_remote::merge_contacts(&mut s.mailbox, download) {
+            Ok(merged) => contacts_changed |= merged.changed(),
+            Err(e) => refused.push(e.to_string()),
+        }
+    }
+    // A new contact whose answer was lost waits for a whole read of its book to say whether it was
+    // made; a book too big to be read whole (MAX_CONTACTS) never says. After a day it goes up again.
+    // lean: it may then be made twice; a stable uid per contact, looked up first, is the upgrade.
+    let now = s.now();
+    for c in s.mailbox.contact_changes.iter_mut() {
+        if c.account == account && c.kind == ContactChangeKind::Create && c.unconfirmed != 0 && now.saturating_sub(c.unconfirmed) > UNCONFIRMED_FOR {
+            c.unconfirmed = 0;
+            contacts_changed = true;
+        }
+    }
+    // The address books gone from the server: their folders go, what waited to go up stays here.
+    let (dropped, kept) = super::contacts_remote::drop_gone_folders(&mut s.mailbox, account, &result.contact_listed);
+    contacts_changed |= dropped;
+    refused.extend(kept);
+    // The calendars (#1072): the list first, then each calendar's events, read only.
+    take_calendars(s, account, &result, &mut refused);
     let mut index = std::mem::take(&mut s.graph_index);
     for page in &result.pages {
         // A mailbox that turns up twice in a run is read in part: neither of its windows is taken
@@ -296,6 +401,7 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
         jmap_down::take_window(&mut s.mailbox, &mut index, account, page, first, &mut down);
     }
     s.graph_index = index;
+    down.end_piece(s, account, result.partial);
     // The run's end: what its complete windows left out goes, when it went well (and not after a
     // listing cut short: what left a mailbox may be in one it missed). Either way the next run
     // begins afresh.
@@ -308,7 +414,7 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     }
     // The threads of mail listed before they were asked for (#795).
     let threaded = super::thread_ids::take(&mut s.mailbox, account, &result.threads);
-    if taken != Taken::default() || down != Down::default() || !result.pages.is_empty() || threaded || waits_changed {
+    if taken != Taken::default() || down.took_anything() || !result.pages.is_empty() || threaded || waits_changed || contacts_changed {
         s.mailbox_changed();
     }
     // The view stays on a folder that is there.
@@ -319,24 +425,35 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     let lang = s.interface_language;
     let mut errors = result.errors.clone();
     errors.extend(refused.iter().cloned());
-    s.graph_said.extend(refused);
+    errors.extend(notices.iter().cloned());
+    // With this account, not on the list an Exchange or Graph run drains when it finishes.
+    {
+        let lines = s.jmap_said.entry(account).or_default();
+        lines.extend(refused);
+        lines.extend(notices.iter().cloned());
+    }
+    {
+        let noted = s.jmap_noted.entry(account).or_default();
+        *noted = noted.saturating_add(notices.len());
+    }
     if result.auth_refused {
         errors.insert(0, mailcraft_i18n::fmt(lang.t("The server turned down the sign-in for {name}: sign in again"), &[("name", &name)]));
     }
     // Send/Receive Progress: where the run is, what it brought, what went wrong.
-    let step = match (&result.progress, &result.listing) {
-        (Some(progress), _) => {
+    let step = match (&result.progress, &result.listing, result.sent.is_empty()) {
+        (Some(progress), ..) => {
             let name = s.mailbox.folder_by_server(account, &progress.folder).and_then(|f| s.mailbox.folder(f)).map(|f| f.name.as_str());
             Some((SyncPhase::NewMail, sync_progress::shown(name.unwrap_or_default()), progress.read.min(progress.total), progress.total))
         }
-        (None, Some(_)) => Some((SyncPhase::Folders, String::new(), 0, 0)),
-        (None, None) => None,
+        (None, Some(_), _) => Some((SyncPhase::Folders, String::new(), 0, 0)),
+        (None, None, false) => Some((SyncPhase::Sending, String::new(), 0, 0)),
+        (None, None, true) => None,
     };
     let piece = Piece {
         step,
         folders: result.progress.as_ref().map(|p| (p.number, p.folders)),
         new: down.new,
-        sent: 0,
+        sent,
         problems: &errors,
         last: !result.partial,
         stopped: result.stopped,
@@ -346,7 +463,9 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     let summary = errors.first().cloned().unwrap_or_else(|| "Up to date".to_string());
     // What the server refused in the run, said in the status at its end, once and ahead of
     // anything else. (Each line was in the `errors` of the piece that brought it.)
-    let refused = if result.partial { Vec::new() } else { std::mem::take(&mut s.graph_said) };
+    let noted = if result.partial { 0 } else { s.jmap_noted.remove(&account).unwrap_or(0) };
+    let run_lines = if result.partial { Vec::new() } else { s.jmap_said.remove(&account).unwrap_or_default() };
+    let refusals = run_lines.len().saturating_sub(noted);
     if result.partial {
         // Under way: how far it has got.
         if let Some(progress) = &result.progress {
@@ -354,7 +473,7 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
         }
     } else {
         let said = match errors.first() {
-            _ if !refused.is_empty() => refused.join(" "),
+            _ if !run_lines.is_empty() => run_lines.join(" "),
             Some(first) => first.clone(),
             None if result.stopped => lang.t("Stopped; carries on from here next time").to_string(),
             None => lang.t("Up to date").to_string(),
@@ -364,11 +483,12 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     }
     Ok(json!({
         "pushed": taken.pushed,
+        "sent": sent,
         "added": taken.added,
         "updated": taken.updated,
         "removed": taken.removed,
         "errors": errors,
-        "refused": refused.len(),
+        "refused": refusals,
         "busyFor": result.busy_for,
         "authRefused": result.auth_refused,
         "stopped": result.stopped,
@@ -379,6 +499,37 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
         "removedMessages": down.removed,
         "summary": summary,
     }))
+}
+
+/// Take in the calendars a JMAP run read (#1072): the list (`sync.applyCalendars`), then the events of
+/// each calendar it holds (`sync.applyEvents`). The events of a calendar the list didn't make are not
+/// taken in: the events alone would make a calendar that could be written to. Both say themselves when
+/// they changed the mailbox.
+fn take_calendars(s: &mut Session, account: Id, result: &JmapMailResult, refused: &mut Vec<String>) {
+    if let Some(list) = &result.calendar_list
+        && let Err(e) = super::remote::apply_calendars(s, list)
+    {
+        refused.push(e.to_string());
+    }
+    for download in result.calendar_events.iter().take(mailcraft_model::remote::MAX_REMOTE_CALENDARS) {
+        let remote = download.calendar.trim();
+        if !s.mailbox.calendars.iter().any(|c| c.origin.account == account && c.origin.id == remote) {
+            continue;
+        }
+        if let Err(e) = super::remote::take_in_events(s, download) {
+            refused.push(e.to_string());
+        }
+    }
+    // A meeting answered here before the server showed it was put on this computer: now that the
+    // server's copy is here, that one goes, and the meeting is there once.
+    if !result.calendar_events.is_empty() {
+        super::calendar::merge_answered_copies(s, account);
+    }
+    // (Not when the sign-in was refused: they are read again as soon as the owner has signed in.)
+    if result.calendars_read && !result.auth_refused {
+        let now = s.now();
+        s.jmap_calendars_read.insert(account, now);
+    }
 }
 
 /// Take in messages of a JMAP account fetched whole, as a Microsoft account's are
@@ -406,6 +557,10 @@ mod tests;
 #[cfg(test)]
 #[path = "jmap_up_tests.rs"]
 mod up_tests;
+
+#[cfg(test)]
+#[path = "jmap_calendars_tests.rs"]
+mod calendars_tests;
 
 #[cfg(test)]
 #[path = "jmap_flag_tests.rs"]

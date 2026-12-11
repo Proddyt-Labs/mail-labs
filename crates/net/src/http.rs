@@ -165,6 +165,16 @@ pub(crate) struct Reply {
     pub(crate) challenges: Vec<String>,
     /// Its `X-EWS-Policy-Reason` header (why an organisation shuts Exchange Web Services).
     pub(crate) policy_reason: Option<String>,
+    /// Its `Content-Type` header (a JMAP answer must be JSON); none when it is too long to be one.
+    pub(crate) content_type: Option<String>,
+    /// The compliance classes its `DAV` headers name (RFC 4918 §10.1): one entry for each, however
+    /// the server wrote them (one header with a long list, or several).
+    pub(crate) dav: Vec<String>,
+    /// Its `ETag` header, as written.
+    pub(crate) etag: Option<String>,
+    /// Its `Date` header (the server's clock), as Unix seconds; none when it has none or it isn't
+    /// an IMF-fixdate.
+    pub(crate) date: Option<i64>,
 }
 
 /// Most `WWW-Authenticate` headers kept of one answer, and the longest. An NTLM challenge (#252)
@@ -172,8 +182,36 @@ pub(crate) struct Reply {
 /// or tidied; the whole head is bounded by [`MAX_HEAD`] in any case.
 const MAX_CHALLENGES: usize = 16;
 const MAX_CHALLENGE: usize = 24 * 1024;
+/// The longest `Content-Type` kept: a media type and a few parameters.
+const MAX_CONTENT_TYPE: usize = 256;
+/// The classes of a `DAV` header's value, cut at the commas outside `<…>` (a coded URL may hold one).
+fn dav_classes(value: &str) -> Vec<&str> {
+    let mut classes = Vec::new();
+    let (mut inside, mut start) = (false, 0);
+    for (at, c) in value.char_indices() {
+        match c {
+            '<' => inside = true,
+            '>' => inside = false,
+            ',' if !inside => {
+                classes.push(value.get(start..at).unwrap_or("").trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    classes.push(value.get(start..).unwrap_or("").trim());
+    classes
+}
+
 /// The longest `X-EWS-Policy-Reason` kept.
 const MAX_REASON: usize = 1_024;
+/// Most compliance classes kept of one answer's `DAV` headers, and the longest one (a class is a
+/// token or a `<URL>`; a longer one is dropped, never cut); and the longest `ETag`. The cap is on
+/// the classes, not on the header: Nextcloud sends one header of some forty classes.
+// Must match `mailcraft_dav::status::MAX_DAV_CLASSES` (64): `dav_tests::the_class_cap_is_the_same_on_both_sides` holds the two together.
+pub(crate) const MAX_DAV: usize = 64;
+const MAX_DAV_VALUE: usize = 96;
+const MAX_ETAG: usize = 1_024;
 
 /// `text` as one piece of a URL or a form: everything but letters, digits and `-._~` as `%XX`.
 pub(crate) fn encode(text: &str) -> String {
@@ -287,10 +325,33 @@ pub(crate) fn get(url: &Url, headers: &[(&str, &str)], patience: Duration) -> Re
     send(url, "GET", headers, None, patience)
 }
 
+/// [`get`] from a host nobody chose: one a domain's records or its name led to, as a domain's
+/// own settings document is ([`crate::autoconfig`]). Its addresses must be the public
+/// internet's ([`transport::Reach::Public`]; a host written as this machine, as a test's is,
+/// is this machine), and the handshake gets no more than `patience` either.
+pub(crate) fn get_public(url: &Url, headers: &[(&str, &str)], patience: Duration) -> Result<Answer, NetError> {
+    let server = Server { host: url.host.clone(), port: url.port, security: if url.secure { Security::Tls } else { Security::None } };
+    let reach = if transport::is_loopback(&url.host) { transport::Reach::Any } else { transport::Reach::Public };
+    let waits = transport::Patience { connect: patience, io: patience, handshake: patience, ..Default::default() };
+    let (mut stream, _) = transport::open_reaching(&server, Service::Http, &waits, None, reach)?;
+    let request = Request { method: "GET", headers, body: None, patience, max_body: MAX_BODY };
+    let (reply, _) = exchange(&mut stream, url, &request, false)?;
+    Ok(Answer { status: reply.status, body: reply.body })
+}
+
 /// POST `fields` as a form to `url`, asking for JSON, and read the answer, whatever its status.
 /// Connecting may take `patience`, and so may the answer.
 pub(crate) fn post_form(url: &Url, fields: &[(&str, &str)], patience: Duration) -> Result<Answer, NetError> {
-    let headers = [("Accept", "application/json"), ("Content-Type", "application/x-www-form-urlencoded")];
+    post_form_as(url, fields, None, patience)
+}
+
+/// [`post_form`] with an `Authorization` header when `authorization` is one (a client's
+/// credentials, RFC 6749 §2.3.1). The caller keeps it out of errors and logs, as the form's secrets.
+pub(crate) fn post_form_as(url: &Url, fields: &[(&str, &str)], authorization: Option<&str>, patience: Duration) -> Result<Answer, NetError> {
+    let mut headers = vec![("Accept", "application/json"), ("Content-Type", "application/x-www-form-urlencoded")];
+    if let Some(authorization) = authorization {
+        headers.push(("Authorization", authorization));
+    }
     send(url, "POST", &headers, Some(&form(fields)), patience)
 }
 
@@ -349,6 +410,14 @@ pub(crate) fn connect_with(
 /// closes. Without `keep` the request says `Connection: close`, and the answer is never
 /// followed by another.
 pub(crate) fn exchange<S: Read + Write>(stream: &mut S, url: &Url, request: &Request<'_>, keep: bool) -> Result<(Reply, bool), NetError> {
+    let (started, patience) = write_request(stream, url, request, keep)?;
+    let (reply, reusable) = read_reply_kept(stream, started, patience, request.max_body.min(MAX_LARGE_BODY))?;
+    log::debug!("{} answered {} ({} bytes)", url.host, reply.status, reply.body.len());
+    Ok((reply, keep && reusable))
+}
+
+/// Send `request` on `stream`: when it began and how long, from then, its answer may take.
+fn write_request<S: Read + Write>(stream: &mut S, url: &Url, request: &Request<'_>, keep: bool) -> Result<(Instant, Duration), NetError> {
     check_method(request.method)?;
     let started = Instant::now();
     let body: &[u8] = request.body.unwrap_or_default();
@@ -371,9 +440,145 @@ pub(crate) fn exchange<S: Read + Write>(stream: &mut S, url: &Url, request: &Req
         }
     }
     stream.flush().map_err(|e| io_problem(&e))?;
-    let (reply, reusable) = read_reply_kept(stream, started, patience, request.max_body.min(MAX_LARGE_BODY))?;
-    log::debug!("{} answered {} ({} bytes)", url.host, reply.status, reply.body.len());
-    Ok((reply, keep && reusable))
+    Ok((started, patience))
+}
+
+/// How long a line, once its first byte is here, may take to come whole.
+const LINE_PATIENCE: Duration = Duration::from_secs(30);
+
+/// The most bytes of one chunk of a [`exchange_streaming`] answer.
+pub(crate) const MAX_STREAM_CHUNK: usize = 64 * 1024;
+
+/// A reader that, when a read waits out its time (the stream was told to wait a little at a
+/// time), asks `tick` whether to go on waiting, and goes on only while `limit` has not gone by
+/// since `started`. It asks after each read that brought bytes as well as after each wait: a server that drips them
+/// never leaves a read waiting, and is not to hold off a stop until a line or a chunk is whole.
+struct Ticking<'a, R> {
+    inner: &'a mut R,
+    tick: &'a mut dyn FnMut() -> bool,
+    started: Instant,
+    limit: &'a std::cell::Cell<Duration>,
+    /// `tick` said stop after a read that brought bytes: the next read is the wait that ended.
+    stopped: bool,
+    /// Whether it was `tick`, not the limit, that said it (the limit can be raised, the stop not).
+    told: bool,
+}
+
+impl<R: Read> Ticking<'_, R> {
+    fn go_on(&mut self) -> bool {
+        (self.tick)() && self.started.elapsed() < self.limit.get()
+    }
+}
+
+impl<R: Read> Read for Ticking<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stopped {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        loop {
+            match self.inner.read(buf) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if !self.go_on() {
+                        return Err(e);
+                    }
+                }
+                Ok(n) if n > 0 => {
+                    // (What came is handed over; the stop is the next read's.)
+                    self.told = !(self.tick)();
+                    self.stopped = self.told || self.started.elapsed() >= self.limit.get();
+                    return Ok(n);
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+/// Send `request` and read an answer that goes on for a long time, as an Exchange server's
+/// `GetStreamingEvents` does: a `200` whose body comes in chunks, each handed to `on_data` as it
+/// arrives (a chunk bigger than [`MAX_STREAM_CHUNK`], or not yet whole, in pieces as its bytes come), until `on_data` says `false`, the server
+/// ends the body, or `total` from the request has gone by. The stream is to wait only a short time
+/// for any one read (the caller sets it); each time a read waits out that time, `tick` says
+/// whether to go on (it is where the caller looks at the clock and at whether it was told to
+/// stop). Any other answer is read whole, as [`exchange`] reads it. The connection is not
+/// fit for another request afterwards.
+pub(crate) fn exchange_streaming<S: Read + Write>(
+    stream: &mut S,
+    url: &Url,
+    request: &Request<'_>,
+    total: Duration,
+    tick: &mut dyn FnMut() -> bool,
+    on_data: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<Reply, NetError> {
+    let (started, head_patience) = write_request(stream, url, request, true)?;
+    // The head of the answer has the time any request has; a server that takes the request and
+    // says nothing is not waited on for as long as a stream lasts.
+    let limit = std::cell::Cell::new(head_patience);
+    let mut ticking = Ticking { inner: stream, tick, started, limit: &limit, stopped: false, told: false };
+    let mut reader = Reader { stream: &mut ticking, buf: Vec::new(), start: 0, ended: false, started, patience: head_patience };
+    let mut head = read_head(&mut reader)?;
+    for _ in 0..4 {
+        if !(100..200).contains(&head.status) {
+            break;
+        }
+        head = read_head(&mut reader)?;
+    }
+    let mut reply = Reply {
+        status: head.status,
+        body: Vec::new(),
+        retry_after: head.retry_after.clone(),
+        location: head.location.clone(),
+        challenges: head.challenges.clone(),
+        policy_reason: head.policy_reason.clone(),
+        content_type: head.content_type.clone(),
+        dav: head.dav.clone(),
+        etag: head.etag.clone(),
+        date: head.date,
+    };
+    if head.status != 200 || !head.chunked {
+        reply.body = read_body(&mut reader, &head, request.max_body.min(MAX_LARGE_BODY))?.0;
+        return Ok(reply);
+    }
+    let broken = || nonsense("the server's answer is garbled");
+    // The head is here, and it is a stream: it may go on for `total` from the request. (A head that
+    // finished as its patience ended left `stopped` set: asked again, under the stream's limit.)
+    limit.set(total);
+    reader.patience = total;
+    reader.stream.stopped = reader.stream.told;
+    // A chunk is at least a byte, and the time bounds the rounds as well.
+    loop {
+        let line = reader.line(256)?.ok_or_else(closed)?;
+        let line = String::from_utf8_lossy(&line);
+        let digits = line.split(';').next().unwrap_or("").trim();
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(broken());
+        }
+        let size = u64::from_str_radix(digits, 16).ok().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
+        if size == 0 {
+            return Ok(reply);
+        }
+        // A chunk may be of any size (nothing in HTTP limits it): what has arrived of it goes on at
+        // once, in pieces of at most MAX_STREAM_CHUNK, so that a large chunk neither holds back the
+        // news in its first bytes nor keeps the caller from looking at the clock. The time bounds the rest.
+        let mut left = size;
+        while left > 0 {
+            if reader.pending().is_empty() && !reader.fill()? {
+                return Err(closed());
+            }
+            let n = left.min(reader.pending().len()).min(MAX_STREAM_CHUNK);
+            let more = on_data(reader.pending().get(..n).unwrap_or(&[]));
+            reader.start = reader.start.saturating_add(n);
+            left = left.saturating_sub(n);
+            if !more {
+                return Ok(reply);
+            }
+        }
+        match reader.line(2)? {
+            Some(rest) if rest.is_empty() => {}
+            Some(_) => return Err(broken()),
+            None => return Err(closed()),
+        }
+    }
 }
 
 /// The request line and the headers of a request, up to the empty line. With `keep` it asks
@@ -572,7 +777,12 @@ impl<R: Read> Reader<'_, R> {
 
     /// The next line without its line ending, no longer than `max`; `None` when the stream ends first.
     fn line(&mut self, max: usize) -> Result<Option<Vec<u8>>, NetError> {
+        let mut begun: Option<Instant> = None;
         loop {
+            // A line that has begun is whole in moments; one that is dripped is not waited on for ever.
+            if !self.pending().is_empty() && begun.get_or_insert_with(Instant::now).elapsed() >= LINE_PATIENCE {
+                return Err(too_slow());
+            }
             if let Some(end) = self.pending().iter().position(|b| *b == b'\n') {
                 let line = self.pending().get(..end).unwrap_or(&[]);
                 let line = line.strip_suffix(b"\r").unwrap_or(line).to_vec();
@@ -646,6 +856,12 @@ struct Head {
     location: Option<String>,
     challenges: Vec<String>,
     policy_reason: Option<String>,
+    content_type: Option<String>,
+    /// A `Content-Type` was read, kept or not: only the first counts.
+    saw_content_type: bool,
+    dav: Vec<String>,
+    etag: Option<String>,
+    date: Option<i64>,
     content_range: Option<String>,
     /// The server closes the connection after this answer: it said so, it speaks HTTP/1.0, or
     /// the way the body ends is not one that leaves the connection fit for more (a coding
@@ -685,16 +901,7 @@ pub(crate) fn read_reply_kept<R: Read>(stream: &mut R, started: Instant, patienc
     if (100..200).contains(&head.status) {
         return Err(nonsense("the server didn't answer"));
     }
-    let (body, delimited) = if matches!(head.status, 204 | 304) {
-        (Vec::new(), true)
-    } else if head.chunked {
-        (read_chunks(&mut reader, max_body)?, true)
-    } else if let Some(length) = head.length {
-        let length = usize::try_from(length).ok().filter(|n| *n <= max_body).ok_or_else(|| too_long(max_body))?;
-        (reader.take(length)?, true)
-    } else {
-        (reader.rest(max_body)?, false)
-    };
+    let (body, delimited) = read_body(&mut reader, &head, max_body)?;
     let reusable = delimited && !head.close && !reader.ended && reader.pending().is_empty();
     let reply = Reply {
         status: head.status,
@@ -703,8 +910,26 @@ pub(crate) fn read_reply_kept<R: Read>(stream: &mut R, started: Instant, patienc
         location: head.location,
         challenges: head.challenges,
         policy_reason: head.policy_reason,
+        content_type: head.content_type,
+        dav: head.dav,
+        etag: head.etag,
+        date: head.date,
     };
     Ok((reply, reusable))
+}
+
+/// The body of an answer whose head is `head`, and whether it ended where the answer said it would.
+fn read_body<R: Read>(reader: &mut Reader<'_, R>, head: &Head, max_body: usize) -> Result<(Vec<u8>, bool), NetError> {
+    Ok(if matches!(head.status, 204 | 304) {
+        (Vec::new(), true)
+    } else if head.chunked {
+        (read_chunks(reader, max_body)?, true)
+    } else if let Some(length) = head.length {
+        let length = usize::try_from(length).ok().filter(|n| *n <= max_body).ok_or_else(|| too_long(max_body))?;
+        (reader.take(length)?, true)
+    } else {
+        (reader.rest(max_body)?, false)
+    })
 }
 
 fn read_head<R: Read>(reader: &mut Reader<'_, R>) -> Result<Head, NetError> {
@@ -743,6 +968,8 @@ fn read_head<R: Read>(reader: &mut Reader<'_, R>) -> Result<Head, NetError> {
             head.close |= value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close"));
         } else if name.eq_ignore_ascii_case("retry-after") {
             head.retry_after = Some(tidy(value));
+        } else if name.eq_ignore_ascii_case("date") {
+            head.date = mailcraft_dav::status::http_date(value);
         } else if name.eq_ignore_ascii_case("location") {
             head.location = Some(value.to_string());
         } else if name.eq_ignore_ascii_case("www-authenticate") {
@@ -751,6 +978,24 @@ fn read_head<R: Read>(reader: &mut Reader<'_, R>) -> Result<Head, NetError> {
             }
         } else if name.eq_ignore_ascii_case("x-ews-policy-reason") {
             head.policy_reason = Some(tidy(value).chars().take(MAX_REASON).collect());
+        } else if name.eq_ignore_ascii_case("content-type") {
+            // The first one counts, as a reader of media types takes it; one too long to be a media
+            // type is none at all (cut short, it could read as another), and so is the answer's:
+            // a second field after it is not taken in its place.
+            if !std::mem::replace(&mut head.saw_content_type, true) && value.len() <= MAX_CONTENT_TYPE {
+                head.content_type = Some(value.chars().filter(|c| !c.is_control()).collect());
+            }
+        } else if name.eq_ignore_ascii_case("dav") {
+            for class in dav_classes(value).into_iter().filter(|class| !class.is_empty() && class.len() <= MAX_DAV_VALUE) {
+                if head.dav.len() < MAX_DAV && !class.chars().any(char::is_control) {
+                    head.dav.push(class.to_owned());
+                }
+            }
+        } else if name.eq_ignore_ascii_case("etag") {
+            // (Kept whole or not at all: a cut ETag is another ETag.)
+            // (The line was read lossily: a replacement character marks bytes that were no UTF-8, and
+            // an ETag that is not text is dropped, not repaired into another one.)
+            head.etag = Some(value.to_string()).filter(|etag| etag.len() <= MAX_ETAG && !etag.chars().any(|c| c.is_control() || c == '\u{fffd}'));
         } else if name.eq_ignore_ascii_case("content-range") {
             head.content_range = Some(value.to_string());
         }
@@ -797,6 +1042,14 @@ fn read_chunks<R: Read>(reader: &mut Reader<'_, R>, max: usize) -> Result<Vec<u8
     }
     Err(too_long(max))
 }
+
+#[cfg(test)]
+#[path = "http_content_type_tests.rs"]
+mod content_type_tests;
+
+#[cfg(test)]
+#[path = "http_streaming_tests.rs"]
+mod streaming_tests;
 
 #[cfg(test)]
 mod tests {

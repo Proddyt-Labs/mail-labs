@@ -127,7 +127,7 @@ pub(crate) fn qp_encode(input: &[u8]) -> Vec<u8> {
             continue;
         }
         let next = input.get(i + 1);
-        let literal = match c {
+        let literal_at = |col: usize| match c {
             b'=' => false,
             b' ' | b'\t' => !matches!(next, Some(b'\n') | None),
             b'F' if col == 0 => input.get(i..i + 5) != Some(b"From "),
@@ -135,12 +135,15 @@ pub(crate) fn qp_encode(input: &[u8]) -> Vec<u8> {
             33..=126 => true,
             _ => false,
         };
-        let width = if literal { 1 } else { 3 };
+        let mut literal = literal_at(col);
         // Keep room for the `=` of a soft line break.
-        if col + width > LINE - 1 {
+        if col + if literal { 1 } else { 3 } > LINE - 1 {
             out.extend_from_slice(b"=\r\n");
             col = 0;
+            // The character now starts a line: a `From ` or a lone `.` there is encoded too.
+            literal = literal_at(col);
         }
+        let width = if literal { 1 } else { 3 };
         if literal {
             out.push(c);
         } else {

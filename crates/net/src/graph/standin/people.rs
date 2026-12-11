@@ -9,6 +9,14 @@
 //! A person has a calendar of their own, answered as the owner's is (their events are found
 //! through it only), and an [`Access`] that says what the owner of the token may do with it.
 //! Nothing of theirs is ever answered at `/me`: a test looks at [`State::requests`].
+//!
+//! A Microsoft 365 group (#2353) is kept as a person with a group's id ([`State::add_group`]), as
+//! the real service was seen to answer: its address at `/users/{address}/…` is 403
+//! `ErrorGroupIsUsedInNonGroupURI`; `GET /groups?$filter=mail eq '{address}'` finds it (and a
+//! group that isn't a unified one, without `Unified`); its calendar is at `/groups/{id}/calendar`,
+//! `/calendar/calendarView` and `/events/{id}`, and says `canEdit: true` (where the service says
+//! false), so that only MailCraft's own rule keeps it read-only. A token that may not
+//! read groups ([`State::groups_refused`]) gets 403 `ErrorAccessDenied` for all of `/groups`.
 
 use mailcraft_time::Timestamp;
 use serde_json::{Value, json};
@@ -41,6 +49,11 @@ pub struct Person {
     events: Vec<super::Stored>,
     /// When their time is taken, for the schedule: start, end and Graph's name for how it shows.
     pub busy: Vec<(Timestamp, Timestamp, String)>,
+    /// For a group (#2353): its id at `/groups/{id}`; empty for a person.
+    pub group: String,
+    /// For a group: whether it is a Microsoft 365 group (`groupTypes: ["Unified"]`) rather than a
+    /// distribution list.
+    pub unified: bool,
 }
 
 impl State {
@@ -62,6 +75,17 @@ impl State {
         self.people.iter_mut().find(|person| person.address.eq_ignore_ascii_case(address))
     }
 
+    /// A group at `address` called `name` (#2353): a Microsoft 365 group when `unified`, a
+    /// distribution list otherwise. Its id at `/groups/{id}`.
+    pub fn add_group(&mut self, address: &str, name: &str, unified: bool) -> String {
+        let calendar = self.add_person(address, name, Access::Edit);
+        let id = format!("00000000-0000-4000-8000-{:012}", self.made);
+        if let Some(group) = self.people.iter_mut().find(|person| person.calendars.first().is_some_and(|c| c.id == calendar)) {
+            (group.group, group.unified) = (id.clone(), unified);
+        }
+        id
+    }
+
     /// An event in the calendar of the person at `address`, an hour long: its id.
     pub fn add_person_event(&mut self, address: &str, subject: &str, start: Timestamp) -> String {
         let Some(at) = self.people.iter().position(|person| person.address.eq_ignore_ascii_case(address)) else { return String::new() };
@@ -69,6 +93,17 @@ impl State {
         self.swap_person(at);
         let id = self.add_event(&main, subject, start);
         self.swap_person(at);
+        id
+    }
+
+    /// An event in the calendar of the group at `address`, with a reminder eighteen hours before
+    /// it, as a group's events were seen to have (#2353). Its id.
+    pub fn add_group_event(&mut self, address: &str, subject: &str, start: Timestamp) -> String {
+        let id = self.add_person_event(address, subject, start);
+        let Some(at) = self.people.iter().position(|person| person.address.eq_ignore_ascii_case(address)) else { return id };
+        if let Some(event) = self.people.get_mut(at).and_then(|person| person.events.iter_mut().find(|event| event.id == id)) {
+            (event.reminder_on, event.reminder_minutes) = (true, 1_080);
+        }
         id
     }
 
@@ -81,7 +116,54 @@ impl State {
     }
 
     /// `/v1.0/users/{address}/…` when the address is a person's: their calendar, as the owner's is.
+    /// A group's is refused there, as Graph refuses it.
     pub(super) fn of_person(&mut self, asked: &Asked, method: &str, at: usize, rest: &[&str]) -> Result<Answer, Refusal> {
+        if self.people.get(at).is_some_and(|person| !person.group.is_empty()) {
+            return Err(refuse(403, "ErrorGroupIsUsedInNonGroupURI", "Group Shard is used in non-Groups URI."));
+        }
+        let whose =
+            self.people.get(at).map(|person| format!("users/{}", crate::http::encode(&person.address).replace("%40", "@"))).unwrap_or_default();
+        self.person_calendar(asked, method, at, rest, whose)
+    }
+
+    /// `/v1.0/groups…` (#2353): `GET /groups?$filter=mail eq '{address}'`, and a group's calendar
+    /// at `/groups/{id}/…`.
+    pub(super) fn of_groups(&mut self, asked: &Asked, method: &str, rest: &[&str]) -> Result<Answer, Refusal> {
+        if self.groups_refused {
+            return Err(refuse(403, "ErrorAccessDenied", "Access is denied. Check credentials and try again."));
+        }
+        match rest {
+            [] if method == "GET" => {
+                // Only `mail eq '…'` is understood, with a `'` written twice inside the quotes.
+                let filter = asked.param("$filter").unwrap_or_default();
+                let Some(wanted) = filter.strip_prefix("mail eq '").and_then(|rest| rest.strip_suffix('\'')) else {
+                    return Err(refuse(400, "BadRequest", "Unsupported filter."));
+                };
+                let wanted = wanted.replace("''", "'");
+                let value: Vec<Value> = self
+                    .people
+                    .iter()
+                    .filter(|person| !person.group.is_empty() && person.address.eq_ignore_ascii_case(&wanted))
+                    .map(|group| {
+                        let kinds: Vec<&str> = if group.unified { vec!["Unified"] } else { Vec::new() };
+                        json!({"id": group.group, "mail": group.address, "displayName": group.name, "groupTypes": kinds})
+                    })
+                    .collect();
+                Ok((200, Some(json!({"value": value}))))
+            }
+            [id, tail @ ..] => {
+                let Some(at) = self.people.iter().position(|person| !person.group.is_empty() && person.group.eq_ignore_ascii_case(id)) else {
+                    return Err(refuse(404, "Request_ResourceNotFound", "Resource does not exist."));
+                };
+                let whose = format!("groups/{id}");
+                self.person_calendar(asked, method, at, tail, whose)
+            }
+            _ => Err(refuse(405, "MethodNotAllowed", "The method is not allowed on this resource.")),
+        }
+    }
+
+    /// The calendar of the person (or group) `at`, as the owner's is, its links naming `whose`.
+    fn person_calendar(&mut self, asked: &Asked, method: &str, at: usize, rest: &[&str], whose: String) -> Result<Answer, Refusal> {
         let Some(person) = self.people.get(at) else { return Err(super::not_found()) };
         let denied = || refuse(403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
         let (access, name, address) = (person.access, person.name.clone(), person.address.clone());
@@ -107,7 +189,7 @@ impl State {
         }
         self.swap_person(at);
         let owner = std::mem::replace(&mut self.owner, address.clone());
-        let before = std::mem::replace(&mut self.at, format!("users/{}", crate::http::encode(&address).replace("%40", "@")));
+        let before = std::mem::replace(&mut self.at, whose);
         let answer = match rest {
             ["calendar", "calendarView"] | ["calendarView"] if method == "GET" => self.calendar_view(asked, None),
             ["calendar", "events", tail @ ..] | ["events", tail @ ..] => self.events_at(asked, method, Some(main.as_str()), tail),

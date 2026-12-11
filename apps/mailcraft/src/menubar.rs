@@ -77,13 +77,13 @@ pub fn install(ctx: &Context, app: &MailApp) -> Result<MenuBar, Box<dyn std::err
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         objc2_app_kit::NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
     }
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         // Quit asks the window to close, so a message being written is asked about first.
-        if !crate::quit::on_menu_event(&ctx, event.id.as_ref()) {
+        if !crate::tray::on_menu_event(&ctx, event.id.as_ref()) && !crate::quit::on_menu_event(&ctx, event.id.as_ref()) {
             let _ = tx.send(event.id.as_ref().to_string());
         }
         ctx.request_repaint();
-    }));
+    })));
     Ok(MenuBar { _menu: menu, items, events, lang: i18n::current() })
 }
 

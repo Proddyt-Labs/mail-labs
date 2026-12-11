@@ -12,8 +12,10 @@ workspace = true
 
 [dependencies]
 mailcraft-time = { workspace = true }
+mailcraft-i18n = { workspace = true }
 mailcraft-model = { workspace = true }
 mailcraft-engine = { workspace = true }
+mailcraft-mime-model = { workspace = true }
 mailcraft-link = { workspace = true }
 # A name from a certificate or a token is cleaned as every incoming name is (`key_holders`, #30).
 mailcraft-names = { workspace = true }
@@ -22,14 +24,22 @@ image = { workspace = true }
 tempfile = { workspace = true }
 mailcraft-host = { workspace = true }
 mailcraft-ui-egui = { workspace = true }
+# The bundled spelling list is parsed off the frame thread at start (`main`).
+mailcraft-spell = { workspace = true }
 # The control key file's location (shared with the MCP bridge).
 mailcraft-control-key = { workspace = true }
 # Sockets: Send/Receive runs on a background thread.
 mailcraft-net = { workspace = true }
 # Exchange server accounts (#252): the requests and the readers of the answers; the HTTPS is `mailcraft-net`'s.
 mailcraft-ews = { workspace = true }
+# JMAP accounts (M6): the client, without I/O; the HTTPS is `mailcraft-net`'s.
+mailcraft-jmap = { workspace = true }
 # OpenPGP keys kept in GnuPG (#30): the conversation with gpg-agent; finding and opening its socket is `gpg_agent.rs`.
 mailcraft-assuan = { workspace = true }
+# Digital signatures made at Send (#30 part 5): the signed layout, CMS and OpenPGP signatures.
+mailcraft-mime = { workspace = true }
+mailcraft-smime = { workspace = true }
+mailcraft-openpgp = { workspace = true }
 # `clipboard`: since 0.37 eframe has copy and paste behind a feature of its own (on by default, and
 # we turn the defaults off); without it nothing is copied, on any platform.
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "clipboard"] }
@@ -58,6 +68,16 @@ mailcraft-ews = { workspace = true, features = ["stand-in"] }
 # A sign-in the provider refuses, as `mailcraft-net` says it.
 mailcraft-proto = { workspace = true }
 mailcraft-charset = { workspace = true }
+# Digital signatures made at Send checked by verifiers that aren't MailCraft's (#30 part 5):
+# rPGP's own for OpenPGP, RustCrypto's CMS reader and ECDSA for S/MIME; the keys and the
+# example.org certificate are made in the test. All already in the tree, the same versions.
+pgp = { workspace = true }
+rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
+rcgen = { workspace = true }
+cms = { workspace = true }
+der = { workspace = true }
+p256 = { workspace = true }
+sha2 = { workspace = true }
 
 [build-dependencies]
 # Icon + VERSIONINFO for mailcraft.exe; build.rs only uses it when the target is Windows.
@@ -72,7 +92,7 @@ fmv-macos-events = "=0.1.0"
 # The menu bar at the top of the screen (`menubar.rs`, #253), made natively from the commands'
 # table. MIT OR Apache-2.0 (tauri's), already in the tree through the GUI stack: the same
 # version, with no default features (no image or serde).
-muda = { version = "0.21.2", default-features = false }
+muda = { version = "0.22.0", default-features = false }
 # The macOS keychain (the owner's login keychain), for the credential store below.
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 # S/MIME keys in the owner's keychains (`key_holders/macos_keychain.rs`, #30): identities, their keys'
@@ -105,6 +125,12 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 ] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+# Local spelling in the language packs installed in Windows or macOS. The native API's
+# unsafe calls stay in this MIT OR Apache-2.0 wrapper; no dictionary data is distributed.
+# Review the platform wrapper's diff before bumping this pinned version.
+spellkit = "=0.5.0"
+# Native tray/menu-bar icon, using the existing MailCraft artwork; no GTK dependency on Unix.
+tray-icon = { version = "0.27", default-features = false }
 # A password or sign-in the owner asks to be remembered goes to the operating system's credential
 # store (Windows Credential Manager, the macOS keychain), never to a file of ours. keyring-core is
 # the keyring crate's API: keyring 4 is only a wrapper over it and the stores named here, and its
@@ -112,17 +138,26 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 keyring-core = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# Legacy Windows Recent Items shortcuts encode paths in the system ANSI code page.
+encoding_rs = { workspace = true }
+# Enumerate local fixed volumes without starting a shell or probing mapped drives.
+sysinfo = { version = "0.40.1", default-features = false, features = ["disk"] }
 # Windows Credential Manager, for the credential store above.
 windows-native-keyring-store = "1.1"
-# Two registry values read, never written: where the `.msi` put the program (whether this copy
-# updates itself) and an organisation's policy that turns updating off (`install.rs`, `updater.rs`).
+# Three registry values read, never written: where the `.msi` put the program (whether this copy
+# updates itself), an organisation's policy that turns updating off (`install.rs`, `updater.rs`), and
+# the system's ANSI code page, for the names in recent-file shortcuts (`recent_attachments.rs`).
 winreg = "0.56"
+# A message dragged out of the window and dropped on the desktop or a folder becomes an `.eml`
+# there (`drag_out.rs`, #2306): Windows' OLE drag source needs `unsafe`, which this program forbids,
+# so it stays in this Apache-2.0 OR MIT wrapper (CrabNebula's). Windows only for now.
+drag = "2.1"
 # Desktop alerts as toasts (`alerts.rs`): Windows.UI.Notifications and the XML they are made of.
 # Already in the tree (the GUI stack's), the same version; only these features are added.
 # S/MIME keys in the owner's certificate store (`key_holders/windows_store.rs`, #30): the Windows
 # Runtime's certificate and key classes, which the crate projects as safe calls (the CryptoAPI and
 # CNG functions would need unsafe). The same crate and version, with these features added.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Foundation_Collections",
     "Data_Xml_Dom",
@@ -137,7 +172,14 @@ windows = { version = "0.62", features = [
 # A `.p12` goes to the Windows Runtime's import as base64 text (`key_holders/windows_store.rs`).
 base64 = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Read only the GOA introspection shape before requesting Account/Mail metadata.
+quick-xml = { workspace = true }
+
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+# Probe X11 before choosing it for close-to-tray, so a stale DISPLAY keeps native Wayland.
+# Already part of winit's X11 backend; the pure Rust connector performs authentication too.
+x11rb = { version = "0.14", default-features = false }
 # S/MIME keys on PKCS#11 tokens (`key_holders/pkcs11.rs`, #30): smartcards through OpenSC and what
 # p11-kit's proxy gathers. Apache-2.0 (the Parsec project's); loading the module and calling it
 # are its unsafe, behind a safe API. Under it: cryptoki-sys (Apache-2.0), libloading (ISC) and
@@ -169,6 +211,8 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 winit = { version = "0.30", default-features = false, features = ["wayland", "x11", "wayland-csd-adwaita-notitle"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
+# StatusNotifierItem and its menu over D-Bus, without GTK or a second GUI event loop.
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 # "Use system setting" follows the desktop's light or dark preference, which winit doesn't report
 # on these systems: read from the XDG desktop portal's settings over the session's D-Bus, and
 # followed as it changes (`desktop_theme.rs`, #73). Already in the tree (accesskit's, the Secret

@@ -25,6 +25,17 @@ fn lang() -> &'static Lang {
         Lang::Italian => &Lang::Italian,
         Lang::Dutch => &Lang::Dutch,
         Lang::Romanian => &Lang::Romanian,
+        Lang::Hungarian => &Lang::Hungarian,
+        Lang::Polish => &Lang::Polish,
+        Lang::Slovenian => &Lang::Slovenian,
+        Lang::Czech => &Lang::Czech,
+        Lang::ChineseSimplified => &Lang::ChineseSimplified,
+        Lang::Georgian => &Lang::Georgian,
+        Lang::Japanese => &Lang::Japanese,
+        Lang::Hebrew => &Lang::Hebrew,
+        Lang::PortugueseBrazil => &Lang::PortugueseBrazil,
+        Lang::PortuguesePortugal => &Lang::PortuguesePortugal,
+        Lang::Turkish => &Lang::Turkish,
         Lang::Pseudo => &Lang::Pseudo,
     }
 }

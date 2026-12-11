@@ -3,8 +3,8 @@
 //! The main window's size, position and maximized state, saved with the UI preferences so the
 //! next launch opens the window where the user left it (#23).
 //!
-//! Sizes and positions are in egui points: what [`egui::ViewportInfo`] reports and what
-//! [`egui::ViewportBuilder`] takes.
+//! Runtime geometry is in native logical points, independent of egui's interface zoom.
+//! Saved preferences use egui points at the saved interface size.
 //!
 //! A restored place is checked against the monitors connected now ([`on_screen`]), so a window
 //! whose monitor is gone opens on the main one (#719). The rule is about any window, not only the
@@ -36,10 +36,14 @@ pub struct WindowGeometry {
 }
 
 impl WindowGeometry {
-    /// The geometry to save, given the last saved one and the window as it is now. While the
-    /// window is minimized, full screen or maximized, the last un-maximized size and position are
-    /// kept, so un-maximizing after the next launch returns to them.
-    pub fn track(prev: Option<Self>, info: &egui::ViewportInfo, content_size: egui::Vec2) -> Option<Self> {
+    /// Update the saved main window from raw input measured at `zoom`. Child viewports,
+    /// minimized windows, and fullscreen windows leave it alone. Keep the last normal size
+    /// and position when the platform reports reliable maximization state.
+    pub fn track(prev: Option<Self>, raw: &egui::RawInput, zoom: f32) -> Option<Self> {
+        if raw.viewport_id != egui::ViewportId::ROOT {
+            return prev;
+        }
+        let Some(info) = raw.viewports.get(&egui::ViewportId::ROOT) else { return prev };
         if info.minimized == Some(true) || info.fullscreen == Some(true) {
             return prev;
         }
@@ -51,10 +55,22 @@ impl WindowGeometry {
             return Some(Self { maximized, ..prev });
         }
         let rect = if cfg!(target_os = "macos") { info.inner_rect } else { info.outer_rect };
+        let content_size = raw.screen_rect.map_or(egui::Vec2::ZERO, |rect| rect.size());
         let size = info.inner_rect.map_or(content_size, |r| r.size());
         let position = rect.map(|r| [r.min.x, r.min.y]);
         let monitor = info.monitor_size.map(|s| [s.x, s.y]);
-        Self { position, width: size.x, height: size.y, maximized, monitor }.sanitized().or(prev)
+        Self { position, width: size.x, height: size.y, maximized, monitor }.scaled(zoom).sanitized().or(prev)
+    }
+
+    /// Convert all lengths and coordinates between egui and native logical points.
+    pub fn scaled(self, factor: f32) -> Self {
+        Self {
+            position: self.position.map(|p| p.map(|v| v * factor)),
+            width: self.width * factor,
+            height: self.height * factor,
+            monitor: self.monitor.map(|s| s.map(|v| v * factor)),
+            ..self
+        }
     }
 
     /// `None` for a size that isn't positive and finite. Otherwise the size is clamped to
@@ -70,7 +86,7 @@ impl WindowGeometry {
         Some(Self { position, width: size.x, height: size.y, maximized: self.maximized, monitor })
     }
 
-    /// Open the window at this size, position and maximized state.
+    /// Open the window at this size, position and maximized state, before egui applies its zoom.
     pub fn apply(self, builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
         let builder = builder.with_inner_size([self.width, self.height]).with_maximized(self.maximized);
         match self.position {
@@ -183,9 +199,8 @@ fn centred(monitor: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
     monitor.min + egui::vec2((free.x / 2.0).max(0.0), (free.y / 2.0).max(0.0))
 }
 
-/// The monitors as winit lists them (top-left corner and size in physical pixels), in the points
-/// a window's place is in: divided by the window's points-per-pixel (its scale factor times
-/// egui's zoom), as egui does for the window's own rect. Nothing that can't be real comes out.
+/// The monitors as winit lists them (top-left corner and size in physical pixels), in the
+/// window's native logical points. Nothing that can't be real comes out.
 pub fn monitors_in_points(monitors: impl IntoIterator<Item = ([i32; 2], [u32; 2])>, pixels_per_point: f32) -> Vec<egui::Rect> {
     if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
         return Vec::new();
@@ -201,8 +216,8 @@ pub fn monitors_in_points(monitors: impl IntoIterator<Item = ([i32; 2], [u32; 2]
 /// of monitors, or else the size of the monitor the window is on. Until then `pending` is left in
 /// place for a later frame. Then it is taken, and [`WindowGeometry::rescue`] says where to move
 /// the window, if anywhere.
-pub fn take_rescue(pending: &mut Option<WindowGeometry>, info: &egui::ViewportInfo, monitors: &[egui::Rect]) -> Option<egui::Pos2> {
-    let monitor_now = info.monitor_size.filter(|s| usable_size(*s));
+pub fn take_rescue(pending: &mut Option<WindowGeometry>, monitors: &[egui::Rect], monitor_now: Option<egui::Vec2>) -> Option<egui::Pos2> {
+    let monitor_now = monitor_now.filter(|s| usable_size(*s));
     if usable_monitors(monitors).next().is_none() && monitor_now.is_none() {
         return None;
     }

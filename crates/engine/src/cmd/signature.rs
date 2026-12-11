@@ -77,12 +77,26 @@ fn named<'a>(s: &'a mut Session, v: &Value) -> Result<&'a mut Signature, CmdErro
     s.mailbox.signatures.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&name)).ok_or_else(|| failed!("no signature named \"{name}\"", name))
 }
 
+/// The highest picture id `sig` holds: an edit of it gives out only higher ones.
+fn last_picture(sig: &mailcraft_model::signature::Signature) -> u32 {
+    sig.pictures().iter().map(|p| p.id).max().unwrap_or(0)
+}
+
 /// The open signature's text is what `set` gave the signature of that name.
 fn reopen(s: &mut Session, name: &str) {
     if let Some(e) = s.signature_edit.as_mut().filter(|e| e.signature.name.eq_ignore_ascii_case(name))
         && let Some(sig) = s.mailbox.signature(name)
     {
-        *e = SignatureEdit { signature: sig.clone(), body: RichBody::new(sig.body().clone()), dirty: false };
+        *e = SignatureEdit { signature: sig.clone(), body: RichBody::new(sig.body().clone()), dirty: false, picture_seq: last_picture(sig) };
+    }
+}
+
+/// The open signature, while it is `name` and has no changes, shows what `name` holds now: a
+/// signature changed by something other than its editor (an Exchange server's, #484) is not
+/// saved back over with what it was. One with changes is the owner's, to save or to discard.
+pub(crate) fn follow_unedited(s: &mut Session, name: &str) {
+    if s.signature_edit.as_ref().is_some_and(|e| !e.dirty) {
+        reopen(s, name);
     }
 }
 
@@ -127,12 +141,12 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if s.signature_edit.as_ref().is_some_and(|e| e.signature.name == sig.name) {
         return done();
     }
-    s.signature_edit = Some(SignatureEdit { body: RichBody::new(sig.body().clone()), signature: sig, dirty: false });
+    s.signature_edit = Some(SignatureEdit { body: RichBody::new(sig.body().clone()), picture_seq: last_picture(&sig), signature: sig, dirty: false });
     done()
 }
 
 /// The open signature with the text it has now (pictures it no longer holds let go).
-fn edited(e: &SignatureEdit) -> Result<Signature, CmdError> {
+pub(super) fn edited(e: &SignatureEdit) -> Result<Signature, CmdError> {
     let mut sig = e.signature.clone();
     sig.set_body(e.body.text().clone()).map_err(|err| fail(err.to_string()))?;
     Ok(sig)
@@ -162,7 +176,13 @@ fn close(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn set(s: &mut Session, v: &Value) -> CmdResult {
-    let name = clean_name(p::req_str(v, "name")?).ok_or_else(|| bad("`name` is empty"))?;
+    let given = p::req_str(v, "name")?;
+    // (One saved by an earlier version under a name the cleaning would change now, or leave
+    // nothing of, is found by the name as it is written, and keeps it, #454.)
+    let name = match s.mailbox.signature(given) {
+        Some(had) => had.name.clone(),
+        None => clean_name(given).ok_or_else(|| bad("`name` is empty"))?,
+    };
     let body = match (v.get("body"), p::str(v, "html"), p::str(v, "text")) {
         (Some(body), _, _) => serde_json::from_value::<RichText>(body.clone()).map_err(|e| bad(format!("`body` is not rich text: {e}")))?,
         (None, Some(html), _) => {
@@ -229,6 +249,14 @@ fn remove(s: &mut Session, v: &Value) -> CmdResult {
             a.signature.clear();
         }
         a.reply_signature = Some(if reply.eq_ignore_ascii_case(&name) { String::new() } else { reply });
+        // A sender address that had it starts with the account's (#797).
+        for x in a.sender_addresses.iter_mut().filter(|x| x.signature.eq_ignore_ascii_case(&name)) {
+            x.signature.clear();
+        }
+        // The signature an Exchange server gave is no longer here: the server's next change is a new one (#484).
+        if let Some(server) = a.ews.as_mut().filter(|server| server.signature_name.eq_ignore_ascii_case(&name)) {
+            server.signature_name.clear();
+        }
     }
     done()
 }
@@ -252,6 +280,13 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
             a.signature = to.clone();
         }
         a.reply_signature = Some(if reply.eq_ignore_ascii_case(&from) { to.clone() } else { reply });
+        for x in a.sender_addresses.iter_mut().filter(|x| x.signature.eq_ignore_ascii_case(&from)) {
+            x.signature = to.clone();
+        }
+        // The signature an Exchange server gave is still it, by its new name (#484).
+        if let Some(server) = a.ews.as_mut().filter(|server| server.signature_name.eq_ignore_ascii_case(&from)) {
+            server.signature_name.clone_from(&to);
+        }
     }
     Ok(json!({"name": to}))
 }
@@ -294,7 +329,8 @@ fn picture_add(s: &mut Session, v: &Value) -> CmdResult {
         // ponytail: the open one's pictures are first made what its text holds now, so a picture
         // deleted and then brought back by undo is gone; add it again.
         let mut sig = edited(e)?;
-        let id = sig.add_picture(file, bytes, alt, None).map_err(|err| fail(err.to_string()))?;
+        let id = sig.add_picture_after(e.picture_seq, file, bytes, alt, None).map_err(|err| fail(err.to_string()))?;
+        e.picture_seq = id;
         if let Some(at) = at {
             e.body.select(at, at).map_err(|err| fail(err.to_string()))?;
         }

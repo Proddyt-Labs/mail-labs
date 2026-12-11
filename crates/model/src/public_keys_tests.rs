@@ -228,3 +228,137 @@ fn an_undo_puts_back_only_what_its_step_changed() {
     assert_eq!(keep.source, KeySource::Collected);
     assert!(keep.verified);
 }
+
+/// CodeRabbit on #1116: the owner's latest choice of key for an address stands (one asked before
+/// another was chosen); none is chosen over a key they imported.
+#[test]
+fn the_latest_choice_of_key_stands() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 10));
+    keys.add("ada@example.org", key("BB", 20));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "BB"));
+    let chosen: Vec<&str> = keys.of("ada@example.org").iter().filter(|k| k.is_owners()).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(chosen, ["BB"]);
+    keys.add("ada@example.org", PublicKey { source: KeySource::Imported, ..key("CC", 30) });
+    assert!(!keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+}
+
+/// CodeRabbit on #1116: choose A, remove A, choose B, then undo the removal: A comes back, and B,
+/// the latest choice, stays the one chosen.
+#[test]
+fn an_undo_never_leaves_two_keys_chosen() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 10));
+    keys.add("ada@example.org", key("BB", 20));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+    let before = keys.clone();
+    keys.remove("ada@example.org", "AA");
+    let step = keys.differences(&before);
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "BB"));
+    keys.put_back(&before, &step);
+    let chosen: Vec<&str> = keys.of("ada@example.org").iter().filter(|k| k.source == KeySource::Chosen).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(chosen, ["BB"]);
+    assert_eq!(keys.of("ada@example.org").len(), 2, "A is back");
+}
+
+/// #2222: choose A, remove it, import C, then undo the removal: A comes back, and isn't the chosen
+/// one over the key the owner imported.
+#[test]
+fn an_undo_never_chooses_a_key_over_an_imported_one() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 10));
+    keys.add("ada@example.org", key("BB", 20));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+    let before = keys.clone();
+    keys.remove("ada@example.org", "AA");
+    let step = keys.differences(&before);
+    keys.add("ada@example.org", PublicKey { source: KeySource::Imported, ..key("CC", 30) });
+    keys.put_back(&before, &step);
+    assert!(keys.of("ada@example.org").iter().all(|k| k.source != KeySource::Chosen));
+    assert_eq!(keys.of("ada@example.org").len(), 3, "A is back");
+}
+
+/// #2422: a key the owner imports after choosing another takes the choice's place: the chosen one
+/// is one among the others again, so a later copy of it, seen anew, is never the owner's.
+#[test]
+fn an_imported_key_ends_an_earlier_choice() {
+    let mut keys = PublicKeys::default();
+    keys.add("bob@example.org", key("AA", 10));
+    keys.add("bob@example.org", key("BB", 20));
+    assert!(keys.choose("bob@example.org", SignatureFormat::Smime, "BB"));
+    keys.add("bob@example.org", PublicKey { source: KeySource::Imported, ..key("CC", 30) });
+    keys.add("bob@example.org", key("BB", 40));
+    let owners: Vec<&str> = keys.of("bob@example.org").iter().filter(|k| k.is_owners()).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(owners, ["CC"]);
+    // An undo of the import gives the choice back.
+    let mut keys = PublicKeys::default();
+    keys.add("bob@example.org", key("AA", 10));
+    keys.add("bob@example.org", key("BB", 20));
+    keys.choose("bob@example.org", SignatureFormat::Smime, "BB");
+    let before = keys.clone();
+    keys.add("bob@example.org", PublicKey { source: KeySource::Imported, ..key("CC", 30) });
+    let step = keys.differences(&before);
+    keys.put_back(&before, &step);
+    assert_eq!(keys, before);
+}
+
+/// #2422: marking another OpenPGP key Verified ends the choice of an older one, whichever was seen
+/// last; a key of the other format keeps its choice.
+#[test]
+fn a_verified_key_ends_an_earlier_choice() {
+    let mut keys = PublicKeys::default();
+    keys.add("bob@example.org", pgp("AA", 10));
+    keys.add("bob@example.org", pgp("BB", 20));
+    keys.add("bob@example.org", key("S1", 5));
+    keys.add("bob@example.org", key("S2", 6));
+    assert!(keys.choose("bob@example.org", SignatureFormat::OpenPgp, "BB"));
+    assert!(keys.choose("bob@example.org", SignatureFormat::Smime, "S1"));
+    assert!(keys.set_verified("bob@example.org", "AA", true));
+    let owners: Vec<&str> = keys.of("bob@example.org").iter().filter(|k| k.is_owners()).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(owners, ["AA", "S1"]);
+}
+
+/// #2422: a file that holds a chosen key beside an imported one of the same address and format
+/// (written before the rule held) opens with the imported one alone the owner's.
+#[test]
+fn a_file_never_opens_with_a_choice_beside_an_imported_key() {
+    let json = serde_json::json!({"bob@example.org": [
+        {"format": "smime", "data": "MAEC", "fingerprint": "BB", "seen": 40, "source": "chosen"},
+        {"format": "smime", "data": "MAEC", "fingerprint": "CC", "seen": 30, "source": "imported"},
+    ]});
+    let read: PublicKeys = serde_json::from_value(json).unwrap();
+    let owners: Vec<&str> = read.of("bob@example.org").iter().filter(|k| k.is_owners()).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(owners, ["CC"]);
+}
+
+/// #2422 (CodeRabbit on #2453): an undo of an import gives the earlier choice back even when newer
+/// collected keys pushed the demoted key out since: the imported key goes before the chosen one
+/// comes back, so the choice is never ended again and evicted on the way.
+#[test]
+fn an_undo_of_an_import_gives_back_a_choice_evicted_since() {
+    let mut keys = PublicKeys::default();
+    keys.add("bob@example.org", key("AA", 100));
+    assert!(keys.choose("bob@example.org", SignatureFormat::Smime, "AA"));
+    let before = keys.clone();
+    keys.add("bob@example.org", PublicKey { source: KeySource::Imported, ..key("BB", 90) });
+    let step = keys.differences(&before);
+    for i in 0..7 {
+        keys.add("bob@example.org", key(&format!("N{i}"), 101 + i));
+    }
+    assert!(!keys.of("bob@example.org").iter().any(|k| k.fingerprint == "AA"));
+    keys.put_back(&before, &step);
+    let kept = keys.of("bob@example.org");
+    assert!(kept.iter().any(|k| k.fingerprint == "AA" && k.source == KeySource::Chosen));
+    assert!(!kept.iter().any(|k| k.fingerprint == "BB"));
+}
+
+/// #2422: a key whose source a later build names (and this one doesn't know) is kept, as only
+/// collected from mail, rather than left out and lost at the next save.
+#[test]
+fn a_source_this_build_doesnt_know_is_kept_as_collected() {
+    let later = serde_json::json!({"ada@example.org": [{"format": "smime", "data": "MAEC", "fingerprint": "BB", "source": "someLaterSource"}]});
+    let read: PublicKeys = serde_json::from_value(later).unwrap();
+    assert_eq!(read.of("ada@example.org").len(), 1, "kept");
+    assert_eq!(read.of("ada@example.org")[0].source, KeySource::Collected);
+}

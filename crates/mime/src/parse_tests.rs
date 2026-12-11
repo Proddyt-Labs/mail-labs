@@ -524,3 +524,16 @@ fn a_byte_order_mark_and_raw_8bit_text() {
     assert_eq!(parse(b"Subject: x\n\ncaf\xE9 \x80").body.text, "café €");
     assert_eq!(parse(b"Content-Type: text/plain; charset=x-unknown\n\ncaf\xE9").body.text, "caf\u{fffd}");
 }
+
+#[test]
+fn a_results_line_left_out_after_a_kept_one_ends_the_run() {
+    // One too big to keep, under an id that isn't the provider's, between two that are kept:
+    // the two kept would sit together in `headers` and read as one run (#2393).
+    let big = "v".repeat(MAX_KEPT_BYTES);
+    let raw = format!(
+        "Authentication-Results: mx.example; dkim=pass\r\nAuthentication-Results: other.example; {big}\r\nAuthentication-Results: mx.example; spf=pass\r\n\r\n"
+    );
+    let m = parse(raw.as_bytes());
+    assert_eq!(m.headers.len(), 2);
+    assert!(m.results_end_dropped);
+}

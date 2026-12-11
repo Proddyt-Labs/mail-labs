@@ -12,9 +12,13 @@ updates:
     # A new release waits a week before it is proposed, so a compromised one has time to be noticed.
     cooldown:
       default-days: 7
+    # The shared craft-common-actions workflows (windows-arm64, freebsd, packaging-lint) get a pull
+    # request of their own: they run with this repository's token, so a person reads what changed
+    # upstream before it is merged, not inside a grouped bump.
     groups:
       actions:
         patterns: ["*"]
+        exclude-patterns: ["storytold/craft-common-actions"]
     commit-message:
       prefix: "ci"
   - package-ecosystem: cargo

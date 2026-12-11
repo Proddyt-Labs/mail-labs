@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 
 use mailcraft_model::sync::{
-    ChangeOutcome, DraftDone, DraftUp, EwsMailRequest, EwsMailResult, FlagUp, FolderChange, FolderChangeDone, GraphFolder, MAX_DRAFTS,
+    ChangeOutcome, ClearCopies, DraftDone, DraftUp, EwsMailRequest, EwsMailResult, FlagUp, FolderChange, FolderChangeDone, GraphFolder, MAX_DRAFTS,
     MAX_FOLDER_CHANGES, MAX_MESSAGE_CHANGES, MAX_SENDS, MessageChange, MessageChangeDone, MessageOutcome, SendDone, SendOutcome, SendUp,
     SyncedAttachment, marker_id, marker_of, merge_categories,
 };
@@ -45,7 +45,42 @@ use crate::http::HttpExchange;
 use crate::run::{Asked, Run, base};
 
 /// Codes a server gives when it doesn't have a property (the flag, here).
+/// Most markers one run looks for clear copies of (the engine asks for no more).
+const MAX_CLEAR_COPIES: usize = 10;
+
 const LACKS_PROPERTY: [&str; 3] = ["ErrorInvalidPropertyRequest", "ErrorInvalidPropertyForOperation", "ErrorInvalidPropertySet"];
+
+/// Most moves asked in one request.
+const MOVE_BATCH: usize = 25;
+
+/// The moves at the head of `changes` that can go up in one request: into one folder that is
+/// known to the server already, each a different message. (A copy, a move into a folder made in
+/// this run, and anything else is asked by itself, so the order of the changes holds.)
+fn plain_moves<'a>(changes: &[&'a MessageChange]) -> Vec<(&'a MessageChange, &'a str, &'a str)> {
+    let mut out: Vec<(&MessageChange, &str, &str)> = Vec::new();
+    for change in changes.iter().take(MOVE_BATCH) {
+        let MessageChange::Move { id, to, to_folder: None, .. } = change else { break };
+        if out.iter().any(|(_, have, target)| *have == id.as_str() || *target != to.as_str()) {
+            break;
+        }
+        out.push((change, id.as_str(), to.as_str()));
+    }
+    out
+}
+
+/// The deletes at the head of `changes` that can go up in one request: each a different message
+/// with an id the server gave. (A draft known only by its marker is found first, by itself.)
+fn plain_deletes<'a>(changes: &[&'a MessageChange]) -> Vec<(&'a MessageChange, &'a str)> {
+    let mut out: Vec<(&MessageChange, &str)> = Vec::new();
+    for change in changes.iter().take(MOVE_BATCH) {
+        let MessageChange::Delete { id } = change else { break };
+        if marker_of(id).is_some() || out.iter().any(|(_, have)| *have == id.as_str()) {
+            break;
+        }
+        out.push((change, id.as_str()));
+    }
+    out
+}
 
 fn refused_status(code: &ResponseCode) -> u16 {
     if *code == ResponseCode::AccessDenied { 403 } else { 400 }
@@ -78,7 +113,12 @@ fn plain(code: &ResponseCode) -> String {
 impl<E: HttpExchange> Run<'_, E> {
     /// Everything of `request` that goes up, emitted as one piece (before it is read from).
     pub(crate) async fn push(&mut self, request: &EwsMailRequest, emit: &mut dyn FnMut(EwsMailResult)) -> Result<(), Asked> {
-        if request.changes.is_empty() && request.messages.is_empty() && request.drafts.is_empty() && request.sends.is_empty() {
+        if request.changes.is_empty()
+            && request.messages.is_empty()
+            && request.drafts.is_empty()
+            && request.sends.is_empty()
+            && request.clear_copies.is_empty()
+        {
             return Ok(());
         }
         let mut piece = EwsMailResult { partial: true, ..base(request) };
@@ -113,10 +153,49 @@ impl<E: HttpExchange> Run<'_, E> {
                 piece.changes.push(FolderChangeDone { change: change.clone(), outcome });
             }
         }
-        for change in request.messages.iter().take(MAX_MESSAGE_CHANGES) {
-            if let Some(outcome) = self.message_change(change, &made).await? {
-                piece.messages.push(MessageChangeDone { change: change.clone(), outcome, there: None });
+        let changes: Vec<&MessageChange> = request.messages.iter().take(MAX_MESSAGE_CHANGES).collect();
+        let (mut moves, mut copies, mut deletes, mut updates) = (0usize, 0usize, 0usize, 0usize);
+        for change in &changes {
+            match change {
+                MessageChange::Move { .. } => moves += 1,
+                MessageChange::Copy { .. } => copies += 1,
+                MessageChange::Delete { .. } => deletes += 1,
+                MessageChange::Update { .. } => updates += 1,
+                _ => {}
             }
+        }
+        if !changes.is_empty() {
+            log::info!("ews up: asked {moves} moves, {copies} copies, {deletes} deletes, {updates} updates");
+        }
+        let mut rest: &[&MessageChange] = &changes;
+        while let Some((change, after)) = rest.split_first() {
+            // Moves that go to one folder (what Delete does, into Deleted Items) go up together.
+            // So do deletes, one request for each run of them.
+            let together = plain_moves(rest);
+            let deleting = plain_deletes(rest);
+            // (What was done before a stop is kept with the piece, then the stop goes on up, #2417.)
+            let (sent, outcomes, ended): (Vec<&MessageChange>, Vec<Option<MessageOutcome>>, Result<(), Asked>) = if together.len() > 1 {
+                (together.iter().map(|(change, ..)| *change).collect(), self.moves(&together).await?, Ok(()))
+            } else if deleting.len() > 1 {
+                let (outcomes, ended) = self.deletes(&deleting).await;
+                (deleting.iter().map(|(change, _)| *change).collect(), outcomes, ended)
+            } else {
+                (Vec::new(), Vec::new(), Ok(()))
+            };
+            if !sent.is_empty() {
+                for (change, outcome) in sent.iter().zip(outcomes) {
+                    if let Some(outcome) = outcome {
+                        piece.messages.push(MessageChangeDone { change: (*change).clone(), outcome, there: None });
+                    }
+                }
+                ended?;
+                rest = rest.get(sent.len()..).unwrap_or_default();
+                continue;
+            }
+            if let Some(outcome) = self.message_change(change, &made).await? {
+                piece.messages.push(MessageChangeDone { change: (*change).clone(), outcome, there: None });
+            }
+            rest = after;
         }
         for draft in request.drafts.iter().take(MAX_DRAFTS) {
             let (done, ended) = self.draft(draft).await;
@@ -127,12 +206,57 @@ impl<E: HttpExchange> Run<'_, E> {
         }
         for send in request.sends.iter().take(MAX_SENDS) {
             let (done, ended) = self.send(send).await;
-            if done.draft.is_some() || done.outcome != SendOutcome::Waits {
+            if done.draft.is_some() || done.outcome != SendOutcome::Waits || !done.blind_sent.is_empty() {
                 piece.sent.push(done);
             }
             ended?;
         }
+        // The clear copies a save whose answer was lost may have left of a message sent or kept
+        // Encrypted (#30 part 7): found in Drafts by the marker and moved to Deleted Items, as for
+        // a Microsoft account. One that can't be looked for is looked for next run.
+        for marker in request.clear_copies.iter().take(MAX_CLEAR_COPIES) {
+            let (looked, ended) = self.clear_copies(marker).await;
+            piece.cleared.push(looked);
+            ended?;
+        }
         Ok(())
+    }
+
+    /// Look for the drafts carrying `marker` and move each to Deleted Items.
+    async fn clear_copies(&mut self, marker: &str) -> (ClearCopies, Result<(), Asked>) {
+        let mut out = ClearCopies { marker: marker.to_owned(), started: mailcraft_time::now(), ..ClearCopies::default() };
+        if marker.is_empty() || marker.len() > 200 || !marker.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            // (Nothing this program makes: nothing to look for.)
+            return (out, Ok(()));
+        }
+        let find = FindDraft::new(None, marker);
+        let (found, whole) = match self.ask(&find.element(), &|reply| find.all(reply)).await {
+            Ok(found) => found,
+            Err(Asked::Stop(stop)) => {
+                out.unfinished = true;
+                return (out, Err(Asked::Stop(stop)));
+            }
+            Err(_) => {
+                out.unfinished = true;
+                return (out, Ok(()));
+            }
+        };
+        out.unfinished = !whole;
+        for item in found {
+            let op = DeleteItem::new(&item.id, DeleteMode::MoveToDeletedItems);
+            match self.ask(&op.element(), &|reply| op.answer(reply)).await {
+                Ok(()) => out.taken.push(item.id),
+                // (Gone meanwhile: as good.)
+                Err(Asked::Code(ResponseCode::ItemNotFound)) => {}
+                Err(Asked::Stop(stop)) => {
+                    out.unfinished = true;
+                    return (out, Err(Asked::Stop(stop)));
+                }
+                Err(Asked::Code(_)) => out.refused = out.refused.saturating_add(1),
+                Err(_) => out.unfinished = true,
+            }
+        }
+        (out, Ok(()))
     }
 
     // ---- folders ----
@@ -155,7 +279,7 @@ impl<E: HttpExchange> Run<'_, E> {
                     },
                     None => parent.clone(),
                 };
-                let op = CreateFolder::new(&parent, name);
+                let op = CreateFolder::new(&parent, name).in_store(self.store);
                 let made_now = self.ask_once(&op.element(), &|reply| op.answer(reply)).await;
                 if let Ok(id) = &made_now {
                     made.insert(*local, id.clone());
@@ -168,7 +292,7 @@ impl<E: HttpExchange> Run<'_, E> {
                 self.ask(&op.element(), &|reply| op.answer(reply)).await.map(|()| folder(id, name, ""))
             }
             FolderChange::Move { id, parent, .. } => {
-                let op = MoveFolder::new(id, parent);
+                let op = MoveFolder::new(id, parent).in_store(self.store);
                 self.ask_once(&op.element(), &|reply| op.answer(reply)).await.map(|id| folder(&id, "", parent))
             }
             FolderChange::Delete { id, shown } => {
@@ -214,7 +338,7 @@ impl<E: HttpExchange> Run<'_, E> {
                 }
                 Ok(Some(ChangeOutcome::Refused { why: why(&code) }))
             }
-            Err(Asked::Bad | Asked::Unreadable) => {
+            Err(Asked::Bad | Asked::Unreadable | Asked::TooLarge) => {
                 self.reread_folders |= matches!(change, FolderChange::Delete { .. });
                 Ok(Some(ChangeOutcome::Refused { why: "the server's answer couldn't be used".to_owned() }))
             }
@@ -272,6 +396,75 @@ impl<E: HttpExchange> Run<'_, E> {
         }
     }
 
+    /// Plain moves into one folder, asked in one request; what became of each, in order (none for
+    /// one whose answer was lost: it is worked out again next run).
+    async fn moves(&mut self, moves: &[(&MessageChange, &str, &str)]) -> Result<Vec<Option<MessageOutcome>>, Asked> {
+        let to = moves.first().map(|(_, _, to)| *to).unwrap_or_default();
+        let ids: Vec<&str> = moves.iter().map(|(_, id, _)| *id).collect();
+        let op = MoveItem::many(&ids, to);
+        log::info!("ews up: {} moves asked in one request", ids.len());
+        match self.ask_once(&op.element(), &|reply| op.answers(reply)).await {
+            Ok(answers) => Ok(answers
+                .into_iter()
+                .zip(&ids)
+                .map(|(answer, id)| match answer {
+                    Ok(saved) => {
+                        let new = if saved.id == *id { String::new() } else { saved.id };
+                        Some(MessageOutcome::Done { categories: None, flag: None, folder: to.to_owned(), id: new })
+                    }
+                    // Busy beside moves that were done: it is asked for again next run, not refused.
+                    Err(ResponseCode::ServerBusy) => None,
+                    Err(code) => settle(Asked::Code(code)).ok().flatten(),
+                })
+                .collect()),
+            Err(error) => {
+                let all = settle(error)?;
+                Ok(moves.iter().map(|_| all.clone()).collect())
+            }
+        }
+    }
+
+    /// Plain deletes asked in one request; what became of each, in order, as far as it got before
+    /// the run was to stop (then why).
+    async fn deletes(&mut self, deletes: &[(&MessageChange, &str)]) -> (Vec<Option<MessageOutcome>>, Result<(), Asked>) {
+        let ids: Vec<&str> = deletes.iter().map(|(_, id)| *id).collect();
+        let op = DeleteItem::many(&ids, DeleteMode::SoftDelete);
+        log::info!("ews up: {} deletes asked in one request", ids.len());
+        match self.ask(&op.element(), &|reply| op.answers(reply)).await {
+            Ok(answers) => (
+                answers
+                    .into_iter()
+                    .map(|answer| match answer {
+                        Ok(()) => Some(MessageOutcome::Done { categories: None, flag: None, folder: String::new(), id: String::new() }),
+                        // Busy beside deletes that were done: it is asked for again next run, not refused.
+                        Err(ResponseCode::ServerBusy) => None,
+                        Err(code) => settle(Asked::Code(code)).ok().flatten(),
+                    })
+                    .collect(),
+                Ok(()),
+            ),
+            // (An answer that can't be read, or one short of a message for each, may follow
+            // deletes that were done: none is refused and put back for it. Each is asked alone,
+            // which a delete done already answers as gone, #2417.)
+            Err(Asked::Bad | Asked::Unreadable | Asked::TooLarge) => {
+                log::warn!("ews up: a batch of deletes got an answer that could not be read; each is asked alone");
+                let none = HashMap::new();
+                let mut each = Vec::with_capacity(deletes.len());
+                for (change, _) in deletes {
+                    match self.message_change(change, &none).await {
+                        Ok(outcome) => each.push(outcome),
+                        Err(stop) => return (each, Err(stop)),
+                    }
+                }
+                (each, Ok(()))
+            }
+            Err(error) => match settle(error) {
+                Ok(all) => (deletes.iter().map(|_| all.clone()).collect(), Ok(())),
+                Err(stop) => (Vec::new(), Err(stop)),
+            },
+        }
+    }
+
     async fn update(
         &mut self,
         id: &str,
@@ -280,15 +473,29 @@ impl<E: HttpExchange> Run<'_, E> {
         categories: Option<(&Vec<String>, &Vec<String>)>,
         importance: Option<Importance>,
     ) -> Result<Option<MessageOutcome>, Asked> {
-        // The categories as the server has them now, with what was added and taken away here applied.
+        // The categories as the server has them now, with what was added and taken away here applied;
+        // and the item's change key, for a server that wants it (#1349).
         let mut merged = None;
-        if let Some((synced, here)) = categories {
-            let op = GetItemNow::new(id);
+        let mut key = String::new();
+        if categories.is_some() || self.needs_change_key {
+            let op = if categories.is_some() { GetItemNow::new(id) } else { GetItemNow::key_only(id) };
             match self.ask(&op.element(), &|reply| op.answer(reply)).await {
-                Ok(now) => merged = Some(merge_categories(synced, here, &now.categories)),
+                Ok(now) => {
+                    if let Some((synced, here)) = categories {
+                        merged = Some(merge_categories(synced, here, &now.categories));
+                    }
+                    key = now.change_key;
+                }
                 Err(error) => return settle(error),
             }
         }
+        // (A server answering in a version older than Exchange 2013's has no follow-up flag, #1349.)
+        if flag.is_some() && !self.flag_lacking && !self.client.version().has_preview() {
+            self.flag_lacking = true;
+            log::info!("ews up: the server is older than Exchange 2013 and has no follow-up flag; flags stay here");
+        }
+        // (Once without the key, once with it: a server that still wants one has its refusal.)
+        let mut keyed = !key.is_empty();
         loop {
             let update = ItemUpdate {
                 read,
@@ -297,7 +504,7 @@ impl<E: HttpExchange> Run<'_, E> {
                 importance,
                 ..ItemUpdate::default()
             };
-            let op = UpdateItem::marks(id, update);
+            let op = UpdateItem::marks(id, update).keyed(&key);
             let outcome = MessageOutcome::Done { categories: merged.clone(), flag: flag.cloned(), folder: String::new(), id: String::new() };
             if op.is_empty() {
                 // (Only a flag the server doesn't have: it stays here.)
@@ -305,13 +512,37 @@ impl<E: HttpExchange> Run<'_, E> {
             }
             match self.ask(&op.element(), &|reply| op.answer(reply)).await {
                 Ok(_) => return Ok(Some(outcome)),
-                Err(Asked::Code(code)) if flag.is_some() && !self.flag_lacking && LACKS_PROPERTY.contains(&code.to_string().as_str()) => {
+                // (Exchange 2007 and 2010's schema has no `item:Flag`: a schema fault, #1349; read so only from
+                // a server answering in an older version, as a newer one's fault has another cause.)
+                Err(Asked::Code(code))
+                    if flag.is_some()
+                        && !self.flag_lacking
+                        && ((code == ResponseCode::SchemaValidation && !self.client.version().has_preview())
+                            || LACKS_PROPERTY.contains(&code.to_string().as_str())) =>
+                {
                     self.flag_lacking = true;
                     log::info!("ews up: the server has no follow-up flag; flags stay here");
+                }
+                Err(Asked::Code(ResponseCode::ChangeKeyRequired)) if !keyed => {
+                    keyed = true;
+                    if !self.needs_change_key {
+                        self.needs_change_key = true;
+                        log::info!("ews up: the server changes a message only with its change key; it is asked first");
+                    }
+                    match self.change_key_of(id).await {
+                        Ok(now) => key = now,
+                        Err(error) => return settle(error),
+                    }
                 }
                 Err(error) => return settle(error),
             }
         }
+    }
+
+    /// The change key item `id` has now (`GetItem`, the key alone).
+    async fn change_key_of(&mut self, id: &str) -> Result<String, Asked> {
+        let op = GetItemNow::key_only(id);
+        self.ask(&op.element(), &|reply| op.answer(reply)).await.map(|now| now.change_key)
     }
 
     // ---- drafts ----
@@ -354,11 +585,34 @@ impl<E: HttpExchange> Run<'_, E> {
             reply_to: up.reply_to.clone(),
             importance: up.importance,
             read_receipt: up.read_receipt,
+            delivery_receipt: up.delivery_receipt,
             ..ItemUpdate::default()
         };
-        let op = UpdateItem::draft(&id, if adopted { "" } else { &key }, update);
+        // (An adopted draft is written over whatever is there, named with the key it was found
+        // with: a server that changes an item only when it is named with one, #1349, has it.)
+        let mut op = if adopted { UpdateItem::draft(&id, "", update.clone()).keyed(&key) } else { UpdateItem::draft(&id, &key, update.clone()) };
+        if !op.is_empty() && key.is_empty() && self.needs_change_key {
+            match self.change_key_of(&id).await {
+                Ok(now) => op = UpdateItem::draft(&id, "", update.clone()).keyed(&now),
+                Err(Asked::Stop(stop)) => return Err(Asked::Stop(stop)),
+                Err(_) => {}
+            }
+        }
         if !op.is_empty() {
-            match self.ask(&op.element(), &|reply| op.answer(reply)).await {
+            let mut asked = self.ask(&op.element(), &|reply| op.answer(reply)).await;
+            if matches!(asked, Err(Asked::Code(ResponseCode::ChangeKeyRequired))) && key.is_empty() {
+                self.needs_change_key = true;
+                match self.change_key_of(&id).await {
+                    Ok(now) if !now.is_empty() => {
+                        let again = UpdateItem::draft(&id, "", update).keyed(&now);
+                        asked = self.ask(&again.element(), &|reply| again.answer(reply)).await;
+                    }
+                    Ok(_) => {}
+                    Err(Asked::Stop(stop)) => return Err(Asked::Stop(stop)),
+                    Err(_) => {}
+                }
+            }
+            match asked {
                 Ok(saved) => key = saved.change_key,
                 Err(Asked::Code(code)) if is_code_name(&code, "ErrorIrresolvableConflict") => {
                     done.conflict = true;
@@ -405,6 +659,7 @@ impl<E: HttpExchange> Run<'_, E> {
             reply_to: up.reply_to.clone().unwrap_or_default(),
             importance: up.importance.unwrap_or_default(),
             read_receipt: up.read_receipt.unwrap_or_default(),
+            delivery_receipt: up.delivery_receipt.unwrap_or_default(),
             attachments: here.clone(),
             marker: up.marker.clone(),
         };
@@ -520,7 +775,8 @@ impl<E: HttpExchange> Run<'_, E> {
     /// One message sent (a saved draft is brought up to date and sent as the draft; one never saved
     /// goes as its MIME). Never twice: a lost answer is held.
     pub(crate) async fn send(&mut self, send: &SendUp) -> (SendDone, Result<(), Asked>) {
-        let mut done = SendDone { message: send.message, outcome: SendOutcome::Waits, draft: None, draft_left: String::new() };
+        let mut done =
+            SendDone { message: send.message, outcome: SendOutcome::Waits, draft: None, draft_left: String::new(), blind_sent: Vec::new() };
         let ended = self.send_into(send, &mut done).await;
         (done, ended)
     }
@@ -533,16 +789,34 @@ impl<E: HttpExchange> Run<'_, E> {
             log::info!("ews sending: a message without its content waits");
             return Ok(());
         };
-        let op = match SendMessage::new(message) {
-            Ok(op) => op,
+        // (An Encrypted message's Bcc recipients are each sent a message of their own first, to them
+        // alone, #30 part 7; whatever can't go is found before any goes.)
+        let ops = match SendMessage::plan(message) {
+            Ok(ops) => ops,
             Err(e) => {
                 done.outcome = SendOutcome::Held { lost: false, why: e.to_string() };
                 return Ok(());
             }
         };
-        match self.ask_once(&op.element(), &|reply| op.answer(reply)).await {
-            Ok(()) => done.outcome = SendOutcome::Sent,
-            Err(error) => return self.sent(error, done, plain_or_lost),
+        // Only the last, the message everybody else gets, makes it sent: a run cut off before it
+        // (the server busy, the sign-in gone, called off) leaves it waiting, with those whose message
+        // went remembered, so that a send again gives them nothing more.
+        let last = ops.len().checked_sub(1);
+        if last.is_none() {
+            done.outcome = SendOutcome::Sent;
+        }
+        for (at, (address, op)) in ops.iter().enumerate() {
+            match self.ask_once(&op.element(), &|reply| op.answer(reply)).await {
+                Ok(()) => {
+                    if let Some(address) = address {
+                        done.blind_sent.push(address.clone());
+                    }
+                    if Some(at) == last {
+                        done.outcome = SendOutcome::Sent;
+                    }
+                }
+                Err(error) => return self.sent(error, done, plain_or_lost),
+            }
         }
         // The draft it was saved as goes only after a clear success, as a soft delete (kept
         // recoverable); never a hard one. Gone already is as good. A draft whose make was not
@@ -632,8 +906,14 @@ fn is_code_name(code: &ResponseCode, name: &str) -> bool {
 fn settle(error: Asked) -> Result<Option<MessageOutcome>, Asked> {
     match error {
         Asked::Code(ResponseCode::ItemNotFound) => Ok(Some(MessageOutcome::Gone)),
-        Asked::Code(code) => Ok(Some(MessageOutcome::Refused { status: refused_status(&code) })),
-        Asked::Bad | Asked::Unreadable => Ok(Some(MessageOutcome::Refused { status: 400 })),
+        Asked::Code(code) => {
+            log::warn!("ews up: the server refused a message change with {code}");
+            Ok(Some(MessageOutcome::Refused { status: refused_status(&code) }))
+        }
+        Asked::Bad | Asked::Unreadable | Asked::TooLarge => {
+            log::warn!("ews up: a message change got an answer that could not be read");
+            Ok(Some(MessageOutcome::Refused { status: 400 }))
+        }
         Asked::Lost => Ok(None),
         stop @ Asked::Stop(_) => Err(stop),
     }

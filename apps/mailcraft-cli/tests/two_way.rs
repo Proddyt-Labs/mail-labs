@@ -481,9 +481,20 @@ fn a_run_called_off_at_any_point_is_finished_by_the_next() {
             nothing_lost_nothing_twice(&mut r, &what);
             assert_eq!(r.smtp.world().delivered.len(), 1, "{what}");
         }
-        // Called off in the middle of the Inbox: it says so, and what came is there to see.
+        // Called off in the middle of the Inbox: it says so, and what came is there to see. The
+        // newest message comes on its own first (#2438), so the run is called off after the piece
+        // that follows it. That is when the mail comes whole, in groups: the busy Inbox is older
+        // than a new account's mail to keep offline, whose messages come one by one (#653).
+        let all = |r: &mut Rig| {
+            let account = r.account;
+            r.run("account.edit", json!({"id": account, "keepOffline": "all"}));
+        };
         let mut r = busy(can_move, uidplus);
-        let stop_at = lines.iter().position(|line| line.starts_with("Inbox: ")).unwrap() + 1;
+        all(&mut r);
+        let (_, lines) = r.sync_in_pieces(usize::MAX, usize::MAX);
+        let mut r = busy(can_move, uidplus);
+        all(&mut r);
+        let stop_at = lines.iter().enumerate().filter(|(_, line)| line.starts_with("Inbox: ")).nth(1).unwrap().0 + 1;
         let (totals, _) = r.sync_in_pieces(usize::MAX, stop_at);
         assert!(totals.stopped && totals.new > 0 && totals.new < 60, "{totals:?}");
         assert!(r.s.sync_status.starts_with(&format!("Stopped ({} new messages, 1 sent) — ", totals.new)), "{}", r.s.sync_status);
@@ -599,6 +610,15 @@ fn kept_here(r: &mut Rig) -> Id {
     r.s.mailbox.folder_of_kind(local, FolderKind::Inbox).unwrap()
 }
 
+/// Mail that leaves the Inbox here without a word to the server: moved to a folder of this
+/// computer, with the change that would tell the server dropped. Only how far the folder was
+/// read says then that it left.
+fn left_without_a_word(r: &mut Rig, ids: &[Id], to: Id) {
+    let uids: Vec<u32> = ids.iter().filter_map(|id| r.s.mailbox.message(*id).map(|m| m.uid)).collect();
+    r.run("mail.move", json!({"ids": ids, "folder": to}));
+    r.s.mailbox.pending.retain(|p| !(p.source().0 == "INBOX" && uids.contains(&p.source().1)));
+}
+
 #[test]
 fn mail_moved_to_another_account_does_not_come_down_again() {
     // Without a limit, and with one that leaves the oldest out.
@@ -660,6 +680,115 @@ fn older_mail_called_off_halfway_comes_down_with_the_next_run() {
         r.sync_in_pieces(usize::MAX, stop_at);
         r.settled();
     }
+}
+
+/// Mail that comes all at once to a folder read whole before, more of it than the limit takes
+/// (back after some weeks away, say): once the limit is raised, the older of it comes down, as it
+/// does in a folder read with the limit from the start.
+#[test]
+fn a_raised_limit_brings_down_the_older_of_mail_that_came_all_at_once() {
+    let mut r = Rig::new(true, true);
+    r.run("file.options", json!({"syncLimit": 5}));
+    r.sync();
+    let inbox = r.folder(FolderKind::Inbox);
+    assert_eq!(r.s.mailbox.count(inbox), 4);
+    // Six more at once: the limit takes the newest five of the ten.
+    deliver(&r, 5..=10);
+    assert_eq!(r.sync()["new"].as_u64(), Some(5));
+    r.titled("Bulk 6");
+    assert_eq!(r.s.mailbox.count(inbox), 9);
+    // Raised, the limit lets in the one it left out, once.
+    r.run("file.options", json!({"syncLimit": 0}));
+    assert_eq!(r.sync()["new"].as_u64(), Some(1), "Bulk 5 should come down");
+    r.titled("Bulk 5");
+    assert_eq!(r.s.mailbox.count(inbox), 10);
+    assert_eq!(r.sync()["new"].as_u64(), Some(0));
+}
+
+/// What left the folder here without a word to the server doesn't come down again when the limit
+/// grows, in a folder with mail the limit left out of what came all at once (#2384): mail from
+/// before that, mail of the newest the limit took, nor mail of what it left out that came down
+/// once the limit was raised a little.
+#[test]
+fn what_left_the_folder_here_stays_out_beside_mail_that_came_all_at_once() {
+    let mut r = Rig::new(true, true);
+    r.run("file.options", json!({"syncLimit": 5}));
+    r.sync();
+    let (inbox, local) = (r.folder(FolderKind::Inbox), kept_here(&mut r));
+    // Sixteen more at once: the limit takes Bulk 16 to 20 and leaves out 5 to 15.
+    deliver(&r, 5..=20);
+    assert_eq!(r.sync()["new"].as_u64(), Some(5));
+    let (two, seventeen) = (r.titled("Two"), r.titled("Bulk 17"));
+    left_without_a_word(&mut r, &[two, seventeen], local);
+    // Raised to 12: Bulk 9 to 15 come down, and Bulk 12 leaves the folder here too.
+    r.run("file.options", json!({"syncLimit": 12}));
+    assert_eq!(r.sync()["new"].as_u64(), Some(7));
+    let twelve = r.titled("Bulk 12");
+    left_without_a_word(&mut r, &[twelve], local);
+    // Raised to all: Bulk 5 to 8, and nothing that left.
+    r.run("file.options", json!({"syncLimit": 0}));
+    assert_eq!(r.sync()["new"].as_u64(), Some(4));
+    assert_eq!(r.sync()["new"].as_u64(), Some(0));
+    assert_eq!((r.server("INBOX").len(), r.s.mailbox.count(inbox)), (20, 17));
+    for id in [two, seventeen, twelve] {
+        assert_eq!(r.s.mailbox.message(id).map(|m| m.folder), Some(local));
+    }
+}
+
+/// Runs called off at any point while mail that came all at once comes down, and while what the
+/// limit left out of it comes down once the limit is raised (#2384): the next runs bring the
+/// rest, nothing comes twice, and what came before the call and then left the folder here stays
+/// out.
+#[test]
+fn mail_that_came_all_at_once_called_off_halfway_comes_down_with_the_next_runs() {
+    // An Inbox of four read whole, then 240 at once, of which the limit takes the newest 120.
+    fn arrived() -> Rig {
+        let mut r = Rig::new(true, true);
+        r.run("file.options", json!({"syncLimit": 120}));
+        r.sync();
+        deliver(&r, 5..=244);
+        r
+    }
+    fn raised() -> Rig {
+        let mut r = arrived();
+        r.sync();
+        assert_eq!(r.s.mailbox.count(r.folder(FolderKind::Inbox)), 124);
+        r.run("file.options", json!({"syncLimit": 0}));
+        r
+    }
+    for (start, limited) in [(arrived as fn() -> Rig, true), (raised, false)] {
+        let (_, lines) = start().sync_in_pieces(usize::MAX, usize::MAX);
+        assert!(lines.iter().filter(|line| line.starts_with("Inbox: ")).count() >= 2, "{lines:?}");
+        // Called off once piece `at` has come, or nobody there for the pieces after it.
+        for (take, stop_at) in (1..=lines.len()).flat_map(|at| [(usize::MAX, at), (at, usize::MAX)]) {
+            let mut r = start();
+            r.sync_in_pieces(take, stop_at);
+            if limited {
+                r.sync();
+                r.run("file.options", json!({"syncLimit": 0}));
+            }
+            r.settled();
+        }
+    }
+    let (_, lines) = raised().sync_in_pieces(usize::MAX, usize::MAX);
+    let mut moved = 0;
+    for (take, stop_at) in (1..=lines.len()).flat_map(|at| [(usize::MAX, at), (at, usize::MAX)]) {
+        let mut r = raised();
+        r.sync_in_pieces(take, stop_at);
+        let inbox = r.folder(FolderKind::Inbox);
+        // One of what the limit had left out, if any came before the call.
+        let left_out = |subject: &str| subject.strip_prefix("Bulk ").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n <= 124);
+        let Some(came) = r.s.mailbox.messages_in(inbox).find(|m| left_out(&m.subject)).map(|m| m.id) else { continue };
+        let local = kept_here(&mut r);
+        left_without_a_word(&mut r, &[came], local);
+        for _ in 0..3 {
+            r.sync();
+        }
+        assert_eq!(r.s.mailbox.message(came).map(|m| m.folder), Some(local), "take {take}, stop at {stop_at}");
+        assert_eq!(r.s.mailbox.count(inbox), 243, "take {take}, stop at {stop_at}");
+        moved += 1;
+    }
+    assert!(moved > 1, "{lines:?}");
 }
 
 /// A message from this computer moved, and one copied, into the Outbox and sent with Send Again

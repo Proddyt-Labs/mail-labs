@@ -179,6 +179,33 @@ enum Matrix {
     Blocks { ids: Vec<u64>, per_block: usize, cached: Option<(usize, Vec<u8>)> },
 }
 
+impl Matrix {
+    /// The bytes of the row at `index`, borrowed from the heap or the cached block.
+    fn row_bytes<R: Read + Seek>(&mut self, ndb: &mut Ndb<R>, index: u32, size: usize, budget: &mut Budget) -> Result<&[u8]> {
+        let index = index as usize;
+        match self {
+            Matrix::None => Err(Error::NotFound("a table's rows")),
+            Matrix::Heap(b) => slice(b, index.checked_mul(size).ok_or(Error::OutOfBounds)?, size),
+            Matrix::Blocks { ids, per_block, cached } => {
+                let per = (*per_block).max(1);
+                let block = index.checked_div(per).unwrap_or(0);
+                let within = index.checked_rem(per).unwrap_or(0);
+                if cached.as_ref().is_none_or(|(i, _)| *i != block) {
+                    let bid = *ids.get(block).ok_or(Error::Corrupt("a table row past its blocks"))?;
+                    if is_internal(bid) {
+                        return Err(Error::Corrupt("a table row in an internal block"));
+                    }
+                    let b = ndb.block(bid)?;
+                    budget.take(b.len() as u64)?;
+                    *cached = Some((block, b));
+                }
+                let data = cached.as_ref().map(|(_, d)| d.as_slice()).unwrap_or(&[]);
+                slice(data, within.saturating_mul(size), size)
+            }
+        }
+    }
+}
+
 /// A table context: its columns, its rows (`(row id, row index)` from the row index), and the
 /// row matrix, read a block at a time.
 pub(crate) struct Table {
@@ -262,46 +289,20 @@ impl Table {
         Ok(Table { node, cols, row_size: bm, ceb_start: b1, rows, matrix })
     }
 
-    /// The bytes of the row at `index` in the row matrix.
-    fn row_bytes<R: Read + Seek>(&mut self, ndb: &mut Ndb<R>, index: u32, budget: &mut Budget) -> Result<Vec<u8>> {
-        let index = index as usize;
-        let size = self.row_size;
-        match &mut self.matrix {
-            Matrix::None => Err(Error::NotFound("a table's rows")),
-            Matrix::Heap(b) => Ok(slice(b, index.checked_mul(size).ok_or(Error::OutOfBounds)?, size)?.to_vec()),
-            Matrix::Blocks { ids, per_block, cached } => {
-                let per = (*per_block).max(1);
-                let block = index.checked_div(per).unwrap_or(0);
-                let within = index.checked_rem(per).unwrap_or(0);
-                if cached.as_ref().is_none_or(|(i, _)| *i != block) {
-                    let bid = *ids.get(block).ok_or(Error::Corrupt("a table row past its blocks"))?;
-                    if is_internal(bid) {
-                        return Err(Error::Corrupt("a table row in an internal block"));
-                    }
-                    let b = ndb.block(bid)?;
-                    budget.take(b.len() as u64)?;
-                    *cached = Some((block, b));
-                }
-                let data = cached.as_ref().map(|(_, d)| d.as_slice()).unwrap_or(&[]);
-                Ok(slice(data, within.saturating_mul(size), size)?.to_vec())
-            }
-        }
-    }
-
     /// The row with row id `id` at `index`: its cells, those that exist. Values larger than the
     /// inline cap come back as [`PropValue::Large`].
     pub(crate) fn row<R: Read + Seek>(&mut self, ndb: &mut Ndb<R>, id: u32, index: u32, budget: &mut Budget) -> Result<Properties> {
-        let row = self.row_bytes(ndb, index, budget)?;
-        if u32_at(&row, 0)? != id {
+        let row = self.matrix.row_bytes(ndb, index, self.row_size, budget)?;
+        if u32_at(row, 0)? != id {
             return Err(Error::Corrupt("a table row under another row's id"));
         }
         let mut out = Vec::new();
-        for col in self.cols.clone() {
+        for col in &self.cols {
             let byte = row.get(self.ceb_start.saturating_add(col.bit / 8)).copied().unwrap_or(0);
             if byte & (0x80u8 >> (col.bit % 8)) == 0 {
                 continue;
             }
-            let cell = slice(&row, col.offset, col.size)?;
+            let cell = slice(row, col.offset, col.size)?;
             let value = match fixed_size(col.ty) {
                 Some(n) if n <= 8 => {
                     if col.size < n {

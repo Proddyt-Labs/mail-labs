@@ -1,6 +1,6 @@
 # MailCraft architecture
 
-> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-11-09 · **Change:** minor · **Target:** Microsoft Outlook (Microsoft 365)
+> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-12-07 · **Change:** minor · **Target:** Microsoft Outlook (Microsoft 365)
 
 How MailCraft is built today. Rules for working in the code are in [`AGENTS.md`](../AGENTS.md). The
 shape — layers, "everything is a command", the swappable egui front end, the control channel, MCP,
@@ -8,9 +8,12 @@ shape — layers, "everything is a command", the swappable egui front end, the c
 
 ## Layers
 
-21 crates, 3 apps and `xtask` (`cargo xtask stats` prints lines and tests per crate). Layering is
-enforced by `cargo xtask layers`: a crate may only depend on crates in lower layers (two exceptions:
-inside L3, `net` drives `proto`; inside L0, `link` uses `names`), and nothing below L6 depends on
+30 crates, 4 apps (the Android app is a Gradle project, not a Cargo member) and `xtask` (`cargo xtask stats` prints lines and tests per crate). Layering is
+enforced by `cargo xtask layers`: a crate may only depend on crates in lower layers (five exceptions:
+inside L3, `net` drives `proto`; inside L0, `link` uses `names`; inside L2, `mime-model` reads and
+writes through `mime`, and `mime` opens TNEF streams with `tnef`, which reads code pages and rich
+text with `pst`; inside L1, `model` asks `html` which of a message's bodies the reading pane
+shows), and nothing below L6 depends on
 egui, eframe, winit or rfd.
 `dispatch2`, which the desktop app uses to quit the macOS way, is for the apps alone.
 
@@ -21,30 +24,44 @@ egui, eframe, winit or rfd.
 | L0 | `ber` | ASN.1 BER and DER (X.690) TLVs, BER to DER as CMS writers need it, and what an opaque signed CMS holds: for `smime` and the reader of `mime`. No dependencies (#1235) |
 | L0 | `charset` | Bytes to text in any character set of the WHATWG Encoding Standard (`encoding_rs`), one decoder for `mime` and `vcard`, which may not use each other |
 | L0 | `link` | Links: a strict reader of `http` and `https` addresses (RFC 3986) that writes the host a browser would reach (lower-case ASCII, international labels as Punycode per RFC 3492, numbers as dotted decimal, IPv6 in brackets) and the address as it is shown and launched; percent-encoding. Its one dependency is `names`, for the list of format characters, which it refuses in a host but for the joiners IDNA2008 allows (#454); replaces the `url` crate (#350) |
-| L0 | `names` | Names (people, folders, categories, calendars, accounts, signatures, rules): one list of Unicode's format characters (general category Cf, Unicode 17.0) and the zero-width joiner and non-joiner among them, and the two steps a name takes, coming in (`incoming`: one line, without control characters, format characters and Unicode's other default-ignorable code points (the Hangul fillers and the like, which show nothing), but with a joiner inside a word and one variation selector after a character that shows; trimmed, at most a given length, nothing when nothing is left) and being shown (`shown`: the same, cut with an ellipsis), which the window's labels, People, desktop alerts and the search box's suggestions (`model`) use. No dependencies (#454) |
+| L0 | `names` | Names (people, folders, categories, calendars, accounts, signatures, rules): one list of Unicode's format characters (general category Cf, Unicode 17.0) and the zero-width joiner and non-joiner among them, and the two steps a name takes, coming in (`incoming`: one line, without control characters, format characters and Unicode's other default-ignorable code points (the Hangul fillers and the like, which show nothing), but with a joiner inside a word and one variation selector after a character that shows; trimmed, at most a given length, nothing when nothing is left) and being shown (`shown`: the same, cut with an ellipsis). Names coming in take `incoming` (`model::clean_name`, `net`): a folder's, a calendar's, a rule's and a signature's, typed here, read from a file or listed by a server that knows it by its id, the people of a server's events and of a meeting request, the senders and recipients of a Microsoft account's mail and the name of a Microsoft sign-in; a category's keeps its server's spelling, which a server finds it by, but for a control character, which becomes a space, and a cut at 120 characters (`model::remote::category_name`; a message's category with a control character in it is matched as the list keeps it, `model::sync::same_category`), and a sender's name in a message read as MIME is kept as the message has it. The window's labels, People, desktop alerts and the search box's suggestions (`model`) show names through `shown`; the message list, the reading pane's From line and the calendar show a name as it is kept. No dependencies (#454) |
+| L0 | `spell` | US English spelling, offline: the bundled SCOWL `en_US` word list and a clean-room reader of its affix file, words checked and suggestions made (a replacement table, one edit away, then a shortlist by shared letter groups ranked by edit distance), every size and search bounded; no workspace crate, builds for wasm. `engine` checks a message with it (`review.spelling`) and the window as the owner types (#1797) |
 | L0 | `i18n` | Interface text in other languages: the languages (`Lang`), a reader of gettext `.po` catalogues (hostile input: sizes capped, never a panic) with plural rules, the catalogues compiled in from `crates/i18n/po/`, named `{placeholders}` (`fmt`), a text with values (`Text`, made with `said!`: English for the CLI, MCP and logs, the interface language in the window), and the pseudo language that shows text not yet marked for translation. `cargo xtask i18n` writes `po/messages.pot` from every `tl!`/`tln!`, the engine's labels and what `proto` and `net` say with `said!` (why a mail server couldn't be used) |
 | L0 | `jmap-types` | Serde types for JMAP Core (RFC 8620) and Mail (RFC 8621): the session, requests and responses, the standard methods' arguments and answers, errors at each level, Mailbox, Thread, Email, Identity, EmailSubmission and push's StateChange. No I/O and no workspace crate (standalone), so it is reusable outside the client; `jmap` writes its requests with it (#1236) |
-| L1 | `model` | The mailbox: accounts, folders, messages, contacts, calendars, events with recurrence, tasks, categories, rules, signatures; edit primitives (`move_message`, `delete_folder`…), conversations, the search query language, `repair()` for whatever a file held, and the sync data types |
-| L1 | `html` | Hostile HTML mail → display blocks (`parse`), plain text (`to_text`) and the line a message list shows (`preview`, `text_preview`); plain text → blocks and HTML; entities; the safe-URL rule |
+| L1 | `model` | The mailbox: accounts, folders, messages, contacts, calendars, events with recurrence, tasks, categories, rules, signatures; edit primitives (`move_message`, `delete_folder`…), conversations, the search query language, `repair()` for whatever a file held, and the sync data types; a message's text as the reading pane shows it (`Message::shown_text`, decided by `html`), which search, rules and agents read, remembered for the bodies read lately and worked out within a budget where many are read at once (`Message::shown_within`: a search, the word index) |
+| L1 | `html` | Hostile HTML mail → display blocks (`parse`), plain text (`to_text`) and the line a message list shows (`preview`, `text_preview`); plain text → blocks and HTML; entities; the safe-URL rule; which of a message's HTML and text part the reading pane shows (`shows_html`, `shown_text`), one decision for the pane and every reader |
 | L2 | `mime` | RFC 5322 / MIME reader and writer (`.eml`), encoded words, RFC 2231 parameters, charsets, mbox, on its own message types: it knows nothing of the mailbox (`model`), does no I/O and is reusable outside the client (#1235) |
 | L2 | `mime-model` | The mailbox's messages as Internet messages: `mime`'s reader and writer through a conversion to and from `model`'s `Message`, and rich text (`model::rich`) to HTML and back; uses `mime`, never the other way |
 | L2 | `ical` | iCalendar reader and writer: events, to-dos, recurrence rules, alarms, attendees |
 | L2 | `vcard` | vCard 2.1/3.0/4.0 reader, 3.0 writer |
 | L2 | `pst` | Reader of Outlook personal folders files (`.pst`, ANSI and Unicode) from [MS-PST]: over any `Read + Seek`, a block at a time, never the whole file in memory; offsets checked; items, folders, recipients, attachments and attached messages counted against caps; what one item, one folder walk or one listing reads and keeps held to a budget for the whole call, and all that is read to a multiple of the file's size; trees that lead back to themselves, blocks named twice and keys out of order refused; damaged pages named, to a cap; what is left out named with its reason; no I/O of its own, builds for wasm |
+| L2 | `tnef` | Reader of TNEF streams (`winmail.dat`, `application/ms-tnef`) from [MS-OXTNEF]: the files of their attachments and the plain text of their message, with what isn't read (attached messages, OLE objects, attachments with no data, attributes with a wrong checksum) named; every length checked against what is left, nothing opened inside another stream, caps on attributes, files, properties and values, and never more out than went in; no I/O of its own, builds for wasm. `mime` adds the files before the stream, which it keeps |
+| L2 | `oab` | Reader of Exchange Offline Address Books (#1393): the version 4 Full Details file of [MS-OXOAB] (the schema, the header record and every entry's values, by property tag, the values kept chosen by the caller) and its compressed form (`LZX_HDR`, `LZX_BLK`), with an LZXD decompressor written from [MS-PATCH] (chunks, verbatim, aligned offset and uncompressed blocks, trees sent as differences, repeated offsets, E8 translation, reference data); every CRC checked, the output exactly as long as it says and allocated once after the caps of `Limits`, a match never before the start or across a block or chunk; no dependencies and no I/O, builds for wasm |
 | L2 | `openpgp` | Checking OpenPGP Digital signatures (#30) on rPGP: a PGP/MIME message over its signed part's canonical bytes (RFC 3156) or a cleartext-signed text (RFC 9580 §7), with the four results (verified, valid but not verified, changed after signing, can't be checked; MD5, SHA-1, DSA and RSA under 2048 bits refused), and what of the message it covers: only a whole message is Verified; Public keys from attached `application/pgp-keys` parts and the `Autocrypt:` header, their self-signatures checked; whether a key is Verified is the caller's answer (no web of trust). MIME, armour and the cleartext framework read here with every size, count and depth capped; no I/O and no clock of its own, builds for wasm |
-| L3 | `proto` | IMAP4rev1 and SMTP clients over any `Read + Write` stream (no sockets, so they test against scripted transcripts and build for wasm) |
-| L3 | `dav` | Bounded DAV XML and byte-preserving iCalendar/vCard edits over model snapshots; no sockets or browser APIs, builds for wasm |
+| L2 | `smime` | S/MIME (RFC 8551) Digital signatures checked (#30), from RFC 5652 (CMS), RFC 5280 (X.509) and the algorithms' RFCs: the signer's digest against the message's, the signature (RSA of 2048 bits or more, ECDSA on P-256 or P-384, over SHA-2), and whether the certificate rests on a trust anchor the host hands in, is for signing mail and is for the From address; the same four results as OpenPGP; revocation isn't checked. No I/O, hostile input bounded |
+| L3 | `proto` | IMAP4rev1 and SMTP clients over any `Read + Write` stream (no sockets, so they test against scripted transcripts and build for wasm), signing in with a password, or a token through SASL XOAUTH2 or OAUTHBEARER (RFC 7628, with a server's refusal reasons read as hostile) |
+| L3 | `dav` | Bounded DAV XML and byte-preserving iCalendar/vCard edits over model snapshots; no sockets or browser APIs, builds for wasm; its requests are run by `net` (`mailcraft_net::dav`: the only crate of the layer that may use it) |
 | L3 | `assuan` | The Assuan protocol and gpg-agent over any `Read + Write` stream, so that OpenPGP keys stay in GnuPG (smartcards included) and MailCraft never sees a PIN: lines of at most 1000 bytes, percent-escaping, `D`/`S`/`OK`/`ERR`/`INQUIRE`, every size and count capped; gpg-agent's `HAVEKEY`, `KEYINFO`, `READKEY`, signing a SHA-256/384/512 digest (`PKSIGN`) and decrypting a session key (`PKDECRYPT`, answering `INQUIRE CIPHERTEXT`), with the hints its own pinentry needs; a bounded canonical S-expression reader; Assuan's socket files (a redirect, Windows' loopback port and nonce). No sockets: the desktop program finds the agent with `gpgconf` and opens it (`apps/mailcraft/src/gpg_agent.rs`); builds for wasm, which never uses it (#30) |
-| L3 | `net` | TCP + TLS (rustls), sending through SMTP, two-way IMAP synchronisation, OAuth sign-in, MX and Autodiscover SRV lookup, Microsoft Graph (`graph`), one HTTPS exchange with an Exchange server that can trust one certificate by its fingerprint, and a held connection that carries the legs of an NTLM sign-in on one socket and names its certificate's hash for channel binding (`https`); empty on wasm |
-| L3 | `ews` | Exchange Web Services (Microsoft's public documentation only) without sockets or browser APIs: the SOAP request writer, a hostile XML reader, the response-code and `ErrorServerBusy` judgement and `GetFolder`, Autodiscover as a state machine the host drives (the order of places, redirects, the owner's say for another host, Exchange Online told apart), Basic credentials, NTLMv2 written from MS-NLMP (the three legs, MIC, channel binding; MD4, MD5 and HMAC from RustCrypto) and the choice of NTLM or Basic from what the server offers, and mail down: `SyncFolderHierarchy`, `SyncFolderItems` and `GetItem` with their answer readers, and `sync_mail`/`fetch_messages`, which run them over any `HttpExchange` and hand the run back in pieces (waiting for a busy server through a hook the host gives); the program does the exchange (`HttpExchange`); a strict in-process stand-in of Exchange Web Services and of Autodiscover for tests (`stand-in` feature) (#252); going up: changes of messages and folders, drafts kept in the server's Drafts and found again by a marker, sending, never repeated after a lost answer (`changes`, `compose`, `up`); NTLM or Basic chosen from the server's offer (`auth`) |
-| L3 | `jmap` | JMAP (RFC 8620, 8621) without sockets or browser APIs: builds each HTTP request and judges the answer, the program does the exchange (`HttpExchange`); an in-process server for tests (`stand-in` feature). The browser build runs it over `fetch` (M6, [jmap.md](jmap.md)) |
+| L3 | `net` | TCP + TLS (rustls), sending through SMTP, two-way IMAP synchronisation, OAuth sign-in (Microsoft, Google, and the owner's own identity provider, whose addresses `oauth::discovery` finds from its issuer), MX and Autodiscover SRV lookup, Microsoft Graph (`graph`), one HTTPS exchange with an Exchange server that can trust one certificate by its fingerprint, and a held connection that carries the legs of an NTLM sign-in on one socket and names its certificate's hash for channel binding (`https`); empty on wasm |
+| L3 | `ews` | Exchange Web Services (Microsoft's public documentation only) without sockets or browser APIs: the SOAP request writer, a hostile XML reader, the response-code and `ErrorServerBusy` judgement and `GetFolder`, Autodiscover as a state machine the host drives (the order of places, redirects, the owner's say for another host, Exchange Online told apart), Basic credentials, NTLMv2 written from MS-NLMP (the three legs, MIC, channel binding; MD4, MD5 and HMAC from RustCrypto) and the choice of NTLM or Basic from what the server offers, and mail down: `SyncFolderHierarchy`, `SyncFolderItems` and `GetItem` with their answer readers, and `sync_mail`/`fetch_messages`, which run them over any `HttpExchange` and hand the run back in pieces (waiting for a busy server through a hook the host gives); the program does the exchange (`HttpExchange`); a strict in-process stand-in of Exchange Web Services and of Autodiscover for tests (`stand-in` feature) (#252); going up: changes of messages and folders, drafts kept in the server's Drafts and found again by a marker, sending, never repeated after a lost answer (`changes`, `compose`, `up`); NTLM or Basic chosen from the server's offer (`auth`); the organisation's Offline Address Book downloaded from the account's own server and read by `oab` (`oab`, #1393) |
+| L3 | `zimbra` | A Zimbra Collaboration server's own web service (Zimbra's public SOAP and REST references only) without sockets or browser APIs: the SOAP request in JSON with the sign-in token in its header (never in an address), the reading of an answer as hostile JSON (a fault by its code alone, nothing a server wrote kept), `AuthRequest`, `GetFolderRequest` (the folders of mail as a complete listing), `SyncRequest` (what changed since a token), `SearchRequest` (headers and a preview by folder or by id), a message whole from its REST address with the token in a cookie, and `sync_mail`/`fetch_messages`, which run them over any `HttpExchange` and hand the run back in pieces; a strict in-process stand-in of a Zimbra server for tests (`stand-in` feature). Behind `MAILCRAFT_ZIMBRA=1`; nothing drives it yet |
+| L3 | `jmap` | JMAP (RFC 8620, 8621) without sockets or browser APIs: builds each HTTP request and judges the answer, the program does the exchange (`HttpExchange`); an in-process server for tests (`stand-in` feature). The browser build runs it over `fetch`, the desktop app over `mailcraft_net::https` (M6, [jmap.md](jmap.md)); the browser build also listens to the session's event source through it for push (`push`: the event stream format read without I/O, #1522) |
 | L4 | `engine` | `Session` (mailbox, selection, view, the message being written, undo), the **command registry** (`cmd/*.rs`), the message list (`list.rs`), the Outlook feature catalog (`catalog.rs`), the sample mailbox, file dispatch (`io.rs`) |
-| L5 | `host` | What a platform gives the program, below the window and without egui: the `Platform` trait (credential store, opening the sign-in page and files, notifications, a bounded connection, a memory budget), `init`, and `run_job`, which runs a background job on a thread of its own with the platform in hand; the Microsoft To Do, Graph, message-fetch and calendar runs, which build for wasm only as their plain request and result types. The desktop's platform is `crates/ui-egui/src/platform.rs` |
+| L5 | `host` | What a platform gives the program, below the window and without egui: the `Platform` trait (credential store, opening the sign-in page and files, notifications, a bounded connection, a memory budget), `init`, and `run_job`, which runs a background job on a thread of its own with the platform in hand; the Microsoft To Do, Graph, message-fetch and calendar runs, which build for wasm only as their plain request and result types; the calendar's and the to-dos' jobs in flight between Send/Receive runs (`calendar_job`, `tasks_job`: the request a plan of the engine's makes, and the answer taken in through the engine), which the desktop and the phone both drive. The desktop's platform is `crates/ui-egui/src/platform.rs` |
 | L5 | `mcp` | MCP server: tools over the command registry; headless or bridged to the running app |
 | L6 | `ui-egui` | The front end: title bar with search, ribbon, module bar, folder pane, message list, reading pane, composer, calendar, people, tasks, Backstage, dialogs, themes, control channel, headless `ui_shot` example |
+| L6 | `mobile` | The binding for the phone apps (ADR 0023): the Rust core as one object that Kotlin and Swift hold, exported through UniFFI; commands run by id through `Session::run`, typed queries read windows of the mailbox, an event stream the app pulls; no UI toolkit; not part of the browser build |
 | apps | `mailcraft` | Desktop app (eframe + wgpu; logging, window geometry, native dialogs, Send/Receive thread, control server; leaving, `quit.rs`: unsaved work asks first on every platform, then on macOS the process ends through `-[NSApplication terminate:]` (`quit_macos.rs`, MailCraft's own) rather than by closing the window, which can crash AppKit, and the macOS menu bar (`menubar.rs`, `muda`; its table of command ids is `ui-egui`'s `menubar`) has Quit (⌘Q) asking like the close button) |
 | apps | `mailcraft-cli` | `info`, `folders`, `list`, `show`, `import`, `export`, `convert`, `run`, `sync`, `commands`, `parity`, `mcp` |
 | apps | `mailcraft-web` | Browser build (eframe web runner, WebGPU with WebGL2 fallback; browser storage, file picker, downloads) |
+| apps | `mailcraft-android` | Android app: a Gradle project (Kotlin, Jetpack Compose, minSdk 29) over the Rust library of `crates/mobile`, which `cargo-ndk` builds for arm64-v8a and x86_64; UniFFI's Kotlin bindings are generated from it at build time. Not a Cargo member; `cargo xtask mobile` builds, lints (Android Lint and detekt, both as errors) and tests it, and checks the licences of what ships and that no Google Play Services or Firebase is in it; an instrumented test runs it end to end on an emulator against the Graph stand-in, weekly and at release ([android.md](android.md)) |
+
+Languages: the program is Rust. Kotlin is allowed only under `apps/mailcraft-android` and Swift only
+under `apps/mailcraft-ios`, for the interface and the platform layer (what the system gives the program:
+credential store, browser, files, notifications, clock). They never parse anything that comes from
+outside: messages, server answers and files are read by Rust, which gives the apps typed records and
+display blocks. Their lint is part of the build and enforces never-crash (no `!!`, no `lateinit` where it
+can be avoided, no `TODO`); each file carries the SPDX lines (`cargo xtask spdx`).
 
 ## Data flow
 
@@ -64,8 +81,8 @@ egui, eframe, winit or rfd.
    sends the Outbox through SMTP and downloads new mail and flag changes over IMAP with `proto`
    and `mime`; `sync.apply` (pure) takes the result in and runs the rules on new Inbox mail. The
    engine and the UI never touch a socket, which is why they build for the browser. A JMAP
-   account goes the Graph way: `sync.jmapRequest` (pure) says what to take up and read, the host (the browser
-   build, over `fetch`) runs `mailcraft_jmap::sync_mail` and hands the run back in pieces, and
+   account goes the Graph way: `sync.jmapRequest` (pure) says what to take up, send and read, the host (the browser
+   build, over `fetch`; the desktop app, over `mailcraft_net::https`) runs `mailcraft_jmap::sync_mail` and hands the run back in pieces, and
    `sync.applyJmap` (pure) takes each in by server id ([jmap.md](jmap.md)). An Exchange server
    account (#252, Exchange Web Services) goes the same way: its request and result shapes are
    in `model`'s `sync::ews`; `sync.ewsRequest` (pure) says what to read (the folder list from its
@@ -83,7 +100,16 @@ egui, eframe, winit or rfd.
    (`ui-egui`'s `ews_setup`), never in a server's words; `account.add` with `kind: "exchange"` then
    adds it. A certificate the system doesn't trust is shown and trusted by fingerprint only on the
    owner's tick; File › Info shows the server, the user name, the sign-in and that certificate, with
-   Forget (`account.forgetEwsCertificate`).
+   Forget (`account.forgetEwsCertificate`). A Zimbra account (Zimbra Collaboration, through
+   the server's own web service: its SOAP API in JSON and its REST addresses for whole messages)
+   is to go the same way, and is being built behind the switch `MAILCRAFT_ZIMBRA=1`
+   (`Session::zimbra`, set by the host): `AccountKind::Zimbra`, `Account::zimbra` (the web
+   client's address, the user name, a trusted certificate's fingerprint and the change token its
+   `SyncRequest` goes on from), the request and result shapes in `model`'s `sync::zimbra` (one
+   token for the whole mailbox, a complete folder listing, pages of changes or of a folder read
+   afresh), and `sync.zimbraRequest`, `sync.applyZimbra` and `sync.zimbraFetchRequest`, which
+   refuse with the switch off and say they are not built with it on. Off, a Zimbra account in a
+   mailbox opens and shows its mail, and nothing is sent or received for it.
 5. **Save:** the desktop app writes the mailbox file a few seconds after each change and on
    exit; the browser writes to its storage; File › Save As and the exports write other files (a
    download in the browser).
@@ -103,10 +129,29 @@ egui, eframe, winit or rfd.
 - **Conversations are grouped by topic** (the subject without `RE:`/`FW:` prefixes) within an
   account, as the incumbent does, not by `References` chains.
 - **A mailbox file, and its content beside it.** On the desktop `mailbox.mailcraft` holds
-  everything but content as a log of records (format 3, `crates/engine/src/store_index.rs`): the
+  everything but content as a log of records (format 5, `crates/engine/src/store_index.rs`): the
   rest of the mailbox, and one record per message, contact, event or task; bodies and attachments
   over a kilobyte are write-once files named by their SHA-256 in `mailbox.mailcraft.blobs/`
-  (`crates/engine/src/store.rs`). A save appends the records of what changed and a commit in one
+  (`crates/engine/src/store.rs`). So is a message's header block over a kilobyte: the header
+  lines nothing in the program reads by name (`mailcraft_model::headers`: those it reads by name
+  are `WORKING`, which a test holds to the source), kept apart and in order, read only by View
+  Source and what writes a message whole (`Session::loaded_message`). The blocks are packed one
+  after another in a few `headers-<n>.pack` files there rather than a file each (#1376,
+  `crates/engine/src/store_pack.rs`): a record names its block's SHA-256, length, pack and
+  offset, a save appends and flushes the pack before the record that names it, every read is
+  bounded by the pack's length and checked against the SHA-256, and the whole rewrite writes a
+  fresh pack when the old one holds more than 16 MB nothing names (what an Undo step holds counts
+  as named, and goes into the fresh pack too); a block that can't be read then fails that save and
+  the old pack stays, and the old pack goes only when no file kept aside names it. A save after
+  another program wrote the file reads where that file's blocks are before it names any. A file in format 3 opens
+  as it is; the window puts its blocks beside it as it reads it and writes it in format 4 at
+  once (an opening that only reads it, the command line's or an agent's, holds them in memory
+  until a save), the format-3 file kept beside it as `<file>.before-<version>` (`store_before`); a build that
+  reads only format 3 calls a format-4 file one from a newer MailCraft. Format 5 (#2424) adds
+  nothing to the records but what a message says of how it is to be sent (Encrypted, Digitally
+  signed, kept on this computer alone): a build that reads only format 4 would read past it and
+  send in the clear what was to go Encrypted, so it calls the file one from a newer MailCraft; a
+  file in format 4 is written in 5 as one in 3 is, kept beside it the same way. A save appends the records of what changed and a commit in one
   flushed write, on a background thread: a read mark costs a few hundred bytes however large the
   mailbox. What was last written is remembered item by item (its fingerprint, and a weak pointer
   to the copy in memory that it is), so a save looks only at items whose copy changed; when the
@@ -125,7 +170,7 @@ egui, eframe, winit or rfd.
   was written here, by their SHA-256, is still this program's); MailCraft never removes a file kept
   aside, as each may be the only copy of what it holds. The sweep keeps
   every content file a kept-aside file names (damaged, changed, or of an earlier form). Formats 1
-  and 2 (JSON) are still read and become format 3 at the first changed save, the old file kept
+  and 2 (JSON) are still read and become format 5 at the first changed save, the old file kept
   beside it as `<file>.format1` or `.format2`, which is what MailCraft 0.4.3 and earlier can open
   (they call a format-3 file not a mailbox); a file that begins as ours but in a form newer than
   this program reads is said to be from a newer MailCraft. A self-contained single file is still what the browser, exports
@@ -210,6 +255,9 @@ egui, eframe, winit or rfd.
   the operating system's credential store when the owner wants it remembered (`Services::secrets`;
   Windows, macOS, and the Secret Service on Linux and FreeBSD; a store that can't be used is
   `StoreTrouble`, said once a session). The mailbox file, `ui.json` and logs never hold one.
+  Zimbra keys use the `zimbra-v2` namespace with escaped server and login components. Neither
+  unversioned experimental keys nor address-only legacy entries are adopted for Zimbra; they
+  are left untouched, and an old experimental saved sign-in needs fresh entry instead.
 - **Signing in on the provider's page.** Microsoft and Google desktop accounts use OAuth 2.0
   (authorization code with PKCE, a loopback redirect and the system's browser) and XOAUTH2.
   `OAuthProvider` selects provider-specific endpoints, scopes and refresh handling. Google's
@@ -218,8 +266,13 @@ egui, eframe, winit or rfd.
   the host with sockets does the authorization and passes session tokens in. New Google accounts
   prefer OAuth when the application's registration is configured. A legacy account changes only
   through a successful, explicit same-address conversion; canceled/failed conversion retains its
-  credential and mail. The Google identity token's email must match the account's primary address;
-  Workspace aliases are not resolved and never cause an automatic account rebind. The Desktop
+  credential and mail. An identity token that comes with a Microsoft or Google sign-in or renewal
+  must name the provider as issuer, MailCraft's client id as audience, and be unexpired (five
+  minutes allowed for a fast clock), or the tokens are refused; one from an own identity
+  provider is held to the same, with the issuer its settings name (any, when they name none) and
+  the client id registered there; its signature isn't checked, as it comes
+  straight from the token endpoint over TLS. The Google identity token's email must match the
+  account's primary address; Workspace aliases are not resolved and never cause an automatic account rebind. The Desktop
   registration is application configuration, not a user password or refresh token: its secret
   comes only from the build or process environment and is paired with the effective client ID.
   Only the public client ID has a File → Options override. Registration precedence and the
@@ -264,9 +317,9 @@ a made-up mailbox of 64,000 messages (ignored by `cargo test`).
 ## Testing and gates
 
 - Unit tests in every crate; property tests feeding arbitrary bytes to the readers (`mime`,
-  `ical`, `vcard`, `pst`, `openpgp`, `proto`) and round-tripping what the writers produce; in-process fake IMAP and
+  `ical`, `vcard`, `pst`, `tnef`, `oab`, `openpgp`, `proto`) and round-tripping what the writers produce; in-process fake IMAP and
   SMTP servers on loopback for `net`; cargo-fuzz targets in `fuzz/` (its own workspace, nightly)
-  for each reader (`mime`, `html`, `ical`, `vcard`, `pst`, `openpgp`, `charset`, `dav_xml`, `dav_document`, mailbox files in every form (`mailbox_file`), IMAP and SMTP replies), run a minute
+  for each reader (`mime`, `html`, `ical`, `vcard`, `pst`, `tnef`, `oab`, `openpgp`, `charset`, `dav_xml`, `dav_answers`, `dav_discovery`, `dav_document`, mailbox files in every form (`mailbox_file`), IMAP and SMTP replies), run a minute
   each by `fuzz.yml` weekly and when a pull request changes a reader; `engine/src/tests.rs::hostile_params_never_panic` runs every
   command with junk params; an MCP acceptance test drives a realistic triage through the protocol.
 - `cargo xtask ci`: fmt, clippy `-D warnings`, tests, asset attribution, layering, wasm build,
@@ -284,6 +337,38 @@ a made-up mailbox of 64,000 messages (ignored by `cargo test`).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-07 | minor | #2424: the mailbox file in format 5, which only adds how a message is to be sent; a build that reads format 4 refuses it rather than send in the clear what was to go Encrypted |
+| 2026-12-01 | patch | #2223: an identity token that comes with a sign-in or renewal is checked for its issuer, audience and expiry, or the tokens are refused |
+| 2026-11-30 | minor | #454 part 4: the `names` row says which names coming in take `incoming`, that a category keeps its server's spelling, and which places still show a name as it is kept |
+| 2026-11-28 | patch | #1522: `jmap` listens to the session's event source for push (`push`, the event stream format read without I/O) |
+| 2026-11-23 | patch | `html` decides which of a message's bodies the reading pane shows (`shows_html`, `shown_text`), for the pane and every reader; `model` uses it (`Message::shown_text`), a fifth exception to the layers; one search or one step of the word index works out what bodies show within a budget |
+| 2026-11-23 | minor | #1797: the layer table lists `spell`, the built-in US English spelling checker (L0, no workspace crate) |
+| 2026-11-22 | patch | `proto` signs in with SASL OAUTHBEARER too; `net` signs in with an own identity provider and finds its addresses (`oauth::discovery`), and holds an identity token from it to the issuer and client id its settings name |
+| 2026-11-20 | patch | Zimbra credential keys use a versioned namespace; unversioned experimental and address-only legacy entries are not adopted or removed automatically |
+| 2026-11-20 | minor | M6 (#1014): the desktop app runs `jmap` over `mailcraft_net::https` |
+| 2026-11-17 | patch | MB3.18: `host` holds the calendar's and the to-dos' jobs in flight (`calendar_job`, `tasks_job`), driven by the desktop and the phone alike |
+| 2026-11-17 | patch | MB3.15: the Android app row names its end-to-end run on an emulator against the Graph stand-in ([android.md](android.md)) |
+| 2026-11-16 | minor | Zimbra accounts, first step (Z1): `AccountKind::Zimbra`, `Account::zimbra`, the request and result shapes in `sync::zimbra`, three registered commands, the `MAILCRAFT_ZIMBRA` switch in the data flow |
+| 2026-11-16 | minor | Zimbra Z2: `zimbra`, L3: a Zimbra server's web service (SOAP in JSON and REST) without I/O, a hostile JSON reader, mail down as a run in pieces, and a strict stand-in; nothing drives it yet |
+| 2026-11-16 | patch | #209 D5: `net` runs the requests `dav` builds (`mailcraft_net::dav`), the one same-layer edge between them; calendars read down from a CalDAV server |
+| 2026-11-15 | patch | 29 crates and 4 apps; rows for `smime` and `mobile` |
+| 2026-11-15 | patch | #209 D3: the `dav_discovery` fuzz target joins the list |
+| 2026-11-15 | patch | #209 D2: the `dav_answers` fuzz target joins the list |
+| 2026-11-14 | minor | #1393: `oab`, L2: a reader of Exchange Offline Address Books (version 4 Full Details files, [MS-OXOAB]) with an LZXD decompressor from [MS-PATCH], capped and without I/O or dependencies; an `oab` fuzz target |
+| 2026-11-14 | patch | #1393: `ews` downloads the Offline Address Book from the account's own server (`oab`) |
+| 2026-11-14 | patch | #1376: header blocks packed in a few files in the content folder (`store_pack.rs`), not one file each; a block that can't be read fails the fresh pack, Undo-held blocks count as named, packs a kept-aside file names stay |
+| 2026-11-13 | minor | #1232: `tnef`, L2: a reader of TNEF streams (`winmail.dat`) from [MS-OXTNEF], used by `mime` and using `pst`; a `tnef` fuzz target; 29 crates, and the layering exceptions name `mime-model` too |
+| 2026-11-13 | minor | MB3.1: the Android app (`apps/mailcraft-android`, Gradle, Kotlin and Compose over `crates/mobile`) and the rule for Kotlin and Swift: only under their app folders, for the interface and platform layer, never for parsing, lint-enforced never-crash |
+| 2026-11-13 | minor | MB1.9 (last part): `sync_driver` gains `auto_replies` (`Session::auto_replies_due`/`auto_replies_started`/`auto_replies_answered`/`auto_replies_change`, the `Trouble` and `Denied` states), `free_busy` (`free_busy_look`/`free_busy_noted`/`free_busy_answered`/`free_busy_stand_in`), `sending` (the send gate and the marks as sending, `send_marking`, `send_gate_step`, `send_run_answered`, `send_hold_unanswered`, the shared mailboxes' Outbox that waits for the permission to send) and `ask` (`tasks_question`, `rules_question`, `shared_calendars_question`, from an `AskWindow`); `Driver::auto_sync` is the host's setting and survives `Driver::reset`; `Driver::forget_accounts` covers every part and runs on account removal; the window's `Facts` say only whether the host has a way to reach the server (`reachable`), and the to-dos' and rules' looks stop while working offline in the engine; the window keeps the Send/Receive round scheduler and the per-account-kind run flows, the dialogs, the provider's pages, the tokens, the job handles and the words |
+| 2026-11-13 | minor | MB1.9 (second part): `sync_driver` gains `calendar_plan` (`Session::calendar_due`, `calendar_started`, `calendar_answered`), `fetch_flow` (the waiting command, the answer's next step, the message shown, the background's accounts), `tasks` and `rules` (`tasks_due`/`tasks_answered`, `rules_due`/`rules_answered`, the permission maps); `Driver::reset` clears everything on a mailbox replace (the calendar consent, wide-stretch and shared-calendar permission state and the Favorites state too, which survived File > Open before); `calendar_answered` keeps the owner's permission state (`CalendarCame::consent_needed`, `token_refused`, `sign_in_refused`) and, with the host's own job errors (`job_errors`), the wide stretch's bookkeeping, as `tasks_answered` and `rules_answered` do; the window starts jobs, keeps tokens, dialogs and words, and the engine says what is due and takes the answer in |
+| 2026-11-13 | minor | MB1.9 (part): the sync driver's state and decisions for the keep-offline thinning, the calendar, the Favorites, the fetch of whole messages and the order of the window's jobs live in `Session::driver` (engine, L4), as predicates and bookkeeping a host without a window can call; the window still combines them for the calendar and the fetch, and the permission gates and the other jobs are still the window's |
+| 2026-11-13 | minor | MB1.10: `sync_driver::round` (the Send/Receive round's line and timers), `sync_driver::credentials` and `sync_driver::graph_mail` (a run's sign-in decisions) in the engine; `host::sync`, the Send/Receive entry point of a host with no window (Graph mail first); `secret_key` moves to `host::secrets` |
+| 2026-11-13 | minor | MB1.3 to MB1.5: `host`, L5: the platform trait, `init`, `run_job`, and the To Do, Graph, message-fetch and calendar runs move from the app below the window; the sync driver's pacing helpers move into the engine |
+| 2026-11-13 | minor | HS: the mailbox file in format 4: a message's header block (the header lines nothing reads by name) over a kilobyte is content beside it; format 3 read and written anew at the next save, kept as `.before-<version>` |
+| 2026-11-12 | minor | #1236: `jmap-types` (L0, standalone): serde types for JMAP Core and Mail, reusable outside the client; `jmap` writes its requests with them |
+| 2026-11-12 | minor | #1235: `mime` reads and writes messages on its own types and no longer depends on `model`; `mime-model` converts for the mailbox and holds rich text; `ber` (L0) moved out of `model` |
+| 2026-11-11 | patch | #1074 part 2: `sync.jmapRequest` says what a JMAP run sends too |
+| 2026-11-11 | patch | #1074 part 1: `sync.jmapRequest` says what a JMAP run takes up as well as what it reads |
 | 2026-11-09 | minor | #30 part 3: `openpgp`, L2: checking OpenPGP Digital signatures (PGP/MIME, cleartext) and reading attached keys and `Autocrypt:` headers on rPGP, capped and without I/O; an `openpgp` fuzz target; 21 crates |
 | 2026-11-09 | minor | #30: `assuan`, L3: an Assuan client and gpg-agent's operations over any stream, with a bounded canonical S-expression reader and Assuan's socket files; the desktop program finds the agent through `gpgconf`; 21 crates |
 | 2026-11-07 | patch | `i18n` (L0): `Text` holds texts within texts and words said as they are, and `said!` is the crate's own, for `proto` and `net` (L3), whose errors carry one, #872 |

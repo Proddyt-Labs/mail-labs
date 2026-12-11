@@ -32,20 +32,40 @@ pub const NEEDS_APP: &str = "needs the desktop app: start `mailcraft --control 7
 pub struct Headless {
     pub session: Session,
     pub allow: Vec<Class>,
+    /// The lock of the mailbox file the session was opened from (`mcp --file`, #2184) and that
+    /// file, held while the session is on it ([`Headless::holding`]).
+    held: Option<(std::path::PathBuf, std::fs::File)>,
 }
 
 impl Default for Headless {
     fn default() -> Self {
-        Headless { session: Session::empty(), allow: Vec::new() }
+        Headless { session: Session::empty(), allow: Vec::new(), held: None }
     }
 }
 
 impl Headless {
     pub fn new(session: Session, allow: Vec<Class>) -> Self {
-        Headless { session, allow }
+        Headless { session, allow, held: None }
+    }
+
+    /// Hold `lock`, the lock of the file the session is open from, while the session is on that
+    /// file. Once another mailbox or a new one is open the lock goes (#2432): an agent never names
+    /// the mailbox file to open or save (`agent::FILE_PARAMS`), so the session never writes that
+    /// file again, and the window may have it.
+    pub fn holding(mut self, lock: Option<std::fs::File>) -> Self {
+        self.held = self.session.path.clone().zip(lock);
+        self
     }
 
     fn run(&mut self, id: &str, params: &Value) -> Result<Value, String> {
+        let r = self.run_gated(id, params);
+        if self.held.as_ref().is_some_and(|(file, _)| self.session.path.as_ref() != Some(file)) {
+            self.held = None;
+        }
+        r
+    }
+
+    fn run_gated(&mut self, id: &str, params: &Value) -> Result<Value, String> {
         // What the window would lose (`unsaved`) is the window's to say (#494); headless there is
         // none, and nothing is the owner's.
         let mut params = params.clone();
@@ -53,6 +73,10 @@ impl Headless {
             fields.remove("unsaved");
         }
         let params = &params;
+        // What the gate reads is the mailbox the command runs on: `Session::run` settles the zone
+        // the computer may have been carried to first, so the gate is asked after that too
+        // (#1674: an undo after a zone move puts every event back, and asks for `delete`).
+        self.session.settle_zone();
         match agent::check(&self.session, id, params, &self.allow) {
             Verdict::Run => {
                 self.session.agent = Some(self.allow.clone());
@@ -103,6 +127,8 @@ impl Backend for Headless {
 }
 
 #[cfg(test)]
+mod authentication_tests;
+#[cfg(test)]
 mod files_tests;
 #[cfg(test)]
 mod framing_tests;
@@ -111,8 +137,16 @@ mod gate_tests;
 #[cfg(test)]
 mod hidden_text_tests;
 #[cfg(test)]
+mod mailbox_lock_tests;
+#[cfg(test)]
+mod send_warnings_tests;
+#[cfg(test)]
 mod server_tests;
 #[cfg(test)]
 mod shared_window_tests;
 #[cfg(test)]
+mod shown_text_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_zone_tests;

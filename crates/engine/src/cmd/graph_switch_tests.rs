@@ -302,6 +302,46 @@ fn graphs_first_complete_listing_finds_the_folders_by_path() {
 }
 
 #[test]
+fn folders_one_name_once_cleaned_are_neither_taken_for_the_other() {
+    // IMAP listed `Reports ` and `Reports`, kept here as `Reports` and `Reports (2)` in the order
+    // it listed them: which is which on the server can't be told, so neither takes a server
+    // folder, its favourite mark with it, whichever Graph lists first (#454). One alone is found
+    // by its name, cleaned or not.
+    for spaced_first in [false, true] {
+        let (mut s, ids) = mailbox();
+        let dir = scratch(&format!("alike-{spaced_first}"));
+        s.path = Some(dir.join("mailbox.mailcraft"));
+        let mut imap = |name: &str, remote: &str| {
+            let id = s.mailbox.add_folder(ids.account, None, name).unwrap();
+            s.mailbox.folder_mut(id).unwrap().remote = remote.into();
+            id
+        };
+        let (reports, numbered, team) = (imap("Reports", "Reports "), imap("Reports (2)", "Reports"), imap("Team Projects", "Team  Projects"));
+        s.mailbox.folder_mut(reports).unwrap().favorite = true;
+        answer(&mut s, ids.account, "switch").unwrap();
+        let cleaned = |id: &str, name: &str| GraphFolder { name_cleaned: true, ..graph_folder(id, "", name, FolderKind::Custom) };
+        let mut server = vec![
+            graph_folder("in", "", "Inbox", FolderKind::Inbox),
+            graph_folder("dr", "", "Drafts", FolderKind::Drafts),
+            graph_folder("rp", "", "Reports", FolderKind::Custom),
+            cleaned("rs", "Reports"),
+            cleaned("tp", "Team Projects"),
+        ];
+        if spaced_first {
+            server.swap(2, 3);
+        }
+        listed(&mut s, ids.account, server, true);
+        assert!(s.mailbox.folder(reports).is_none() && s.mailbox.folder(numbered).is_none(), "spaced first: {spaced_first}");
+        for id in ["rp", "rs"] {
+            let found = s.mailbox.folder_by_server(ids.account, id).and_then(|f| s.mailbox.folder(f));
+            assert!(found.is_some_and(|f| !f.favorite), "{id}, spaced first: {spaced_first}");
+        }
+        assert_eq!(s.mailbox.folder_by_server(ids.account, "tp"), Some(team));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn an_unlisted_folder_that_holds_mail_is_kept() {
     let (mut s, ids) = mailbox();
     let dir = scratch("unlisted");
@@ -355,4 +395,50 @@ fn a_message_put_aside_whose_draft_went_with_the_switch_counts_as_not_saved_too(
     let c = s.composing_by_id(aside).unwrap();
     assert!(c.draft.is_none() && c.dirty, "{:?}", (c.draft, c.dirty));
     assert_eq!(c.subject, "Written elsewhere");
+}
+
+#[test]
+fn a_switched_account_has_no_calendar_and_contacts_server_of_its_own() {
+    let (mut s, ids) = mailbox();
+    const WORK: &str = "https://dav.example.org/cal/work/";
+    s.mailbox.account_mut(ids.account).unwrap().dav = Some(mailcraft_model::DavServer {
+        calendar_homes: vec!["https://dav.example.org/cal/".into()],
+        collections: vec![mailcraft_model::DavCollectionState { href: WORK.into(), ..Default::default() }],
+        ..Default::default()
+    });
+    // What the server gave stays as the mailbox's own, pointing at no server (#2280 review).
+    let origin = mailcraft_model::Origin { account: ids.account, id: WORK.into(), ..Default::default() };
+    let calendar = s.mailbox.alloc_id();
+    s.mailbox.calendars.push(mailcraft_model::Calendar {
+        id: calendar,
+        name: "Work".into(),
+        origin,
+        rights: mailcraft_model::Rights::Read,
+        ..Default::default()
+    });
+    let dir = scratch("dav");
+    s.path = Some(dir.join("mailbox.mailcraft"));
+    s.dav_listed.insert(ids.account, 1);
+    s.dav_asked.insert(ids.account, 1);
+    s.dav_seen.insert(ids.account, Default::default());
+    assert_eq!(answer(&mut s, ids.account, "switch").unwrap()["switched"], json!(true));
+    assert!(s.mailbox.account(ids.account).unwrap().dav.is_none());
+    // What was known of the server goes too, and a read under way is not taken in (#2419).
+    assert_eq!(s.dav_generation.get(&ids.account).copied(), Some(1));
+    assert!(!s.dav_listed.contains_key(&ids.account) && !s.dav_asked.contains_key(&ids.account) && !s.dav_seen.contains_key(&ids.account));
+    assert!(s.mailbox.calendars.iter().find(|c| c.id == calendar).is_some_and(|c| c.origin.is_local() && c.rights.can_edit()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `Kept from` folder whose name differs only in non-ASCII case is the same folder to the
+/// mailbox, so it is used again rather than refused as taken (#747).
+#[test]
+fn a_kept_folder_named_alike_in_unicode_case_is_used_again() {
+    let mut mb = Mailbox::with_local_account("Ada", "ada@example.org");
+    let local = mb.local_account();
+    let there = mb.add_folder(local, None, "Kept from ada@BÜCHER.example").unwrap();
+    let of = Account { email: "ada@bücher.example".into(), ..Default::default() };
+    assert_eq!(kept_folder_again(&mut mb, &of).unwrap().folder, there);
+    let next = kept_folder(&mut mb, &of).unwrap().folder;
+    assert_eq!(mb.folder(next).unwrap().name, "Kept from ada@bücher.example (2)");
 }

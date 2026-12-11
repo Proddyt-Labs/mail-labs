@@ -132,7 +132,7 @@ fn a_move_out_of_the_account_waits_for_the_whole_message_and_the_save() {
     s.mailbox.message_mut(m).unwrap().unfetched = true;
     s.run("mail.move", &json!({"ids": [m], "folder": kept})).unwrap();
     let moved = s.mailbox.message(m).unwrap();
-    assert_eq!(moved.moving_out, Some(MovingOut { account, id: "M-1".into(), folder: "F-in".into(), left: false, listing: false }));
+    assert_eq!(moved.moving_out, Some(MovingOut { account, id: "M-1".into(), folder: "F-in".into(), read: None, left: false, listing: false }));
     assert!(moved.server.is_none() && moved.folder == kept);
     // Fetched first of all, whatever its size.
     assert_eq!(super::super::graph_down::fetch_queue(&s.mailbox, account, 5, s.now()), ["M-1"]);
@@ -337,7 +337,7 @@ fn what_was_made_is_the_last_synced_state_and_undo_is_another_change() {
     assert_eq!(answer["pushed"], 1);
     let here = s.mailbox.message(m).unwrap();
     let server = here.server.as_ref().unwrap();
-    assert!(server.read && here.read);
+    assert!(server.read == Some(true) && here.read);
     assert_eq!((&here.categories, &server.categories), (&merged, &merged));
     assert_eq!(changes(&s, account), []);
     // The history stays (R3.5): undoing is another change. Blue goes off again, and Green, which
@@ -415,19 +415,21 @@ fn a_refused_delete_for_good_is_put_back_at_once_with_all_that_was_fetched() {
     assert!(s.mailbox.message(m).is_none());
     let answer = delete_answered(&mut s, account, MessageOutcome::Refused { status: 403 }, None);
     assert_eq!(answer["errors"], json!(["Couldn't permanently delete 'Invoice 42': the server doesn't allow it."]));
-    // Back as the server has it (unread, in the Inbox), with its text, and nothing to send.
+    // Back in the Inbox with its text — and as the user had it read, because the server's copy
+    // said nothing of the read state: nothing said unsays no mark made here (#1783). The mark
+    // waits to go up against the unread default the server has never contradicted.
     let back = s.mailbox.messages.values().find(|m| m.subject == "Invoice 42").unwrap();
-    assert_eq!((back.folder, back.read, back.body.text.as_str()), (inbox, false, "Please pay by Friday."));
+    assert_eq!((back.folder, back.read, back.body.text.as_str()), (inbox, true, "Please pay by Friday."));
     assert_eq!(back.server.as_ref().map(|s| s.id.as_str()), Some("M-1"));
     assert!(s.mailbox.queued.is_empty());
-    assert_eq!(changes(&s, account), []);
+    assert_eq!(changes(&s, account).len(), 1, "the read mark is the one thing now waiting to go up");
 
     // Read on the server after the refusal: its folder and state are the server's now.
     let (mut s, account, m, _) = setup();
     s.mailbox.message_mut(m).unwrap().body.text = "Kept".into();
     s.run("mail.deletePermanently", &json!({"ids": [m]})).unwrap();
     let mut there = GraphMessage { subject: "Invoice 42".into(), ..Default::default() };
-    there.server = ServerMessage { id: "M-1".into(), folder: "F-ar".into(), read: true, importance: Importance::High, ..Default::default() };
+    there.server = ServerMessage { id: "M-1".into(), folder: "F-ar".into(), read: Some(true), importance: Importance::High, ..Default::default() };
     let answer = delete_answered(&mut s, account, MessageOutcome::Refused { status: 400 }, Some(there.clone()));
     assert_eq!(answer["errors"], json!(["Couldn't permanently delete 'Invoice 42': the server says it can't make that change."]));
     let archive = s.mailbox.folder_of_kind(account, FolderKind::Archive).unwrap();
@@ -507,7 +509,7 @@ fn categories_changed_on_both_sides_merge_when_the_servers_come_down_first() {
                 id: "M-1".into(),
                 folder: "F-in".into(),
                 categories: vec!["Green category".into()],
-                read: true,
+                read: Some(true),
                 ..Default::default()
             },
             subject: "Invoice 42".into(),
@@ -529,28 +531,40 @@ fn categories_changed_on_both_sides_merge_when_the_servers_come_down_first() {
 }
 
 #[test]
-fn outlooks_colours_win_for_the_categories_on_its_list() {
+fn a_microsoft_accounts_list_is_read_only_until_the_server_may_be_changed_and_takes_outlooks_colours() {
     let (mut s, account, _, _) = setup();
     let download = mailcraft_model::remote::CategoriesDownload {
         account,
         email: "owner@example.org".into(),
         categories: vec![mailcraft_model::Category { name: "Blue category".into(), color: mailcraft_model::Rgb(1, 2, 3) }],
+        complete: true,
     };
     s.run("sync.applyCategories", &json!({"download": download})).unwrap();
     assert_eq!(s.mailbox.server_categories[&account], ["Blue category"]);
+    // Read-only: nothing changes, and the refusal says whose list it is.
     let refused = s.run("category.set", &json!({"account": account, "name": "blue category", "color": "#2E8B57"})).unwrap_err();
-    assert_eq!(refused.to_string(), super::super::category::COLOUR_IN_OUTLOOK);
+    assert!(refused.to_string().contains("owner@example.org"), "{refused}");
+    assert!(s.run("category.remove", &json!({"account": account, "name": "Blue category"})).is_err());
+    assert!(s.run("category.rename", &json!({"account": account, "from": "Blue category", "to": "Navy"})).is_err());
     assert_eq!(s.mailbox.category_of(account, "Blue category").unwrap().color, mailcraft_model::Rgb(1, 2, 3));
-    // One that isn't on Outlook's list takes the colour, and says it isn't there.
+    let list = s.run("category.list", &json!({"account": account})).unwrap();
+    assert_eq!(list["readOnly"], json!(true));
+    assert_eq!(list["colors"].as_array().unwrap().len(), 25);
+    // Allowed: one of Outlook's colours is taken, any other refused.
+    s.run("sync.categoryWrites", &json!({"account": account, "allowed": true})).unwrap();
+    assert!(s.run("category.set", &json!({"account": account, "name": "Travel", "color": "#123456"})).is_err());
+    s.run("category.set", &json!({"account": account, "name": "blue category", "color": "#2E8B57"})).unwrap();
     s.run("category.set", &json!({"account": account, "name": "Travel", "color": "#2E8B57"})).unwrap();
     let list = s.run("category.list", &json!({"account": account})).unwrap();
+    assert_eq!(list["readOnly"], json!(false));
     let outlook = |name: &str| list["categories"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap()["outlook"].clone();
-    assert_eq!((outlook("Blue category"), outlook("Travel")), (json!(true), json!(false)));
+    assert_eq!((outlook("Blue category"), outlook("Travel")), (json!(true), json!(true)));
     // An account that isn't kept in step through Graph has no such list.
     let (mut s, _, _, _) = setup();
     let list = s.run("category.list", &json!({})).unwrap();
     assert!(list["categories"].as_array().unwrap().iter().all(|c| c["outlook"].is_null()));
-    s.run("category.set", &json!({"name": "Blue category", "color": "#2E8B57"})).unwrap();
+    assert!(list.get("readOnly").is_none());
+    s.run("category.set", &json!({"name": "Blue category", "color": "#123456"})).unwrap();
 }
 
 #[test]
@@ -574,4 +588,91 @@ fn a_message_the_server_wouldnt_give_is_passed_over_in_the_background_but_still_
     apply_graph_fetch(&mut s, GraphFetchResult { account, email: "owner@example.org".into(), fetched, ..Default::default() }).unwrap();
     let here = s.mailbox.message(m).unwrap();
     assert!(!here.unfetched && here.fresh_stamps && here.headers.len() == 1, "{:?}", here.headers);
+}
+
+/// The same journey with a server that DID say: the move-out record keeps the saying
+/// (`server.read` rides into `MovingOut` at the real creation site), the refusal restores it,
+/// and the read mark made here goes on waiting on top of it — a move refused is not the mark
+/// refused (review, #2406).
+#[test]
+fn a_move_out_remembers_the_said_read_state_and_the_refusal_restores_it() {
+    let (mut s, account, m, kept) = setup();
+    {
+        let msg = s.mailbox.message_mut(m).unwrap();
+        msg.server.as_mut().unwrap().read = Some(false); // the server said unread
+        msg.read = true; // marked read here, waiting to go up
+    }
+    s.run("mail.move", &json!({"ids": [m], "folder": kept})).unwrap();
+    let out = s.mailbox.message(m).unwrap().moving_out.clone().expect("the move is out");
+    assert_eq!(out.read, Some(false), "the record carries the server's saying, not the local mark");
+    crate::cmd::graph_place::put_back(&mut s.mailbox, m, false, None);
+    let back = s.mailbox.message(m).unwrap();
+    assert_eq!(back.server.as_ref().unwrap().read, Some(false), "and the refusal puts that saying back");
+    let waiting = changes(&s, account);
+    assert!(
+        waiting.iter().any(|c| matches!(c, MessageChange::Update { id, read: Some(true), .. } if id == "M-1")),
+        "the move's refusal is no refusal of the mark: it waits to go up: {waiting:?}"
+    );
+}
+
+/// A read mark never sent up rides a move-out and a refusal back without hardening into
+/// the server's state: what goes back is what the server said — nothing — and the mark is
+/// still waiting, or the comparison would believe the server had it and never send (review,
+/// #2406).
+#[test]
+fn a_refused_move_back_keeps_an_unsent_read_mark_still_waiting() {
+    let (mut s, account, m, _) = setup();
+    {
+        let msg = s.mailbox.message_mut(m).unwrap();
+        msg.server.as_mut().unwrap().read = None; // the server said nothing of it
+        msg.read = true; // marked here, waiting to go up
+        msg.moving_out =
+            Some(mailcraft_model::sync::MovingOut { account, id: "M-1".into(), folder: "F-ar".into(), read: None, ..Default::default() });
+    }
+    crate::cmd::graph_place::put_back(&mut s.mailbox, m, false, None);
+    let back = s.mailbox.message(m).unwrap();
+    assert_eq!(back.server.as_ref().unwrap().read, None, "the server's silence comes back as silence, not as the user's mark");
+    let waiting = changes(&s, account);
+    assert!(
+        waiting.iter().any(|c| matches!(c, MessageChange::Update { id, read: Some(true), .. } if id == "M-1")),
+        "the read mark itself goes on waiting to go up: {waiting:?}"
+    );
+}
+
+/// The said side of the same refusal: a copy that says unread comes back unread, and a
+/// mark made here against that saying is cancelled by the refusal — what the server said
+/// beats a change the server never saw, and nothing waits to go up (review round, #1783).
+#[test]
+fn a_refused_delete_for_good_takes_back_the_state_the_server_said() {
+    let (mut s, account, m, _) = setup();
+    s.mailbox.message_mut(m).unwrap().server.as_mut().unwrap().read = Some(false); // the server said unread
+    s.mailbox.message_mut(m).unwrap().read = true; // marked read here, waiting to go up
+    s.run("mail.deletePermanently", &json!({"ids": [m]})).unwrap();
+    let mut there = GraphMessage {
+        server: ServerMessage { id: "M-1".into(), folder: "F-ar".into(), read: Some(false), ..Default::default() },
+        ..Default::default()
+    };
+    there.subject = "Invoice 42".into();
+    delete_answered(&mut s, account, MessageOutcome::Refused { status: 403 }, Some(there));
+    let back = s.mailbox.messages.values().find(|x| x.subject == "Invoice 42").expect("the message came back");
+    assert!(!back.read, "the state the server said wins");
+    assert!(s.mailbox.queued.is_empty() && changes(&s, account).is_empty(), "and nothing waits to go up");
+}
+
+/// A server's copy returning after a refused delete-for-good that says no read state keeps the
+/// last one that server said: dropping it would silently cancel an unread mark waiting to go up
+/// against the server's own last saying (review round, #1783).
+#[test]
+fn a_refused_delete_keeps_the_last_said_read_state_when_the_returning_copy_says_none() {
+    let (mut s, account, m, _) = setup();
+    s.mailbox.message_mut(m).unwrap().server.as_mut().unwrap().read = Some(true); // the server said it read
+    s.mailbox.message_mut(m).unwrap().read = false; // marked unread here, waiting to go up
+    s.run("mail.deletePermanently", &json!({"ids": [m]})).unwrap();
+    let mut there = GraphMessage { server: ServerMessage { id: "M-1".into(), folder: "F-ar".into(), ..Default::default() }, ..Default::default() };
+    there.subject = "Invoice 42".into();
+    delete_answered(&mut s, account, MessageOutcome::Refused { status: 403 }, Some(there));
+    let back = s.mailbox.messages.values().find(|x| x.subject == "Invoice 42").expect("the message came back");
+    assert!(!back.read, "the unread mark made here stands");
+    assert_eq!(back.server.as_ref().unwrap().read, Some(true), "the read state the server last said is kept");
+    assert_eq!(changes(&s, account).len(), 1, "and the mark still waits to go up");
 }

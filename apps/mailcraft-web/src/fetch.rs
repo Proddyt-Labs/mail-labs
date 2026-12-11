@@ -56,7 +56,7 @@ impl HttpExchange for Fetch {
         }
         let window = web_sys::window().ok_or(TransportError::Other)?;
         // Until the exchange is over, its body read: dropped with it.
-        let watch = Watch::start(&window, self.cancel.clone())?;
+        let watch = Watch::start(&window, self.cancel.clone(), Some(TIME_LIMIT_MS))?;
         let headers = Headers::new().map_err(|_| TransportError::Other)?;
         for (name, value) in request.fields() {
             headers.set(name, value).map_err(|_| TransportError::Other)?;
@@ -95,17 +95,19 @@ impl HttpExchange for Fetch {
 }
 
 /// What stops an exchange before its end: its job called off, or the time limit. Looked at every
-/// [`LOOK_MS`] while it lasts, and no longer once it is dropped.
-struct Watch {
-    controller: AbortController,
+/// [`LOOK_MS`] while it lasts, and no longer once it is dropped. (An event stream has no time limit:
+/// it lasts while its watch does, `push.rs`.)
+pub(crate) struct Watch {
+    pub(crate) controller: AbortController,
     interval: i32,
     _look: Closure<dyn FnMut()>,
 }
 
 impl Watch {
-    fn start(window: &web_sys::Window, cancel: Arc<AtomicBool>) -> Result<Watch, TransportError> {
+    /// A watch that stops the exchange once `cancel` is set, or `limit_ms` after now when there is one.
+    pub(crate) fn start(window: &web_sys::Window, cancel: Arc<AtomicBool>, limit_ms: Option<u32>) -> Result<Watch, TransportError> {
         let controller = AbortController::new().map_err(|_| TransportError::Other)?;
-        let deadline = js_sys::Date::now() + f64::from(TIME_LIMIT_MS);
+        let deadline = limit_ms.map_or(f64::INFINITY, |limit| js_sys::Date::now() + f64::from(limit));
         let stops = controller.clone();
         let look = Closure::<dyn FnMut()>::new(move || {
             if stops.signal().aborted() {
@@ -163,7 +165,7 @@ async fn body(response: &Response, most: usize) -> Result<Vec<u8>, TransportErro
 
 /// What a failed `fetch`, or a failed read of its body, was: the time limit, an exchange called off,
 /// or anything else the browser won't tell apart.
-fn failure(error: &JsValue) -> TransportError {
+pub(crate) fn failure(error: &JsValue) -> TransportError {
     let name = js_sys::Reflect::get(error, &JsValue::from_str("name")).ok().and_then(|name| name.as_string());
     match name.as_deref() {
         Some("TimeoutError") => TransportError::TimedOut,
