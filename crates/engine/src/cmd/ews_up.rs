@@ -61,8 +61,15 @@ pub(crate) fn bounded_up(result: &mut EwsMailResult) {
     result.drafts.retain(draft_ok);
     // A send whose answer can't be taken in was handed to the server all the same (AU3-26): it
     // may have gone, so it is held, never left for the next run to send again.
+    // (What went to Bcc recipients in it is kept: a send again gives them nothing more, CodeRabbit
+    // on #1116; each address is held to size where it is taken in.)
     for done in result.sent.iter_mut().filter(|d| !sent_ok(d)) {
-        *done =
-            SendDone { message: done.message, outcome: SendOutcome::Held { lost: true, why: String::new() }, draft: None, draft_left: String::new() };
+        *done = SendDone {
+            message: done.message,
+            outcome: SendOutcome::Held { lost: true, why: String::new() },
+            draft: None,
+            draft_left: String::new(),
+            blind_sent: std::mem::take(&mut done.blind_sent),
+        };
     }
 }

@@ -49,8 +49,8 @@
        declarations). LSHandlerRank Alternate: MailCraft is offered in Open With and in the
        system's choice of program, and never becomes what opens them unless the owner chooses it.
        A second start is the Finder's open-documents event to the running app (apple_events.rs).
-       No CFBundleURLTypes for mailto: yet: a link arrives as a GetURL Apple event, which the app
-       can't receive until fmv-macos-events hands it on (#505). -->
+       No CFBundleURLTypes for mailto: or webcal: (#2914) yet: a link arrives as a GetURL Apple
+       event, which the app can't receive until fmv-macos-events hands it on (#505). -->
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

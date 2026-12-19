@@ -170,6 +170,9 @@ fn a_mailbox_keeps_originals_within_its_cap() {
     // One more past the cap is kept without its original; one that fits, with it.
     let over = mb.add_message(Message { folder: inbox, original: Original::new(vec![b'x'; 11]), ..Default::default() }).unwrap();
     assert!(mb.message(over).unwrap().original.is_none());
+    // But one kept Encrypted, whose bytes are all it holds, is refused (CodeRabbit on #1116).
+    let sealed = Message { folder: inbox, original: Original::new(vec![b'x'; 11]), sealed_draft: true, ..Default::default() };
+    assert!(mb.add_message(sealed).is_err());
     let fits = mb.add_message(Message { folder: inbox, original: Original::new(vec![b'x'; 10]), ..Default::default() }).unwrap();
     assert!(mb.message(fits).unwrap().has_original());
 }

@@ -67,11 +67,24 @@ pub(crate) struct Patience {
     pub(crate) io: Duration,
     /// For a command and its answer, before the bytes that moved are counted in.
     pub(crate) command: Duration,
+    /// For the TLS handshake.
+    pub(crate) handshake: Duration,
+}
+
+/// Which of the addresses a name has may be connected to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Any of them (only those of this machine without encryption).
+    Any,
+    /// Only the public internet's ([`crate::pictures::is_public`]), and none when one of them
+    /// isn't: a name that points both at the internet and into the owner's network is up to
+    /// no good. For a host the owner neither typed nor agreed to.
+    Public,
 }
 
 impl Default for Patience {
     fn default() -> Self {
-        Patience { connect: CONNECT_TIMEOUT, io: IO_TIMEOUT, command: COMMAND_TIMEOUT }
+        Patience { connect: CONNECT_TIMEOUT, io: IO_TIMEOUT, command: COMMAND_TIMEOUT, handshake: HANDSHAKE_TIMEOUT }
     }
 }
 
@@ -118,6 +131,15 @@ impl<'a> Stream<'a> {
         let _ = tcp.set_write_timeout(Some(FAREWELL_TIMEOUT));
     }
 
+    /// Close the connection now (both ways), so a server that counts sessions stops counting it.
+    pub(crate) fn close(&mut self) {
+        let tcp = match &self.io {
+            Io::Plain(tcp) => tcp,
+            Io::Tls(tls) => &tls.sock,
+        };
+        let _ = tcp.shutdown(std::net::Shutdown::Both);
+    }
+
     /// Wait `io` at most for any one read or write from now on (never more than [`IO_TIMEOUT`],
     /// never for ever): for a connection kept open ([`crate::kept`]) and taken up again by a
     /// request with patience of its own.
@@ -128,6 +150,29 @@ impl<'a> Stream<'a> {
         };
         let io = Some(io.min(IO_TIMEOUT).max(Duration::from_millis(1)));
         tcp.set_read_timeout(io).and_then(|()| tcp.set_write_timeout(io))
+    }
+
+    /// A connection that waits for the server to speak (IDLE, #276): a read gives up after `poll`
+    /// of silence, so that its owner can look at the clock and at whether it was told to stop,
+    /// and the connection is good for `patience` after the last command was sent, not for the
+    /// few minutes a command and its answer are.
+    pub(crate) fn wait_for_news(&mut self, poll: Duration, patience: Duration) -> std::io::Result<()> {
+        self.patience = patience;
+        let tcp = match &self.io {
+            Io::Plain(tcp) => tcp,
+            Io::Tls(tls) => &tls.sock,
+        };
+        tcp.set_read_timeout(Some(poll.max(Duration::from_millis(1))))
+    }
+
+    /// The waits of an ordinary command and its answer again, after [`Stream::wait_for_news`].
+    pub(crate) fn answer_normally(&mut self) -> std::io::Result<()> {
+        self.patience = COMMAND_TIMEOUT;
+        let tcp = match &self.io {
+            Io::Plain(tcp) => tcp,
+            Io::Tls(tls) => &tls.sock,
+        };
+        tcp.set_read_timeout(Some(IO_TIMEOUT))
     }
 
     /// The DER of the certificate the server showed first (its end-entity certificate), on an
@@ -161,7 +206,7 @@ impl Read for Stream<'_> {
         self.before(false)?;
         let n = match &mut self.io {
             Io::Plain(tcp) => tcp.read(buf),
-            Io::Tls(tls) => tls.read(buf),
+            Io::Tls(tls) => tls.read(buf).map_err(mid_connection),
         }?;
         self.moved = self.moved.saturating_add(n as u64);
         Ok(n)
@@ -173,7 +218,7 @@ impl Write for Stream<'_> {
         self.before(true)?;
         let n = match &mut self.io {
             Io::Plain(tcp) => tcp.write(buf),
-            Io::Tls(tls) => tls.write(buf),
+            Io::Tls(tls) => tls.write(buf).map_err(mid_connection),
         }?;
         self.moved = self.moved.saturating_add(n as u64);
         Ok(n)
@@ -243,11 +288,23 @@ pub(crate) fn open_with<'a>(
     patience: &Patience,
     tls: Option<Arc<ClientConfig>>,
 ) -> Result<(Stream<'a>, String), NetError> {
+    open_reaching(server, service, patience, tls, Reach::Any)
+}
+
+/// [`open_with`], connecting only to the addresses `reach` allows.
+pub(crate) fn open_reaching<'a>(
+    server: &Server,
+    service: Service,
+    patience: &Patience,
+    tls: Option<Arc<ClientConfig>>,
+    reach: Reach,
+) -> Result<(Stream<'a>, String), NetError> {
     let host = checked_host(server)?;
     log::debug!("connecting to {host}:{} ({service:?}, {})", port(server, service), server.security.code());
     let (connect, io) = (patience.connect.min(CONNECT_TIMEOUT), patience.io.min(IO_TIMEOUT));
-    let tcp = dial(&host, port(server, service), server.security == Security::None, connect, io)?;
-    let mut stream = if server.security == Security::Tls { secure(tcp, &host, tls)? } else { Stream::over(Io::Plain(tcp)) };
+    let tcp = dial(&host, port(server, service), server.security == Security::None, reach, connect, io)?;
+    let handshake = patience.handshake.min(HANDSHAKE_TIMEOUT);
+    let mut stream = if server.security == Security::Tls { secure(tcp, &host, tls, handshake)? } else { Stream::over(Io::Plain(tcp)) };
     stream.patience = patience.command.min(COMMAND_TIMEOUT);
     Ok((stream, host))
 }
@@ -262,7 +319,7 @@ pub(crate) fn open_within<'a>(server: &Server, service: Service, connect: Durati
 pub(crate) fn upgrade<'a>(stream: Stream<'a>, host: &str) -> Result<Stream<'a>, NetError> {
     let Stream { io, cancel, patience, .. } = stream;
     let mut secured = match io {
-        Io::Plain(tcp) => secure(tcp, host, None)?,
+        Io::Plain(tcp) => secure(tcp, host, None, HANDSHAKE_TIMEOUT)?,
         tls @ Io::Tls(_) => Stream::over(tls),
     };
     (secured.cancel, secured.patience) = (cancel, patience);
@@ -271,15 +328,12 @@ pub(crate) fn upgrade<'a>(stream: Stream<'a>, host: &str) -> Result<Stream<'a>, 
 
 /// A TCP connection with timeouts: `connect` for connecting, over all of the server's addresses,
 /// and `io` for each read and write after. With `loopback_only`, whatever the name resolves to,
-/// only addresses of this machine are connected to.
-fn dial(host: &str, port: u16, loopback_only: bool, connect: Duration, io: Duration) -> Result<TcpStream, NetError> {
+/// only addresses of this machine are connected to; with [`Reach::Public`], only addresses of
+/// the public internet, and the very ones that were checked.
+fn dial(host: &str, port: u16, loopback_only: bool, reach: Reach, connect: Duration, io: Duration) -> Result<TcpStream, NetError> {
     let failed = |reason: Text| NetError::Connect { host: host.to_string(), reason };
-    let addresses: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| failed(said!("the name couldn't be looked up")))?
-        .filter(|a| !loopback_only || a.ip().is_loopback())
-        .take(MAX_ADDRESSES)
-        .collect();
+    let found: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(|_| failed(said!("the name couldn't be looked up")))?.collect();
+    let addresses = allowed(found, loopback_only, reach).map_err(failed)?;
     let tcp = connect_first(&addresses, connect).map_err(failed)?;
     // No time at all would mean "wait for ever".
     let io = Some(io.max(Duration::from_millis(1)));
@@ -290,6 +344,14 @@ fn dial(host: &str, port: u16, loopback_only: bool, connect: Duration, io: Durat
     }
     let _ = tcp.set_nodelay(true);
     Ok(tcp)
+}
+
+/// Those of the addresses a name has that may be connected to, or why none of them may.
+fn allowed(found: Vec<SocketAddr>, loopback_only: bool, reach: Reach) -> Result<Vec<SocketAddr>, Text> {
+    if reach == Reach::Public && !found.iter().all(|address| crate::pictures::is_public(address.ip())) {
+        return Err(said!("its address is on this computer or a private network"));
+    }
+    Ok(found.into_iter().filter(|a| !loopback_only || a.ip().is_loopback()).take(MAX_ADDRESSES).collect())
 }
 
 /// Connect using the bounded fallback loop shared with the deterministic regressions.
@@ -342,8 +404,8 @@ fn tls_config() -> Result<Arc<ClientConfig>, String> {
     crate::tls::client_config(crate::tls::Purpose::Mail)
 }
 
-/// Shake hands over `tcp` and check the server's certificate against `host`.
-fn secure<'a>(mut tcp: TcpStream, host: &str, tls: Option<Arc<ClientConfig>>) -> Result<Stream<'a>, NetError> {
+/// Shake hands over `tcp`, within `handshake`, and check the server's certificate against `host`.
+fn secure<'a>(mut tcp: TcpStream, host: &str, tls: Option<Arc<ClientConfig>>, handshake: Duration) -> Result<Stream<'a>, NetError> {
     let failed = |reason: Text| NetError::Tls { host: host.to_string(), reason };
     let config = match tls {
         Some(config) => config,
@@ -360,17 +422,48 @@ fn secure<'a>(mut tcp: TcpStream, host: &str, tls: Option<Arc<ClientConfig>>) ->
         let wait = Some(wait.max(Duration::from_millis(1)));
         tcp.set_read_timeout(wait).and_then(|()| tcp.set_write_timeout(wait)).map_err(|_| failed(said!("the connection couldn't be set up")))
     };
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    while connection.is_handshaking() {
+    let deadline = Instant::now() + handshake;
+    // (Its last words too: what is still to be sent when the handshake is over.)
+    while connection.is_handshaking() || connection.wants_write() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(failed(said!("the server took too long")));
         }
         waits(&tcp, io.min(left))?;
-        connection.complete_io(&mut tcp).map_err(|e| failed(handshake_problem(&e)))?;
+        match handshake_step(&mut connection, &mut tcp) {
+            // A signal came in between: once more, with the time that is left.
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            step => step.map_err(|e| failed(handshake_problem(&e)))?,
+        }
     }
     waits(&tcp, io)?;
     Ok(Stream::over(Io::Tls(Box::new(StreamOwned::new(connection, tcp)))))
+}
+
+/// One write or one read of a handshake, so that the time left is looked at before each: a
+/// server that sends a byte now and then gets no longer than one that sends nothing.
+fn handshake_step(connection: &mut ClientConnection, tcp: &mut TcpStream) -> std::io::Result<()> {
+    if connection.wants_write() {
+        return connection.write_tls(tcp).map(|_| ());
+    }
+    if connection.read_tls(tcp)? == 0 {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    connection.process_new_packets().map(|_| ()).map_err(|e| {
+        // (The alert that says why, if the server still listens.)
+        let _ = connection.write_tls(tcp);
+        std::io::Error::new(ErrorKind::InvalidData, e)
+    })
+}
+
+/// An error from the middle of an encrypted connection, with a record that failed its check said
+/// in plain words; anything else as it was.
+fn mid_connection(e: std::io::Error) -> std::io::Error {
+    use rustls::Error;
+    if matches!(e.get_ref().and_then(|inner| inner.downcast_ref::<Error>()), Some(Error::DecryptError)) {
+        return std::io::Error::new(ErrorKind::InvalidData, mailcraft_proto::DamagedStream);
+    }
+    e
 }
 
 /// Why a handshake failed, in a few words.
@@ -413,6 +506,10 @@ mod tls_error_tests;
 #[cfg(test)]
 #[path = "transport_dial_tests.rs"]
 mod dial_tests;
+
+#[cfg(test)]
+#[path = "transport_handshake_tests.rs"]
+mod handshake_tests;
 
 #[cfg(test)]
 mod tests {
@@ -498,7 +595,7 @@ mod tests {
         // A name no certificate could be for is refused before anything is sent.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        assert!(matches!(secure(tcp, "not a host name", None), Err(NetError::Tls { .. })));
+        assert!(matches!(secure(tcp, "not a host name", None, HANDSHAKE_TIMEOUT), Err(NetError::Tls { .. })));
     }
 
     /// A server on this machine that does with its one connection what `serve` says.

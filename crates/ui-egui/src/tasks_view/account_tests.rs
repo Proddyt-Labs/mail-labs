@@ -18,6 +18,8 @@ fn the_counts_and_the_list_follow_the_choice() {
     let mut w = testing::window("view.tasks");
     let work = add(&mut w, "work@example.org");
     let ctx = w.state().ctx.clone().unwrap();
+    // The tasks alone: the flagged messages of the To-Do List are tested in `todo_tests` (#2369).
+    w.state_mut().execute("view.todoList", json!({"value": false})).unwrap();
     w.state_mut().execute("view.taskFilter", json!({"value": "all"})).unwrap();
     let everything = lists(w.state(), &ctx).counts[4];
     let params = json!({"title": "For work", "account": work});
@@ -45,10 +47,10 @@ fn the_field_above_the_list_says_where_a_task_goes() {
     assert_eq!(add_hint(w.state(), false), "Add a task to work@example.org");
     assert_eq!(add_hint(w.state(), true), "Add a task due today to work@example.org");
     // An account that hasn't let tasks through yet: they wait here, and the field says so.
-    w.state_mut().tasks.perm.insert(work, crate::task_sync::Permission::Needed);
+    w.state_mut().session.driver.tasks.perm.insert(work, crate::task_sync::Permission::Needed);
     let waits = "Add a task to work@example.org (it waits here until To Do is allowed)";
     assert_eq!(add_hint(w.state(), false), waits);
-    w.state_mut().tasks.perm.insert(work, crate::task_sync::Permission::Given);
+    w.state_mut().session.driver.tasks.perm.insert(work, crate::task_sync::Permission::Given);
     assert_eq!(add_hint(w.state(), false), "Add a task to work@example.org");
 }
 

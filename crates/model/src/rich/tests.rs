@@ -13,14 +13,16 @@ fn link(url: &str) -> Style {
 }
 
 /// The invariants every document keeps.
-fn check(t: &RichText) {
+pub(super) fn check(t: &RichText) {
     assert!(!t.paragraphs().is_empty());
     assert_eq!(t.len(), t.text().chars().count());
     for p in t.paragraphs() {
-        assert!(p.level <= MAX_LEVEL && (p.list != ListKind::None || p.level == 0), "{t:?}");
+        assert!(p.level <= MAX_LEVEL, "{t:?}");
+        assert!(p.list == ListKind::None || p.align == Align::Left, "a list item is left: {t:?}");
         for r in &p.runs {
             assert!(!r.text.is_empty(), "{t:?}");
-            assert!(r.text.chars().all(|c| c == '\t' || !c.is_control()), "{t:?}");
+            // A tab stays. Naming the manual line break matches `!is_control` for U+2028.
+            assert!(r.text.chars().all(|c| c == '\t' || c == LINE_BREAK || !c.is_control()), "{t:?}");
             assert_eq!(r.style.clone().clean(), r.style);
         }
         for w in p.runs.windows(2) {
@@ -43,6 +45,42 @@ fn plain_text_is_one_paragraph_per_line() {
     check(&t);
     assert_eq!(RichText::from_plain("").paragraphs().len(), 1);
     assert!(RichText::new().is_empty());
+}
+
+#[test]
+fn a_manual_line_break_stays_inside_its_paragraph() {
+    let typed = RichText::from_plain(&format!("one{LINE_BREAK}two"));
+    assert_eq!(typed.paragraphs().len(), 1);
+    assert_eq!(typed.text(), format!("one{LINE_BREAK}two"));
+    assert_eq!(typed.to_plain(), "one\ntwo");
+    // U+2028 is not a control character, so naming it in `clean_line` does not change the filter.
+    // The text an agent reads is a newline of the same length.
+    assert!(!LINE_BREAK.is_control());
+    assert_eq!(RichBody::new(typed.clone()).plain(), "one\ntwo");
+    assert_eq!(RichBody::new(typed.clone()).plain().chars().count(), typed.len());
+    check(&typed);
+    let mut t = RichText::from_plain("one");
+    let n = t.insert(t.len(), &LINE_BREAK.to_string(), &Style::default()).unwrap();
+    t.insert(n, "two", &Style::default()).unwrap();
+    assert_eq!(t.text(), typed.text());
+    check(&t);
+}
+
+#[test]
+fn backspace_after_a_manual_line_break_in_a_list_deletes_the_break() {
+    let mut b = RichBody::from_plain(&format!("Agenda{LINE_BREAK}see notes"));
+    b.toggle_list(ListKind::Numbered).unwrap();
+    let at = "Agenda".chars().count() + 1;
+    b.select(at, at).unwrap();
+    b.backspace().unwrap();
+    assert_eq!(b.text().paragraphs().len(), 1);
+    assert_eq!(b.text().list_at(0), ListKind::Numbered);
+    assert_eq!(b.text().text(), "Agendasee notes");
+    // At the item's real start, Backspace still ends the list before it joins anything.
+    b.select(0, 0).unwrap();
+    b.backspace().unwrap();
+    assert_eq!(b.text().list_at(0), ListKind::None);
+    assert_eq!(b.text().text(), "Agendasee notes");
 }
 
 #[test]
@@ -270,6 +308,222 @@ fn huge_documents_are_capped() {
 // ---- writing: RichBody ----
 
 #[test]
+fn auto_capitalization_counts_its_own_undo_step_without_counting_redo() {
+    let mut body = RichBody::default();
+    body.type_text("hello").unwrap();
+    assert_eq!(body.undo_pushes(), 1);
+    body.type_with_auto_capitalization(" ", "en").unwrap();
+    assert_eq!(body.plain(), "Hello ");
+    assert_eq!(body.undo_pushes(), 2);
+    assert!(body.undo());
+    assert_eq!(body.plain(), "hello ");
+    assert_eq!(body.undo_pushes(), 2);
+    assert!(body.redo());
+    assert_eq!(body.plain(), "Hello ");
+    assert_eq!(body.undo_pushes(), 2);
+}
+
+#[test]
+fn auto_capitalization_respects_sentence_endings_and_existing_word_case() {
+    for (before, typed, lang, expected) in [
+        ("ready？", "\n", "en", "Ready？\n"),
+        ("go！ ready。", " ", "en", "go！ Ready。 "),
+        ("iPhone", " ", "en", "iPhone "),
+        ("eBay", "\n", "en", "eBay\n"),
+        ("ijs", " ", "nl", "IJs "),
+        ("I ordered 2. please confirm", " ", "en", "I ordered 2. please confirm "),
+        ("I ordered 2. please", " ", "en", "I ordered 2. Please "),
+        ("2. item", " ", "en", "2. item "),
+        ("Sejdeme se 18. listopadu", " ", "cs-CZ", "Sejdeme se 18. listopadu "),
+        ("2026. november", " ", "hu_HU", "2026. november "),
+        ("Spotkajmy się 18. listopada", " ", "pl", "Spotkajmy się 18. listopada "),
+        ("Er kam am 18. des Monats", " ", "de", "Er kam am 18. des Monats "),
+        ("We met on Tuesday. please", " ", "cs", "We met on Tuesday. Please "),
+        ("Home vs. away", " ", "en", "Home vs. away "),
+        ("Acme Inc. reported", " ", "en", "Acme Inc. reported "),
+        ("See no. three", " ", "en", "See no. three "),
+        ("Wir warten ca. drei", " ", "de", "Wir warten ca. drei "),
+        ("Bitte ggf. nachfragen", " ", "de", "Bitte ggf. nachfragen "),
+        ("Die Anlage evtl. nachreichen", " ", "de", "Die Anlage evtl. nachreichen "),
+        ("J. user", " ", "en", "J. user "),
+    ] {
+        let mut body = RichBody::default();
+        body.type_text(before).unwrap();
+        body.type_with_auto_capitalization(typed, lang).unwrap();
+        assert_eq!(body.plain(), expected, "{before:?}");
+    }
+}
+
+#[test]
+fn auto_capitalization_distinguishes_abbreviations_from_standalone_no() {
+    for (typed, expected) in [
+        ("We need the dept. of finance ", "We need the dept. of finance "),
+        ("no. thanks ", "No. Thanks "),
+        ("See no. three ", "See no. three "),
+        ("I said no. thanks ", "I said no. Thanks "),
+        ("Ready? no. thanks ", "Ready? No. Thanks "),
+        ("Ready. no. thanks ", "Ready. No. Thanks "),
+        ("Visit the dept. no. three ", "Visit the dept. no. three "),
+        ("Done. thanks ", "Done. Thanks "),
+        ("She has a Ph.D. in physics ", "She has a Ph.D. in physics "),
+        ("He has an M.Sc. in chemistry ", "He has an M.Sc. in chemistry "),
+        ("A B.Sc. in mathematics ", "A B.Sc. in mathematics "),
+        ("A Sc.D. in biology ", "A Sc.D. in biology "),
+        ("Her Ph.D. is complete. thanks ", "Her Ph.D. is complete. Thanks "),
+        ("“no.” thanks ", "“No.” Thanks "),
+        ("Smith et al. showed the result. thanks ", "Smith et al. showed the result. Thanks "),
+        ("Smith ET AL. showed the result ", "Smith ET AL. showed the result "),
+        ("Read (et al. for details) ", "Read (et al. for details) "),
+        ("Ask Al. thanks ", "Ask Al. Thanks "),
+        ("I enjoy art. thanks ", "I enjoy art. Thanks "),
+        ("I see art. thanks ", "I see art. Thanks "),
+        ("I enjoy art. five galleries opened ", "I enjoy art. Five galleries opened "),
+        ("See art. five for details ", "See art. five for details "),
+        ("See art. twenty-one for details ", "See art. twenty-one for details "),
+        ("Art. iii of the agreement ", "Art. iii of the agreement "),
+        ("Under art. 5 of the agreement ", "Under art. 5 of the agreement "),
+    ] {
+        let mut body = RichBody::default();
+        for character in typed.chars() {
+            body.type_with_auto_capitalization(&character.to_string(), "en").unwrap();
+        }
+        assert_eq!(body.plain(), expected, "{typed:?}");
+    }
+}
+
+#[test]
+fn auto_capitalization_retains_edited_typing_without_reclassifying_paste() {
+    let mut body = RichBody::default();
+    for ch in "helloo".chars() {
+        body.type_with_auto_capitalization(&ch.to_string(), "en").unwrap();
+    }
+    body.backspace().unwrap();
+    body.type_with_auto_capitalization(" ", "en").unwrap();
+    assert_eq!(body.plain(), "Hello ");
+    assert!(body.undo());
+    assert_eq!(body.plain(), "hello ");
+    assert!(body.undo());
+    assert_eq!(body.plain(), "hello");
+    assert!(body.undo());
+    assert_eq!(body.plain(), "helloo");
+    let mut pasted = RichBody::new(RichText::from_plain("helloo"));
+    pasted.select(6, 6).unwrap();
+    pasted.backspace().unwrap();
+    pasted.type_with_auto_capitalization(" ", "en").unwrap();
+    assert_eq!(pasted.plain(), "hello ");
+}
+
+#[test]
+fn auto_capitalization_scopes_es_to_italian_abbreviations() {
+    for (language, typed, expected) in [
+        ("de", "Das ist es. danke ", "Das ist es. Danke "),
+        ("es", "Así es. gracias ", "Así es. Gracias "),
+        ("it-IT", "Ad es. questo caso ", "Ad es. questo caso "),
+        ("it", "Per es. questo caso ", "Per es. questo caso "),
+    ] {
+        let mut body = RichBody::default();
+        for ch in typed.chars() {
+            body.type_with_auto_capitalization(&ch.to_string(), language).unwrap();
+        }
+        assert_eq!(body.plain(), expected, "{language}: {typed}");
+    }
+}
+
+#[test]
+fn auto_capitalization_handles_quoted_first_words_and_following_sentences() {
+    for (typed, expected) in [
+        ("„hallo welt.“ danke ", "„Hallo welt.“ Danke "),
+        ("„hallo.“ danke ", "„Hallo.“ Danke "),
+        ("„hallo.“\ndanke ", "„Hallo.“\nDanke "),
+        ("«hallo welt.» danke ", "«Hallo welt.» Danke "),
+        ("«hallo.» danke ", "«Hallo.» Danke "),
+        ("“hello.” thanks ", "“Hello.” Thanks "),
+        ("hallo welt. danke ", "Hallo welt. Danke "),
+    ] {
+        let mut body = RichBody::default();
+        for character in typed.chars() {
+            body.type_with_auto_capitalization(&character.to_string(), "de").unwrap();
+        }
+        assert_eq!(body.plain(), expected, "{typed:?}");
+    }
+}
+
+#[test]
+fn auto_capitalization_preserves_georgian_script_independently_of_writing_language() {
+    for language in ["ka", "ka-GE", "ka_GE", "en", "tr", "nl"] {
+        let typed = "გამარჯობა. როგორ ხარ? ყველაფერი კარგადაა!\nნახვამდის\n";
+        let mut body = RichBody::default();
+        for character in typed.chars() {
+            body.type_with_auto_capitalization(&character.to_string(), language).unwrap();
+        }
+        assert_eq!(body.plain(), typed, "{language}");
+    }
+    // Selecting Georgian does not suppress capitalization of another script.
+    let mut body = RichBody::default();
+    for character in "ქართული. hello world. thanks ".chars() {
+        body.type_with_auto_capitalization(&character.to_string(), "ka").unwrap();
+    }
+    assert_eq!(body.plain(), "ქართული. Hello world. Thanks ");
+}
+
+#[test]
+fn auto_capitalization_preserves_additional_ordinal_dates_in_typed_prose() {
+    for (language, typed) in [
+        ("da-DK", "Vi mødes den 18. november "),
+        ("nb-NO", "Vi møtes den 18. november "),
+        ("nn_NO", "Vi møtest den 18. november "),
+        ("no", "Vi møtes den 18. november "),
+        ("fi-FI", "Tapaamme 18. marraskuuta "),
+        ("sk-SK", "Stretneme sa 18. novembra "),
+    ] {
+        let mut body = RichBody::default();
+        for character in typed.chars() {
+            body.type_with_auto_capitalization(&character.to_string(), language).unwrap();
+        }
+        assert_eq!(body.plain(), typed, "{language}");
+        for character in "Done. thanks ".chars() {
+            body.type_with_auto_capitalization(&character.to_string(), language).unwrap();
+        }
+        assert!(body.plain().ends_with("Done. Thanks "), "{language}");
+    }
+}
+
+#[test]
+fn auto_capitalization_keeps_a_pasted_word_when_followed_by_typed_punctuation() {
+    let mut body = RichBody::default();
+    body.paste(&RichText::from_plain("ready")).unwrap();
+    body.type_with_auto_capitalization("!", "en").unwrap();
+    body.type_with_auto_capitalization("\n", "en").unwrap();
+    assert_eq!(body.plain(), "ready!\n");
+
+    body.type_with_auto_capitalization("ready", "en").unwrap();
+    body.type_with_auto_capitalization("!", "en").unwrap();
+    body.type_with_auto_capitalization("\n", "en").unwrap();
+    assert_eq!(body.plain(), "ready!\nReady!\n");
+}
+
+#[test]
+fn auto_capitalization_keeps_the_delimiter_when_the_table_uses_the_rest_of_storage() {
+    let cell = TableCell {
+        lines: vec![vec![CellText { text: "x".repeat(MAX_CHARS - 11), style: Style::default() }]],
+        header: false,
+        colspan: 1,
+        rowspan: 1,
+        background: None,
+        alignment: CellAlignment::Left,
+    };
+    let table = std::sync::Arc::new(PastedTable::new(1, vec![vec![cell]]).unwrap());
+    let text = RichText::from_paragraphs(vec![Paragraph::new(vec![Run::table(table)], ListKind::None), Paragraph::default()]);
+    let mut body = RichBody::new(text);
+    body.select(2, 2).unwrap();
+    body.type_with_auto_capitalization("ßeta", "de").unwrap();
+    assert_eq!(body.text().storage_len(), MAX_CHARS - 1);
+    body.type_with_auto_capitalization(" ", "de").unwrap();
+    assert_eq!(body.text().storage_len(), MAX_CHARS);
+    assert_eq!(body.text().paragraphs()[1].text(), "ßeta ");
+}
+
+#[test]
 fn a_body_saved_as_plain_text_still_opens() {
     let b: RichBody = serde_json::from_str(r#""Dear Ada,\n\nThanks.""#).unwrap();
     assert_eq!(b.plain(), "Dear Ada,\n\nThanks.");
@@ -367,7 +621,7 @@ fn list_items_have_levels_numbered_level_by_level() {
         item("c", ListKind::Numbered, 99),
     ]);
     assert_eq!(numbers(doc.paragraphs()), [1, 1, 2, 0, 3, 2, 1, 0, 1, 0, 1]);
-    assert_eq!(doc.paragraphs()[9].level, 0, "an ordinary paragraph has no level");
+    assert_eq!(doc.paragraphs()[9].level, 5, "an ordinary paragraph keeps its indent (#1658)");
     assert_eq!(doc.paragraphs()[10].level, MAX_LEVEL);
     assert!(doc.to_plain().starts_with("1. a\n   1. a1\n   2. a2\n      - dot\n   3. a3\n2. b"));
     // Stored before levels: no level, 0; stored with a level out of bounds: the deepest.
@@ -376,6 +630,69 @@ fn list_items_have_levels_numbered_level_by_level() {
     let deep: RichText = serde_json::from_str(r#"{"paragraphs":[{"runs":[{"text":"x"}],"list":"bullet","level":200}]}"#).unwrap();
     assert_eq!(deep.paragraphs()[0].level, MAX_LEVEL);
     assert!(!serde_json::to_string(&old).unwrap().contains("level"));
+}
+
+/// Increase Indent moves an ordinary paragraph in from the left a level at a time, as in Outlook
+/// and Word, and Decrease Indent back (#1658); the line typed after it stays in with it.
+#[test]
+fn increase_indent_moves_an_ordinary_paragraph_in() {
+    let mut b = RichBody::from_plain("Hello\nthere");
+    b.select(0, 0).unwrap();
+    assert!(b.indent(1).unwrap(), "Increase Indent did nothing on an ordinary paragraph");
+    assert!(b.indent(1).unwrap());
+    let shape = |b: &RichBody| b.text().paragraphs().iter().map(|p| (p.list, p.level)).collect::<Vec<_>>();
+    assert_eq!(shape(&b), [(ListKind::None, 2), (ListKind::None, 0)]);
+    assert_eq!(b.text().to_plain(), "      Hello\nthere");
+    // Enter at its end: the new line is as far in.
+    b.select(5, 5).unwrap();
+    b.type_text("\n").unwrap();
+    assert_eq!(shape(&b)[1], (ListKind::None, 2));
+    // Decrease Indent takes it back out, and no further than the margin; each step is one undo.
+    b.select(0, 0).unwrap();
+    assert!(b.indent(-1).unwrap() && b.indent(-1).unwrap());
+    assert!(!b.indent(-1).unwrap(), "out past the margin");
+    assert_eq!(shape(&b)[0], (ListKind::None, 0));
+    b.undo();
+    assert_eq!(shape(&b)[0], (ListKind::None, 1));
+    // Made a list, it is an item at that level; out of the list again, at the margin.
+    b.select(0, 0).unwrap();
+    b.toggle_list(ListKind::Bullet).unwrap();
+    assert_eq!(shape(&b)[0], (ListKind::Bullet, 1));
+    b.toggle_list(ListKind::Bullet).unwrap();
+    assert_eq!(shape(&b)[0], (ListKind::None, 0));
+}
+
+/// An indented ordinary paragraph is formatting, and copied and pasted on an empty line it keeps
+/// its indent; pasted into a line with text, or at the margin, it leaves that line's indent alone
+/// (#1658).
+#[test]
+fn an_indented_paragraph_is_formatting_and_keeps_its_indent_when_pasted() {
+    let mut b = RichBody::from_plain("Hello");
+    assert!(!b.text().has_formatting());
+    b.select(0, 0).unwrap();
+    assert!(b.indent(1).unwrap() && b.indent(1).unwrap());
+    assert!(b.text().has_formatting(), "an indent is more than plain text");
+    let copied = b.text().slice(0, 5).unwrap();
+    assert_eq!(copied.paragraphs()[0].level, 2);
+
+    let mut empty = RichBody::from_plain("");
+    empty.paste(&copied).unwrap();
+    let shape = |b: &RichBody| b.text().paragraphs().iter().map(|p| (p.list, p.level)).collect::<Vec<_>>();
+    assert_eq!(shape(&empty), [(ListKind::None, 2)]);
+    assert_eq!(empty.text().text(), "Hello");
+
+    let mut text = RichBody::from_plain("Z");
+    text.select(0, 0).unwrap();
+    text.paste(&copied).unwrap();
+    assert_eq!(shape(&text), [(ListKind::None, 0)], "a line with text keeps its own indent");
+
+    let mut indented = RichBody::from_plain("");
+    indented.select(0, 0).unwrap();
+    assert!(indented.indent(1).unwrap());
+    indented.paste(&RichText::from_plain("at the margin")).unwrap();
+    assert_eq!(shape(&indented), [(ListKind::None, 1)], "text at the margin takes the line's indent");
+    check(empty.text());
+    check(text.text());
 }
 
 #[test]
@@ -405,9 +722,7 @@ fn tab_and_shift_tab_move_items_between_levels() {
         b.text().paragraphs().iter().map(|p| (p.list, p.level)).take(3).collect::<Vec<_>>(),
         [(ListKind::None, 0), (ListKind::Bullet, MAX_LEVEL - 1), (ListKind::None, 0)]
     );
-    // Ordinary paragraphs don't indent; the step is one undo.
-    let mut plain = RichBody::from_plain("x");
-    assert!(!plain.indent(1).unwrap() && !plain.can_undo());
+    // The step is one undo.
     b.undo();
     assert_eq!(b.text().paragraphs()[1].level, MAX_LEVEL);
 }
@@ -501,6 +816,58 @@ fn failed_edits_change_nothing() {
 }
 
 #[test]
+fn writing_the_plain_text_back_keeps_a_manual_line_break() {
+    let mut b = RichBody::from_plain(&format!("one{LINE_BREAK}two"));
+    b.select(0, 3).unwrap();
+    b.toggle_bold().unwrap();
+    b.toggle_list(ListKind::Numbered).unwrap();
+    let seen = b.plain();
+    assert_eq!(seen, "one\ntwo");
+    // What an agent read, written back unchanged: still one item, the break still a break.
+    b.set_plain(&seen).unwrap();
+    assert_eq!(b.text().paragraphs().len(), 1);
+    assert_eq!(b.text().list_at(0), ListKind::Numbered);
+    assert_eq!(b.text().text(), format!("one{LINE_BREAK}two"));
+    assert!(b.text().all(0, 3, |s| s.bold).unwrap());
+    // A change after the break keeps the break.
+    b.set_plain("one\nthree").unwrap();
+    assert_eq!(b.text().paragraphs().len(), 1);
+    assert_eq!(b.text().list_at(0), ListKind::Numbered);
+    assert_eq!(b.text().text(), format!("one{LINE_BREAK}three"));
+    // A newline in the part that changed starts a paragraph.
+    b.set_plain("one\nthree\nfour").unwrap();
+    assert_eq!(b.text().paragraphs().len(), 2);
+    assert_eq!(b.text().text(), format!("one{LINE_BREAK}three\nfour"));
+    assert_eq!(b.text().list_at(0), ListKind::Numbered);
+}
+
+#[test]
+fn a_paragraph_break_next_to_a_manual_break_keeps_its_newline() {
+    let mut t = RichText::from_plain(&format!("one{LINE_BREAK}\ntwo"));
+    assert_eq!(t.paragraphs().len(), 2);
+    // Written back unchanged: the manual break stays a break, and the paragraph stays a paragraph.
+    t.set_text("one\n\ntwo").unwrap();
+    assert_eq!(t.text(), format!("one{LINE_BREAK}\ntwo"));
+    // One newline left. It is the paragraph break; the manual break was the one beside it.
+    t.set_text("one\ntwo").unwrap();
+    assert_eq!(t.paragraphs().len(), 2);
+    assert_eq!(t.text(), "one\ntwo");
+
+    let mut t = RichText::from_plain(&format!("one\n{LINE_BREAK}two"));
+    t.set_text("one\n\ntwo").unwrap();
+    assert_eq!(t.text(), format!("one\n{LINE_BREAK}two"));
+    t.set_text("one\ntwo").unwrap();
+    assert_eq!(t.paragraphs().len(), 2);
+    assert_eq!(t.text(), "one\ntwo");
+
+    let mut t = RichText::from_plain(&format!("one{LINE_BREAK}\ntwo"));
+    t.set_text("one\n\nTWO").unwrap();
+    assert_eq!(t.paragraphs().len(), 2);
+    assert_eq!(t.paragraphs()[0].text(), format!("one{LINE_BREAK}"));
+    assert_eq!(t.paragraphs()[1].text(), "TWO");
+}
+
+#[test]
 fn a_plain_editor_change_keeps_formatting_and_is_one_step() {
     let mut b = RichBody::from_plain("Hello world");
     b.select(0, 5).unwrap();
@@ -528,6 +895,42 @@ fn undo_is_bounded() {
 }
 
 #[test]
+fn a_marked_step_hands_its_width_to_undo_and_back_to_redo() {
+    let mut b = RichBody::default();
+    b.type_text("ab").unwrap();
+    // The picture was 300 wide; its holder made it 120.
+    let width = std::cell::Cell::new(Some(120));
+    b.push_mark(Mark { picture: 7, width: Some(300) });
+    // Typing after it is a step of its own, which puts no width back.
+    b.type_text("c").unwrap();
+    let swap = |m: Mark| {
+        assert_eq!(m.picture, 7);
+        Mark { picture: m.picture, width: width.replace(m.width) }
+    };
+    assert!(b.undo_with(swap));
+    assert_eq!((b.plain().as_str(), width.get()), ("ab", Some(120)));
+    assert!(b.undo_with(swap));
+    assert_eq!((b.plain().as_str(), width.get()), ("ab", Some(300)));
+    assert!(b.redo_with(swap));
+    assert_eq!((b.plain().as_str(), width.get()), ("ab", Some(120)));
+    assert!(b.redo_with(swap));
+    assert_eq!((b.plain().as_str(), width.get()), ("abc", Some(120)));
+    // Plain undo goes through a marked step, leaving its width alone.
+    assert!(b.undo() && b.undo());
+    assert!(b.redo() && b.redo());
+    assert_eq!(b.plain(), "abc");
+}
+
+#[test]
+fn a_mark_clears_redo() {
+    let mut b = RichBody::default();
+    b.type_text("ab").unwrap();
+    assert!(b.undo());
+    b.push_mark(Mark { picture: 1, width: None });
+    assert!(!b.can_redo() && b.can_undo());
+}
+
+#[test]
 fn inserting_at_keeps_the_selection_where_it_was() {
     let mut b = RichBody::from_plain("abc\nquote");
     b.select(1, 2).unwrap();
@@ -543,7 +946,7 @@ fn inserting_at_keeps_the_selection_where_it_was() {
 enum Op {
     Select(usize, usize),
     Type(String),
-    Paste(String),
+    Paste(String, u8, u8),
     Backspace,
     Delete,
     Bold,
@@ -554,6 +957,7 @@ enum Op {
     Unlink,
     List(u8),
     Indent(bool),
+    Align(u8),
     Clear,
     Plain(String),
     Undo,
@@ -565,7 +969,7 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         (0usize..40, 0usize..40).prop_map(|(a, b)| Op::Select(a, b)),
         text().prop_map(Op::Type),
-        text().prop_map(Op::Paste),
+        (text(), 0u8..3, 0u8..3).prop_map(|(s, k, a)| Op::Paste(s, k, a)),
         Just(Op::Backspace),
         Just(Op::Delete),
         Just(Op::Bold),
@@ -576,6 +980,7 @@ fn op() -> impl Strategy<Value = Op> {
         Just(Op::Unlink),
         (0u8..3).prop_map(Op::List),
         any::<bool>().prop_map(Op::Indent),
+        (0u8..3).prop_map(Op::Align),
         Just(Op::Clear),
         text().prop_map(Op::Plain),
         Just(Op::Undo),
@@ -618,7 +1023,12 @@ proptest! {
             let _ = match op {
                 Op::Select(a, h) => b.select(a, h),
                 Op::Type(s) => b.type_text(&s),
-                Op::Paste(s) => b.paste(&RichText::from_plain(&s)),
+                Op::Paste(s, k, a) => {
+                    let kind = [ListKind::None, ListKind::Bullet, ListKind::Numbered][k as usize];
+                    let align = [Align::Left, Align::Center, Align::Right][a as usize];
+                    let pasted = RichText::from_plain(&s).paragraphs().iter().map(|p| Paragraph { list: kind, align, ..p.clone() }).collect();
+                    b.paste(&RichText::from_paragraphs(pasted))
+                }
                 Op::Backspace => b.backspace(),
                 Op::Delete => b.delete_forward(),
                 Op::Bold => b.toggle_bold().map(|_| ()),
@@ -629,6 +1039,7 @@ proptest! {
                 Op::Unlink => b.set_link(None),
                 Op::List(k) => b.toggle_list([ListKind::None, ListKind::Bullet, ListKind::Numbered][k as usize]).map(|_| ()),
                 Op::Indent(deeper) => b.indent(if deeper { 1 } else { -1 }).map(|_| ()),
+                Op::Align(a) => b.set_align([Align::Left, Align::Center, Align::Right][a as usize]),
                 Op::Clear => b.clear_formatting(),
                 Op::Plain(s) => b.set_plain(&s),
                 Op::Undo => { b.undo(); Ok(()) }
@@ -643,11 +1054,12 @@ proptest! {
 
     /// Any documents, cleaned, survive being stored.
     #[test]
-    fn documents_survive_storing(texts in proptest::collection::vec(("\\PC{0,8}", any::<bool>(), any::<u8>(), 0u8..3, any::<u8>()), 1..8)) {
-        let paragraphs = texts.into_iter().map(|(text, b, size, list, level)| Paragraph {
+    fn documents_survive_storing(texts in proptest::collection::vec(("\\PC{0,8}", any::<bool>(), any::<u8>(), 0u8..3, any::<u8>(), 0u8..3), 1..8)) {
+        let paragraphs = texts.into_iter().map(|(text, b, size, list, level, align)| Paragraph {
             runs: vec![Run::new(text, Style { bold: b, size: Some(size), ..Style::default() })],
             list: [ListKind::None, ListKind::Bullet, ListKind::Numbered][list as usize],
             level,
+            align: [Align::Left, Align::Center, Align::Right][align as usize],
             signature: b,
         }).collect();
         let t = RichText::from_paragraphs(paragraphs);
@@ -655,4 +1067,186 @@ proptest! {
         let json = serde_json::to_string(&t).unwrap();
         prop_assert_eq!(serde_json::from_str::<RichText>(&json).unwrap(), t);
     }
+}
+
+/// The fixed-width font of the composer (#969).
+fn courier_new() -> Font {
+    Font::parse("courier new").unwrap_or_else(|| panic!("Courier New is not one of the composer's fonts"))
+}
+
+#[test]
+fn courier_new_is_the_one_fixed_width_font_of_the_six() {
+    let courier = courier_new();
+    assert_eq!(courier.label(), "Courier New");
+    assert!(courier.is_fixed_width());
+    assert_eq!(Built::ALL.iter().filter(|f| f.is_fixed_width()).collect::<Vec<_>>(), vec![&Built::CourierNew]);
+    // Written with a fixed-width fallback, so a recipient without Courier New keeps the columns too.
+    assert_eq!(courier.css(), "'Courier New', Courier, monospace");
+}
+
+#[test]
+fn a_fixed_width_family_comes_back_as_courier_new() {
+    let courier = courier_new();
+    for font in Font::built_fonts() {
+        assert_eq!(Font::from_css(&font.css()), Some(font.clone()), "{font:?}");
+    }
+    for first in ["Courier New", "\"Courier New\"", "monospace", "ui-monospace"] {
+        assert_eq!(Font::from_css(&format!("{first}, serif")), Some(courier.clone()), "{first}");
+    }
+    // A family that only looks like one of the six is kept as the family it names: a message that
+    // asks for Liberation Mono asks for Liberation Mono, and the window draws it in whatever of
+    // its own names is installed (#1493).
+    for first in ["Courier", "Liberation Mono", "Cousine", "Carlito", "Helvetica", "Geneva"] {
+        assert_eq!(Font::from_css(&format!("{first}, serif")).unwrap().key(), first.to_lowercase(), "{first}");
+    }
+}
+
+#[test]
+fn a_font_this_version_doesnt_know_leaves_the_rest_of_the_look() {
+    // A font a later version adds is a family name like any other: the run keeps its bold and its
+    // colour, and the name too, which the window draws in whatever of its own fonts it has
+    // (#969, a review point on #1327; #1493, which can name any family there is).
+    let style: Style = serde_json::from_str(r##"{"bold": true, "color": "#1f6feb", "font": "aFontFromLater"}"##).unwrap();
+    assert_eq!(style, Style { bold: true, color: Some("#1f6feb".into()), font: Font::parse("aFontFromLater"), ..Style::default() });
+    for odd in [r#"{"font": 7}"#, r#"{"font": null}"#, r#"{"font": {"name": "Arial"}}"#] {
+        assert_eq!(serde_json::from_str::<Style>(odd).unwrap().font, None, "{odd}");
+    }
+    assert_eq!(serde_json::from_str::<Style>(r#"{"font": "courierNew"}"#).unwrap().font, Some(courier_new()));
+}
+
+#[test]
+fn any_family_can_be_named() {
+    // The composer offers what is installed here (#1493): a name is kept as it is written, and
+    // what goes out comes back through a paste unchanged.
+    let fira = Font::parse("Fira Code").unwrap();
+    assert_eq!(fira.label(), "fira code");
+    assert_eq!(fira.key(), "fira code");
+    // Written lower case, as it is kept: a `font-family` is matched case-insensitively.
+    assert_eq!(fira.css(), "'fira code'");
+    assert_eq!(Font::from_css("'Fira Code'"), Some(fira.clone()));
+    // A list is kept whole. It is not the same font as its first name alone: what comes after the
+    // first name is what a recipient without that family falls back to, and dropping it would
+    // quietly change the message (#1493).
+    let mono = Font::parse("Fira Code, monospace").unwrap();
+    assert_ne!(mono, fira);
+    assert_eq!(mono.key(), fira.key());
+    assert_eq!(mono.css(), "'fira code', monospace");
+    assert_eq!(Font::from_css("Fira Code, monospace"), Some(mono));
+    // A name of another script is a name too.
+    assert_eq!(Font::parse("微软雅黑").unwrap().css(), "微软雅黑");
+}
+
+#[test]
+fn a_font_list_that_falls_back_differently_is_another_font() {
+    // Two runs of one paragraph asking for the same family but falling back differently are two
+    // runs: joining them would drop one of the fallbacks (#1493).
+    let serifly = Font::parse("Missing, serif").unwrap();
+    let monoly = Font::parse("Missing, monospace").unwrap();
+    assert_ne!(serifly, monoly);
+    assert_eq!(serifly.key(), monoly.key());
+    assert_eq!(serifly.css(), "missing, serif");
+    assert_eq!(monoly.css(), "missing, monospace");
+}
+
+#[test]
+fn a_family_css_cannot_read_as_an_identifier_is_quoted() {
+    // A family beginning with a digit or a dash is only a name to CSS when it is quoted.
+    assert_eq!(Font::parse("123 Font, monospace").unwrap().css(), "'123 font', monospace");
+    assert_eq!(Font::parse("-dash").unwrap().css(), "'-dash'");
+    // An ordinary name is not quoted, and neither is one of the six, which writes its own list.
+    assert_eq!(Font::parse("FiraCode").unwrap().css(), "firacode");
+    assert_eq!(Font::parse("verdana").unwrap().css(), Built::Verdana.css());
+}
+
+#[test]
+fn a_font_name_is_kept_to_what_a_font_family_can_carry() {
+    // The same rules a message's own list is kept to, so what goes out comes back as it went.
+    assert_eq!(Font::parse("  Calibri  "), Built::Calibri.font().into());
+    // A name that isn't plain is left out, as a message's own list leaves it out; the rest of a
+    // list is kept.
+    assert_eq!(Font::parse("Fira; Code"), None);
+    assert_eq!(Font::parse("<script>"), None);
+    assert_eq!(Font::parse("a+b"), None);
+    // A name of a list that isn't plain is left out and the rest kept, as a message's list is.
+    assert_eq!(Font::parse("Fira Code, a+b").unwrap().list(), "fira code");
+    assert_eq!(Font::parse(""), None);
+    assert_eq!(Font::parse(",,, "), None);
+    assert_eq!(Font::parse("!!!"), None);
+    // A name too long for a `font-family` is no name, and a list is capped at eight families.
+    let long = "z".repeat(33);
+    assert_eq!(Font::parse(&long), None);
+    let many: String = (0..20).map(|n| format!("f{n},")).collect();
+    assert_eq!(Font::parse(&many).unwrap().list().split(',').count(), MAX_FONT_NAMES);
+    // Junk of any size is refused, not worked through.
+    assert_eq!(Font::parse(&"q".repeat(100_000)), None);
+}
+
+#[test]
+fn the_six_are_still_the_six_however_they_are_written() {
+    // A mailbox file of 0.13 wrote the enum's own names; they still mean the six's own lists.
+    for (written, built) in [
+        ("courierNew", Built::CourierNew),
+        ("CourierNew", Built::CourierNew),
+        ("Courier-New", Built::CourierNew),
+        ("arial", Built::Arial),
+        ("Georgia", Built::Georgia),
+        ("system", Built::System),
+    ] {
+        assert_eq!(Font::stored(written).unwrap().built(), Some(built), "{written}");
+    }
+    assert_eq!(Font::stored("courierNew").unwrap().css(), "'Courier New', Courier, monospace");
+}
+
+#[test]
+fn a_font_that_asks_only_for_a_kind_of_font_is_no_font() {
+    for keyword in ["serif", "sans-serif", "cursive", "ui-serif", "inherit"] {
+        assert_eq!(Font::from_css(keyword), None, "{keyword}");
+    }
+    // But a family that happens to be first, with a kind after it, is kept.
+    assert_eq!(Font::from_css("Georgia, serif"), Built::Georgia.font().into());
+    assert_eq!(Font::from_css("Noto Serif, serif").unwrap().list(), "noto serif,serif");
+}
+
+#[test]
+fn a_font_read_from_a_file_that_isnt_one_costs_a_run_its_font_and_nothing_else() {
+    let body = |json: &str| serde_json::from_str::<Style>(json).ok();
+    // A value of the wrong kind is no font; the style around it is still read.
+    let style = serde_json::from_str::<Style>(r#"{"bold":true,"font":7,"size":12}"#).unwrap();
+    assert!(style.font.is_none());
+    assert!(style.bold);
+    assert_eq!(style.size, Some(12));
+    assert!(body(r#"{"font":{"not":"a font"}}"#).is_some_and(|s| s.font.is_none()));
+    // An empty or absurd name is no font either, and `clean` lets it go.
+    assert!(serde_json::from_str::<Style>(r#"{"font":""}"#).unwrap().clean().font.is_none());
+    assert!(serde_json::from_str::<Style>(&format!(r#"{{"font":"{}"}}"#, "z".repeat(5000))).unwrap().clean().font.is_none());
+}
+
+/// A manual line break (Shift+Enter) ends a sentence's word and a typing step as Enter does (#2429).
+#[test]
+fn a_manual_line_break_capitalises_and_ends_the_typing_step_as_enter_does() {
+    for end in ["\n", &LINE_BREAK.to_string()] {
+        let mut body = RichBody::default();
+        for ch in "hello. world".chars() {
+            body.type_with_auto_capitalization(&ch.to_string(), "en").unwrap();
+        }
+        body.type_with_auto_capitalization(end, "en").unwrap();
+        assert!(body.plain().starts_with("Hello. World"), "{end:?}: {:?}", body.plain());
+        body.type_text("next").unwrap();
+        assert!(body.undo());
+        assert!(body.plain().starts_with("Hello. World") && !body.plain().contains("next"), "{end:?}: {:?}", body.plain());
+    }
+}
+
+/// Typed without capitalising, a manual line break is a typing step's end too: Undo takes back
+/// what came after it, then the break, each alone (#2429).
+#[test]
+fn a_manual_line_break_ends_a_plain_typing_step() {
+    let mut body = RichBody::default();
+    body.type_text("abc").unwrap();
+    body.type_text(&LINE_BREAK.to_string()).unwrap();
+    body.type_text("next").unwrap();
+    assert!(body.undo());
+    assert_eq!(body.plain(), "abc\n", "the break is kept");
+    assert!(body.undo());
+    assert_eq!(body.plain(), "abc");
 }

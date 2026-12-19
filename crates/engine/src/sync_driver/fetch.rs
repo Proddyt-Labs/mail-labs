@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use super::{FETCH_IDLE_MS, fetch_backoff_ms};
 use crate::Session;
-use crate::cmd::{compose, ews_mail, graph_mail, jmap_mail};
+use crate::cmd::{compose, ews_mail, graph_mail, imap_fetch, jmap_mail};
 
 /// Most messages one fetch asks for (and one forward takes at a time).
 pub const BATCH: usize = 10;
@@ -31,6 +31,19 @@ pub struct FetchDriver {
     /// many times, and until when (milliseconds) the account is left alone. Each wait is twice
     /// the one before, and the other accounts go on meanwhile.
     pub stuck: std::collections::HashMap<Id, (u32, f64)>,
+    /// The command that waits for messages to be fetched whole ([`super::fetch_flow`]).
+    pub then: Option<super::fetch_flow::Waiting>,
+    /// A command whose messages came while a form with changes that aren't saved was open: it
+    /// goes on once that form is closed (#513).
+    pub held: Option<super::fetch_flow::Waiting>,
+    /// While a forward of several runs again once messages came: those fetched for it already,
+    /// not asked for again.
+    pub tried: Option<Vec<Id>>,
+    /// The message last asked for when it was opened (not asked again while it stays open).
+    pub opened: Option<Id>,
+    /// The server's copy of a message asked for for Save Message As, and what came (#1561,
+    /// [`super::as_received`]): held until the save writes it.
+    pub for_save: Option<super::as_received::ForSave>,
 }
 
 /// How far the background fetch has got, as the engine said after the last batch taken in.
@@ -85,6 +98,7 @@ impl FetchDriver {
     pub fn forget(&mut self) {
         self.stuck.clear();
         (self.idle_until, self.offline) = (0.0, false);
+        (self.then, self.held, self.tried, self.opened, self.for_save) = (None, None, None, None, None);
     }
 
     /// Whether the background is to wait at `now`: it found nothing to fetch a moment ago.
@@ -123,6 +137,20 @@ impl FetchDriver {
     }
 }
 
+/// The window command a message let go over Calendar, Tasks or People is (#873): it waits for a
+/// message that isn't here in full as Reply and View Source do, and runs again once it is.
+pub const DROP: &str = "ui.dropOnModule";
+
+/// The most ids of a drop that are looked at to find the messages still there.
+const MOST_LOOKED_AT: usize = 1_000;
+
+/// The first two messages of a drop (`ids`) that are still in the mailbox, the row grabbed first
+/// (a command can name any number: only the first [`MOST_LOOKED_AT`] ids are looked at).
+pub fn dropped(s: &Session, p: &Value) -> Vec<Id> {
+    let ids = p.get("ids").and_then(Value::as_array).into_iter().flatten().take(MOST_LOOKED_AT).filter_map(Value::as_u64);
+    ids.filter(|id| s.mailbox.message(*id).is_some()).take(2).collect()
+}
+
 /// The commands other than a forward that need a message whole, and the message they are about.
 pub fn needs_whole(s: &Session, id: &str, params: &Value) -> Option<Id> {
     if !matches!(
@@ -137,12 +165,18 @@ pub fn needs_whole(s: &Session, id: &str, params: &Value) -> Option<Id> {
             | "mail.saveAllAttachments"
             | "mail.openAttachment"
             | "mail.viewSource"
+            | "mail.details"
             | "compose.attachItem"
+            | DROP
     ) {
         return None;
     }
+    // A message let go over Calendar, Tasks or People (#873): the first that is still there.
+    if id == DROP {
+        return dropped(s, params).first().and_then(|m| to_fetch(s, id, *m));
+    }
     let selected = match s.sel.messages.as_slice() {
-        [one] => Some(*one),
+        [one] if s.reading().is_some() => Some(*one),
         _ => None,
     };
     // Read as the command reads it (#553): `7.0` is message 7, and a message named wrongly is
@@ -150,10 +184,15 @@ pub fn needs_whole(s: &Session, id: &str, params: &Value) -> Option<Id> {
     use crate::p;
     let named = match id {
         "mail.reply" | "mail.replyAll" | "mail.replyAndDelete" | "mail.editDraft" | "mail.resend" => p::message_strict(params).ok()?,
-        "mail.viewSource" | "mail.saveAllAttachments" | "compose.attachItem" => p::id_strict(params, "id").ok()?,
+        "mail.viewSource" | "mail.details" | "mail.saveAllAttachments" | "compose.attachItem" => p::id_strict(params, "id").ok()?,
         _ => p::message_strict(params).ok()?,
     };
-    to_fetch(s, id, named.or(selected)?)
+    let message = named.or(selected)?;
+    // Save Message As waits for the message as its server holds it, whole here or not (#1561).
+    if id == "file.exportMessage" && s.mailbox.message(message).is_some_and(|m| super::as_received::to_ask(s, m)) {
+        return Some(message);
+    }
+    to_fetch(s, id, message)
 }
 
 /// `message`, when command `id` waits for it to be fetched whole first.
@@ -161,7 +200,7 @@ pub fn to_fetch(s: &Session, id: &str, message: Id) -> Option<Id> {
     // One whose server's copy went before it could be fetched never will be: Forward as Attachment
     // says so itself (the others have no word of their own for it, and wait as they did).
     let never = |m: &mailcraft_model::Message| m.incomplete && id == "mail.forwardAsAttachment";
-    s.mailbox.message(message).filter(|m| m.unfetched && !never(m) && m.server.is_some()).map(|m| m.id)
+    s.mailbox.message(message).filter(|m| s.mailbox.fetchable(m) && !never(m)).map(|m| m.id)
 }
 
 /// The messages a forward takes, as the engine takes them, and the one in focus. `None` for
@@ -191,7 +230,7 @@ pub fn forward_of(command: &str, params: &Value) -> Option<(Vec<Id>, Option<Id>,
 /// (a delta gives no sizes), so a forward of more than 64 MB together is found out after at most
 /// that many more have come.
 pub fn still_to_fetch(s: &Session, ids: &[Id], tried: &[Id]) -> Vec<Id> {
-    let waiting = |m: &&mailcraft_model::Message| m.unfetched && m.server.is_some() && !tried.contains(&m.id);
+    let waiting = |m: &&mailcraft_model::Message| s.mailbox.fetchable(m) && !tried.contains(&m.id);
     let mut waiting = ids.iter().filter_map(|id| s.mailbox.message(*id)).filter(waiting);
     let Some(first) = waiting.next() else { return Vec::new() };
     let account = first.account;
@@ -206,6 +245,8 @@ pub fn apply_fetch(s: &mut Session, result: GraphFetchResult) -> Result<Value, c
         jmap_mail::apply_jmap_fetch(s, result)
     } else if kind == Some(AccountKind::Exchange) {
         ews_mail::apply_ews_fetch(s, result)
+    } else if kind == Some(AccountKind::Imap) {
+        imap_fetch::apply_imap_fetch(s, result)
     } else {
         graph_mail::apply_graph_fetch(s, result)
     }
@@ -236,11 +277,15 @@ impl Came {
         let missing: HashSet<&str> = result.missing.iter().map(String::as_str).collect();
         let failed: HashSet<&str> = result.failed.iter().map(String::as_str).collect();
         let mut came = Came { why: result.errors.first().cloned(), ..Default::default() };
+        let mb = &s.mailbox;
         for m in messages {
-            let Some(on_server) = s.mailbox.message(*m).and_then(|m| m.server.as_ref()).map(|s| s.id.as_str()) else {
+            // By its server id, or an IMAP account's by its mailbox and UID (#653).
+            let on_server = mb.message(*m).and_then(|m| m.server.as_ref().map(|s| s.id.clone()).or_else(|| mb.imap_key(m).map(|k| k.write())));
+            let Some(on_server) = on_server else {
                 came.answered.push(*m);
                 continue;
             };
+            let on_server = on_server.as_str();
             if missing.contains(on_server) || failed.contains(on_server) {
                 came.not_sent = came.not_sent.or(Some((*m, missing.contains(on_server))));
             } else if fetched.contains(on_server) {

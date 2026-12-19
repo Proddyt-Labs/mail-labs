@@ -533,3 +533,22 @@ fn running_out_of_checks_before_the_signers_key_is_tried_is_unreadable() {
     let outcome = crate::check::check(&packets(&alice, b"data", made(&alice)), b"data", &cx);
     assert!(matches!(outcome, Outcome::CantCheck { why: CantCheck::Unreadable, .. }), "{outcome:?}");
 }
+
+#[test]
+fn a_signature_inside_an_encrypted_message_with_text_around_it_is_only_partly_signed() {
+    let alice = secret(ALICE, Make::default());
+    let keys = ring(&[&alice]);
+    let sig = packets(&alice, b"data", made(&alice));
+    let whole = crate::verify_inside(&sig, b"data", ALICE, &keys, LATER, true, yes);
+    assert!(whole.coverage.whole);
+    assert!(matches!(whole.outcome, Outcome::Verified(_)), "{:?}", whole.outcome);
+    // Text around the encrypted block, which nobody signed: Valid at best, partly signed.
+    let part = crate::verify_inside(&sig, b"data", ALICE, &keys, LATER, false, yes);
+    assert!(!part.coverage.whole);
+    let Outcome::Valid { why, .. } = part.outcome else { panic!("{:?}", part.outcome) };
+    assert_eq!(why, NotVerified { partly_signed: true, ..NotVerified::default() });
+    // An unverified key keeps its reason and gains the partial one.
+    let part = crate::verify_inside(&sig, b"data", ALICE, &keys, LATER, false, no);
+    let Outcome::Valid { why, .. } = part.outcome else { panic!("{:?}", part.outcome) };
+    assert_eq!(why, NotVerified { partly_signed: true, key_unverified: true, ..NotVerified::default() });
+}

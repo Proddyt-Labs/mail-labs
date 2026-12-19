@@ -97,6 +97,7 @@ pub fn take_again(mb: &mut Mailbox, id: Id, mut read: Message) {
         read.original = None;
         no_room = needs.max(1);
     }
+    let keeps_header = mb.message(id).is_some_and(|m| mb.keeps_header_as_it_came(m.account));
     let Ok(m) = mb.message_mut(id) else { return };
     (m.refetch, m.refetched) = (false, true);
     let wanted = std::mem::take(&mut m.original_wanted);
@@ -139,6 +140,12 @@ pub fn take_again(mb: &mut Mailbox, id: Id, mut read: Message) {
     names(&mut m.reply_to, read.reply_to);
     m.body = read.body;
     m.hidden_text = read.hidden_text;
+    // The lines of its header read into it, for a rule with words in the header: from the same
+    // header, for a message read before they were kept, while a rule of its account looks for
+    // words in the header (#566).
+    if m.read_header.is_empty() && keeps_header {
+        (m.read_header, m.read_header_cut) = (read.read_header, read.read_header_cut);
+    }
     // What it is now is all of it: nothing the mailbox kept on disk of its preview is its body.
     m.kept = None;
     // Digitally signed or Encrypted: the bytes it came as (#30), unless a part was removed here:
@@ -190,11 +197,13 @@ pub(crate) fn refused(m: &mut Message, too_large: bool, now: Timestamp) {
 const LONGEST_WAIT: Timestamp = 4 * 60 * 60;
 
 /// Take in what a folder's delta says of messages downloaded again. `by_uid` finds a message of
-/// the folder by its UID.
-pub fn take_in(mb: &mut Mailbox, delta: &mut FolderDelta, now: Timestamp, by_uid: impl Fn(u32) -> Option<Id>) {
+/// the folder by its UID. Answers the messages taken in again whole.
+pub fn take_in(mb: &mut Mailbox, delta: &mut FolderDelta, now: Timestamp, by_uid: impl Fn(u32) -> Option<Id>) -> Vec<Id> {
+    let mut took = Vec::new();
     for read in std::mem::take(&mut delta.refetched) {
         if let Some(id) = by_uid(read.uid) {
             take_again(mb, id, read);
+            took.push(id);
         }
     }
     let too_large = std::mem::take(&mut delta.refetch_too_large);
@@ -215,4 +224,5 @@ pub fn take_in(mb: &mut Mailbox, delta: &mut FolderDelta, now: Timestamp, by_uid
             (m.refetch, m.refetched) = (false, true);
         }
     }
+    took
 }

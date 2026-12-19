@@ -59,6 +59,43 @@ fn mail_before(a: &MailApp) -> (serde_json::Value, serde_json::Value) {
     (serde_json::to_value(&a.session.mailbox.messages).unwrap(), serde_json::to_value(&a.session.mailbox.folders).unwrap())
 }
 
+#[test]
+fn google_actions_preserve_unsaved_desktop_alert_changes() {
+    for reconnect in [false, true] {
+        let (mut a, id, _) = existing_google_password_account();
+        if reconnect {
+            a.execute(
+                "account.edit",
+                json!({"id": id, "auth": "oauth2", "provider": "google", "clientId": "synthetic-native.apps.googleusercontent.com"}),
+            )
+            .unwrap();
+        }
+        let requested = sign_ins(&mut a, None);
+        let mut w = AccountSetup::open(&a, &json!({"id": id})).unwrap();
+        assert!(w.unchanged());
+        let (was, on) = w.desktop_mail_alerts.unwrap();
+        w.desktop_mail_alerts = Some((was, !on));
+        if reconnect {
+            w.start_google_reconnect(&mut a);
+        } else {
+            w.start_google_conversion(&mut a);
+        }
+        assert!(!w.waiting, "an unsaved alert change must block Google sign-in");
+        assert!(requested.lock().unwrap().is_empty());
+        assert!(w.error.contains("Save or discard"), "{}", w.error);
+        assert!(!w.unchanged());
+        w.desktop_mail_alerts = Some((was, on));
+        assert!(w.unchanged());
+        if reconnect {
+            w.start_google_reconnect(&mut a);
+        } else {
+            w.start_google_conversion(&mut a);
+        }
+        assert!(w.waiting, "an unchanged alert setting must allow Google sign-in: {}", w.error);
+        assert_eq!(requested.lock().unwrap().len(), 1);
+    }
+}
+
 fn tokens(email: &str) -> SignedIn {
     SignedIn {
         email: email.into(),
@@ -402,6 +439,20 @@ fn existing_gmail_account_converts_only_after_explicit_same_identity_sign_in() {
 }
 
 #[test]
+fn conversion_waits_for_unsaved_sender_addresses() {
+    // A switch closes the dialog without saving: sender addresses typed and not saved would go.
+    let (mut a, id, _store) = existing_google_password_account();
+    let requested = sign_ins(&mut a, None);
+    let mut w = AccountSetup::open(&a, &json!({"id":id})).unwrap();
+    w.senders.as_mut().unwrap().rows.push(senders::Row { email: "alias@example.org".into(), ..Default::default() });
+    assert!(!w.act(&mut a, Action::ConvertToGoogle));
+    assert_eq!(w.page, Page::Settings);
+    assert!(w.error.contains("Save or discard"), "{}", w.error);
+    assert!(requested.lock().unwrap().is_empty());
+    assert!(a.session.mailbox.account(id).unwrap().oauth.is_none());
+}
+
+#[test]
 fn conversion_waits_for_an_unsaved_colour() {
     // A switch closes the dialog without saving: a colour picked and not saved would go (#893).
     let (mut a, id, _store) = existing_google_password_account();
@@ -415,4 +466,110 @@ fn conversion_waits_for_an_unsaved_colour() {
     assert!(requested.lock().unwrap().is_empty());
     assert!(a.session.mailbox.account(id).unwrap().oauth.is_none());
     assert_eq!(a.session.mailbox.account(id).unwrap().color, was);
+}
+
+/// A Switch to Google sign-in whose account was removed before Google answered: what it brought
+/// is revoked, never left at Google unsaid (#2427).
+#[test]
+fn a_conversion_answering_after_its_account_was_removed_is_revoked() {
+    let (mut a, id, _) = existing_google_password_account();
+    let held: Arc<Mutex<Vec<std::sync::mpsc::Sender<Result<SignedIn, String>>>>> = Default::default();
+    let keep = held.clone();
+    a.services.sign_in = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        keep.lock().unwrap().push(tx);
+        rx
+    }));
+    let sent: Arc<Mutex<Vec<String>>> = Default::default();
+    let recorded = sent.clone();
+    a.services.revoke_google = Some(Box::new(move |token| {
+        recorded.lock().unwrap().push(token);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(true).unwrap();
+        rx
+    }));
+    let mut w = AccountSetup::open(&a, &json!({"id":id})).unwrap();
+    assert!(!w.act(&mut a, Action::ConvertToGoogle));
+    assert_eq!(held.lock().unwrap().len(), 1);
+    a.execute("account.remove", json!({"id": id})).unwrap();
+    held.lock().unwrap()[0].send(Ok(tokens("owner@example.org"))).unwrap();
+    a.poll_sign_in();
+    w.poll_sign_in(&mut a);
+    assert!(w.error.contains("removed"), "{}", w.error);
+    // Its access token too (#2633).
+    assert_eq!(*sent.lock().unwrap(), vec!["synthetic-access-token".to_string(), "synthetic-refresh-token".to_string()]);
+}
+
+/// A late answer is judged by the Google client its page was opened with: another account that
+/// still signs in as that user with that client keeps its grant, whatever client is chosen since
+/// (#2427).
+#[test]
+fn a_late_answer_is_judged_by_the_client_the_sign_in_started_with() {
+    let (mut a, id, _) = existing_google_password_account();
+    let held: Arc<Mutex<Vec<std::sync::mpsc::Sender<Result<SignedIn, String>>>>> = Default::default();
+    let keep = held.clone();
+    a.services.sign_in = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        keep.lock().unwrap().push(tx);
+        rx
+    }));
+    let sent: Arc<Mutex<Vec<String>>> = Default::default();
+    let recorded = sent.clone();
+    a.services.revoke_google = Some(Box::new(move |token| {
+        recorded.lock().unwrap().push(token);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(true).unwrap();
+        rx
+    }));
+    let mut w = AccountSetup::open(&a, &json!({"id":id})).unwrap();
+    assert!(!w.act(&mut a, Action::ConvertToGoogle));
+    let mut other = a.session.mailbox.account(id).unwrap().clone();
+    other.id = id + 1000;
+    other.oauth = Some(mailcraft_model::OAuth {
+        provider: mailcraft_model::OAuthProvider::Google,
+        client_id: "synthetic-native.apps.googleusercontent.com".into(),
+        ..Default::default()
+    });
+    a.session.mailbox.accounts.push(other);
+    a.ui.google_client_id = "synthetic-other.apps.googleusercontent.com".into();
+    a.execute("account.remove", json!({"id": id})).unwrap();
+    held.lock().unwrap()[0].send(Ok(tokens("owner@example.org"))).unwrap();
+    a.poll_sign_in();
+    w.poll_sign_in(&mut a);
+    assert!(w.error.contains("removed"), "{}", w.error);
+    assert!(sent.lock().unwrap().is_empty(), "the remaining account's grant is kept");
+}
+
+/// A late answer for a user another account still signs in as with the client of the moment is
+/// kept: that account's grant may be of the client the sign-in started with (#2427).
+#[test]
+fn a_late_answer_for_a_user_still_signed_in_with_the_default_client_is_kept() {
+    let (mut a, id, _) = existing_google_password_account();
+    let held: Arc<Mutex<Vec<std::sync::mpsc::Sender<Result<SignedIn, String>>>>> = Default::default();
+    let keep = held.clone();
+    a.services.sign_in = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        keep.lock().unwrap().push(tx);
+        rx
+    }));
+    let sent: Arc<Mutex<Vec<String>>> = Default::default();
+    let recorded = sent.clone();
+    a.services.revoke_google = Some(Box::new(move |token| {
+        recorded.lock().unwrap().push(token);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(true).unwrap();
+        rx
+    }));
+    let mut w = AccountSetup::open(&a, &json!({"id":id})).unwrap();
+    assert!(!w.act(&mut a, Action::ConvertToGoogle));
+    let mut other = a.session.mailbox.account(id).unwrap().clone();
+    other.id = id + 1000;
+    other.oauth = Some(mailcraft_model::OAuth { provider: mailcraft_model::OAuthProvider::Google, ..Default::default() });
+    a.session.mailbox.accounts.push(other);
+    a.ui.google_client_id = "synthetic-other.apps.googleusercontent.com".into();
+    a.execute("account.remove", json!({"id": id})).unwrap();
+    held.lock().unwrap()[0].send(Ok(tokens("owner@example.org"))).unwrap();
+    a.poll_sign_in();
+    w.poll_sign_in(&mut a);
+    assert!(sent.lock().unwrap().is_empty(), "a grant that may be the remaining account's is kept");
 }

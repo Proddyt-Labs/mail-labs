@@ -9,15 +9,17 @@
 //! Either way the bytes are hostile, so everything is capped: how large a file is looked at, how
 //! large a picture is decoded, how much memory decoding may take, how large a texture is made,
 //! how many are kept. A picture that is too large, damaged or of a kind that isn't decoded (PNG,
-//! JPEG, GIF and WebP are; one that moves shows its first frame) is a placeholder, not an error.
+//! JPEG, GIF and WebP are; one that moves shows its first frame; an SVG drawing is drawn, by
+//! [`super::svg`], with nothing it refers to loaded, on a thread of its own) is a placeholder,
+//! not an error.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use mailcraft_model::{Attachment, Message};
+use super::svg;
 
 /// Largest attached picture that is looked at, in bytes.
-pub const MAX_PICTURE_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_PICTURE_BYTES: usize = mailcraft_model::shown::MAX_PICTURE_BYTES;
 
 /// Longest side of a picture that is decoded, in pixels.
 pub const MAX_PICTURE_SIDE: u32 = 16_384;
@@ -35,9 +37,12 @@ pub const MAX_TEXTURE_SIDE: u32 = 8_192;
 pub const MAX_TEXTURE_PIXELS: u64 = 8_000_000;
 
 /// Most pictures kept, and the most memory their textures may take, in bytes. The least recently
-/// shown go first.
+/// shown go first; what is on screen is never let go of for another, and a picture past these
+/// once that is done is a stand-in. So the count stays at what one screen of a newsletter may show
+/// at once (rows of small pictures), and the bytes hold two of the largest textures
+/// ([`MAX_TEXTURE_PIXELS`], 32 MB each) with a screen of others beside them.
 pub const CACHE_PICTURES: usize = 64;
-pub const CACHE_BYTES: usize = 160 * 1024 * 1024;
+pub const CACHE_BYTES: usize = 96 * 1024 * 1024;
 
 /// Seconds without a picture being shown after which the textures are let go.
 const IDLE_SECONDS: f64 = 5.0;
@@ -46,13 +51,14 @@ const IDLE_SECONDS: f64 = 5.0;
 const WIDTH_STEP: u32 = 64;
 
 /// Most different pictures of one message that are shown; the rest are placeholders.
-pub const MAX_PICTURES_PER_MESSAGE: usize = 200;
+pub const MAX_PICTURES_PER_MESSAGE: usize = mailcraft_html::MAX_PICTURES;
 
 /// Most pictures from the web that are kept, and the most their bytes (as they came) may take.
 /// The least recently shown go first. Nothing of them is written to disk from here (the host
 /// may keep what it downloaded, for the next start: `Services::picture_cache`).
-pub const REMOTE_PICTURES: usize = 300;
-pub const REMOTE_BYTES: usize = 96 * 1024 * 1024;
+/// (Those of a message on screen are kept whatever these say: each is asked for at every frame.)
+pub const REMOTE_PICTURES: usize = 150;
+pub const REMOTE_BYTES: usize = 48 * 1024 * 1024;
 
 /// The frame the window is at: the main window's count, whichever window is being laid out, so
 /// that what was shown last can be told in all of them alike.
@@ -67,42 +73,9 @@ pub fn is_remote(src: &str) -> bool {
     ["http://", "https://"].iter().any(|scheme| src.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)))
 }
 
-/// The attachment a `cid:` address refers to. The address is compared with each part's
-/// `Content-ID` as written, then with `%xx` decoded, then without regard to letter case.
-pub fn attachment<'a>(message: &'a Message, src: &str) -> Option<&'a Attachment> {
-    let src = src.trim();
-    let id = src.get(..4).filter(|scheme| scheme.eq_ignore_ascii_case("cid:")).and_then(|_| src.get(4..))?;
-    let id = id.trim().trim_start_matches('<').trim_end_matches('>');
-    if id.is_empty() {
-        return None;
-    }
-    let decoded = percent_decode(id);
-    let parts = || message.attachments.iter().filter(|a| !a.content_id.is_empty());
-    parts()
-        .find(|a| a.content_id == id)
-        .or_else(|| parts().find(|a| a.content_id == decoded))
-        .or_else(|| parts().find(|a| a.content_id.eq_ignore_ascii_case(id) || a.content_id.eq_ignore_ascii_case(&decoded)))
-}
-
-/// `%40` and the like decoded; anything that isn't a valid escape, or doesn't give UTF-8, is left.
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while let Some(&b) = bytes.get(i) {
-        let escape = (b == b'%').then(|| text.get(i + 1..i + 3)).flatten().and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match escape {
-            Some(byte) => {
-                out.push(byte);
-                i += 3;
-            }
-            None => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+/// The attachment a `cid:` address refers to ([`mailcraft_model::shown::part`]).
+pub fn attachment<'a>(message: &'a mailcraft_model::Message, src: &str) -> Option<&'a mailcraft_model::Attachment> {
+    mailcraft_model::shown::part(message, src)
 }
 
 /// The kinds of picture shown, by what their bytes are: in a message (and in a signature), and
@@ -130,10 +103,28 @@ fn reader<'a>(data: &'a [u8], kinds: &[image::ImageFormat]) -> Option<image::Ima
     Some(reader)
 }
 
-/// A picture's size in pixels, from its header alone. `None` for bytes that are not a picture
-/// that is decoded here, and for one over the caps.
+/// A picture's size in pixels, from its header alone (a drawing's, from the drawing read and
+/// weighed: [`svg::probe`], which can take long on a hostile one: where the window's thread is
+/// the caller, [`Pictures`] reads a drawing apart instead). `None` for bytes that are not a
+/// picture that is decoded here, and for one over the caps.
 pub fn probe(data: &[u8]) -> Option<[u32; 2]> {
+    if svg::is_svg(data) {
+        return svg::probe(data).map(|drawing| drawing.size);
+    }
     probe_as(data, KINDS)
+}
+
+/// [`probe`] for raster pictures only: an SVG drawing is `None`. For a caller on the window's
+/// thread that has no thread of its own to read a drawing on (the pictures of attachments).
+pub fn probe_raster(data: &[u8]) -> Option<[u32; 2]> {
+    probe_as(data, KINDS)
+}
+
+/// Whether bytes that came from the web may be a picture, as the window can tell without reading
+/// a drawing (that is done on a thread of its own, [`Pictures`]): a raster picture is probed, a
+/// drawing is one by how it begins and within [`svg::MAX_SVG_BYTES`].
+pub fn seems_a_picture(data: &[u8]) -> bool {
+    if svg::is_svg(data) { data.len() <= svg::MAX_SVG_BYTES } else { probe_as(data, KINDS).is_some() }
 }
 
 /// [`probe`], for a sender's picture: a web site's icon (ICO) too.
@@ -158,8 +149,17 @@ fn kept_size(size: [u32; 2], max_side: u32, max_width: u32) -> [u32; 2] {
     [(w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32]
 }
 
-/// Decode a picture, scaled down to fit a texture. `None` when it cannot be decoded.
+/// Decode a picture, scaled down to fit a texture (a drawing is drawn at the width it is shown,
+/// [`svg::kept_size`]). `None` when it cannot be decoded.
 pub fn decode(data: &[u8], max_side: u32, max_width: u32) -> Option<egui::ColorImage> {
+    if svg::is_svg(data) {
+        return svg::decode(data, max_side, max_width);
+    }
+    decode_as(data, max_side, max_width, KINDS)
+}
+
+/// [`decode`] for raster pictures only: an SVG drawing is `None` (see [`probe_raster`]).
+pub fn decode_raster(data: &[u8], max_side: u32, max_width: u32) -> Option<egui::ColorImage> {
     decode_as(data, max_side, max_width, KINDS)
 }
 
@@ -178,12 +178,37 @@ fn decode_as(data: &[u8], max_side: u32, max_width: u32, kinds: &[image::ImageFo
     (rgba.as_raw().len() == size[0].checked_mul(size[1])?.checked_mul(4)?).then(|| egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
+/// A picture's pixels for the clipboard: width, height and RGBA bytes. `None` for bytes that
+/// are not a picture the pane shows, one with a side over [`crate::MAX_PICTURE_SIDE`] (by its
+/// header and by the frame decoded), and one whose decoder fails or panics. The only way a
+/// picture is decoded for the clipboard.
+pub fn picture_rgba(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let side = crate::MAX_PICTURE_SIDE;
+    let fits = |w: u32, h: u32| w >= 1 && h >= 1 && usize::try_from(w).is_ok_and(|w| w <= side) && usize::try_from(h).is_ok_and(|h| h <= side);
+    // (Raster only: a drawing is read apart, never here, and is not copied as pixels.)
+    let [w, h] = probe_raster(data)?;
+    if !fits(w, h) {
+        return None;
+    }
+    // A decoder is somebody else's code reading hostile bytes: should it panic, that is a damaged picture.
+    let decoded = std::panic::catch_unwind(|| reader(data, KINDS).and_then(|r| r.decode().ok())).ok().flatten()?;
+    let rgba = decoded.into_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    let (width, height) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
+    (fits(w, h) && rgba.as_raw().len() == width.checked_mul(height)?.checked_mul(4)?).then(|| (width, height, rgba.into_raw()))
+}
+
 /// What is known of one attachment as a picture.
 struct Entry {
     /// The bytes. Kept so that the address they are at stays theirs while the entry lives.
     data: Arc<Vec<u8>>,
     /// Its size in pixels; `None` when it is not a picture that can be shown.
     size: Option<[u32; 2]>,
+    /// What it is as a drawing, when it is an SVG one: it is drawn at the size it is shown.
+    drawing: Option<svg::Drawing>,
+    /// An SVG drawing that is not read yet (its read is done on a thread of its own, never on the
+    /// window's): it has no size until it is.
+    unread: bool,
     texture: Option<egui::TextureHandle>,
     /// It was tried and could not be decoded.
     failed: bool,
@@ -269,7 +294,7 @@ pub fn not_a_picture(data: &[u8]) -> &'static str {
         tl!("it is a kind of picture that can't be shown here")
     } else {
         match text() {
-            (_, true) => tl!("it is a drawing of a kind that isn't shown (SVG)"),
+            (_, true) => tl!("it is a drawing (SVG) that is damaged or can't be shown"),
             (true, false) => tl!("the server sent a web page instead of a picture"),
             _ => tl!("what the server sent is not a picture"),
         }
@@ -284,12 +309,39 @@ pub struct Pictures {
     decoded_in: Option<u64>,
     /// The time (egui's, in seconds) at which a texture was last asked for.
     asked_at: Option<f64>,
-    /// How many pictures have been decoded.
+    /// How many pictures have been decoded, or drawings read.
     #[cfg(test)]
     decodes: usize,
     /// Pictures from the web, by their address as the message wrote it.
     remote: HashMap<Arc<str>, RemoteEntry>,
+    /// The SVG drawing being read or drawn on a thread of its own, if any: one at a time, never
+    /// on the window's thread.
+    drawing: Option<Drawn>,
+    /// The thread of a drawing given up on after [`DRAWING_PATIENCE`] that has not finished yet:
+    /// no other drawing is begun until it has, so drawings that take long never run side by side.
+    given_up: Option<std::sync::mpsc::Receiver<Done>>,
+    /// How many drawings have been read (so that a layout that waited for one is made again).
+    reads: u64,
 }
+
+/// What the thread of a drawing brings: the drawing as read (`None`, it is not one that is
+/// shown), or its picture (`None`, it can't be drawn).
+pub(crate) enum Done {
+    Read(Option<svg::Drawing>),
+    Drawn(Option<egui::ColorImage>),
+}
+
+/// A drawing being read or drawn apart: whose bytes, and where what it comes to comes.
+struct Drawn {
+    data: Arc<Vec<u8>>,
+    answer: std::sync::mpsc::Receiver<Done>,
+    /// When it was begun (egui's time, in seconds).
+    since: f64,
+}
+
+/// Seconds a drawing may take on its thread before it is given up as a broken picture (the thread
+/// finishes by itself, and what it brings is let go; the next drawing waits for that).
+const DRAWING_PATIENCE: f64 = 10.0;
 
 impl Pictures {
     /// The window's pictures.
@@ -312,7 +364,11 @@ impl Pictures {
                 }
                 None => {
                     self.forget_unheld();
-                    self.entries.push(Entry { data: data.clone(), size: probe(data), texture: None, failed: false, used: frame });
+                    // A drawing is read apart (`Pictures::begin_read`); what is decoded here is a raster
+                    // picture's header.
+                    let unread = svg::is_svg(data);
+                    let size = if unread { None } else { probe(data) };
+                    self.entries.push(Entry { data: data.clone(), size, drawing: None, unread, texture: None, failed: false, used: frame });
                     self.entries.len() - 1
                 }
             },
@@ -329,6 +385,18 @@ impl Pictures {
         size
     }
 
+    /// Whether an attachment is an SVG drawing that is still being read, on a thread of its own: it
+    /// has no size yet, and is no broken picture.
+    pub fn is_reading(&mut self, data: &Arc<Vec<u8>>, frame: u64) -> bool {
+        self.entry(data, frame).is_some_and(|e| e.unread)
+    }
+
+    /// How many drawings have been read: a layout that had to do without one is made again when
+    /// it grows.
+    pub fn reads(&self) -> u64 {
+        self.reads
+    }
+
     /// What became of the picture at `url`, when it was asked for; a message on screen is asking.
     pub fn remote(&mut self, url: &str, frame: u64) -> Option<Remote> {
         let entry = self.remote.get_mut(url)?;
@@ -339,6 +407,15 @@ impl Pictures {
     /// The same, for the curious: it does not count as being shown.
     pub fn remote_peek(&self, url: &str) -> Option<&Remote> {
         self.remote.get(url).map(|entry| &entry.state)
+    }
+
+    /// The pictures from the web that have come, by their address (a print takes them as they
+    /// are: nothing is fetched to print).
+    pub fn remote_ready(&self) -> impl Iterator<Item = (&str, &Arc<Vec<u8>>)> {
+        self.remote.iter().filter_map(|(url, entry)| match &entry.state {
+            Remote::Ready(data) => Some((url.as_ref(), data)),
+            Remote::Failed(_) => None,
+        })
     }
 
     /// Forget what became of the picture at `url` when it failed, so that it is asked for
@@ -354,6 +431,16 @@ impl Pictures {
     /// Forget every picture from the web that is kept: they are asked for again when wanted.
     pub fn forget_remote(&mut self) {
         self.remote.clear();
+    }
+
+    /// Let go of every picture kept, its texture and what it was decoded from, and of the
+    /// pictures from the web (the window is out of sight, [`crate::out_of_sight`]): each is made
+    /// again, and asked for again, when it is next shown.
+    pub fn let_go(&mut self) {
+        self.entries.clear();
+        self.remote.clear();
+        self.decoded_in = None;
+        self.asked_at = None;
     }
 
     /// Keep what became of the picture at `url`.
@@ -382,15 +469,24 @@ impl Pictures {
     pub fn texture(&mut self, ctx: &egui::Context, data: &Arc<Vec<u8>>, shown: egui::Vec2) -> Picture {
         let frame = frame(ctx);
         self.asked_at = Some(ctx.input(|i| i.time));
+        self.settle(ctx);
         let busy = self.decoded_in == Some(frame);
         if self.entry(data, frame).is_none() {
             return Picture::Failed;
         }
+        // A drawing just met is begun to be read.
+        self.begin_read(ctx);
         let Some(index) = self.entries.iter().position(|e| Arc::ptr_eq(&e.data, data)) else { return Picture::Failed };
-        let (size, failed, have) = match self.entries.get(index) {
-            Some(e) => (e.size, e.failed, e.texture.clone()),
+        let (size, drawing, failed, have, unread) = match self.entries.get(index) {
+            Some(e) => (e.size, e.drawing, e.failed, e.texture.clone(), e.unread),
             None => return Picture::Failed,
         };
+        if unread {
+            // A drawing being read apart (it was let go and is wanted again): looked at again in a
+            // while, whether it has come or not.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return have.map_or(Picture::Pending, Picture::Ready);
+        }
         let ready = |have: Option<egui::TextureHandle>| have.map_or(Picture::Failed, Picture::Ready);
         let Some(size) = size.filter(|_| !failed) else { return ready(have) };
         let max_side = u32::try_from(ctx.input(|i| i.max_texture_side)).unwrap_or(MAX_TEXTURE_SIDE);
@@ -402,7 +498,10 @@ impl Pictures {
         let points = if points.is_finite() { points.clamp(1.0, super::MAX_BODY_WIDTH) } else { 1.0 };
         let wanted = (points * ctx.pixels_per_point()).ceil().clamp(1.0, MAX_TEXTURE_SIDE as f32) as u32;
         let wanted = wanted.div_ceil(WIDTH_STEP).saturating_mul(WIDTH_STEP).min(MAX_TEXTURE_SIDE);
-        let [kw, kh] = kept_size(size, max_side, wanted);
+        let [kw, kh] = match &drawing {
+            Some(drawing) => svg::kept_size(drawing, max_side, wanted),
+            None => kept_size(size, max_side, wanted),
+        };
         if have.as_ref().is_some_and(|t| t.size()[0] >= usize::try_from(kw).unwrap_or(usize::MAX)) {
             return ready(have);
         }
@@ -415,6 +514,9 @@ impl Pictures {
         let cost = usize::try_from(kw).unwrap_or(usize::MAX).saturating_mul(usize::try_from(kh).unwrap_or(usize::MAX)).saturating_mul(4);
         if bytes.saturating_add(cost) > CACHE_BYTES || (have.is_none() && textures >= CACHE_PICTURES) {
             return ready(have);
+        }
+        if drawing.is_some() {
+            return self.draw_apart(ctx, index, max_side, wanted, have);
         }
         if busy {
             return have.map_or(Picture::Pending, Picture::Ready);
@@ -440,12 +542,134 @@ impl Pictures {
         picture
     }
 
+    /// Draw the SVG drawing of entry `index` on a thread of its own, unless one is being read or
+    /// drawn already (this one or another: one at a time); meanwhile the picture is what it has, or
+    /// pending. A drawing is never read or drawn on the window's thread, so one that takes long
+    /// holds up the other drawings, never the window. Where there are no threads (the browser) it
+    /// can't be drawn.
+    fn draw_apart(&mut self, ctx: &egui::Context, index: usize, max_side: u32, wanted: u32, have: Option<egui::TextureHandle>) -> Picture {
+        let waiting = have.map_or(Picture::Pending, Picture::Ready);
+        if self.drawing.is_some() || self.given_up.is_some() {
+            // Looked at again in a while, whether it comes or not.
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return waiting;
+        }
+        let Some(entry) = self.entries.get_mut(index) else { return Picture::Failed };
+        let (sender, answer) = std::sync::mpsc::channel();
+        let (bytes, repaint) = (entry.data.clone(), ctx.clone());
+        let drawn = std::thread::Builder::new().name("mailcraft-svg".into()).stack_size(8 * 1024 * 1024).spawn(move || {
+            // The window may be gone, and nobody waiting: nothing to do about it.
+            let _ = sender.send(Done::Drawn(svg::decode(&bytes, max_side, wanted)));
+            repaint.request_repaint();
+        });
+        if drawn.is_err() {
+            entry.failed = true;
+            entry.texture = None;
+            return Picture::Failed;
+        }
+        self.drawing = Some(Drawn { data: entry.data.clone(), answer, since: ctx.input(|i| i.time) });
+        #[cfg(test)]
+        {
+            self.decodes += 1;
+        }
+        waiting
+    }
+
+    /// Take in the drawing read or drawn apart, once it is: what it is, or its texture, for its
+    /// entry (still there by those bytes, or the same bytes anew), or that it can't be shown; give
+    /// it up as one that can't once it has taken [`DRAWING_PATIENCE`]; and begin reading the next
+    /// drawing that is not read yet.
+    fn settle(&mut self, ctx: &egui::Context) {
+        self.settle_at(ctx, ctx.input(|i| i.time));
+        self.begin_read(ctx);
+    }
+
+    /// Begin reading the first drawing that is not read yet, on a thread of its own, unless one is
+    /// being read or drawn already. The read (the XML, usvg's tree and the stroking it does for
+    /// bounds) is the part that can take long on a hostile drawing, so it is never done on the
+    /// window's thread.
+    fn begin_read(&mut self, ctx: &egui::Context) {
+        if self.drawing.is_some() || self.given_up.is_some() {
+            return;
+        }
+        let Some(entry) = self.entries.iter_mut().find(|e| e.unread) else { return };
+        let (sender, answer) = std::sync::mpsc::channel();
+        let (bytes, repaint) = (entry.data.clone(), ctx.clone());
+        let read = std::thread::Builder::new().name("mailcraft-svg".into()).stack_size(8 * 1024 * 1024).spawn(move || {
+            // The window may be gone, and nobody waiting: nothing to do about it.
+            let _ = sender.send(Done::Read(svg::probe(&bytes)));
+            repaint.request_repaint();
+        });
+        if read.is_err() {
+            // No threads (or no more of them): it can't be read.
+            entry.unread = false;
+            entry.failed = true;
+            self.reads += 1;
+            return;
+        }
+        self.drawing = Some(Drawn { data: entry.data.clone(), answer, since: ctx.input(|i| i.time) });
+        #[cfg(test)]
+        {
+            self.decodes += 1;
+        }
+    }
+
+    /// [`Pictures::settle`] at the time `now` (egui's, in seconds).
+    fn settle_at(&mut self, ctx: &egui::Context, now: f64) {
+        // A thread given up on is waited for until it has finished: it has sent what it drew, or
+        // it is gone.
+        if self.given_up.as_ref().is_some_and(|answer| !matches!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))) {
+            self.given_up = None;
+        }
+        let Some(drawn) = self.drawing.take() else { return };
+        let done = match drawn.answer.try_recv() {
+            Ok(done) => Some(done),
+            Err(std::sync::mpsc::TryRecvError::Empty) if now - drawn.since <= DRAWING_PATIENCE => {
+                self.drawing = Some(drawn);
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // Given up on, its thread still running: it holds the next drawing back.
+                self.given_up = Some(drawn.answer);
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let data = drawn.data;
+        let entry = match self.entries.iter().position(|e| Arc::ptr_eq(&e.data, &data)) {
+            Some(index) => self.entries.get_mut(index),
+            None => self.entries.iter_mut().find(|e| e.data.len() == data.len() && e.data == data),
+        };
+        let Some(entry) = entry else { return };
+        match done {
+            Some(Done::Read(read)) => {
+                // What it is, or that it is not shown.
+                entry.unread = false;
+                entry.size = read.map(|d| d.size);
+                entry.drawing = read;
+                entry.failed = read.is_none();
+                self.reads += 1;
+            }
+            Some(Done::Drawn(Some(image))) => entry.texture = Some(ctx.load_texture("mailcraft-inline-picture", image, egui::TextureOptions::LINEAR)),
+            // It can't be drawn, or its thread took too long or is gone (a drawing not read by
+            // then is not shown either).
+            Some(Done::Drawn(None)) | None => {
+                self.reads += u64::from(entry.unread);
+                entry.unread = false;
+                entry.failed = true;
+                entry.texture = None;
+            }
+        }
+    }
+
     /// At the end of a frame: once no picture has been asked for for [`IDLE_SECONDS`] (no message
     /// with pictures is shown), let go of every texture; they are made again when wanted. Until
     /// then the cache is bounded by [`CACHE_BYTES`] and [`CACHE_PICTURES`] alone, so scrolling
     /// away from a picture and back does not decode it again. Nothing repaints an idle window, so
     /// one is asked for when the time is up.
     pub fn release_unseen(&mut self, ctx: &egui::Context) {
+        // A drawing that has come is taken in (or let go) even when no picture is asked for.
+        self.settle(ctx);
         let now = ctx.input(|i| i.time);
         if self.release_at(now) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(IDLE_SECONDS + 1.0));
@@ -500,6 +724,23 @@ impl Pictures {
         self.decodes
     }
 
+    /// The drawing being drawn apart is answered through the sender this returns, as its thread
+    /// would answer, and not by its thread.
+    #[cfg(test)]
+    pub fn hold_drawing(&mut self) -> Option<std::sync::mpsc::Sender<Done>> {
+        let drawn = self.drawing.as_mut()?;
+        let (sender, answer) = std::sync::mpsc::channel();
+        drawn.answer = answer;
+        Some(sender)
+    }
+
+    /// [`Pictures::settle`] as of `seconds` after the drawing being drawn apart was begun.
+    #[cfg(test)]
+    pub fn settle_after(&mut self, ctx: &egui::Context, seconds: f64) {
+        let since = self.drawing.as_ref().map_or(0.0, |d| d.since);
+        self.settle_at(ctx, since + seconds);
+    }
+
     /// [`Pictures::release_unseen`] as of `seconds` after the last picture was asked for.
     #[cfg(test)]
     pub fn release_after(&mut self, seconds: f64) {
@@ -524,6 +765,7 @@ impl Pictures {
 mod tests {
     use super::*;
     use crate::reading::tests::{gif, jpeg, png, webp};
+    use mailcraft_model::{Attachment, Message};
 
     #[test]
     fn pictures_are_found_by_their_content_id() {
@@ -532,6 +774,10 @@ mod tests {
             attachments: vec![Attachment::new("plain.txt", "text/plain", vec![2]), part("logo@example.org"), part("Image 2@X")],
             ..Message::default()
         };
+        // (The pane finds them as the phone and the attachment list do: `part_for`.)
+        fn attachment<'a>(m: &'a Message, src: &str) -> Option<&'a Attachment> {
+            mailcraft_model::shown::part_for(&m.attachments, src).map(|(_, a)| a)
+        }
         let found = |src: &str| attachment(&m, src).map(|a| a.content_id.as_str());
         assert_eq!(found("cid:logo@example.org"), Some("logo@example.org"));
         assert_eq!(found(" CID:logo@example.org "), Some("logo@example.org"));
@@ -546,8 +792,7 @@ mod tests {
         }
         // A part without a Content-ID is never matched by an empty address.
         assert_eq!(attachment(&m, "cid:"), None);
-        assert_eq!(percent_decode("a%2"), "a%2");
-        assert_eq!(percent_decode("%ff%fe"), "%ff%fe");
+        assert_eq!(found("cid:a%2"), None);
     }
 
     #[test]
@@ -572,8 +817,11 @@ mod tests {
         assert_eq!(said(b""), "the server sent nothing");
         assert_eq!(said(b"<!DOCTYPE html><html><body>Not found</body></html>"), "the server sent a web page instead of a picture");
         assert_eq!(said(b"\r\n  <HTML><head>"), "the server sent a web page instead of a picture");
-        assert_eq!(said(b"<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg'/>"), "it is a drawing of a kind that isn't shown (SVG)");
-        assert_eq!(said(b"<svg viewBox='0 0 1 1'></svg>"), "it is a drawing of a kind that isn't shown (SVG)");
+        assert_eq!(
+            said(b"<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg'/>"),
+            "it is a drawing (SVG) that is damaged or can't be shown"
+        );
+        assert_eq!(said(b"<svg viewBox='0 0 1 1'></svg>"), "it is a drawing (SVG) that is damaged or can't be shown");
         assert_eq!(said(b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf"), "it is a kind of picture that can't be shown here (AVIF or HEIC)");
         assert_eq!(said(b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0"), "it is a kind of picture that can't be shown here");
         assert_eq!(said(b"\0\0\x01\0\x01\0\x10\x10"), "it is a kind of picture that can't be shown here");
@@ -612,7 +860,9 @@ mod tests {
             ("nothing", &b""[..]),
             ("text", b"just some text, not a picture at all"),
             ("a signature and nothing else", b"\x89PNG\r\n\x1a\n"),
-            ("svg", b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"),
+            // An SVG drawing is drawn, what it says runs left out (#565, `svg_tests.rs`); not one
+            // outside SVG's namespace.
+            ("svg of no drawing", b"<svg xmlns='http://www.w3.org/1999/xhtml'><script>alert(1)</script></svg>"),
             ("html", b"<html><img src=https://example.org/x.png></html>"),
             ("bmp", b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x02\0\0\0\x02\0\0\0\x01\0\x18\0\0\0\0\0\x10\0\0\0"),
             ("avif", b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf\0\0\0\xeameta"),

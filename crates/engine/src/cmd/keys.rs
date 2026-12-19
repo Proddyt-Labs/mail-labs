@@ -182,6 +182,9 @@ pub(crate) fn preview(s: &Session, v: &Value) -> Option<Vec<(String, &'static st
     Some(out)
 }
 
+/// Why a certificate with a critical extension that isn't known is refused (RFC 5280 §4.2, #2222).
+const UNKNOWN_CRITICAL: &str = "the certificate has a critical extension that isn't known here, so it isn't used";
+
 /// The Public keys in `bytes`: certificates for mail, else OpenPGP keys. What isn't one is
 /// refused with the reason.
 fn read_keys(bytes: &[u8], now: i64) -> Result<Vec<Found>, crate::CmdError> {
@@ -197,6 +200,10 @@ fn read_keys(bytes: &[u8], now: i64) -> Result<Vec<Found>, crate::CmdError> {
             }
             if !info.for_mail {
                 refused.get_or_insert("the certificate isn't for mail: its key usage or extended key usage is for something else");
+                continue;
+            }
+            if info.unknown_critical {
+                refused.get_or_insert(UNKNOWN_CRITICAL);
                 continue;
             }
             if info.der.len() > MAX_KEY_BYTES {
@@ -285,6 +292,9 @@ pub fn card_key_from(bytes: &[u8]) -> Result<ContactKey, crate::CmdError> {
         }
         if !info.for_mail {
             return Err(fail("the certificate isn't for mail: its key usage or extended key usage is for something else"));
+        }
+        if info.unknown_critical {
+            return Err(fail(UNKNOWN_CRITICAL));
         }
         if info.der.len() > ContactKey::MAX_BYTES {
             return Err(too_large());

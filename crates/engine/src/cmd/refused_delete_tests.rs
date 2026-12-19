@@ -87,7 +87,7 @@ fn there() -> GraphMessage {
     let mut there = GraphMessage {
         subject: "Invoice 42".into(),
         preview: "Please pay invoice 42 by Friday.".into(),
-        has_attachments: true,
+        has_attachments: Some(true),
         ..Default::default()
     };
     there.server = ServerMessage { id: "AAkA1".into(), folder: "in".into(), ..Default::default() };
@@ -211,16 +211,18 @@ fn a_kept_copy_read_back_from_a_file_is_fetched_again_rather_than_believed() {
     let written = serde_json::to_value(&q).unwrap();
     let kept = &written["deleteMessage"]["kept"];
     assert_eq!((kept["unfetched"].clone(), kept["attachments"].clone()), (json!(true), serde_json::Value::Null), "{kept}");
-    assert_eq!(kept["body"]["text"].as_str().unwrap().chars().count(), mailcraft_model::PREVIEW_CHARS);
+    // (What the reading pane shows of it, `Message::shown_text`: its HTML, not the text part beside.)
+    assert_eq!(kept["body"]["text"], "Pay");
     assert!(kept["body"].get("html").is_none_or(serde_json::Value::is_null), "{kept}");
-    // A short text in memory, its HTML on disk: the text is the preview. One that couldn't be
-    // read gives none (the words saying so aren't its text).
+    // A short text in memory, its HTML on disk: no preview, never the text part beside the HTML the
+    // pane shows (GHSA-xh67-66vf-wmp6). One that couldn't be read gives none (the words saying so
+    // aren't its text).
     let mut m = Message { body: Body { text: "Short.".into(), html: None }, ..Default::default() };
     let r = mailcraft_model::ContentRef { sha256: [7; 32], len: 4096 };
     m.kept = Some(Box::new(mailcraft_model::KeptBody { html: Some(r), ..Default::default() }));
     assert!(m.body_is_kept());
     m.to_fetch_again();
-    assert_eq!((m.body.text.as_str(), m.unfetched), ("Short.", true));
+    assert_eq!((m.body.text.as_str(), m.unfetched), ("", true));
     let mut m = Message { body: Body { text: "[unavailable]".into(), html: None }, ..Default::default() };
     m.kept = Some(Box::new(mailcraft_model::KeptBody { text: Some(r), failed: true, ..Default::default() }));
     m.to_fetch_again();

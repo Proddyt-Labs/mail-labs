@@ -29,9 +29,17 @@ mod anchors;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod anchors_nss;
 #[cfg(not(target_arch = "wasm32"))]
+<<<<<<< HEAD
 pub mod calendar_feed;
+=======
+mod autoconfig;
+>>>>>>> upstream/main
 #[cfg(not(target_arch = "wasm32"))]
 mod cert;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dav;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dav_find;
 #[cfg(not(target_arch = "wasm32"))]
 mod discover;
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,7 +61,15 @@ mod http;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod https;
 #[cfg(not(target_arch = "wasm32"))]
+<<<<<<< HEAD
 pub mod keep_auth;
+=======
+pub mod idle;
+#[cfg(test)]
+mod idle_tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod imap_fetch;
+>>>>>>> upstream/main
 #[cfg(not(target_arch = "wasm32"))]
 mod kept;
 #[cfg(not(target_arch = "wasm32"))]
@@ -71,6 +87,8 @@ pub mod report;
 #[cfg(not(target_arch = "wasm32"))]
 mod send;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod subscription;
+#[cfg(not(target_arch = "wasm32"))]
 mod sync;
 #[cfg(not(target_arch = "wasm32"))]
 mod tls;
@@ -80,8 +98,13 @@ mod transport;
 pub mod update;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update_download;
+#[cfg(not(target_arch = "wasm32"))]
+mod xml_text;
 
 // (`cfg(test)` on its own line: that is how clippy knows test code, which may unwrap.)
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod custom_oauth_sync_tests;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod fake;
@@ -125,16 +148,19 @@ mod native {
     use mailcraft_model::Account;
 
     pub use crate::anchors::system_trust_anchors;
+    #[doc(hidden)]
+    pub use crate::autoconfig::read_for_fuzzing as read_autoconfig_for_fuzzing;
     pub use crate::cert::{CertificateFault, CertificateInfo, CertificateProblem, describe as describe_certificate};
-    pub use crate::discover::{discover, discover_at};
+    pub use crate::discover::{PLACES, Places, discover, discover_at};
     pub use crate::dns::{lookup_mx, lookup_mx_at};
     pub use crate::dns_srv::{
-        AutodiscoverTargets, SrvTarget, autodiscover_hosts, autodiscover_hosts_at, autodiscover_targets, autodiscover_targets_at,
-        lookup_autodiscover, lookup_autodiscover_at,
+        AutodiscoverTargets, DavRecords, DavService, SrvTarget, autodiscover_hosts, autodiscover_hosts_at, autodiscover_targets,
+        autodiscover_targets_at, lookup_autodiscover, lookup_autodiscover_at, lookup_dav, lookup_dav_at,
     };
+    pub use crate::imap_fetch::{fetch_imap, fetch_imap_in};
     pub use crate::pinned::pin_check_under_way;
     pub use crate::send::send;
-    pub use crate::sync::{sync, sync_with, token_may_go_to};
+    pub use crate::sync::{sync, sync_with, sync_with_password_retry, token_may_go_to};
 
     /// Whether this build can talk to mail servers.
     pub const AVAILABLE: bool = true;
@@ -219,9 +245,15 @@ mod native {
 
         /// The same error with `secret` (a password, a token) blanked out, should a server have written it back.
         pub(crate) fn without(self, secret: &str) -> NetError {
+            self.without_all(&[secret])
+        }
+
+        /// The same error with every one of `secrets` blanked out at once ([`blank_all`]): one that
+        /// overlaps another leaves no part of either behind (#2426).
+        pub(crate) fn without_all(self, secrets: &[&str]) -> NetError {
             use mailcraft_proto::ProtoError as P;
-            let clean = |text: String| scrub(&text, secret);
-            let blank = |text: Text| text.map_plain(&|said: String| scrub(&said, secret));
+            let clean = |text: String| blank_all(&text, secrets);
+            let blank = |text: Text| text.map_plain(&|said: String| blank_all(&said, secrets));
             match self {
                 NetError::Connect { host, reason } => NetError::Connect { host, reason: blank(reason) },
                 NetError::Tls { host, reason } => NetError::Tls { host, reason: blank(reason) },
@@ -253,6 +285,13 @@ mod native {
             matches!(self, NetError::Proto(mailcraft_proto::ProtoError::Auth(_)))
         }
 
+        /// Whether the mail server refused a token because it doesn't cover mail
+        /// ([`mailcraft_proto::ProtoError::is_scope_missing`]): a renewed token won't either, so
+        /// it isn't renewed for it; the owner signs in again (#1844 review).
+        pub fn is_scope_missing(&self) -> bool {
+            matches!(self, NetError::Proto(e) if e.is_scope_missing())
+        }
+
         /// A Google refresh grant was explicitly revoked or expired; a transient failure
         /// or a denied browser consent must never make us erase an otherwise usable token.
         pub fn is_revoked_google_refresh(&self) -> bool {
@@ -277,6 +316,36 @@ mod native {
         if secret.is_empty() || !text.contains(secret) { text.to_string() } else { text.replace(secret, "***") }
     }
 
+    /// `text` with every one of `hidden` blanked out at once, for a GNOME account's separate
+    /// incoming and outgoing passwords: matched against the original line, so one that overlaps
+    /// another leaves no part of either behind (blanking them one after the other could).
+    pub(crate) fn blank_all(text: &str, hidden: &[&str]) -> String {
+        if !hidden.iter().any(|s| !s.is_empty() && text.contains(*s)) {
+            return text.to_owned();
+        }
+        // A hostile reply can repeat a long credential at almost every offset. In that case
+        // hide the whole line instead of spending unbounded work comparing overlapping matches.
+        let comparison_bytes = hidden.iter().fold(0usize, |total, s| total.saturating_add(s.len()));
+        if text.len().saturating_mul(comparison_bytes) > 32 * 1024 * 1024 {
+            return "***".to_owned();
+        }
+        let mut clean = String::with_capacity(text.len());
+        let mut hidden_until = 0;
+        for (offset, character) in text.char_indices() {
+            let rest = text.get(offset..).unwrap_or_default();
+            let longest = hidden.iter().filter(|s| !s.is_empty() && rest.starts_with(**s)).map(|s| s.len()).max().unwrap_or(0);
+            if longest > 0 {
+                if offset >= hidden_until {
+                    clean.push_str("***");
+                }
+                hidden_until = hidden_until.max(offset.saturating_add(longest));
+            } else if offset >= hidden_until {
+                clean.push(character);
+            }
+        }
+        clean
+    }
+
     /// What an account that signs in with OAuth is told while there is no token for it.
     pub(crate) fn not_signed_in(account: &Account) -> NetError {
         let who: String = account.email.trim().chars().filter(|c| !c.is_control()).take(80).collect();
@@ -288,6 +357,13 @@ mod native {
     /// `secret` is the account's password, or the access token of an account that signs in with
     /// OAuth ([`Account::oauth`]).
     pub fn test_account(account: &Account, secret: &str) -> Result<(), NetError> {
+        test_account_with(account, secret, None)
+    }
+
+    /// [`test_account`], with the password the outgoing server signs in with when it has one of
+    /// its own ([`Account::outgoing_own_sign_in`], #1089). `None` is the account's password only
+    /// when the outgoing server has no sign-in of its own; one that has requires its password.
+    pub fn test_account_with(account: &Account, secret: &str, outgoing_secret: Option<&str>) -> Result<(), NetError> {
         if account.incoming.is_none() && account.outgoing.is_none() {
             return Err(NetError::Config(said!("the account has no mail servers to check")));
         }
@@ -296,7 +372,15 @@ mod native {
             let _ = imap.logout();
         }
         if account.outgoing.is_some() {
-            let smtp = crate::send::open_smtp(account, secret).map_err(|e| e.without(secret))?;
+            // A sign-in of the outgoing server's own is never given the account's password: it is
+            // asked for, rather than sent to a server it was not kept for (#1089).
+            if account.outgoing_own_sign_in && outgoing_secret.is_none() {
+                return Err(NetError::Config(said!("enter a password to sign in")));
+            }
+            let smtp_secret = outgoing_secret.unwrap_or(secret);
+            let smtp =
+                crate::send::open_smtp_configured(account, smtp_secret, &crate::transport::Patience::default(), None, outgoing_secret.is_some())
+                    .map_err(|e| e.without_all(&[secret, smtp_secret]))?;
             let _ = smtp.quit();
         }
         Ok(())
@@ -308,6 +392,10 @@ mod calendar_feed_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod password_tests;
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod dsn_tests;
 
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -331,3 +419,9 @@ mod anchors_nss_tests;
 #[cfg(test)]
 #[cfg(all(unix, not(target_os = "macos")))]
 mod anchors_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod goa_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod imap_password_retry_tests;

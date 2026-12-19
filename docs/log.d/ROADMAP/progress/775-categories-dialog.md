@@ -1,0 +1,1 @@
+| 2026-11-30 | #775: the Categories dialog's Account list (`crates/ui-egui/src/forms.rs`) goes down the folder pane (`Mailbox::account_rows`), each list called by `AccountRow::address_or_name`, where it kept the order the accounts were added in |

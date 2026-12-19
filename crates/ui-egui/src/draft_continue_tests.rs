@@ -53,6 +53,33 @@ fn a_draft_in_the_reading_pane_has_the_bar_and_its_button_opens_it() {
 }
 
 #[test]
+fn continuing_a_draft_keeps_its_html_signature() {
+    let mut h = window(false);
+    let a = h.state_mut();
+    let signature = "<table role='presentation' bgcolor='#c9e4ff'><tr><td>Avery Quinn</td></tr></table>";
+    a.execute("signature.set", json!({"name": "Styled", "text": "Avery Quinn"})).unwrap();
+    a.execute("signature.html", json!({"name": "Styled", "html": signature})).unwrap();
+    a.execute("signature.defaults", json!({"new": "Styled"})).unwrap();
+    a.run("mail.new", json!({"to": "kit@example.org", "subject": "Draft", "body": "Hello Kit"})).unwrap();
+    let compose = a.session.compose.as_ref().unwrap();
+    assert!(compose.signature_html_shown().is_some());
+    let draft = a.run("compose.saveDraft", json!({})).unwrap()["draft"].as_u64().unwrap();
+    a.run("compose.close", json!({})).unwrap();
+    a.execute("signature.html", json!({"name": "Styled", "html": "<b>New default</b>"})).unwrap();
+    a.run("folder.select", json!({"kind": "drafts"})).unwrap();
+    a.run("mail.select", json!({"id": draft})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Continue editing").click();
+    h.run_steps(4);
+
+    let compose = h.state().session.compose.as_ref().unwrap();
+    let shown = compose.signature_html_shown().expect("the saved HTML signature is shown below the editor");
+    assert!(shown.contains("<table") && shown.contains("#c9e4ff") && shown.contains("Avery Quinn"), "{shown}");
+    assert!(!shown.contains("New default"), "{shown}");
+    assert!(h.state().hit.rect("composeSignature", 0).is_some());
+}
+
+#[test]
 fn enter_on_a_selected_draft_opens_it() {
     let mut h = window(true);
     assert!(h.state().session.compose.is_none());

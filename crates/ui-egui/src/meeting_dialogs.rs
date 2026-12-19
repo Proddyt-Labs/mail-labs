@@ -431,7 +431,8 @@ impl ForwardMeeting {
             occurrence: day,
             title: kit::shown(&event.title, 120),
             when,
-            on_server: mailcraft_engine::cmd::remote::keeper(&s.mailbox, &event.origin).is_some(),
+            // (A JMAP account's server and a calendar server forward nothing themselves.)
+            on_server: mailcraft_engine::cmd::remote::acts_itself(&s.mailbox, event),
             guest: event.origin.guest,
             to: p.get("to").and_then(Value::as_str).unwrap_or_default().chars().take(4_000).collect(),
             note: String::new(),

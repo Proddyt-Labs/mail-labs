@@ -82,13 +82,10 @@ fn reply_reply_all_and_forward_carry_the_pictures_written_into_the_original() {
         assert!(pic.inline && pic.mime == "image/png" && pic.data.as_slice() == png(40, 2).as_slice(), "{command}: {pic:?}");
         assert!(pic.content_id.ends_with("@mailcraft.invalid") && !pic.content_id.contains("lumen") && !pic.content_id.contains("avery"), "{pic:?}");
         assert!(pic.name.ends_with(".png") && !pic.name.is_empty());
-        assert!(q.html.contains(&format!("<img src=\"cid:{}\" alt=\"Chart\" width=\"64\">", pic.content_id)), "{command}: {}", q.html);
+        assert!(q.html.contains(&format!("<img src=\"cid:{}\" width=\"64\">", pic.content_id)), "{command}: {}", q.html);
         assert!(!q.html.contains("data:") && q.html.contains("<p>Regards, Rowan</p>"), "{command}: {}", q.html);
-        // The attached logo is carried as before: with the quote for an answer, as an
-        // attachment of the forward.
-        let logo_with_quote = q.pictures.iter().any(|a| a.content_id == "logo@rowan.example");
-        let logo_attached = c.attachments.iter().any(|a| a.content_id == "logo@rowan.example");
-        assert_eq!((logo_with_quote, logo_attached), (command != "mail.forward", command == "mail.forward"), "{command}");
+        assert!(q.pictures.iter().any(|a| a.content_id == "logo@rowan.example"), "{command}");
+        assert!(!c.attachments.iter().any(|a| a.content_id == "logo@rowan.example"), "{command}");
 
         if command == "mail.forward" {
             run(&mut s, "compose.set", json!({"to": "maya@lumen.example"}));
@@ -387,4 +384,164 @@ fn a_reply_to_the_reply_carries_the_pictures_again_once_each() {
     assert_eq!(ids.iter().filter(|c| **c == pic.content_id).count(), 1, "{ids:?}");
     assert_eq!(ids.iter().filter(|c| **c == "logo@rowan.example").count(), 1, "{ids:?}");
     assert_eq!(ids.len(), 2, "{ids:?}");
+}
+
+/// #2424: a forward in Plain Text still carries every part of the original, the pictures its HTML
+/// drew among them, as ordinary attachments (there is no HTML left to show them in place).
+#[test]
+fn a_forward_in_plain_text_carries_the_pictures_as_attachments() {
+    let mut s = session();
+    let id = in_inbox(&mut s, chart_html());
+    run(&mut s, "mail.forward", json!({"id": id}));
+    run(&mut s, "compose.set", json!({"to": "maya@lumen.example"}));
+    let pic = written(compose(&s))[0].clone();
+    run(&mut s, "compose.formatPlain", json!({}));
+    assert_eq!(compose(&s).format, BodyFormat::Plain);
+    let sent = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+    let m = s.mailbox.message(sent).unwrap();
+    assert!(m.body.html.is_none());
+    let mut names: Vec<&str> = m.attachments.iter().map(|a| a.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["figures.pdf", "logo.png", pic.name.as_str()], "{names:?}");
+    assert!(m.attachments.iter().all(|a| !a.inline), "{:?}", m.attachments);
+    let wire = wire(m);
+    assert!(wire.contains("logo.png") && wire.contains(&pic.name), "{wire}");
+}
+
+/// #2424: and kept as a draft in Plain Text first, the forward reopens and sends them all.
+#[test]
+fn a_plain_text_draft_of_the_forward_sends_the_pictures_too() {
+    let mut s = session();
+    let id = in_inbox(&mut s, chart_html());
+    run(&mut s, "mail.forward", json!({"id": id}));
+    run(&mut s, "compose.set", json!({"to": "maya@lumen.example"}));
+    run(&mut s, "compose.formatPlain", json!({}));
+    let d = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": d}));
+    assert_eq!(compose(&s).format, BodyFormat::Plain);
+    let sent = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+    let m = s.mailbox.message(sent).unwrap();
+    assert!(m.body.html.is_none());
+    assert_eq!(m.attachments.len(), 3, "{:?}", m.attachments.iter().map(|a| &a.name).collect::<Vec<_>>());
+    assert!(m.attachments.iter().any(|a| a.name == "logo.png"));
+}
+
+/// #2424: a draft that no longer says what it forwards (the original was deleted before it was
+/// saved) still sends the quote's pictures in Plain Text, rather than losing them.
+#[test]
+fn a_plain_text_draft_whose_original_is_gone_still_sends_the_pictures() {
+    let mut s = session();
+    let id = in_inbox(&mut s, chart_html());
+    run(&mut s, "mail.forward", json!({"id": id}));
+    run(&mut s, "compose.set", json!({"to": "maya@lumen.example"}));
+    run(&mut s, "compose.formatPlain", json!({}));
+    s.mailbox.messages.remove(&id);
+    let d = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    assert!(s.mailbox.message(d).unwrap().answers.is_none());
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": d}));
+    let sent = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+    let m = s.mailbox.message(sent).unwrap();
+    assert_eq!(m.attachments.len(), 3, "{:?}", m.attachments.iter().map(|a| &a.name).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_forward_can_leave_out_its_generated_headers() {
+    let mut s = session();
+    let id = in_inbox(&mut s, chart_html().replace("The figures:", "- The figures:"));
+    run(&mut s, "mail.forward", json!({"id": id}));
+    let before = compose(&s).quote.clone().unwrap();
+    assert!(before.text.contains("kit@lumen.example"));
+    run(&mut s, "compose.removeForwardHeaders", json!({}));
+    let after = compose(&s).quote.as_ref().unwrap();
+    assert_eq!(before.pictures, after.pictures);
+    assert!(after.html.contains("<p>Regards, Rowan</p>"));
+    run(&mut s, "compose.set", json!({"to": "new@example.org"}));
+    let sent = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+    let message = s.mailbox.message(sent).unwrap();
+    for body in [&message.body.text, message.body.html.as_ref().unwrap()] {
+        assert!(body.contains("- The figures:") && body.contains("Regards, Rowan"));
+        for address in ["kit@lumen.example", "rowan@rowan.example"] {
+            assert!(!body.contains(address), "{body}");
+        }
+    }
+}
+
+#[test]
+fn removing_forward_headers_keeps_an_original_leading_rule_after_reopening() {
+    let mut s = session();
+    let original = "<hr><p>Keep me</p>";
+    let id = in_inbox(&mut s, original.into());
+    run(&mut s, "mail.forward", json!({"id": id}));
+    run(&mut s, "compose.removeForwardHeaders", json!({}));
+    let draft = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": draft}));
+    let q = compose(&s).quote.as_ref().unwrap();
+    let expected = mailcraft_html::quote_to_text(original);
+    assert!(expected.starts_with('-'), "{expected:?}");
+    assert!(q.text.contains(expected.trim()), "{:?}", q.text);
+    assert!(!s.enabled("compose.removeForwardHeaders"));
+}
+
+#[test]
+fn removing_forward_headers_cannot_remove_matching_original_markup() {
+    let mut s = session();
+    let original = "<hr style=\"border:none;border-top:solid #E1E1E1 1.0pt\"><div><b>Invoice</b></div><br>\r\n<p>Keep me</p>";
+    let id = in_inbox(&mut s, original.into());
+    run(&mut s, "mail.forward", json!({"id": id}));
+    run(&mut s, "compose.removeForwardHeaders", json!({}));
+    assert!(!s.enabled("compose.removeForwardHeaders"));
+    let draft = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": draft}));
+    assert!(!s.enabled("compose.removeForwardHeaders"));
+    let q = compose(&s).quote.as_ref().unwrap();
+    assert!(q.text.contains("Invoice") && q.html.contains("<b>Invoice</b>"));
+}
+
+/// A draft saved and opened again, as it is kept here (CRLF) and as it comes back through IMAP
+/// or an import (its HTML's line ends made LF by the MIME reader).
+fn reopen_draft(s: &mut Session, through_mime: bool) {
+    let draft = run(s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    run(s, "compose.close", json!({}));
+    let draft = if through_mime {
+        // The draft as kept, with the body the MIME reader makes of it.
+        let mut back = s.mailbox.message(draft).unwrap().clone();
+        back.body = mailcraft_mime_model::parse(&mailcraft_mime_model::write(&back, &mailcraft_mime_model::WriteOptions::default())).body;
+        assert!(!back.body.html.as_deref().unwrap().contains('\r'));
+        s.mailbox.add_message(back).unwrap()
+    } else {
+        draft
+    };
+    run(s, "mail.editDraft", json!({"id": draft}));
+}
+
+#[test]
+fn forward_headers_are_found_in_a_draft_with_crlf_or_lf_line_ends() {
+    for through_mime in [false, true] {
+        let mut s = session();
+        let id = in_inbox(&mut s, "<p>Keep me</p>".into());
+        run(&mut s, "mail.forward", json!({"id": id}));
+        reopen_draft(&mut s, through_mime);
+        assert!(s.enabled("compose.removeForwardHeaders"), "through MIME: {through_mime}");
+        run(&mut s, "compose.removeForwardHeaders", json!({}));
+        let q = compose(&s).quote.as_ref().unwrap();
+        assert!(!q.html.contains("rowan@rowan.example") && q.html.contains("Keep me"), "{}", q.html);
+        assert!(!s.enabled("compose.removeForwardHeaders"));
+    }
+}
+
+#[test]
+fn removing_forward_headers_keeps_a_deep_quote_s_innermost_formatting() {
+    let mut s = session();
+    let original = format!("{}<span style=\"font-style:italic\">Deep</span>{}", "<div>".repeat(126), "</div>".repeat(126));
+    let id = in_inbox(&mut s, original);
+    run(&mut s, "mail.forward", json!({"id": id}));
+    run(&mut s, "compose.removeForwardHeaders", json!({}));
+    reopen_draft(&mut s, false);
+    let q = compose(&s).quote.as_ref().unwrap();
+    assert!(q.html.contains("<span style=\"font-style:italic\">Deep</span>"), "{}", q.html);
+    assert!(!s.enabled("compose.removeForwardHeaders"));
 }

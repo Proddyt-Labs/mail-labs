@@ -55,7 +55,7 @@ fn served(events: Vec<RemoteEvent>) -> (Harness, Arc<Mutex<Server>>) {
     let server = serve(&mut app);
     microsoft_account(&mut app);
     server.lock().unwrap().events = events;
-    app.auto_sync = true;
+    app.session.driver.set_auto_sync(true);
     let mut harness = egui_kittest::Harness::builder()
         .with_accessibility_check(false)
         .allow_missing_glyphs()
@@ -285,6 +285,189 @@ fn a_meeting_is_forwarded_from_its_dialogs_send_button_alone() {
     assert!(says(&harness, "It goes as mail from the Outbox at the next Send/Receive, with the item attached as an iCalendar file."));
     hit(&mut harness, "dialogCancel", 0);
     assert_eq!(mail(&server).len(), 1);
+}
+
+/// The calendar of `event` becomes one from its account's calendar server (#209), only read here.
+fn on_a_calendar_server(harness: &mut Harness, event: Id) -> Id {
+    let mailbox = &mut harness.state_mut().session.mailbox;
+    let (calendar, account) = mailbox.event(event).map(|e| (e.calendar, e.origin.account)).unwrap();
+    let href = "https://dav.example.org/cal/ada/work/";
+    let have = mailbox.calendars.iter_mut().find(|c| c.id == calendar).unwrap();
+    (have.origin.id, have.rights) = (href.into(), mailcraft_model::Rights::Read);
+    let collection = mailcraft_model::DavCollectionState { href: href.into(), ..Default::default() };
+    mailbox.account_mut(account).unwrap().dav = Some(mailcraft_model::DavServer { collections: vec![collection], ..Default::default() });
+    calendar
+}
+
+/// Nothing is asked about a change of a calendar server's calendar (#209): the command can't make
+/// it, and says why at once. Opening one of a series still asks which is meant.
+#[test]
+fn a_change_a_calendar_server_cannot_take_is_refused_before_anything_is_asked() {
+    let (mut harness, server) = served(vec![board(), planning()]);
+    let (board, planning) = (id_of(&harness, "Board"), id_of(&harness, "Planning"));
+    let calendar = on_a_calendar_server(&mut harness, board);
+    let local = harness.state().session.mailbox.events.values().find(|e| e.title.starts_with("Design review")).map(|e| e.id).unwrap();
+    harness.state_mut().session.mailbox.event_mut(local).unwrap().attendees = vec![invite("Cy", "cy@example.org")];
+    let weekly = mailcraft_model::Recurrence::default();
+    harness.state_mut().session.mailbox.event_mut(planning).unwrap().recurrence = Some(weekly);
+    let day = harness.state().session.mailbox.event(planning).unwrap().start.date;
+    let (start, to) = ("2026-10-21T10:00", json!("bo@example.org"));
+    let asked = [
+        ("calendar.delete", json!({"id": board})),
+        ("calendar.delete", json!({"id": planning})),
+        ("calendar.delete", json!({"items": [{"id": board}, {"id": local}]})),
+        ("calendar.respond", json!({"id": board, "response": "accept"})),
+        ("calendar.move", json!({"id": board, "start": start})),
+        ("calendar.move", json!({"id": planning, "start": start})),
+        ("calendar.edit", json!({"id": planning, "title": "Other"})),
+        ("calendar.edit", json!({"id": planning, "title": "Other", "calendar": calendar})),
+        ("calendar.edit", json!({"id": local, "calendar": calendar})),
+        ("calendar.paste", json!({"items": [{"id": planning, "day": day.iso()}], "start": start, "cut": true})),
+        ("calendar.paste", json!({"items": [{"id": local}], "start": start, "cut": true, "calendar": calendar})),
+        ("calendar.importance", json!({"id": planning, "value": "high"})),
+        ("calendar.new", json!({"title": "New", "start": start, "calendar": calendar})),
+        ("calendar.newMeeting", json!({"title": "New", "start": start, "attendees": to, "calendar": calendar, "send": true})),
+    ];
+    let mut wrong = Vec::new();
+    for (id, params) in asked {
+        let app = harness.state_mut();
+        app.session.mailbox.event(planning).unwrap();
+        (app.session.sel.event, app.session.sel.event_day) = (Some(planning), Some(day));
+        let said = app.run(id, params.clone());
+        if app.dialog.take().is_some() || !said.as_ref().is_err_and(|why| why.contains("can't send changes to it yet")) {
+            wrong.push(format!("{id} {params}: {said:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(mail(&server).is_empty());
+    let app = harness.state_mut();
+    let _ = app.run("ui.openWindow", json!({"event": planning}));
+    assert!(app.dialog.take().is_some(), "which of the series");
+}
+
+/// A new meeting in a calendar that is only read can still be kept on this computer: that is what is
+/// offered, and not to send it.
+#[test]
+fn a_new_meeting_in_a_calendar_that_is_only_read_can_be_kept_here() {
+    let (mut harness, server) = served(vec![board()]);
+    let board = id_of(&harness, "Board");
+    let calendar = on_a_calendar_server(&mut harness, board);
+    for id in ["calendar.new", "calendar.newMeeting"] {
+        let params = json!({"title": "Kept", "start": "2026-10-21T10:00", "attendees": "bo@example.org", "calendar": calendar});
+        let app = harness.state_mut();
+        let _ = app.run(id, params.clone());
+        let Some(Dialog::Confirm { ask, .. }) = app.dialog.take() else { panic!("{id}: nothing is asked") };
+        assert_eq!((&ask.with, ask.more.len()), (&json!({"send": false}), 0), "{id}");
+        let made = app.execute(id, crate::dialogs::answered(&params, &ask.with, None)).unwrap();
+        assert_eq!(made["keptHere"], json!(true), "{id}");
+        assert_ne!(app.session.mailbox.event(made["id"].as_u64().unwrap()).unwrap().calendar, calendar, "{id}");
+    }
+    assert!(mail(&server).is_empty());
+}
+
+/// One occurrence stays in the calendar of its series, whatever calendar its form names: the change
+/// goes through, so what it does is asked first, in a meeting of somebody else's and in the owner's
+/// own. The whole series would go there, which is refused.
+#[test]
+fn one_occurrence_with_a_calendar_that_is_only_read_is_still_asked_about() {
+    let (mut harness, _) = served(vec![board(), planning()]);
+    let (board, planning) = (id_of(&harness, "Board"), id_of(&harness, "Planning"));
+    let calendar = on_a_calendar_server(&mut harness, board);
+    let mailbox = &mut harness.state_mut().session.mailbox;
+    // The meetings are in another calendar of the account, which can be changed.
+    let own = mailcraft_model::Calendar { id: mailbox.alloc_id(), name: "Mine".into(), visible: true, ..mailbox.calendar(calendar).unwrap().clone() };
+    let own = mailcraft_model::Calendar {
+        origin: mailcraft_model::Origin { id: "mine".into(), ..own.origin.clone() },
+        rights: mailcraft_model::Rights::Edit,
+        ..own
+    };
+    let mine = own.id;
+    mailbox.calendars.push(own);
+    for id in [board, planning] {
+        let event = mailbox.event_mut(id).unwrap();
+        (event.calendar, event.recurrence) = (mine, Some(mailcraft_model::Recurrence::default()));
+    }
+    for (id, asks) in [(board, "Change Your Copy of This Meeting?"), (planning, "Change This Meeting?")] {
+        let app = harness.state_mut();
+        let start = app.session.mailbox.event(id).unwrap().start;
+        let one = json!({"id": id, "title": "Other", "start": start.add_minutes(60).iso(), "calendar": calendar});
+        for named in [json!({"occurrence": start.date.iso()}), json!({"scope": "occurrence", "occurrence": start.date.iso()})] {
+            let mut params = one.clone();
+            params.as_object_mut().unwrap().extend(named.as_object().unwrap().clone());
+            let said = app.run("calendar.edit", params);
+            let asked = match app.dialog.take() {
+                Some(Dialog::Confirm { ask, .. }) => ask.title.clone(),
+                _ => format!("nothing: {said:?}"),
+            };
+            assert_eq!(asked, asks);
+        }
+        // With nothing said of which is meant, that is asked first.
+        (app.session.sel.event, app.session.sel.event_day) = (Some(id), Some(start.date));
+        let _ = app.run("calendar.edit", one.clone());
+        let Some(Dialog::Confirm { ask, .. }) = app.dialog.take() else { panic!("nothing is asked") };
+        assert_eq!(ask.title, "Change Recurring Item");
+        assert_eq!(ask.with, json!({"scope": "occurrence", "occurrence": start.date.iso()}));
+        let mut params = one;
+        params["scope"] = json!("series");
+        assert!(app.run("calendar.edit", params).is_err() && app.dialog.is_none());
+    }
+}
+
+/// Propose New Time isn't offered for a meeting on a calendar server (#209), where it is always
+/// refused.
+#[test]
+fn another_time_is_not_offered_for_a_calendar_servers_meeting() {
+    let (mut harness, _) = served(vec![board()]);
+    let board = id_of(&harness, "Board");
+    let offered = |harness: &Harness| {
+        let home = crate::ribbon::describe_tab(harness.state(), "Home");
+        home.groups.iter().flat_map(|g| &g.items).any(|item| item.command.as_ref().is_some_and(|(id, _)| *id == "calendar.propose"))
+    };
+    harness.state_mut().session.view.module = mailcraft_engine::Module::Calendar;
+    harness.state_mut().execute("calendar.select", json!({"id": board})).unwrap();
+    assert!(offered(&harness));
+    on_a_calendar_server(&mut harness, board);
+    assert!(!offered(&harness));
+}
+
+/// A calendar server (#209) forwards nothing: the dialog says that it goes as mail, and it does.
+#[test]
+fn a_calendar_servers_meeting_is_said_to_go_as_mail_and_does() {
+    let (mut harness, server) = served(vec![event("e-1", "Budget review", NOW - 3 * HOUR)]);
+    let budget = id_of(&harness, "Budget review");
+    on_a_calendar_server(&mut harness, budget);
+    harness.state_mut().execute("calendar.select", json!({"id": budget})).unwrap();
+    harness.state_mut().run("calendar.forward", json!({"id": budget})).unwrap();
+    harness.run_steps(4);
+    assert!(says(&harness, "It goes as mail from the Outbox at the next Send/Receive, with the item attached as an iCalendar file."));
+    assert!(!says(&harness, "The account's server forwards it."));
+    type_text(&mut harness, "dana@example.org");
+    hit(&mut harness, "forwardSend", 0);
+    harness.run_steps(2);
+    let mailbox = &harness.state().session.mailbox;
+    assert!(dialog(&harness).is_none() && mail(&server).is_empty() && mailbox.event_changes.is_empty());
+    assert!(mailbox.messages.values().any(|m| m.subject == "FW: Budget review" && m.to.iter().any(|who| who.email == "dana@example.org")));
+}
+
+/// A JMAP account's server (#1090) forwards nothing either: the dialog says mail, and it is mail.
+#[test]
+fn a_jmap_accounts_meeting_is_said_to_go_as_mail_and_does() {
+    let (mut harness, server) = served(vec![event("e-1", "Budget review", NOW - 3 * HOUR)]);
+    let budget = id_of(&harness, "Budget review");
+    let mailbox = &mut harness.state_mut().session.mailbox;
+    let account = mailbox.event(budget).map(|e| e.origin.account).unwrap();
+    mailbox.account_mut(account).unwrap().kind = mailcraft_model::AccountKind::Jmap;
+    harness.state_mut().execute("calendar.select", json!({"id": budget})).unwrap();
+    harness.state_mut().run("calendar.forward", json!({"id": budget})).unwrap();
+    harness.run_steps(4);
+    assert!(says(&harness, "It goes as mail from the Outbox at the next Send/Receive, with the item attached as an iCalendar file."));
+    assert!(!says(&harness, "The account's server forwards it."));
+    type_text(&mut harness, "dana@example.org");
+    hit(&mut harness, "forwardSend", 0);
+    harness.run_steps(2);
+    let mailbox = &harness.state().session.mailbox;
+    assert!(dialog(&harness).is_none() && mail(&server).is_empty() && mailbox.event_changes.is_empty());
+    assert!(mailbox.messages.values().any(|m| m.subject == "FW: Budget review" && m.to.iter().any(|who| who.email == "dana@example.org")));
 }
 
 #[test]
