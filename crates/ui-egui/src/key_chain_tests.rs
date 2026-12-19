@@ -691,8 +691,13 @@ fn escape_and_enter_are_read_through_the_gate_only() {
         ("search_suggest.rs", "if self.selected.is_some() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {"),
         // The search box has the keyboard: a held Enter is one press in it.
         ("chrome.rs", "ui.input_mut(|i| crate::keys::drop_repeats(i, &[egui::Key::Enter, egui::Key::Tab]));"),
-        // The body of a message being written has the keyboard: Enter is a new line.
-        ("compose/editor.rs", r#"Key::Enter if !m.command && !m.alt => ask("compose.type", json!({"text": "\n"})),"#),
+        // The body of a message being written has the keyboard: Enter is a new line, and
+        // Shift+Enter is a line break inside the paragraph.
+        (
+            "compose/editor.rs",
+            r#"Key::Enter if m.shift && !m.command && !m.alt => ask("compose.type", json!({"text": LINE_BREAK.to_string(), "autoCapitalize": true})),"#,
+        ),
+        ("compose/editor.rs", r#"Key::Enter if !m.command && !m.alt => ask("compose.type", json!({"text": "\n", "autoCapitalize": true})),"#),
         // The search box of the Move menu, a list that is open: Escape clears it, Enter moves.
         ("ribbon.rs", "i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),"),
         ("ribbon.rs", "searching && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),"),
@@ -700,7 +705,7 @@ fn escape_and_enter_are_read_through_the_gate_only() {
         // (egui would close the drop-down on it too).
         ("text_menu.rs", "if crate::keys::list_escape(ctx) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {"),
         // Ctrl+Enter.
-        ("windows.rs", "if take_key(i, Modifiers::COMMAND, Key::Enter) | take_key(i, Modifiers::ALT, Key::S) {"),
+        ("windows.rs", "if take_key(i, Modifiers::COMMAND, Key::Enter) | (!typed && take_key(i, Modifiers::ALT, Key::S)) {"),
         // The names of the keys in the shortcuts, and the key loop, which leaves Escape alone to
         // what the gate hands it to.
         ("keys.rs", r#"Key::Enter => "Enter","#),

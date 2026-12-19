@@ -1,0 +1,1 @@
+| 2026-12-08 | patch: progress log row for #775, the last `AccountRow` checks, the JMAP, shared-mailbox and online-archive answers of `can_sync_calendar` and `can_limit_offline_mail`, the IMAP answer of `can_limit_offline_mail`, and the Exchange server answer of `can_set_auto_replies`. |

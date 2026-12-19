@@ -49,7 +49,7 @@ fn what_the_server_delivered_into_the_outbox_is_never_sent() {
     let theirs = queued(&mut s, account, outbox, "Theirs", delivered());
     // A mailbox as 0.8.0 left it: both are in the Outbox, and only the owner's goes.
     assert_eq!(subjects(&s, account), ["Mine"]);
-    assert_eq!(waiting(&s.mailbox, account), 1);
+    assert_eq!(waiting(&s, account), 1);
 
     // The listing now has the server's Outbox as a folder like another: the bond is let go, what
     // the server delivered is forgotten here (it comes down into that folder), what the owner
@@ -154,7 +154,7 @@ fn a_send_whose_answer_never_came_is_held_at_the_next_run() {
     assert!(hold_unanswered(&mut s.mailbox, account, mailcraft_i18n::Lang::default(), &mut said));
     let m = s.mailbox.message(first).unwrap();
     assert_eq!((m.sending, m.held.as_str()), (false, MAY_HAVE_GONE));
-    assert_eq!(said.len(), 1);
+    assert_eq!(said, ["'First' may have been sent: look in Sent Items. It is held in the Outbox."]);
     assert!(s.mailbox.message(second).unwrap().held.is_empty());
     // Not sent again by itself: only the one never handed over goes.
     assert_eq!(subjects(&s, account), ["Second"]);
@@ -219,10 +219,45 @@ fn each_send_the_answer_accounts_for_loses_its_mark() {
     let lang = mailcraft_i18n::Lang::default();
     let mut said = Vec::new();
     for (message, outcome) in [(refused, SendOutcome::Held { lost: false, why: "no recipients".into() }), (busy, SendOutcome::Waits)] {
-        send_done(&mut s.mailbox, account, &SendDone { message, outcome, draft: None, draft_left: String::new() }, lang, &mut said);
+        send_done(
+            &mut s.mailbox,
+            account,
+            &SendDone { message, outcome, draft: None, draft_left: String::new(), blind_sent: Vec::new() },
+            lang,
+            &mut said,
+        );
         assert!(!s.mailbox.message(message).unwrap().sending);
     }
     assert!(s.mailbox.message(untold).unwrap().sending, "one the answer doesn't name keeps its mark");
+}
+
+/// A Microsoft account whose answer was lost is told to look in Sent Items: Microsoft files the
+/// copy only once it is sent (a JMAP account's advice is another, `jmap_sending_tests`).
+#[test]
+fn a_lost_answer_says_to_look_in_sent_items() {
+    let (mut s, account, outbox) = setup();
+    let lost = queued(&mut s, account, outbox, "Lost", None);
+    let done = SendDone {
+        message: lost,
+        outcome: SendOutcome::Held { lost: true, why: String::new() },
+        draft: None,
+        draft_left: String::new(),
+        blind_sent: Vec::new(),
+    };
+    let mut said = Vec::new();
+    assert!(send_done(&mut s.mailbox, account, &done, mailcraft_i18n::Lang::default(), &mut said));
+    assert_eq!(said, ["'Lost' may have been sent: look in Sent Items. It is held in the Outbox."]);
+    let held = &s.mailbox.message(lost).unwrap().held;
+    assert_eq!(held, "It may have been sent: the answer from Microsoft was lost. Look in Sent Items before you send it again.");
+    // An Encrypted message whose copy for a Bcc recipient went: Sent Items doesn't say so, and the
+    // owner is told to check with them (CodeRabbit on #1116).
+    let blind = queued(&mut s, account, outbox, "Blind", None);
+    s.mailbox.message_mut(blind).unwrap().encrypt = Some(true);
+    let done = SendDone { message: blind, blind_sent: vec!["erin@example.org".into()], ..done };
+    let mut said = Vec::new();
+    assert!(send_done(&mut s.mailbox, account, &done, mailcraft_i18n::Lang::default(), &mut said));
+    assert_eq!(said, ["'Blind' may have been sent, a copy for a Bcc recipient perhaps not. It is held in the Outbox."]);
+    assert!(s.mailbox.message(blind).unwrap().held.contains("Copies for Bcc recipients aren't kept in Sent Items"));
 }
 
 /// What the server put in the Outbox and an answer names anyway (`sync.holdSends` holds all that
@@ -234,12 +269,89 @@ fn a_held_answer_for_the_servers_own_mail_doesnt_make_it_the_owners() {
     let theirs = queued(&mut s, account, outbox, "Theirs", delivered());
     // Only what a fetch gave it: no marker, nothing pending.
     s.mailbox.message_mut(theirs).unwrap().server_draft = Some(ServerDraft::default());
-    let done =
-        SendDone { message: theirs, outcome: SendOutcome::Held { lost: false, why: "declined".into() }, draft: None, draft_left: String::new() };
+    let done = SendDone {
+        message: theirs,
+        outcome: SendOutcome::Held { lost: false, why: "declined".into() },
+        draft: None,
+        draft_left: String::new(),
+        blind_sent: Vec::new(),
+    };
     let mut said = Vec::new();
     send_done(&mut s.mailbox, account, &done, mailcraft_i18n::Lang::default(), &mut said);
     assert!(s.mailbox.message(theirs).unwrap().server_draft.as_ref().unwrap().marker.is_empty());
     s.run("mail.sendAgain", &json!({"id": theirs})).unwrap();
     assert!(subjects(&s, account).is_empty());
     assert!(from_server(s.mailbox.message(theirs).unwrap()));
+}
+
+/// CodeRabbit on #1116: a send to Bcc recipients, Encrypted by the account's setting, whose answer
+/// never came (MailCraft stopped): the owner is told to check with them, as a copy made for one of
+/// them is never in Sent Items.
+#[test]
+fn a_send_with_bcc_copies_whose_answer_never_came_says_to_check_with_them() {
+    let (mut s, account, outbox) = setup();
+    s.mailbox.account_mut(account).unwrap().encryption.when_possible = true;
+    let id = queued(&mut s, account, outbox, "Rota", None);
+    s.mailbox.message_mut(id).unwrap().bcc = vec![Address::new("", "erin@example.net")];
+    assert!(mark_sending(&mut s.mailbox, account, &[id]));
+    let mut said = Vec::new();
+    assert!(hold_unanswered(&mut s.mailbox, account, mailcraft_i18n::Lang::default(), &mut said));
+    assert_eq!(s.mailbox.message(id).unwrap().held, MAY_HAVE_GONE_BLIND);
+    assert_eq!(said, ["'Rota' may have been sent, a copy for a Bcc recipient perhaps not. It is held in the Outbox."]);
+}
+
+/// Reads every kept part as the same bytes (an Encrypted message's).
+struct Sealed(Vec<u8>);
+
+impl crate::io::ContentSource for Sealed {
+    fn fetch(&self, _: &std::path::Path, _: &mailcraft_model::ContentRef) -> Result<std::sync::Arc<Vec<u8>>, String> {
+        Ok(std::sync::Arc::new(self.0.clone()))
+    }
+}
+
+/// CodeRabbit on #1116: a held message kept as Encrypted bytes is never let go by Send Again, also
+/// when its bytes are kept outside memory (read back to be judged).
+#[test]
+fn send_again_keeps_holding_a_message_kept_encrypted_whose_bytes_are_kept_outside() {
+    let (mut s, account, outbox) = setup();
+    let id = queued(&mut s, account, outbox, "Kept", None);
+    let bytes = mailcraft_mime::smime_enveloped(&[0x30, 0x03, 0x02, 0x01, 0x01]).unwrap();
+    let kept = mailcraft_model::ContentRef { sha256: crate::words::sha256(&bytes), len: bytes.len() as u64 };
+    {
+        let m = s.mailbox.message_mut(id).unwrap();
+        m.original = Some(mailcraft_model::Original { data: std::sync::Arc::new(Vec::new()), kept: Some(kept) });
+        m.held = "held".into();
+    }
+    s.path = Some(std::path::PathBuf::from("/nonexistent/mailbox.mailcraft"));
+    s.content_source = Some(std::sync::Arc::new(Sealed(bytes)));
+    let e = s.run("mail.sendAgain", &json!({"id": id})).unwrap_err().to_string();
+    assert!(e.contains("Encrypted"), "{e}");
+    assert_eq!(s.mailbox.message(id).unwrap().held, "held");
+}
+
+/// Reads nothing back.
+struct Unreadable;
+
+impl crate::io::ContentSource for Unreadable {
+    fn fetch(&self, _: &std::path::Path, _: &mailcraft_model::ContentRef) -> Result<std::sync::Arc<Vec<u8>>, String> {
+        Err("gone".into())
+    }
+}
+
+/// CodeRabbit on #2236: a held message whose kept bytes can't be read back (they may be Encrypted
+/// ones) is never let go by Send Again.
+#[test]
+fn send_again_keeps_holding_a_message_whose_kept_bytes_cant_be_read() {
+    let (mut s, account, outbox) = setup();
+    let id = queued(&mut s, account, outbox, "Kept", None);
+    let kept = mailcraft_model::ContentRef { sha256: crate::words::sha256(b"x"), len: 1 };
+    {
+        let m = s.mailbox.message_mut(id).unwrap();
+        m.original = Some(mailcraft_model::Original { data: std::sync::Arc::new(Vec::new()), kept: Some(kept) });
+        m.held = "held".into();
+    }
+    s.path = Some(std::path::PathBuf::from("/nonexistent/mailbox.mailcraft"));
+    s.content_source = Some(std::sync::Arc::new(Unreadable));
+    assert!(s.run("mail.sendAgain", &json!({"id": id})).is_err());
+    assert_eq!(s.mailbox.message(id).unwrap().held, "held");
 }

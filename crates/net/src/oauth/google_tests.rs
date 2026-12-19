@@ -21,7 +21,17 @@ fn endpoint(server: &FakeHttp) -> Endpoints {
 }
 
 fn jwt(address: &str) -> String {
-    let claims = serde_json::json!({ "email": address, "name": "Example User", "email_verified": true });
+    let now = mailcraft_time::now();
+    let claims = serde_json::json!({
+        "iss": "https://accounts.google.com",
+        "aud": google().client_id,
+        "azp": google().client_id,
+        "iat": now - 60,
+        "exp": now + 3_540,
+        "email": address,
+        "name": "Example User",
+        "email_verified": true,
+    });
     format!("header.{}.signature", URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes()))
 }
 
@@ -191,10 +201,7 @@ fn google_refuses_malformed_missing_scope_and_unidentified_successes() {
     let error = sign_in_google_at(&endpoint(&malformed), &google(), STAND_IN_SECRET, "", &open, &AtomicBool::new(false)).unwrap_err();
     assert!(matches!(error, NetError::Proto(ProtoError::Protocol(_))));
 
-    let under = FakeHttp::answering(json_answer(
-        "200 OK",
-        r#"{"token_type":"Bearer","scope":"openid email","access_token":"under-scoped","id_token":"a.b.c"}"#,
-    ));
+    let under = FakeHttp::answering(json_answer("200 OK", r#"{"token_type":"Bearer","scope":"openid email","access_token":"under-scoped"}"#));
     let (open, _) = browser(false);
     let err = sign_in_google_at(&endpoint(&under), &google(), STAND_IN_SECRET, "", &open, &AtomicBool::new(false)).unwrap_err();
     assert!(err.is_refused_sign_in());
@@ -218,7 +225,8 @@ fn google_refresh_preserves_account_identity_scope_and_expiry() {
     let old = "synthetic-refresh-one";
     let refreshed = refresh_google_at(&endpoint(&server), &google(), STAND_IN_SECRET, old).unwrap();
     assert_eq!((refreshed.access.as_str(), refreshed.refresh.as_str()), ("next-access", old));
-    assert!(!refreshed.fresh(mailcraft_time::now()));
+    // Said to last no time at all: a minute, used as it comes rather than renewed in a loop.
+    assert!(refreshed.expires_at - refreshed.issued_at >= 60);
     let sent = form(&server, 0);
     assert_eq!(sent["grant_type"], "refresh_token");
     assert_eq!(sent["client_secret"], STAND_IN_SECRET);

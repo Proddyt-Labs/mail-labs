@@ -10,7 +10,7 @@ use std::sync::mpsc::{Sender, channel};
 
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use mailcraft_engine::Session;
 use mailcraft_engine::import_pst::Event;
 use mailcraft_pst::test_writer::{self as w, FileSpec, FolderSpec, Layout, MessageSpec};
@@ -139,6 +139,49 @@ fn a_pst_files_mail_comes_in_through_the_dialog_once() {
     click(&mut h, "Import");
     assert_eq!(messages(&h), before + 2, "a second import adds nothing");
     assert!(says(&h, "2 were here already"));
+}
+
+/// The place the dialog will put the mail under: `None` is a new folder named after the file.
+fn under(h: &Harness<'static, MailApp>) -> Option<u64> {
+    match h.state().dialog.as_ref() {
+        Some(Dialog::ImportPst(d)) => d.under,
+        _ => panic!("the import dialog is shown"),
+    }
+}
+
+const NO_FOLDER_YET: &str = "There is no folder on this computer yet.";
+
+#[test]
+fn with_no_folder_on_this_computer_the_choice_says_why_instead_of_springing_back() {
+    // #2908: a mailbox whose every account is kept on a server has no folder on this computer.
+    let dir = Scratch::new("no-local-folder");
+    let path = pst(&dir, 1, None);
+    let mut h = window(Services::default(), &dir);
+    for a in &mut h.state_mut().session.mailbox.accounts {
+        a.kind = mailcraft_model::AccountKind::Imap;
+    }
+    open(&mut h, &path);
+    let pick = h.get_by_label("Under a folder on this computer:");
+    assert!(pick.accesskit_node().is_disabled(), "nothing to pick, so it can't be chosen");
+    assert!(says(&h, NO_FOLDER_YET), "the dialog says why");
+    if let Ok(dir) = std::env::var("MAILCRAFT_SHOTS_DIR") {
+        h.render().unwrap().save(std::path::Path::new(&dir).join("import-pst-no-folder-yet.png")).unwrap();
+    }
+    h.get_by_label("Under a folder on this computer:").click();
+    h.run_steps(4);
+    assert_eq!(under(&h), None, "the mail still goes into a new folder");
+}
+
+#[test]
+fn with_a_folder_on_this_computer_it_can_be_chosen() {
+    let dir = Scratch::new("local-folder");
+    let path = pst(&dir, 1, None);
+    let mut h = window(Services::default(), &dir);
+    open(&mut h, &path);
+    assert!(!says(&h, NO_FOLDER_YET));
+    h.get_by_label("Under a folder on this computer:").click();
+    h.run_steps(4);
+    assert!(under(&h).is_some(), "the first folder on this computer is picked");
 }
 
 #[test]

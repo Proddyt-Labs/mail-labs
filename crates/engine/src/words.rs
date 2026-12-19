@@ -42,10 +42,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+use mailcraft_model::shown::ShownBudget;
 use mailcraft_model::{Id, Mailbox, Message, words};
 
 /// The format of the file: another number is another version, thrown away and built again.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 const MAGIC: &[u8; 8] = b"MCWORDS\0";
 const HEADER_LEN: u64 = 16;
@@ -174,10 +175,26 @@ pub fn fingerprint(m: &Message) -> u64 {
         _ => None,
     };
     let text = text.unwrap_or_else(|| sha256(m.body.text.as_bytes()));
-    h.bytes(&text).0
+    h = h.bytes(&text);
+    // Its HTML, which decides what of the body is read ([`body_text`]); kept on disk or not.
+    let html = m.kept.as_deref().and_then(|k| k.html).filter(|_| html_kept(m)).map(|r| r.sha256);
+    if let Some(html) = html.or_else(|| m.body.html.as_deref().map(|h| sha256(h.as_bytes()))) {
+        h = h.text("html", 10).bytes(&html);
+    }
+    h.0
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+/// Whether `m`'s text is kept on disk and not in memory (or its reading failed, and its text says so).
+fn text_kept(m: &Message) -> bool {
+    m.kept.as_deref().is_some_and(|k| k.text.is_some() && (m.body.text.is_empty() || k.failed))
+}
+
+/// Whether `m`'s HTML is kept on disk and not in memory.
+fn html_kept(m: &Message) -> bool {
+    m.kept.as_deref().is_some_and(|k| k.html.is_some() && m.body.html.is_none() && !k.failed)
+}
+
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     let d = ring::digest::digest(&ring::digest::SHA256, bytes);
     let mut out = [0u8; 32];
     for (o, b) in out.iter_mut().zip(d.as_ref()) {
@@ -186,11 +203,72 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// The text of a message's body the index reads: `None` when it is kept on disk and must be read
-/// from there first.
-pub fn body_in_memory(m: &Message) -> Option<&str> {
-    let kept_outside = m.kept.as_deref().is_some_and(|k| k.text.is_some() && (m.body.text.is_empty() || k.failed));
-    (!kept_outside).then_some(m.body.text.as_str())
+/// The text of a message's body the index reads, what the reading pane shows of it
+/// ([`Message::shown_text`]): `None` when its text or its HTML is kept on disk and must be read
+/// from there first ([`body_text`]).
+pub fn body_in_memory(m: &Message) -> Option<std::borrow::Cow<'_, str>> {
+    (!body_on_disk(m)).then(|| m.shown_text())
+}
+
+/// Whether some of what [`body_in_memory`] reads is kept on disk.
+pub fn body_on_disk(m: &Message) -> bool {
+    text_kept(m) || html_kept(m)
+}
+
+/// [`body_in_memory`], its text and HTML read with `read` from where they are kept when they
+/// aren't in memory (a text that can't be read is taken to be empty, and so is the body when its
+/// HTML can't be: never its text part instead, which the pane may not show).
+pub fn body_text(m: &Message, read: &dyn Fn(&mailcraft_model::ContentRef) -> Option<Vec<u8>>) -> String {
+    let (text, html) = match kept_parts(m, read) {
+        Some(parts) => parts,
+        None => return String::new(),
+    };
+    m.shown_text_of(html.as_deref(), &text).into_owned()
+}
+
+/// [`body_text`] within `budget` ([`Message::shown_text_of_within`]). What it would read from disk
+/// (and the HTML in memory beside a text kept on disk) must fit in what is left of the budget,
+/// checked from sizes before any read. Then a text kept on disk is charged by its size, an HTML
+/// kept on disk by its size for each look it is worked out in, and by its size once when its shown
+/// text is remembered; a read that fails is charged the size of what it was to read, once.
+/// `None`: it doesn't fit (nothing was read from disk), or the time is up.
+pub fn body_text_within(m: &Message, read: &dyn Fn(&mailcraft_model::ContentRef) -> Option<Vec<u8>>, budget: &mut ShownBudget<'_>) -> Option<String> {
+    let kept = m.kept.as_deref();
+    let capped = |len: u64| len.min(mailcraft_html::MAX_INPUT_WITH_PICTURES as u64);
+    let text_len = kept.and_then(|k| k.text).filter(|_| text_kept(m)).map_or(0, |r| r.len);
+    let html_len = kept.and_then(|k| k.html).filter(|_| html_kept(m)).map_or(0, |r| capped(r.len));
+    let html_in_memory = if html_kept(m) { 0 } else { m.body.html.as_deref().map_or(0, |h| capped(h.len() as u64)) };
+    let to_read = text_len.saturating_add(html_len).saturating_add(html_in_memory);
+    if budget.work == 0 || to_read > budget.work || (budget.out_of_time)() {
+        return None;
+    }
+    let Some((text, html)) = kept_parts(m, read) else {
+        budget.work = budget.work.saturating_sub(text_len.saturating_add(html_len));
+        return Some(String::new());
+    };
+    budget.work = budget.work.saturating_sub(text_len);
+    let before = budget.work;
+    let shown = m.shown_text_of_within(html.as_deref(), &text, budget).map(std::borrow::Cow::into_owned);
+    if budget.work == before {
+        budget.work = budget.work.saturating_sub(html_len);
+    }
+    shown
+}
+
+/// The text and HTML of `m`'s body, read with `read` from where they are kept when they aren't in
+/// memory; `None` when its HTML can't be read.
+fn kept_parts(m: &Message, read: &dyn Fn(&mailcraft_model::ContentRef) -> Option<Vec<u8>>) -> Option<(String, Option<String>)> {
+    let kept = m.kept.as_deref();
+    let bring = |r: mailcraft_model::ContentRef| read(&r).map(|b| crate::store::text_of_bytes(&b));
+    let text = match kept.and_then(|k| k.text).filter(|_| text_kept(m)) {
+        Some(r) => bring(r).unwrap_or_default(),
+        None => m.body.text.clone(),
+    };
+    let html = match kept.and_then(|k| k.html).filter(|_| html_kept(m)) {
+        Some(r) => Some(bring(r)?),
+        None => m.body.html.clone(),
+    };
+    Some((text, html))
 }
 
 /// The words of one message, worked out without the index at hand (so that reading many
@@ -865,6 +943,12 @@ fn append(file: &Path, len: u64, bytes: &[u8]) -> std::io::Result<u64> {
 /// few mails that came since, not a whole account's download.
 pub const READ_NOW_MOST: usize = 2_000;
 
+/// Most HTML of bodies whose shown text isn't remembered read into the index itself at once
+/// (bytes, each look counting once, `mailcraft_model::shown::ShownBudget`): a sender can make one
+/// body cost a third of a second to read, and a search waits on these. The rest is read in the
+/// background, and searched meanwhile as without an index (within the search's own budget).
+pub const READ_NOW_WORK: u64 = 16 << 20;
+
 /// Messages the background reads between two looks at whether it should stop, and two writes to
 /// the file.
 const BATCH: usize = 256;
@@ -918,12 +1002,10 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The text of `m`'s body, from memory or from the content folder beside the mailbox file.
+/// The text of `m`'s body the index reads, from memory or from the content folder beside the
+/// mailbox file ([`body_text`]).
 fn text_of(m: &Message, reader: &crate::store::Reader) -> String {
-    match body_in_memory(m) {
-        Some(text) => text.to_string(),
-        None => m.kept.as_deref().and_then(|k| k.text).and_then(|r| reader.read(&r)).map(|b| crate::store::text_of_bytes(&b)).unwrap_or_default(),
-    }
+    body_text(m, &|r| reader.read(r))
 }
 
 /// The words the sender hid in `m`, from memory or from the content folder.
@@ -1033,7 +1115,7 @@ impl Words {
     /// read (a whole account downloaded), they are left out of the index (taken out, if it had
     /// them otherwise) for the background, and counted in [`InStep::left`]: a search reads those
     /// itself, as it would without an index.
-    pub fn in_step(&mut self, mb: &Mailbox, read: &dyn Fn(&Message) -> Option<String>) -> InStep {
+    pub fn in_step(&mut self, mb: &Mailbox, read: &dyn Fn(&Message, &mut ShownBudget<'_>) -> Option<String>) -> InStep {
         let gone_account = self.account_gone(mb);
         self.accounts = mb.accounts.iter().map(|a| a.id).collect();
         let mut out = InStep::default();
@@ -1051,7 +1133,7 @@ impl Words {
             let mut held = 0;
             let mut went = false;
             let mut left: Vec<(&Arc<Message>, u64)> = Vec::new();
-            for m in mb.messages.values() {
+            for m in mb.messages.values().filter(|m| on_disk(mb, m)) {
                 if index.seen(m) {
                     held += 1;
                     continue;
@@ -1065,7 +1147,8 @@ impl Words {
                 }
             }
             if index.len() > held {
-                let gone: Vec<Id> = index.ids().filter(|id| !mb.messages.contains_key(id)).collect();
+                // (Gone, or of an online archive, whose words never go on the disk.)
+                let gone: Vec<Id> = index.ids().filter(|id| !mb.messages.get(id).is_some_and(|m| on_disk(mb, m))).collect();
                 went = !gone.is_empty();
                 out.removed += gone.len();
                 for id in gone {
@@ -1084,6 +1167,7 @@ impl Words {
                     later = left.into_iter().map(|(m, _)| m.clone()).collect();
                 }
             } else {
+                let mut budget = ShownBudget::of(READ_NOW_WORK);
                 for (m, fp) in left {
                     // What the sender hid, kept on disk, is read by the background beside the text.
                     if m.kept.as_deref().is_some_and(|k| k.hidden.is_some()) && m.hidden_text.is_empty() {
@@ -1091,9 +1175,20 @@ impl Words {
                         out.left += 1;
                         continue;
                     }
-                    let text = match body_in_memory(m) {
-                        Some(text) => std::borrow::Cow::Borrowed(text),
-                        None => std::borrow::Cow::Owned(read(m).unwrap_or_default()),
+                    // Past the budget, left to the background (and out of the index meanwhile).
+                    let text = if body_on_disk(m) {
+                        read(m, &mut budget).map(std::borrow::Cow::Owned)
+                    } else {
+                        m.shown_within(&mut budget).map(|shown| shown.text)
+                    };
+                    let Some(text) = text else {
+                        if index.slot_of(m.id).is_some() {
+                            index.remove(m.id);
+                            out.removed += 1;
+                        }
+                        later.push(m.clone());
+                        out.left += 1;
+                        continue;
                     };
                     index.insert(Doc::with_fingerprint(m, &text, fp), Some(m));
                     out.read += 1;
@@ -1114,6 +1209,13 @@ impl Words {
         self.left = out.left;
         out
     }
+}
+
+/// Whether the words of `m` may go into the index on the disk: not those of an online archive's
+/// mail, of which nothing is kept on this computer (#1818, #1834 review). A search finds that mail
+/// in memory, as it finds any message the index hasn't got.
+pub fn on_disk(mb: &Mailbox, m: &Message) -> bool {
+    !mb.account(m.account).is_some_and(mailcraft_model::Account::is_archive)
 }
 
 impl Drop for Words {

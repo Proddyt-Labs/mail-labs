@@ -164,3 +164,31 @@ fn a_folder_already_gone_on_the_server_is_gone() {
     assert_eq!(result.changes[0].outcome, ChangeOutcome::Gone, "{:?}", result.changes);
     assert!(standin.state().deletes.is_empty());
 }
+
+/// A server whose answer to a page of more than one change is too heavy to read (#964's kind).
+struct Heavy<'a>(&'a StandIn);
+
+impl HttpExchange for Heavy<'_> {
+    fn exchange(&self, request: &HttpRequest) -> impl Future<Output = Result<HttpResponse, TransportError>> {
+        let body = String::from_utf8_lossy(request.body());
+        if body.contains("SyncFolderItems") && !body.contains("<m:MaxChangesReturned>1</m:MaxChangesReturned>") {
+            return std::future::ready(Err(TransportError::BodyTooLarge));
+        }
+        std::future::ready(block_on(self.0.exchange(request)).unwrap())
+    }
+}
+
+/// The check reads a folder whose pages are too heavy in smaller ones, as a run does, rather
+/// than refusing the deletion every run (#2417).
+#[test]
+fn a_folder_whose_pages_are_too_heavy_is_checked_in_smaller_ones() {
+    let (standin, top, sub, messages) = standin();
+    let result = run_with(&Heavy(&standin), vec![delete(&top, &[&top, &sub], &messages)]);
+    assert!(matches!(result.changes[0].outcome, ChangeOutcome::Done { .. }), "{:?}", result.changes);
+    assert!(!still_there(&standin, &top));
+    // And mail that arrived since still keeps it.
+    let (standin, top, sub, messages) = self::standin();
+    let result = run_with(&Heavy(&standin), vec![delete(&top, &[&top, &sub], &messages[..3])]);
+    assert!(!matches!(result.changes[0].outcome, ChangeOutcome::Done { .. }), "{:?}", result.changes);
+    assert!(still_there(&standin, &top));
+}

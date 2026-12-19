@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Mail to keep offline (#143): mail of a Microsoft or Exchange server (#966) account older than its window goes back to
+//! Mail to keep offline (#143): mail of a Microsoft or Exchange server (#966) account (and of an IMAP account, #653) older than its window goes back to
 //! its headers and preview, and the content files it kept on disk go with it.
 //!
 //! - **What goes back** is mail outside its account's window ([`OfflineWindow`]) that is here
 //!   whole: never mail the server lacks (a local folder's, a draft, the Outbox's, a held
-//!   message), never one being shown, and not one the owner had fetched this session
+//!   message), never one being shown, never an IMAP message too large on its server to be
+//!   downloaded again, and not one the owner had fetched this session
 //!   ([`Session::kept_for_now`]), which goes back the next time the mailbox is opened.
 //! - **What stays** is everything but its content: where it is, read, flag, categories,
 //!   importance, the server's state of it and the changes waiting to go up, its headers and a
@@ -17,11 +18,11 @@
 
 use std::collections::HashSet;
 
-use mailcraft_model::{Id, KeepOffline, Message, OfflineWindow, size_label};
+use mailcraft_model::{AccountKind, Id, KeepOffline, MAX_IMAP_MESSAGE, Message, OfflineWindow, size_label};
 use serde_json::{Value, json};
 
 use super::{bad, fail, graph_down};
-use crate::{CmdResult, CommandSpec, Part, Session, p};
+use crate::{CmdResult, CommandSpec, Session, p};
 
 /// Most messages one `account.thinOffline` takes back.
 const MOST: usize = 100_000;
@@ -30,31 +31,30 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("account.thinOffline", "Remove Older Mail from This Computer", "File › Info", thin_offline)
             .pure()
-            .params(r#"{"account"?: number (and the shared mailboxes opened through it; default every account), "most"?: number (default and at most 100000)} — mail of a Microsoft or Exchange server account older than its mail to keep offline goes back to its headers and preview here, and its content files leave the disk once the mailbox is saved; it stays on the server and is fetched again when it is opened. Never mail the server lacks (local folders, Drafts, the Outbox, held messages), the message shown, or one fetched this session by opening it (that goes back the next time the mailbox is opened). Not an undo step. The window runs it at start, once a day, and when its owner shortens the window. Answers {"thinned": number, "bytes": number, "left": number (still to go, past "most")}"#)
-            .when(has_graph_account),
+            .params(r#"{"account"?: number (and the shared mailboxes opened through it; default every account), "most"?: number (default and at most 100000)} — mail of a Microsoft, Exchange server or IMAP account older than its mail to keep offline goes back to its headers and preview here, and its content files leave the disk once the mailbox is saved; it stays on the server and is fetched again when it is opened. Never mail the server lacks (local folders, Drafts, the Outbox, held messages), the message shown, or one fetched this session by opening it (that goes back the next time the mailbox is opened). Not an undo step. The window runs it at start, once a day, and when its owner shortens the window. Answers {"thinned": number, "bytes": number, "left": number (still to go, past "most")}"#)
+            .when(has_window_account),
         CommandSpec::new("account.offlineSize", "Space Older Mail Takes", "File › Info", offline_size)
             .pure()
             .params(r#"{"account": number, "keepOffline": "3d"|"1w"|"2w"|"1m"|"3m"|"6m"|"12m"|"2y"|"5y"|"10y"|"all"} — how much of the account's mail kept in full here (with the shared mailboxes opened through it) would go back to its headers and preview with that window; changes nothing. Answers {"messages": number, "bytes": number, "size": string ("1.2 GB"), "window": string ("3 months")}"#),
     ]
 }
 
-fn has_graph_account(s: &Session) -> Option<&'static str> {
-    if s.mailbox.accounts.iter().any(|a| a.kind.has_offline_window()) {
-        None
-    } else {
-        Some("no Microsoft or Exchange server account keeps mail offline")
-    }
+fn has_window_account(s: &Session) -> Option<&'static str> {
+    if s.mailbox.accounts.iter().any(|a| a.kind.keeps_offline_window()) { None } else { Some("no account keeps a window of mail on this computer") }
 }
 
-/// The Microsoft or Exchange server account a command names (not a shared mailbox: it follows its owner).
+/// The Microsoft, Exchange server or IMAP account a command names (not a shared mailbox: it follows its owner).
 fn account_of(s: &Session, v: &Value, required: bool) -> Result<Option<Id>, crate::CmdError> {
     let id = match v.get("account") {
         None | Some(Value::Null) if !required => return Ok(None),
         _ => p::req_id(v, "account")?,
     };
     let a = s.mailbox.account(id).ok_or_else(|| failed!("no account with id {id}", id))?;
-    if !a.kind.has_offline_window() {
-        return Err(failed!("{name} isn't a Microsoft or Exchange server account", name = a.name));
+    if !a.kind.keeps_offline_window() {
+        return Err(failed!(
+            "{name} keeps all its mail on this computer: only a Microsoft, an Exchange server or an IMAP account keeps a window of it",
+            name = a.name
+        ));
     }
     if a.is_shared() {
         return Err(fail("a shared mailbox keeps as much mail offline as the account it is opened through: name that account"));
@@ -107,6 +107,12 @@ fn outside(s: &Session, account: Option<Id>) -> Vec<Id> {
     outside_of(s, account, &OfflineWindow::of(&s.mailbox, s.now()))
 }
 
+fn can_thin(s: &Session, account: Id) -> bool {
+    // A kind behind a switch is never thinned in this stage: `sync.zimbraFetchRequest` is not
+    // built yet, so a body its window dropped could not be fetched back.
+    s.mailbox.account(account).is_none_or(|a| !a.kind.needs_switch())
+}
+
 /// [`outside`], of `window`.
 fn outside_of(s: &Session, account: Option<Id>, window: &OfflineWindow) -> Vec<Id> {
     let mb = &s.mailbox;
@@ -117,10 +123,28 @@ fn outside_of(s: &Session, account: Option<Id>, window: &OfflineWindow) -> Vec<I
         account.map(|a| mb.accounts.iter().filter(|x| x.id == a || mb.owner_of(x.id).is_some_and(|o| o.id == a)).map(|x| x.id).collect());
     mb.messages
         .values()
-        .filter(|m| !m.unfetched && accounts.as_ref().is_none_or(|set| set.contains(&m.account)))
+        .filter(|m| !m.unfetched && can_thin(s, m.account) && accounts.as_ref().is_none_or(|set| set.contains(&m.account)))
         .filter(|m| !window.within(m) && !s.kept_for_now.contains(&m.id) && !s.sel.messages.contains(&m.id))
+        .filter(|m| !too_large_to_fetch_again(s, m))
         .map(|m| m.id)
         .collect()
+}
+
+/// Whether IMAP message `m`, whole here, is too large on its server to be downloaded again once
+/// it is its preview (#653): it stays whole. A message moved or copied in, or a sent one matched
+/// with the server's copy, has its UID but no note that it is too large. There its files are in
+/// base64, with a line break every 76 characters: about 37% larger than here. Its text and HTML
+/// are counted at the worst quoted-printable can make them, which is what non-ASCII text is
+/// written as: every byte three characters, and a soft line break after 25 of them (78 for 25,
+/// a little over three times).
+fn too_large_to_fetch_again(s: &Session, m: &Message) -> bool {
+    s.mailbox.account(m.account).is_some_and(|a| a.kind == AccountKind::Imap) && on_server_at_most(m) > MAX_IMAP_MESSAGE
+}
+
+/// The most bytes message `m` can be on its server, as MailCraft writes it there.
+fn on_server_at_most(m: &Message) -> u64 {
+    let text = m.body_size();
+    text.saturating_mul(78) / 25 + m.size().saturating_sub(text).saturating_mul(137) / 100
 }
 
 /// The bytes of content message `m` has, in memory and kept on disk.
@@ -131,38 +155,41 @@ pub(crate) fn content_bytes(m: &Message) -> u64 {
     body.saturating_add(kept).saturating_add(files)
 }
 
-/// The preview message `id` keeps: the first words of its text (read from disk when only that
-/// is kept there).
-fn preview_of(s: &Session, id: Id) -> String {
+/// The preview message `id` keeps, which is its text from then on: the first words of what the
+/// reading pane shows of it in every look (`Message::shown_text`), its body read from disk first
+/// when some of it is kept there (never its text part's words when its HTML is what the pane
+/// shows). None when it can't be read.
+pub(crate) fn preview_of(s: &Session, id: Id) -> String {
     let Some(m) = s.mailbox.message(id) else { return String::new() };
-    if !m.body.text.trim().is_empty() || m.body.html.is_some() {
-        return crate::list::preview(m, PREVIEW);
+    let of = |m: &mailcraft_model::Message| mailcraft_html::text_preview(&m.shown_text(), PREVIEW);
+    if !m.body_is_kept() {
+        return of(m);
     }
-    let kept = m.kept.as_deref().filter(|k| !k.failed);
-    if kept.is_some_and(|k| k.text.is_some())
-        && let Ok(bytes) = s.content(id, Part::Text)
-    {
-        return mailcraft_html::text_preview(&String::from_utf8_lossy(&bytes), PREVIEW);
-    }
-    if kept.is_some_and(|k| k.html.is_some())
-        && let Ok(bytes) = s.content(id, Part::Html)
-    {
-        return mailcraft_html::preview(&String::from_utf8_lossy(&bytes), PREVIEW);
-    }
-    String::new()
+    s.loaded_message_where(id, |_| false).map(|loaded| of(&loaded)).unwrap_or_default()
 }
 
 /// Mail of `account` (every account for `None`) outside its window goes back to its headers and
 /// preview, `most` messages at most. Not an undo step.
 pub fn thin(s: &mut Session, account: Option<Id>, most: usize) -> Thinned {
     let waiting = outside(s, account);
-    let mut done = Thinned { left: waiting.len().saturating_sub(most), ..Default::default() };
+    let left = waiting.len().saturating_sub(most);
+    let done = thin_these(s, waiting.into_iter().take(most));
+    if done.messages > 0 {
+        log::info!("{} message(s) outside their mail to keep offline went back to their headers and preview ({} bytes)", done.messages, done.bytes);
+    }
+    Thinned { left, ..done }
+}
+
+/// The messages `ids` go back to their headers and preview, their content files leaving the disk
+/// with the next save. Not an undo step.
+pub(crate) fn thin_these(s: &mut Session, ids: impl IntoIterator<Item = Id>) -> Thinned {
+    let mut done = Thinned::default();
     let mut thinned = HashSet::new();
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut refs: Vec<mailcraft_model::ContentRef> = Vec::new();
-    for id in waiting.into_iter().take(most) {
+    for id in ids {
+        let Some(m) = s.mailbox.messages.get(&id).filter(|m| can_thin(s, m.account)) else { continue };
         let preview = preview_of(s, id);
-        let Some(m) = s.mailbox.messages.get(&id) else { continue };
         done.bytes = done.bytes.saturating_add(content_bytes(m));
         #[cfg(not(target_arch = "wasm32"))]
         if s.path.is_some() {
@@ -185,6 +212,5 @@ pub fn thin(s: &mut Session, account: Option<Id>, most: usize) -> Thinned {
     }
     #[cfg(target_arch = "wasm32")]
     drop(refs);
-    log::info!("{} message(s) outside their mail to keep offline went back to their headers and preview ({} bytes)", done.messages, done.bytes);
     done
 }

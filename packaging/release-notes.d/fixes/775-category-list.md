@@ -1,0 +1,1 @@
+- The accounts that `category.list` gives, for agents and the command line, follow the order of the accounts in the folder pane, where they kept the order the accounts were added in ([#775](https://github.com/GITHUB_REPOSITORY/issues/775)).

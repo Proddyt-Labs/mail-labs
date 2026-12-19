@@ -1,0 +1,1 @@
+| 2026-11-30 | #775: `category.list` (`crates/engine/src/cmd/category.rs`) gives the accounts with a list of their own down the folder pane (`Mailbox::account_rows`), where it kept the order the accounts were added in |

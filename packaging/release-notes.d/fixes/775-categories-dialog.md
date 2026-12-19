@@ -1,0 +1,1 @@
+- The Categories dialog's Account list follows the order of the accounts in the folder pane, where it kept the order the accounts were added in ([#775](https://github.com/GITHUB_REPOSITORY/issues/775)).

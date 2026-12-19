@@ -25,7 +25,13 @@ pub(super) fn app() -> MailApp {
 }
 
 pub(super) fn window(app: MailApp) -> Window {
-    let mut harness = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+    window_at(app, 1.0)
+}
+
+/// The window on a screen of `ppp` pixels to the point.
+pub(super) fn window_at(app: MailApp, ppp: f32) -> Window {
+    let builder = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 800.0));
+    let mut harness = builder.with_pixels_per_point(ppp).build_ui_state(
         |ui, app: &mut MailApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -39,12 +45,17 @@ pub(super) fn window(app: MailApp) -> Window {
 
 /// A new message, with the keyboard in its body and nothing in it.
 pub(super) fn writing() -> Window {
+    writing_at(1.0)
+}
+
+/// [`writing`] on a screen of `ppp` pixels to the point.
+pub(super) fn writing_at(ppp: f32) -> Window {
     let mut a = app();
     a.execute("mail.new", json!({"to": "maya@lumen.example"})).unwrap();
     a.execute("compose.set", json!({"body": ""})).unwrap();
     a.execute("compose.select", json!({"from": 0})).unwrap();
     a.want_body_focus();
-    let mut h = window(a);
+    let mut h = window_at(a, ppp);
     h.run_steps(2);
     assert!(editor::has_focus(&h.ctx));
     h
@@ -67,6 +78,37 @@ pub(super) fn type_in(h: &mut Window, text: &str) {
     h.run_steps(2);
 }
 
+/// A new message with the keyboard in the Subject line, the last of the header's text lines.
+fn in_the_subject() -> Window {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut a = app();
+    a.execute("mail.new", json!({})).unwrap();
+    a.execute("compose.set", json!({"body": ""})).unwrap();
+    let mut h = window(a);
+    h.run_steps(3);
+    // The Subject is the last line of the header.
+    let lines: Vec<_> = h.query_all_by_role(egui::accesskit::Role::TextInput).map(|n| n.rect()).collect();
+    let subject = lines.iter().max_by(|a, b| a.min.y.total_cmp(&b.min.y)).expect("a line").center();
+    h.event(Event::PointerMoved(subject));
+    h.event(Event::PointerButton { pos: subject, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerButton { pos: subject, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    h
+}
+
+/// Tab from the Subject goes straight into the body (there is no Bcc link: Cc and Bcc are
+/// switched in Options › Show Fields); the Tab that arrives there types no tab.
+#[test]
+fn tab_from_the_subject_enters_the_body_without_a_tab() {
+    let mut h = in_the_subject();
+    assert!(h.ctx.memory(|m| m.focused()).is_some() && !editor::has_focus(&h.ctx), "the keyboard is in the Subject");
+    key(&mut h, Key::Tab);
+    assert!(editor::has_focus(&h.ctx), "the keyboard is in the body");
+    assert_eq!(plain(&h), "", "no tab typed");
+}
+
 pub(super) fn plain(h: &Window) -> String {
     h.state().session.compose.as_ref().unwrap().body.plain()
 }
@@ -77,6 +119,38 @@ pub(super) fn sel(h: &Window) -> Selection {
 
 fn kinds(h: &Window) -> Vec<ListKind> {
     h.state().session.compose.as_ref().unwrap().body.text().paragraphs().iter().map(|p| p.list).collect()
+}
+
+/// Inline compose keeps its actions and status separate at compact widths.
+#[test]
+fn the_inline_toolbar_fits_its_pane() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut app = app();
+    app.execute("mail.new", json!({})).unwrap();
+    let mut h = window(app);
+    h.state_mut().execute("ui.dismissReminder", json!({"all": true})).unwrap();
+    for width in [850.0, 1100.0, 1280.0] {
+        h.set_size(egui::vec2(width, 760.0));
+        h.run_steps(5);
+        let mut parts: Vec<_> = ["Send", "Attach", "Save draft", "Discard"]
+            .into_iter()
+            .map(|label| {
+                let rect = h.query_all_by_label(label).map(|node| node.rect()).max_by(|a, b| a.min.y.total_cmp(&b.min.y)).unwrap();
+                (label, rect)
+            })
+            .collect();
+        parts.push(("New message", h.get_by_label("New message").rect()));
+        parts.push(("Pop Out", h.state().hit.rect("composePopOut", 0).unwrap()));
+        let body = h.state().hit.rect("composeBody", 0).unwrap();
+        assert!(body.height() > 150.0, "{width}: the toolbar squeezed the body to {body:?}");
+        for (i, (label, rect)) in parts.iter().enumerate() {
+            assert!(rect.is_positive() && rect.max.x <= width, "{width}: {label}: {rect:?}");
+            for (other, other_rect) in parts.iter().skip(i + 1) {
+                assert!(!rect.shrink(0.5).intersects(other_rect.shrink(0.5)), "{width}: {label} over {other}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -149,7 +223,7 @@ fn enter_goes_on_with_a_list_and_ends_it_on_an_empty_item() {
     assert_eq!(kinds(&h), [ListKind::None, ListKind::Bullet, ListKind::Bullet, ListKind::Bullet]);
     key(&mut h, Key::Enter);
     assert_eq!(kinds(&h), [ListKind::None, ListKind::Bullet, ListKind::Bullet, ListKind::None]);
-    assert_eq!(plain(&h), "Shopping:\nbread\nmilk\n");
+    assert_eq!(plain(&h), "Shopping:\nBread\nMilk\n");
     // Shift+Tab takes an item out of its list; Backspace at an item's start does too.
     key(&mut h, Key::ArrowUp);
     key_with(&mut h, Modifiers::SHIFT, Key::Tab);
@@ -158,7 +232,30 @@ fn enter_goes_on_with_a_list_and_ends_it_on_an_empty_item() {
     key(&mut h, Key::Home);
     key(&mut h, Key::Backspace);
     assert_eq!(kinds(&h), [ListKind::None; 4]);
-    assert_eq!(plain(&h), "Shopping:\nbread\nmilk\n");
+    assert_eq!(plain(&h), "Shopping:\nBread\nMilk\n");
+}
+
+#[test]
+fn keyboard_capitalizes_first_words_and_undo_restores_the_original_case() {
+    let mut h = writing();
+    for text in ["è", " ", "chiaro.", " ", "ora"] {
+        type_in(&mut h, text);
+    }
+    key(&mut h, Key::Enter);
+    assert_eq!(plain(&h), "È chiaro. Ora\n");
+    key_with(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(plain(&h), "È chiaro. ora\n");
+}
+
+/// Shift+Enter, a line break inside the paragraph, ends a sentence's first word as Enter does (#2429).
+#[test]
+fn shift_enter_capitalizes_as_enter_does() {
+    let mut h = writing();
+    for text in ["hello.", " ", "world"] {
+        type_in(&mut h, text);
+    }
+    key_with(&mut h, Modifiers::SHIFT, Key::Enter);
+    assert!(plain(&h).starts_with("Hello. World"), "{:?}", plain(&h));
 }
 
 #[test]
@@ -220,8 +317,8 @@ fn the_clipboard_copies_cuts_and_pastes_through_commands() {
     assert_eq!(plain(&h), "alpha ");
 }
 
-/// Ctrl+U and Ctrl+Z are the body's only while it has the keyboard: elsewhere they mark the
-/// message unread and undo what was done to the mailbox.
+/// Ctrl+U, Ctrl+Z, Ctrl+R and Ctrl+E are the body's only while it has the keyboard: elsewhere
+/// they mark the message unread, undo what was done to the mailbox, reply and go to the search.
 #[test]
 fn the_formatting_keys_are_the_bodys_only_while_it_has_the_keyboard() {
     let mut a = app();
@@ -232,6 +329,7 @@ fn the_formatting_keys_are_the_bodys_only_while_it_has_the_keyboard() {
     let flagged = |h: &Window| h.state().session.mailbox.message(id).unwrap().flag == mailcraft_model::FlagStatus::Flagged;
     let read = |h: &Window| h.state().session.mailbox.message(id).unwrap().read;
     a.run("mail.reply", json!({"id": id})).unwrap();
+    a.run("compose.formatHtml", json!({})).unwrap();
     a.want_body_focus();
     let mut h = window(a);
     h.run_steps(2);
@@ -242,6 +340,20 @@ fn the_formatting_keys_are_the_bodys_only_while_it_has_the_keyboard() {
     key_with(&mut h, Modifiers::COMMAND, Key::Z);
     assert!(read(&h) && flagged(&h), "the mailbox is not touched from the body");
     assert_eq!(plain(&h), typed, "the typing was undone");
+    // Ctrl+R aligns right instead of replying, and Ctrl+E centres instead of going to the search.
+    let here = |h: &Window| {
+        let body = &h.state().session.compose.as_ref().unwrap().body;
+        body.text().align_at(body.selection().head)
+    };
+    let writing = |h: &Window| h.state().session.composing_count();
+    let (one, first) = (writing(&h), h.state().session.compose_id().unwrap());
+    key_with(&mut h, Modifiers::COMMAND, Key::R);
+    assert_eq!(here(&h), mailcraft_model::rich::Align::Right);
+    assert_eq!(writing(&h), one, "no other reply was started");
+    key_with(&mut h, Modifiers::COMMAND, Key::E);
+    assert_eq!(here(&h), mailcraft_model::rich::Align::Center);
+    let search = |h: &Window| h.ctx.memory(|m| m.has_focus(crate::chrome::search_box_id()));
+    assert!(editor::has_focus(&h.ctx) && !search(&h));
     // Out of the body: the same keys are the mailbox's.
     h.ctx.memory_mut(|m| m.surrender_focus(editor::id(h.state())));
     h.run_steps(2);
@@ -251,6 +363,127 @@ fn the_formatting_keys_are_the_bodys_only_while_it_has_the_keyboard() {
     key_with(&mut h, Modifiers::COMMAND, Key::U);
     assert!(!read(&h), "Ctrl+U marked the message unread");
     assert_eq!(plain(&h), typed);
+    key_with(&mut h, Modifiers::COMMAND, Key::E);
+    assert!(search(&h), "Ctrl+E gave the search box the keyboard");
+    key_with(&mut h, Modifiers::COMMAND, Key::R);
+    assert_eq!(writing(&h), one + 1, "Ctrl+R started a reply beside the message (#286)");
+    let current = h.state().session.compose.as_ref().unwrap();
+    assert!(current.id != first && current.mode == mailcraft_engine::ComposeMode::Reply, "a reply");
+    let typed_in = h.state().session.composing.iter().find(|c| c.id == first).unwrap();
+    assert_eq!(
+        typed_in.body.text().align_at(typed_in.body.selection().head),
+        mailcraft_model::rich::Align::Center,
+        "the message typed in is as it was"
+    );
+}
+
+/// In a plain-text message, which can't be aligned, Ctrl+R and Ctrl+E stay the mailbox's even
+/// from the body: Ctrl+R replies and Ctrl+E goes to the search, as before alignment had keys.
+#[test]
+fn in_a_plain_text_message_ctrl_r_and_ctrl_e_are_the_mailboxs_even_from_the_body() {
+    let writing_plain = || {
+        let mut a = app();
+        let id = a.session.rows().first().map(|r| r.id).unwrap();
+        a.run("mail.select", json!({"id": id})).unwrap();
+        a.run("mail.reply", json!({"id": id})).unwrap();
+        a.run("compose.formatPlain", json!({})).unwrap();
+        a.want_body_focus();
+        let mut h = window(a);
+        h.run_steps(2);
+        assert!(editor::has_focus(&h.ctx));
+        assert_eq!(h.state().session.compose.as_ref().unwrap().format, mailcraft_engine::BodyFormat::Plain);
+        h
+    };
+    let writing = |h: &Window| h.state().session.composing_count();
+    let mut h = writing_plain();
+    let (one, first) = (writing(&h), h.state().session.compose_id().unwrap());
+    key_with(&mut h, Modifiers::COMMAND, Key::R);
+    assert_eq!(writing(&h), one + 1, "Ctrl+R started a reply beside the message");
+    assert_ne!(h.state().session.compose_id().unwrap(), first);
+    let mut h = writing_plain();
+    key_with(&mut h, Modifiers::COMMAND, Key::E);
+    assert!(h.ctx.memory(|m| m.has_focus(crate::chrome::search_box_id())), "Ctrl+E gave the search box the keyboard");
+    // Made HTML between two frames, the body aligns with them at once, before it is drawn again.
+    let mut h = writing_plain();
+    let one = writing(&h);
+    h.state_mut().run("compose.formatHtml", json!({})).unwrap();
+    key_with(&mut h, Modifiers::COMMAND, Key::R);
+    let body = &h.state().session.compose.as_ref().unwrap().body;
+    assert_eq!(body.text().align_at(body.selection().head), mailcraft_model::rich::Align::Right);
+    assert_eq!(writing(&h), one, "no reply was started");
+    // Closed between two frames, the body that had the keyboard takes neither: Ctrl+E searches.
+    let mut a = app();
+    let id = a.session.rows().first().map(|r| r.id).unwrap();
+    a.run("mail.select", json!({"id": id})).unwrap();
+    a.run("mail.reply", json!({"id": id})).unwrap();
+    a.run("compose.formatHtml", json!({})).unwrap();
+    a.want_body_focus();
+    let mut h = window(a);
+    h.run_steps(2);
+    assert!(editor::has_focus(&h.ctx));
+    let closed = h.state().session.compose_id().unwrap();
+    h.state_mut().run("compose.close", json!({"discard": true})).unwrap();
+    let session = &h.state().session;
+    assert!(session.compose.iter().chain(session.composing.iter()).all(|c| c.id != closed), "the reply is closed");
+    key_with(&mut h, Modifiers::COMMAND, Key::E);
+    assert!(h.ctx.memory(|m| m.has_focus(crate::chrome::search_box_id())), "Ctrl+E gave the search box the keyboard");
+}
+
+/// In the browser, which keeps Ctrl+L, Ctrl+E and Ctrl+R for itself, the body holds them whatever
+/// its text, so that Reply and the search don't act on them as well; out of it, a plain-text body
+/// leaves them to the mailbox.
+#[test]
+fn in_the_browser_the_alignment_keys_are_held_by_a_plain_text_body_too() {
+    let mut a = app();
+    let id = a.session.rows().first().map(|r| r.id).unwrap();
+    a.run("mail.select", json!({"id": id})).unwrap();
+    a.run("mail.reply", json!({"id": id})).unwrap();
+    a.run("compose.formatPlain", json!({})).unwrap();
+    a.want_body_focus();
+    let mut h = window(a);
+    h.run_steps(2);
+    assert!(editor::has_focus(&h.ctx));
+    for key in [Key::L, Key::E, Key::R] {
+        assert!(editor::owns_chord_in(h.state(), &h.ctx, key, Modifiers::COMMAND, true), "{key:?} in the browser");
+        assert!(!editor::owns_chord_in(h.state(), &h.ctx, key, Modifiers::COMMAND, false), "{key:?} out of it");
+    }
+}
+
+/// Ctrl+Shift+R and Ctrl+Shift+E are not the body's: they reply to all and make a folder from it
+/// as from anywhere else, and leave the line as it was. (Ctrl+Alt+R replies with a meeting from
+/// the Calendar only, and is nothing in the body either.)
+#[test]
+fn the_alignment_keys_with_shift_or_alt_are_the_mailboxs_even_from_the_body() {
+    let mut a = app();
+    let id = a.session.rows().first().map(|r| r.id).unwrap();
+    a.run("mail.select", json!({"id": id})).unwrap();
+    a.run("mail.reply", json!({"id": id})).unwrap();
+    a.run("compose.formatHtml", json!({})).unwrap();
+    a.want_body_focus();
+    let mut h = window(a);
+    h.run_steps(2);
+    assert!(editor::has_focus(&h.ctx));
+    let left = |h: &Window| {
+        let body = &h.state().session.compose.as_ref().unwrap().body;
+        body.text().paragraphs().iter().all(|p| p.align == mailcraft_model::rich::Align::Left)
+    };
+    let writing = |h: &Window| h.state().session.composing_count();
+    let (one, reply) = (writing(&h), h.state().session.compose_id().unwrap());
+    key_with(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::R);
+    assert!(h.state().dialog.is_none() && writing(&h) == one && left(&h), "Ctrl+Alt+R did nothing");
+    key_with(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    assert_eq!(writing(&h), one + 1, "Ctrl+Shift+R started another message beside the reply (#286)");
+    let current = h.state().session.compose.as_ref().unwrap();
+    assert!(current.id != reply && current.mode == mailcraft_engine::ComposeMode::ReplyAll, "a reply to all");
+    let first = h.state().session.composing.iter().find(|c| c.id == reply).unwrap();
+    assert!(first.body.text().paragraphs().iter().all(|p| p.align == mailcraft_model::rich::Align::Left), "the reply typed in is as it was");
+    // In the body of the new reply.
+    h.state_mut().want_body_focus();
+    h.run_steps(2);
+    assert!(editor::has_focus(&h.ctx));
+    key_with(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::E);
+    assert!(matches!(h.state().dialog, Some(crate::dialogs::Dialog::Folder { .. })), "Ctrl+Shift+E asked for the new folder's name");
+    assert!(left(&h));
 }
 
 #[test]
@@ -570,7 +803,7 @@ fn a_long_message_lays_out_only_what_changes() {
     key(&mut h, Key::Enter);
     assert!(editor::laid(&h.ctx, h.state()) - before <= 5);
     key_with(&mut h, Modifiers::CTRL, Key::End);
-    assert!(plain(&h).starts_with("x\nParagraph 0"));
+    assert!(plain(&h).starts_with("X\nParagraph 0"));
     let t0 = std::time::Instant::now();
     h.run_steps(10);
     // Generous: a debug build on whatever machine runs the tests.
@@ -579,15 +812,40 @@ fn a_long_message_lays_out_only_what_changes() {
 
 /// A clipboard that takes HTML, as the desktop's does: what was put on it, and what it holds.
 #[derive(Clone, Default)]
-struct Board(std::rc::Rc<std::cell::RefCell<(Vec<(String, String)>, Option<String>)>>);
+struct Board(std::rc::Rc<std::cell::RefCell<(Vec<(String, String)>, Option<String>)>>, std::rc::Rc<std::cell::RefCell<Vec<String>>>);
 
 impl crate::RichClipboard for Board {
     fn put(&self, html: &str, text: &str) -> Result<(), String> {
         self.0.borrow_mut().0.push((html.to_string(), text.to_string()));
         Ok(())
     }
+    fn put_text(&self, text: &str) -> Result<(), String> {
+        self.1.borrow_mut().push(text.to_string());
+        Ok(())
+    }
     fn html(&self) -> Option<String> {
         self.0.borrow().1.clone()
+    }
+}
+
+#[test]
+fn copying_or_cutting_plain_text_message_uses_the_system_clipboard() {
+    for event in [Event::Copy, Event::Cut] {
+        let board = Board::default();
+        let mut a = app();
+        a.services.clipboard = Some(Box::new(board.clone()));
+        a.execute("mail.new", json!({"to": "maya@lumen.example"})).unwrap();
+        a.execute("compose.set", json!({"body": "alpha beta"})).unwrap();
+        a.execute("compose.formatPlain", json!({})).unwrap();
+        a.execute("compose.select", json!({"from": 6, "to": 10})).unwrap();
+        a.want_body_focus();
+        let mut h = window(a);
+        h.run_steps(2);
+        h.event(event);
+        h.run_steps(2);
+        assert_eq!(board.1.borrow().last().map(String::as_str), Some("beta"));
+        assert!(board.0.borrow().0.is_empty(), "a plain-text message has no rich clipboard payload");
+        assert!(!h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
     }
 }
 
@@ -652,7 +910,7 @@ fn tab_takes_a_list_item_a_level_deeper_and_shift_tab_out() {
     type_in(&mut h, "one.two");
     let levels = |h: &Window| h.state().session.compose.as_ref().unwrap().body.text().paragraphs().iter().map(|p| p.level).collect::<Vec<_>>();
     assert_eq!(levels(&h), [0, 1, 1], "Enter goes on at the same level");
-    assert_eq!(plain(&h), "one\none.one\none.two", "Tab at an item's start is no tab character");
+    assert_eq!(plain(&h), "One\none.one\none.two", "Tab at an item's start is no tab character");
     assert_eq!(mailcraft_model::rich::numbers(h.state().session.compose.as_ref().unwrap().body.text().paragraphs()), [1, 1, 2]);
     // Tab inside an item's text is a tab; the ribbon buttons do what the keys do.
     type_in(&mut h, "");
@@ -680,7 +938,7 @@ fn tab_takes_a_list_item_a_level_deeper_and_shift_tab_out() {
 }
 
 /// File › Signatures with "Standard" open and a message being written behind it.
-fn signature_page() -> Window {
+pub(super) fn signature_page() -> Window {
     let mut a = app();
     a.execute("mail.new", json!({})).unwrap();
     a.execute("ui.backstage", json!({"value": true, "page": "signatures"})).unwrap();
@@ -763,7 +1021,7 @@ fn typing_goes_on_after_the_window_was_left_and_came_back_to() {
     assert_eq!(plain(&h), "Hello again!");
 }
 
-fn click(h: &mut Window, at: egui::Pos2) {
+pub(super) fn click(h: &mut Window, at: egui::Pos2) {
     h.event(Event::PointerMoved(at));
     h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
     h.step();
@@ -771,8 +1029,17 @@ fn click(h: &mut Window, at: egui::Pos2) {
     h.run_steps(3);
 }
 
-/// A long To line (Reply All) takes a click at its right end, where its last address is: the
-/// Bcc link there used to take it, and then neither the line nor the body had the keyboard.
+#[test]
+fn the_recipient_field_cannot_extend_past_its_right_edge() {
+    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(96.0, 72.0)).build_ui(|ui| {
+        let field = super::line(ui, "Titkos másolat", 120.0);
+        assert!(field.width() >= 0.0, "{field:?}");
+        assert!(field.max.x <= ui.max_rect().max.x, "{field:?}");
+    });
+    h.run_steps(2);
+}
+
+/// A long To line (Reply All) takes a click at its right end, where its last address is.
 #[test]
 fn a_long_to_line_takes_a_click_at_its_end() {
     use egui_kittest::kittest::Queryable;
@@ -788,10 +1055,6 @@ fn a_long_to_line_takes_a_click_at_its_end() {
     key(&mut h, Key::End);
     key(&mut h, Key::Backspace);
     assert_eq!(to(&h), before[..before.len() - 1]);
-    assert!(!h.state().bcc_shown());
-    // The Bcc link still works, just past the line's end.
-    click(&mut h, egui::pos2(line.max.x + 30.0, line.center().y));
-    assert!(h.state().bcc_shown());
     // And the body takes the keyboard when clicked.
     let body = h.state().hit.rect("composeBody", 0).unwrap();
     click(&mut h, egui::pos2(body.min.x + 20.0, body.min.y + 10.0));
@@ -823,7 +1086,7 @@ fn picks_then_types_in_the_body(opened: Opened, line: usize, mouse: bool) {
         Opened::ReplyHtml => a.execute("mail.reply", json!({"id": html(&a)})).map(drop).unwrap(),
         Opened::ForwardHtml => a.execute("mail.forward", json!({"id": html(&a)})).map(drop).unwrap(),
     }
-    a.compose_bcc.extend(a.session.compose_id());
+    (a.ui.show_cc, a.ui.show_bcc) = (true, true);
     let mut h = window(a);
     let quoted = matches!(opened, Opened::ReplyHtml | Opened::ForwardHtml);
     assert_eq!(h.state().session.compose.as_ref().unwrap().quote.is_some(), quoted, "{opened:?}");
@@ -920,4 +1183,70 @@ fn an_html_signature_is_shown_as_it_goes_out_until_edited_as_text() {
     assert!(!unedited(&h));
     // Edited, it is the copy that goes out: there is no way back to the HTML.
     assert!(h.state().hit.rect("composeSignatureAsHtml", 0).is_none());
+}
+
+/// An HTML signature that comes from a linked file has no "Edit signature as text" link: the
+/// file is read again for each message, so what was edited here would be lost (#1878).
+#[test]
+fn a_signature_from_a_linked_file_has_no_edit_as_text_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("signature.html");
+    std::fs::write(&path, HTML_SIGNATURE).unwrap();
+    let mut a = app();
+    a.execute("signature.html", json!({"name": "Standard", "html": HTML_SIGNATURE})).unwrap();
+    a.execute("ui.signatureFile", json!({"name": "Standard", "path": path, "enabled": true})).unwrap();
+    a.execute("mail.new", json!({"to": "maya@lumen.example", "body": "Hello"})).unwrap();
+    a.execute("compose.formatHtml", json!({})).unwrap();
+    let mut h = window(a);
+    h.run_steps(2);
+    assert!(h.state().hit.rect("composeSignature", 0).is_some(), "the file signature is not shown");
+    assert!(h.state().hit.rect("composeSignatureAsText", 0).is_none());
+}
+
+/// Edit original, above the original of a reply in HTML, makes it part of the text, where the
+/// keyboard reaches it; Remove original leaves it out; undo puts it back (#1006).
+#[test]
+fn the_original_of_a_reply_is_edited_or_removed_from_the_links_above_it() {
+    let mut a = app();
+    let id = a.session.mailbox.messages.values().find(|m| m.body.html.is_some()).map(|m| m.id).unwrap();
+    a.execute("mail.reply", json!({"id": id})).unwrap();
+    let mut h = window(a);
+    h.run_steps(2);
+    let quote = |h: &Window| h.state().session.compose.as_ref().unwrap().quote.is_some();
+    let before = plain(&h);
+    assert!(quote(&h));
+    let edit = h.state().hit.rect("composeEditQuote", 0).unwrap();
+    click(&mut h, edit.center());
+    assert!(!quote(&h) && plain(&h).len() > before.len(), "{:?}", plain(&h));
+    assert!(h.state().hit.rect("composeEditQuote", 0).is_none() && h.state().hit.rect("composeRemoveQuote", 0).is_none());
+    h.state_mut().execute("compose.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(quote(&h) && plain(&h) == before);
+    let remove = h.state().hit.rect("composeRemoveQuote", 0).unwrap();
+    click(&mut h, remove.center());
+    assert!(!quote(&h) && plain(&h) == before);
+}
+
+/// After Edit original or Remove original, Ctrl+Z (the body's undo) puts the original back.
+/// Each link is focused, then activated with Enter, the way the keyboard does it.
+#[test]
+fn the_keyboard_puts_the_original_back_after_edit_or_remove() {
+    use egui_kittest::kittest::Queryable;
+    for label in ["Edit original", "Remove original"] {
+        let mut a = app();
+        let id = a.session.mailbox.messages.values().find(|m| m.body.html.is_some()).map(|m| m.id).unwrap();
+        a.execute("mail.reply", json!({"id": id})).unwrap();
+        let mut h = window(a);
+        h.run_steps(2);
+        let before = plain(&h);
+        assert!(h.state().session.compose.as_ref().unwrap().quote.is_some(), "{label}");
+        h.get_by_label(label).focus();
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        assert!(h.state().session.compose.as_ref().unwrap().quote.is_none(), "Enter ran {label}");
+        key_with(&mut h, Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
+        assert!(h.state().session.compose.as_ref().unwrap().quote.is_some(), "{label}");
+        assert_eq!(plain(&h), before, "{label}");
+    }
 }

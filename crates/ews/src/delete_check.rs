@@ -21,7 +21,7 @@ use crate::error::ResponseCode;
 use crate::hierarchy::SyncFolderHierarchy;
 use crate::http::HttpExchange;
 use crate::items::{Shape, SyncFolderItems};
-use crate::run::{Asked, PAGE, Run};
+use crate::run::{Asked, MIN_PAGE, PAGE, Run};
 
 /// Most pages of the folder list, and of all the items, the check reads.
 const MAX_LIST_PAGES: usize = 50;
@@ -127,14 +127,21 @@ impl<E: HttpExchange> Run<'_, E> {
         let mut messages = 0usize;
         for folder in &walked {
             let mut state = String::new();
+            // (A page too heavy to read is asked smaller, as a run's read of the folder is (#1784);
+            // the pages stay capped, so a folder too heavy to be checked that way keeps it, #2417.)
+            let mut size = PAGE;
             loop {
                 pages = pages.saturating_add(1);
                 if pages > MAX_ITEM_PAGES {
                     return Ok(Found::Unknown);
                 }
-                let op = SyncFolderItems::new(folder, &state, PAGE, Shape::Lean);
+                let op = SyncFolderItems::new(folder, &state, size, Shape::Lean);
                 let page = match self.ask(&op.element(), &|reply| op.answer(reply)).await {
                     Ok(page) => page,
+                    Err(Asked::TooLarge) if size > MIN_PAGE => {
+                        size = (size / 2).max(MIN_PAGE);
+                        continue;
+                    }
                     // (Gone meanwhile: the folder, when it is the one to delete; else nothing of it.)
                     Err(Asked::Code(ResponseCode::FolderNotFound)) if folder == id => return Ok(Found::Gone),
                     Err(Asked::Code(ResponseCode::FolderNotFound)) => break,

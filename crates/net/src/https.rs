@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! One HTTPS exchange with an Exchange server (#252): Autodiscover and Exchange Web Services.
+//! One HTTPS exchange with an Exchange server (#252: Autodiscover and Exchange Web Services) or a
+//! calendar and contacts server (#209: CalDAV and CardDAV, which use the methods `PROPFIND`,
+//! `REPORT`, `PUT` and `DELETE`; the `DAV` and `ETag` headers of the answer are kept).
 //!
 //! The rules are those of every connection of this crate (TLS, or plain only to this machine;
 //! no redirect followed, no cookie, nothing logged of the request, answers read within limits),
@@ -38,7 +40,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// A request to an Exchange server.
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
-    /// `GET` or `POST`.
+    /// `GET` or `POST`; for a calendar server also `OPTIONS`, `PROPFIND`, `REPORT`, `PUT` or `DELETE`.
     pub method: &'a str,
     /// An `https://` address (`http://` only to this machine, for tests). No user name in it.
     pub url: &'a str,
@@ -75,6 +77,14 @@ pub struct Response {
     pub retry_after: Option<String>,
     /// `X-EWS-Policy-Reason`.
     pub policy_reason: Option<String>,
+    /// `Content-Type`; none when it is too long to be one.
+    pub content_type: Option<String>,
+    /// The compliance classes of every `DAV` header, in order (at most 64, each a token or a short
+    /// `<URL>`): what a calendar or contacts server says it is (RFC 4918 §10.1). A host that
+    /// builds a header from them joins them with `, `.
+    pub dav: Vec<String>,
+    /// `ETag`, as written; none when it was longer than a token should be.
+    pub etag: Option<String>,
 }
 
 impl std::fmt::Debug for Response {
@@ -90,10 +100,21 @@ impl std::fmt::Debug for Response {
 /// accepted (nothing of the request went), [`NetError::Config`] for an address or a fingerprint
 /// that is no such thing, and the usual connection and protocol errors otherwise.
 pub fn send(request: &Request<'_>) -> Result<Response, NetError> {
+    send_with(request, PATIENCE)
+}
+
+/// The longest a caller may give an exchange with [`send_with`].
+pub const MOST_PATIENCE: Duration = Duration::from_secs(600);
+
+/// [`send`], with `patience` (at most [`MOST_PATIENCE`]) for connecting and the whole answer in
+/// place of the usual 30 seconds: for an answer that may be large, such as a message downloaded
+/// whole.
+pub fn send_with(request: &Request<'_>, patience: Duration) -> Result<Response, NetError> {
     let url = Url::parse(request.url)?;
     let pin = pin_of(request.trusted)?;
+    let patience = patience.min(MOST_PATIENCE);
     let http_request =
-        HttpRequest { method: request.method, headers: request.fields, body: Some(request.body), patience: PATIENCE, max_body: request.max_response };
+        HttpRequest { method: request.method, headers: request.fields, body: Some(request.body), patience, max_body: request.max_response };
     if !url.secure {
         return http::request(&url, &http_request).map(response);
     }
@@ -199,12 +220,57 @@ impl Connection {
         self.open = reusable;
         Ok(response(reply))
     }
+
+    /// [`Connection::send`] for an answer that goes on for a long time (Exchange's
+    /// `GetStreamingEvents`, which says what happens as it happens): when it is a `200` in
+    /// chunks, each chunk goes to `on_data` as it arrives (at most 64 KB each) until `on_data` says
+    /// `false`, the server ends the answer, or `total` has gone by since the request. The wait for
+    /// the server to speak is `poll` at a time; after each, and after each read that brings bytes,
+    /// `stop` is looked at (`true` ends the
+    /// wait: the call ends with an error that the caller, who set the flag, knows). Any other
+    /// answer is whole, as `send` gives it. The connection can't be used again.
+    pub fn send_streaming(
+        &mut self,
+        request: &Request<'_>,
+        poll: Duration,
+        total: Duration,
+        stop: &dyn Fn() -> bool,
+        on_data: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Response, NetError> {
+        if !self.open {
+            return Err(http::closed());
+        }
+        let url = Url::parse(request.url)?;
+        if !url.same_server(&self.url) {
+            return Err(NetError::Config("a held connection carries requests to its own server alone".into()));
+        }
+        let http_request = HttpRequest {
+            method: request.method,
+            headers: request.fields,
+            body: Some(request.body),
+            patience: PATIENCE,
+            max_body: request.max_response,
+        };
+        self.open = false;
+        // Reads give up after `poll` of silence, so that `stop` and the clock are looked at; the
+        // connection is good for `total` after the request.
+        self.stream.wait_for_news(poll, total).map_err(|e| NetError::Config(format!("the connection can't wait: {e}").into()))?;
+        let started = std::time::Instant::now();
+        let mut tick = || !stop() && started.elapsed() < total;
+        let reply = http::exchange_streaming(&mut self.stream, &url, &http_request, total, &mut tick, on_data)?;
+        Ok(response(reply))
+    }
 }
 
 /// Whether `error` says that the server closed the connection (or never took the request): a
 /// held connection that did needs a new one.
 pub fn is_closed(error: &NetError) -> bool {
     http::is_closed(error)
+}
+
+/// Whether an error of an exchange says that the answer is longer than was asked for.
+pub fn is_too_long(error: &NetError) -> bool {
+    http::is_too_long(error)
 }
 
 /// Eight random bytes from the system's generator: the client challenge of an NTLM sign-in.
@@ -225,7 +291,15 @@ fn response(reply: http::Reply) -> Response {
         challenges: reply.challenges,
         retry_after: reply.retry_after,
         policy_reason: reply.policy_reason,
+        content_type: reply.content_type,
+        dav: reply.dav,
+        etag: reply.etag,
     }
+}
+
+/// Whether an error of [`send`] says that the answer didn't come in the time it had.
+pub fn is_too_slow(error: &NetError) -> bool {
+    http::is_too_slow(error)
 }
 
 /// What a person is shown about a certificate (re-exported for hosts).

@@ -22,7 +22,8 @@
 
 use std::collections::HashSet;
 
-use egui::{Event, Key, Modifiers};
+use egui::{Event, Key, Modifiers, ViewportId};
+use mailcraft_model::Id;
 use serde_json::Value;
 
 use crate::{MailApp, keys};
@@ -47,6 +48,8 @@ impl Chord {
 pub enum Action {
     /// A command of the registry (or a `ui.*` command), with its params as JSON.
     Command { id: &'static str, params: &'static str },
+    /// Mark the message in a focused native reading window.
+    MarkMessage { message: Id, read: bool },
     /// One of the Edit menu's standard items.
     Edit(EditKey),
 }
@@ -137,6 +140,9 @@ const FILE: &[Row] = &[
     Cmd("file.save"),
     Cmd("file.saveAs"),
     Sep,
+    Cmd("file.print"),
+    Cmd("file.saveAsPdf"),
+    Sep,
     Cmd("file.import"),
     Cmd("file.exportMessage"),
     Cmd("file.exportFolder"),
@@ -194,6 +200,7 @@ const FOLDER: &[Row] = &[
     Cmd("folder.empty"),
     Cmd("mail.markAllRead"),
     Cmd("rules.run"),
+    Cmd("mail.removeImportedDuplicates"),
     Cmd("folder.properties"),
     Sep,
     Cmd("sync.request"),
@@ -294,6 +301,11 @@ pub fn app_items() -> Vec<Item> {
     vec![item(Own::Settings)]
 }
 
+/// The tray menu's labels, translated with the interface.
+pub fn tray_text() -> (String, String, String) {
+    (tl!("Show MailCraft").to_string(), tl!("Send/Receive All Folders").to_string(), tl!("Quit MailCraft").to_string())
+}
+
 /// The words of the app menu and the Window menu, whose items the system provides.
 pub struct AppText {
     pub about: String,
@@ -389,6 +401,23 @@ fn block(app: &MailApp, title: &str, rows: &[Row], taken: &mut HashSet<Chord>) -
     MenuBlock { title: title.to_string(), entries }
 }
 
+/// Resolve the read commands against the focus reported for this frame. The native menu is
+/// pumped before the window updates its remembered focus.
+pub fn for_focus(app: &MailApp, ctx: &egui::Context, action: &Action) -> Option<Action> {
+    let Action::Command { id: id @ ("mail.markRead" | "mail.markUnread"), .. } = action else { return Some(action.clone()) };
+    let (main, child) = ctx.input(|i| {
+        let viewports = &i.raw.viewports;
+        let main = viewports.get(&ViewportId::ROOT).and_then(|info| info.focused);
+        let child = viewports.iter().find_map(|(&id, info)| (id != ViewportId::ROOT && info.focused == Some(true)).then_some(id));
+        (main, child)
+    });
+    if main == Some(true) || (main.is_none() && child.is_none()) {
+        return Some(action.clone());
+    }
+    let message = child.and_then(|viewport| crate::windows::message_in_viewport(app, viewport))?;
+    Some(Action::MarkMessage { message, read: *id == "mail.markRead" })
+}
+
 /// Whether the item can be chosen now: a command when the window would run it for its key
 /// ([`keys::takes_commands`], [`keys::window_command`]: not while File or a dialog is open, not a
 /// command of another module than the one in front) and it can run. The Edit menu's items always
@@ -400,24 +429,29 @@ pub fn enabled(app: &MailApp, action: &Action) -> bool {
                 && keys::window_command(app, id).is_some_and(|run| app.enabled(run) && crate::windows::compose_window::acts_here(app, run))
         }
 
+        Action::MarkMessage { message, .. } => !app.is_opening() && keys::takes_commands(app) && app.session.mailbox.message(*message).is_some(),
         Action::Edit(_) => true,
     }
 }
 
 /// Choose an item: a command runs as its key does in the window (the same id: Search focuses the
 /// search box, Send/Receive is the host's), as the ribbon runs it (a failure shows in the status bar); an
-/// Edit item becomes the input a text field takes on its next frame. `clipboard_text` is asked
-/// for only by Paste.
+/// Edit item becomes the input a text field takes on its next frame, in the window that has the
+/// keyboard. `clipboard_text` is asked for only by Paste.
 pub fn run(app: &mut MailApp, action: &Action, clipboard_text: impl FnOnce() -> String) {
+    // A choice that arrives late is checked again.
+    if !enabled(app, action) {
+        return;
+    }
     match action {
         Action::Command { id, params } => {
-            // (The host asks [`enabled`] first; a choice that arrives late is checked again.)
-            if !enabled(app, action) {
-                return;
-            }
             let Some(id) = keys::window_command(app, id) else { return };
             let params = serde_json::from_str::<Value>(params).ok().filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
             let _ = app.run(id, params);
+        }
+        Action::MarkMessage { message, read } => {
+            let id = if *read { "mail.markRead" } else { "mail.markUnread" };
+            let _ = app.run(id, serde_json::json!({"id": message}));
         }
         Action::Edit(key) => {
             // ⌘ as the window reports it on macOS.
@@ -436,9 +470,10 @@ pub fn run(app: &mut MailApp, action: &Action, clipboard_text: impl FnOnce() -> 
                 EditKey::Redo => press(Key::Z, Modifiers { shift: true, ..cmd }),
                 EditKey::SelectAll => press(Key::A, cmd),
             };
-            // (Bounded: the queue is drained a frame at a time.)
-            if app.synthetic.len() < 64 {
-                app.synthetic.extend(events);
+            // For the window with the keyboard, the main one or one of its own (#1500). (Bounded:
+            // the queue is drained a frame at a time.)
+            if app.edit_keys.len() < 64 {
+                app.edit_keys.extend(events);
             }
         }
     }

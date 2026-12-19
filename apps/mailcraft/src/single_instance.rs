@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mailcraft_engine::io::Format;
+use mailcraft_engine::mailbox_lock::{Taken, beside, lock};
 use serde_json::{Value, json};
 
 use crate::control_server::{keys_match, random_key, write_key_file};
@@ -127,33 +128,9 @@ impl Claimer {
     }
 }
 
-/// Another MailCraft holds the lock.
-struct Taken;
-
 /// `path` whole, as two spellings of one file are compared.
 fn whole_path(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// The lock beside `mailbox`: `Ok(None)` when there is no lock to be had (no lock file, a file
-/// system without locks).
-fn lock(mailbox: &Path) -> Result<Option<File>, Taken> {
-    let lock_path = beside(mailbox, "lock");
-    let file = match OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) {
-        Ok(f) => f,
-        Err(e) => {
-            log::warn!("no lock file {} ({e}): not guarding against a second window", lock_path.display());
-            return Ok(None);
-        }
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Err(Taken),
-        Err(TryLockError::Error(e)) => {
-            log::warn!("{} can't be locked ({e}): not guarding against a second window", lock_path.display());
-            Ok(None)
-        }
-    }
 }
 
 impl Guard {
@@ -220,7 +197,7 @@ impl Guard {
         // Later starts on the new one reach this window, and on the old one nobody.
         let info = match (&taken, &held.told) {
             (Some((path, _)), Some(told)) => {
-                let info = beside(path, "instance");
+                let info = beside(&mailcraft_engine::mailbox_lock::resolved(path), "instance");
                 match write_key_file(&info, told) {
                     Ok(()) => Some(info),
                     Err(e) => {
@@ -245,21 +222,14 @@ pub fn none() -> Guard {
     unguarded(None)
 }
 
-/// `<mailbox>.<what>`, beside the mailbox.
-pub(crate) fn beside(mailbox: &Path, what: &str) -> PathBuf {
-    let mut name = mailbox.file_name().unwrap_or_default().to_os_string();
-    name.push(".");
-    name.push(what);
-    mailbox.with_file_name(name)
-}
-
 /// Take the mailbox, or hand `args` (files, `mailto:` links) to the MailCraft that has it.
 pub fn start(mailbox: &Path, args: &[String]) -> Start {
     start_within(mailbox, args, REACH)
 }
 
 pub(crate) fn start_within(mailbox: &Path, args: &[String], reach: Duration) -> Start {
-    let (lock_path, info_path) = (beside(mailbox, "lock"), beside(mailbox, "instance"));
+    let (lock_path, info_path) =
+        (mailcraft_engine::mailbox_lock::lock_path(mailbox), beside(&mailcraft_engine::mailbox_lock::resolved(mailbox), "instance"));
     if let Some(dir) = lock_path.parent() {
         let _ = mailcraft_engine::store::create_private_dir_all(dir);
     }
@@ -383,14 +353,18 @@ pub(crate) fn sorted(open: Option<&Value>) -> Handed {
     handed
 }
 
-/// Whether `what` names a message file (`.eml`), which opens in a window of its own.
+/// Whether `what` names a message file (`.eml`), which opens in a window of its own. A link is
+/// none, whatever its address ends in.
 fn is_message_file(what: &str) -> bool {
-    Format::from_extension(what) == Some(Format::Eml) && !what.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
+    Format::from_extension(what) == Some(Format::Eml)
+        && !what.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
+        && !mailcraft_ui_egui::files::is_calendar_link(what)
 }
 
 /// One thing a later start handed over, as the window is to open it, or `None` when it isn't
 /// something MailCraft opens from outside: a `mailto:` link (the compose command reads it as RFC
-/// 6068 says, and takes nothing but the recipients, the subject and the body from it), or the
+/// 6068 says, and takes nothing but the recipients, the subject and the body from it), a
+/// `webcal://` link whose address Subscribe to Internet Calendar would take, or the
 /// whole path of a file of a kind MailCraft opens (`file://` as desktops write one is read as
 /// its path) that is there, is a file (not a folder, a device or a pipe) and can be read.
 /// Nothing with a control character in it passes, nor anything over [`MAX_ARG`] bytes.
@@ -400,6 +374,11 @@ pub(crate) fn checked(arg: &str) -> Option<String> {
     }
     if arg.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:")) {
         return Some(arg.to_string());
+    }
+    // A calendar link is taken only when its address would be (https in webcal's clothes, no
+    // user name, a host): the window asks before it subscribes.
+    if mailcraft_ui_egui::files::is_calendar_link(arg) {
+        return mailcraft_model::subscription::check_address(arg).is_ok().then(|| arg.to_string());
     }
     let path = mailcraft_ui_egui::files::local_path(arg);
     if path.chars().any(char::is_control) || !Path::new(&path).is_absolute() {

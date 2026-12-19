@@ -109,6 +109,11 @@ fn names_are_cleaned_and_a_mailbox_with_none_left_is_passed_over() {
     assert_eq!(listing.folders[0].name, "Quiet folder");
     assert_eq!(listing.folders[1].name.chars().count(), mailcraft_model::MAX_NAME);
     assert!(!listing.complete, "a mailbox the server has was not listed: nothing is removed for being missing");
+    // One of characters that show nothing is a folder, called Folder, and the list is whole (#454).
+    let unseen = self::listing(&answer(vec![mailbox("a", "\u{200b}\u{200f}", None, None), mailbox("g", "Kept", None, None)])).unwrap();
+    assert_eq!((ids(&unseen), unseen.folders[0].name.as_str(), unseen.complete), (vec!["a", "g"], "Folder", true));
+    // Which the server names otherwise is said.
+    assert_eq!((unseen.folders[0].name_cleaned, unseen.folders[1].name_cleaned), (true, false));
     // A name keeps its slashes: the tree comes from the parents, not from the name.
     let slashes = self::listing(&answer(vec![mailbox("a", "Work/Home\\Away", None, None)])).unwrap();
     assert_eq!(slashes.folders[0].name, "Work/Home\\Away");

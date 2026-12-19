@@ -121,16 +121,16 @@ impl SortKey {
     /// Menu label and table header.
     pub fn label(self) -> (&'static str, &'static str) {
         match self {
-            SortKey::Name => ("Name (A–Z)", "Name"),
-            SortKey::Prs => ("Merged PRs", "PRs"),
-            SortKey::Commits => ("Commits", "Commits"),
-            SortKey::LinesAdded => ("Lines added", "+Lines"),
-            SortKey::LinesDeleted => ("Lines deleted", "−Lines"),
-            SortKey::LinesDelta => ("Line delta", "ΔLines"),
-            SortKey::BinaryAdded => ("Binary assets added", "+Bin"),
-            SortKey::BinaryDeleted => ("Binary assets removed", "−Bin"),
-            SortKey::FirstCommit => ("First commit", "First"),
-            SortKey::LastCommit => ("Last commit", "Last"),
+            SortKey::Name => (tl_later!("Name (A–Z)"), tl_later!("Name")),
+            SortKey::Prs => (tl_later!("Merged PRs"), tl_later!("PRs")),
+            SortKey::Commits => (tl_later!("Commits"), tl_later!("Commits")),
+            SortKey::LinesAdded => (tl_later!("Lines added"), tl_later!("+Lines")),
+            SortKey::LinesDeleted => (tl_later!("Lines deleted"), tl_later!("−Lines")),
+            SortKey::LinesDelta => (tl_later!("Line delta"), tl_later!("ΔLines")),
+            SortKey::BinaryAdded => (tl_later!("Binary assets added"), tl_later!("+Bin")),
+            SortKey::BinaryDeleted => (tl_later!("Binary assets removed"), tl_later!("−Bin")),
+            SortKey::FirstCommit => (tl_later!("First commit"), tl_later!("First")),
+            SortKey::LastCommit => (tl_later!("Last commit"), tl_later!("Last")),
         }
     }
 
@@ -267,7 +267,7 @@ fn name_link(ui: &mut egui::Ui, c: &Contributor, names: NameMode) {
 pub fn contributors_ui(ui: &mut egui::Ui, t: &Tokens) {
     let id = egui::Id::unique("credits_view");
     let mut v = ui.data_mut(|d| d.get_temp::<View>(id)).unwrap_or_default();
-    ui.horizontal_wrapped(|ui| {
+    crate::rtl::line_wrapped(ui, |ui| {
         if ui.button(tl!(v.names.label())).on_hover_text(tl!("Show usernames, display names or real names")).clicked() {
             v.names = v.names.next();
         }
@@ -305,7 +305,7 @@ pub fn contributors_ui(ui: &mut egui::Ui, t: &Tokens) {
         } else if v.table {
             table(ui, &list, &mut v, t);
         } else {
-            ui.horizontal_wrapped(|ui| {
+            crate::rtl::line_wrapped(ui, |ui| {
                 for (i, c) in list.iter().enumerate() {
                     if i > 0 {
                         ui.label(RichText::new("·").color(t.text_dim));
@@ -327,7 +327,7 @@ pub fn testers_ui(ui: &mut egui::Ui, t: &Tokens) {
     );
     ui.separator();
     egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(340.0).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        crate::rtl::line_wrapped(ui, |ui| {
             if TESTERS.is_empty() {
                 ui.label(RichText::new(tl!("No testers credited yet.")).color(t.text_dim));
                 if ui.link(tl!("Want to be one? Sign up in #11")).on_hover_text(TESTERS_SIGN_UP).clicked() {

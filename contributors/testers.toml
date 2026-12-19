@@ -14,3 +14,11 @@
 #
 # An entry without consent is left out. To remove a tester, delete their entry: later releases
 # leave them out, but copies already published keep the name.
+
+[testers.LembkeM]
+since = 2026-11-23
+consent = 1889
+
+[testers.fgc-cell]
+since = 2026-12-01
+consent = 2112

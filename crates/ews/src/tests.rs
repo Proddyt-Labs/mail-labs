@@ -451,7 +451,7 @@ fn a_busy_server_inside_an_internal_server_error_is_busy() {
     // Without the inner error it is the server's own error, and not a reason to wait.
     let body =
         reply_with("ErrorInternalServerError", "<m:MessageXml><t:Value xmlns:t=\"x\" Name=\"BackOffMilliseconds\">4000</t:Value></m:MessageXml>");
-    assert_eq!(parse_folder_error(&body), Error::Server(ResponseCode::InternalServerError));
+    assert_eq!(parse_folder_error(&body), Error::Server(ResponseCode::InternalServerError { transient: false }));
     // The same in a fault.
     let fault = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><faultcode>s:Server</faultcode><detail>\
         <e:ResponseCode xmlns:e=\"http://schemas.microsoft.com/exchange/services/2006/errors\">ErrorInternalServerError</e:ResponseCode>\
@@ -507,6 +507,21 @@ fn the_response_keeps_a_small_capped_set_of_fields() {
     }
     assert_eq!((0..100).filter(|n| many.header(&format!("x-{n}")).is_some()).count(), http::MAX_FIELDS);
     assert_eq!(many.with_field(&"n".repeat(65), "1").header(&"n".repeat(65)), None);
+}
+
+#[test]
+fn a_response_limit_only_restricts_the_current_budget() {
+    let request = HttpRequest::new(Method::Get, "https://mail.example.org/message", &[], vec![]).unwrap();
+    assert_eq!(request.clone().with_response_limit(usize::MAX).max_response_bytes(), http::RESPONSE_LIMIT);
+    assert_eq!(request.with_response_limit(1024).with_response_limit(2048).max_response_bytes(), 1024);
+}
+
+#[test]
+fn a_larger_response_requires_an_explicit_bounded_budget() {
+    let request = HttpRequest::new(Method::Get, "https://mail.example.org/message", &[], vec![]).unwrap();
+    let large = request.with_larger_response_limit(usize::MAX);
+    assert_eq!(large.max_response_bytes(), http::MAX_RESPONSE_LIMIT);
+    assert_eq!(large.with_response_limit(1024).with_response_limit(2048).max_response_bytes(), 1024);
 }
 
 #[test]
@@ -744,7 +759,11 @@ fn a_get_item_answer_with_ten_megabytes_of_mime_fits() {
     assert_eq!(message.child("MimeContent").unwrap().text.len(), mime.len());
     // Another element's text is still capped.
     let other = format!("<a><b>{}</b></a>", "x".repeat(xml::MAX_TEXT + 1));
-    assert_eq!(xml::parse(other.as_bytes()).unwrap().children[0].text, "");
+    let cut = &xml::parse(other.as_bytes()).unwrap().children[0];
+    assert!(cut.text.is_empty() && cut.text_cut, "empty, and said to be cut");
+    // (A reference to who knows what empties a text too, and says so the same way.)
+    let spoiled = &xml::parse(b"<a><b>x&bogus;y</b></a>").unwrap().children[0];
+    assert!(spoiled.text.is_empty() && spoiled.text_cut);
     // ... and the room for a message has an end.
     let huge = format!("<a><MimeContent>{}</MimeContent></a>", "x".repeat(xml::MAX_MIME_TEXT + 1));
     assert_eq!(xml::parse(huge.as_bytes()).unwrap().children[0].text, "");

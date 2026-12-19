@@ -1,0 +1,1 @@
+- A link put on a picture, in a message or in a signature, goes out with the picture (in a plain-text part, its address follows the picture's description), and a draft opened again keeps it ([#1173](https://github.com/UCSLabs/mailcraft/issues/1173)).
