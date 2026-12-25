@@ -121,8 +121,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Executable and icon carry the display name (CFBundleExecutable / CFBundleIconFile).
 cp "$WORK/bin/mailcraft" "$APP/Contents/MacOS/MailCraft"
 cp "$ROOT/assets/app-icon/mailcraft.icns" "$APP/Contents/Resources/MailCraft.icns"
-# Licences of the embedded craft-fonts fonts (only when built with CRAFT_FONTS_DIR).
+# Licences of the embedded craft-fonts fonts (only when built with CRAFT_FONTS_DIR), and the
+# spelling dictionary's copyright notice, in the same place.
 copy_font_licences "$APP/Contents/Resources"
+cp "$ROOT/NOTICE" "$APP/Contents/Resources/NOTICE"
+copy_dictionary_notice "$APP/Contents/Resources"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
   -e "s/@BUILD_SHA@/${MAILCRAFT_BUILD_SHA:-unknown}/g" \
   "$HERE/Info.plist.in" >"$APP/Contents/Info.plist"
@@ -177,8 +180,12 @@ if [[ $made != 1 ]]; then
   echo "error: could not build $DMG" >&2
   exit 1
 fi
-sign "$DMG"
-codesign --verify --strict --verbose=2 "$DMG"
+if [[ $IDENTITY != "-" ]]; then
+  sign "$DMG"
+  codesign --verify --strict --verbose=2 "$DMG"
+else
+  warn "macOS: skipping DMG signing for ad-hoc build so Gatekeeper lets it mount"
+fi
 if [[ $NOTARIZE == 1 ]]; then
   notarize "$DMG"
   xcrun stapler staple "$DMG"

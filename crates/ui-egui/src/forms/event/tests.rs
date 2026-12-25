@@ -907,3 +907,84 @@ fn one_occurrence_shows_on_its_own_day_and_is_saved_as_that_one() {
         assert_eq!((f.scope, f.apart, f.command().1), (None, 0, json!({"id": id})), "{p}");
     }
 }
+
+#[test]
+fn the_web_addresses_of_the_location_and_description_are_found_once_each() {
+    // Google Calendar's invitation, as Microsoft 365 passes it on: the link to join in the
+    // location, again in the description between angle brackets, and the help page after it.
+    let location = "https://meet.google.com/abc-defg-hij";
+    let description = "Join with Google Meet: <https://meet.google.com/abc-defg-hij>\n\
+                       Learn more about Meet at: https://support.google.com/a/users/answer/9282720.\n\
+                       Or dial (US) +1 555-0100, or write to help@example.org; see www.example.org/agenda";
+    assert_eq!(
+        links_in(location, description),
+        ["https://meet.google.com/abc-defg-hij", "https://support.google.com/a/users/answer/9282720", "https://www.example.org/agenda"]
+    );
+    // Only web addresses a link in a message would be followed to; the host as it is reached.
+    assert!(links_in("Room 4; javascript:alert(1); file:///etc/passwd; mailto:a@example.org", "").is_empty());
+    assert_eq!(links_in("https://MEET.Google.com/x", ""), ["https://meet.google.com/x"]);
+    assert!(links_in("", "").is_empty());
+    // A description full of addresses: the first 20 are listed, and reading stops there.
+    let many: String = (0..5_000).map(|n| format!("https://example.org/{n} ")).collect();
+    let listed = links_in("", &many);
+    assert_eq!(
+        (listed.len(), listed.first().map(String::as_str), listed.last().map(String::as_str)),
+        (20, Some("https://example.org/0"), Some("https://example.org/19"))
+    );
+    // Only the start of a very long description is read, and no address is cut in two there.
+    let long = format!("{} https://example.org/{}", "word ".repeat(4_000), "a".repeat(100));
+    assert!(links_in("", &long).is_empty());
+    assert_eq!(link_text(&long), link_text(&long).trim_end());
+}
+
+/// An event's window: its location's link is listed under it, and a click opens it in the
+/// system's browser (#2232).
+#[test]
+fn a_link_in_an_events_location_opens_with_a_click() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut app = crate::MailApp::new(session(), crate::Services::default());
+    app.autosave = false;
+    let id = app.session.mailbox.events.values().next().map(|e| e.id).unwrap();
+    let event = app.session.mailbox.event_mut(id).unwrap();
+    event.location = "Online: https://meet.google.com/abc-defg-hij".into();
+    event.description = "Join with Google Meet: <https://meet.google.com/abc-defg-hij>\n\
+                         Learn more about Meet at: https://support.google.com/a/users/answer/9282720"
+        .into();
+    let mut harness = egui_kittest::Harness::builder()
+        .with_accessibility_check(false)
+        .allow_missing_glyphs()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut crate::MailApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    harness.run_steps(8);
+    let _ = harness.state_mut().execute("ui.dismissReminder", serde_json::json!({"all": true}));
+    harness.state_mut().execute("ui.openWindow", serde_json::json!({"event": id})).unwrap();
+    harness.run_steps(5);
+    if let Ok(dir) = std::env::var("MAILCRAFT_SHOTS_DIR") {
+        for theme in ["light", "dark"] {
+            harness.state_mut().execute("ui.theme", serde_json::json!({"value": theme})).unwrap();
+            harness.run_steps(3);
+            harness.render().unwrap().save(std::path::Path::new(&dir).join(format!("event-links-{theme}.png"))).unwrap();
+        }
+    }
+    let at = harness.query_all_by_label("meet.google.com/abc-defg-hij").last().expect("the link under the location").rect().center();
+    harness.event(egui::Event::PointerMoved(at));
+    harness.step();
+    let mut opened: Vec<String> = Vec::new();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        harness.step();
+        opened.extend(harness.output().platform_output.commands.iter().filter_map(|command| match command {
+            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+            _ => None,
+        }));
+    }
+    assert_eq!(opened, ["https://meet.google.com/abc-defg-hij"]);
+}

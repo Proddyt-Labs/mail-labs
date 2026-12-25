@@ -18,10 +18,17 @@ serde = { workspace = true }
 # be written back so (`Account::as_written`).
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# Passwords and tokens are overwritten when they are let go of (`secret`).
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 mailcraft-charset = { workspace = true }
+<<<<<<< HEAD
 # Proddyt Labs fork: a Google Keep sign-in secret is overwritten when dropped (`keep::Secret`). No
 # std, builds for the browser, and already in the tree (the S/MIME crate and the window use it).
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+=======
+# Which body the reading pane shows, for everything that reads a message's text (`shown`).
+mailcraft-html = { workspace = true }
+>>>>>>> upstream/main
 
 [dev-dependencies]
 mailcraft-i18n = { workspace = true, features = ["test-support"] }

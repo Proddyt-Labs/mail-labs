@@ -11,4 +11,4 @@ StartupNotify=true
 StartupWMClass=io.github.billsecond.mailcraft
 Categories=Office;Email;Calendar;ContactManagement;
 Keywords=mail;email;e-mail;inbox;calendar;contacts;tasks;imap;smtp;
-MimeType=message/rfc822;application/mbox;text/calendar;text/vcard;x-scheme-handler/mailto;
+MimeType=message/rfc822;application/mbox;text/calendar;text/vcard;x-scheme-handler/mailto;x-scheme-handler/webcal;x-scheme-handler/webcals;

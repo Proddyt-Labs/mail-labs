@@ -78,6 +78,22 @@ fn mail_get_gives_the_warnings_as_data() {
 }
 
 #[test]
+fn a_lifted_authentication_result_updates_the_sender_warning() {
+    let (mut s, _) = imap(vec![mail("Lin Zhao", "lin.zhao@harborworks.example", "Invoice")]);
+    let id = id_of(&s, "Invoice");
+    let m = s.mailbox.message_mut(id).unwrap();
+    m.read = true;
+    m.header_block = mailcraft_model::HeaderBlock::of(&[mailcraft_model::HeaderLine {
+        at: 0,
+        name: "Authentication-Results".into(),
+        value: "mx.lumen.example; dmarc=fail header.from=harborworks.example".into(),
+    }]);
+    assert!(!kinds(&mut s, "Invoice").iter().any(|kind| kind == "failedCheck"));
+    s.run("mail.select", &json!({"id": id})).unwrap();
+    assert!(kinds(&mut s, "Invoice").iter().any(|kind| kind == "failedCheck"));
+}
+
+#[test]
 fn a_contact_or_a_new_recipient_makes_a_lookalike_known() {
     let (mut s, _) = imap(vec![
         mail("Lin Zhao", "lin.zhao@harborworks.example", "Old thread"),
@@ -101,7 +117,9 @@ fn a_contact_or_a_new_recipient_makes_a_lookalike_known() {
     assert_eq!(kinds(&mut s, "Second"), ["lookalikeSender", "external"]);
     s.run("mail.new", &json!({})).unwrap();
     s.run("compose.set", &json!({"to": "robin@cloudlines.example", "subject": "Hello"})).unwrap();
-    s.run("compose.send", &json!({})).unwrap();
+    // A lookalike recipient now too (#509): sent anyway.
+    assert!(s.run("compose.send", &json!({})).unwrap_err().to_string().contains("lookalikeRecipient robin@cloudlines.example"));
+    s.run("compose.send", &json!({"confirmed": true})).unwrap();
     assert_eq!(kinds(&mut s, "Second"), ["external"]);
 }
 
@@ -113,6 +131,20 @@ fn a_known_name_on_a_stranger_address() {
     assert_eq!(kinds(&mut s, "Urgent"), ["nameHidesAddress", "external"]);
     let got = s.run("mail.get", &json!({"id": id_of(&s, "Mine")})).unwrap();
     assert_eq!(got["warnings"][0], json!({"kind": "nameHidesAddress", "level": "warning", "name": "Avery Quinn", "reason": "ownName"}));
+}
+
+#[test]
+fn mail_from_the_owners_own_alias_is_not_taken_for_a_stranger_in_their_name() {
+    let (mut s, a) =
+        imap(vec![mail("Avery Quinn", "avery.quinn@studio.example", "From my alias"), mail("Avery Quinn", "ceo@freemail.example", "Not mine")]);
+    assert_eq!(kinds(&mut s, "From my alias"), ["nameHidesAddress", "external"]);
+    // Avery sends from that address too (#797): it is Avery's own, as the account's address is.
+    s.run("account.setSenderAddresses", &json!({"id": a, "addresses": [{"email": "Avery.Quinn@studio.example"}]})).unwrap();
+    assert!(kinds(&mut s, "From my alias").is_empty());
+    assert_eq!(kinds(&mut s, "Not mine")[0], "nameHidesAddress");
+    // Taken off the list, it is a stranger's again.
+    s.run("account.setSenderAddresses", &json!({"id": a, "addresses": []})).unwrap();
+    assert_eq!(kinds(&mut s, "From my alias"), ["nameHidesAddress", "external"]);
 }
 
 #[test]
@@ -178,7 +210,7 @@ fn the_knowledge_follows_another_mailbox() {
     let (mut s, _) = imap(vec![]);
     s.run("people.new", &json!({"displayName": "Lin Zhao", "email": "lin.zhao@harborworks.example"})).unwrap();
     assert!(s.knows("lin.zhao@harborworks.example"));
-    s.replace_mailbox(mailcraft_model::Mailbox::with_local_account("", ""));
+    s.replace_mailbox(mailcraft_model::Mailbox::with_local_account("", ""), None);
     assert!(!s.knows("lin.zhao@harborworks.example"));
 }
 

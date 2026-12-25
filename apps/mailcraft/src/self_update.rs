@@ -33,14 +33,15 @@
 //! data folder; on Windows the `.msi` the running version came from is in `this-version/`, so
 //! there is one to go back to from the second update on). A record of the last update
 //! (`update-record.json`) and a count of the starts of the new version that didn't run a minute
-//! (`update-starts.json`) say at the next start what came of it ([`at_start`]): a version that
+//! (`update-starts.json`) say at the next start what came of it ([`at_start`], [`count_start`]): a version that
 //! wasn't installed after all, or one that didn't start twice running, which offers to go back.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -56,12 +57,14 @@ pub const AFTER_UPDATE: &str = "--after-update";
 /// Started with this (a copy of the program in the data folder, on Windows), it installs an
 /// `.msi` once the program that started it has gone ([`finish`]), and does nothing else.
 pub const FINISH_UPDATE: &str = "--finish-update";
-/// How long a run has to last for its start to count as one that worked.
+/// How long a run has to last once its window is there for its start to count as one that worked.
 pub const SETTLED_AFTER: Duration = Duration::from_secs(60);
 /// Starts of a newly installed version left unfinished before going back is offered.
 const UNFINISHED: u64 = 2;
 /// How long a new version waits for the old one to have gone.
 const WAIT_FOR_OLD: Duration = Duration::from_secs(30);
+/// How long a lock is waited for that is only ever had for a moment, unless an update is installed.
+const BRIEFLY: Duration = Duration::from_secs(1);
 /// Largest record read.
 const MAX_JSON: u64 = 64 * 1024;
 /// Most files and folders copied with an app, and how deep.
@@ -101,6 +104,10 @@ impl Folders {
     }
     fn lock(&self) -> PathBuf {
         self.root.join("update.lock")
+    }
+    /// Held, shared, by every program that has its window ([`window_is_there`]).
+    fn running(&self) -> PathBuf {
+        self.root.join("running.lock")
     }
     /// On Windows: the copy of the program that installs the `.msi`, and the installer's log.
     fn helper(&self) -> PathBuf {
@@ -218,54 +225,139 @@ fn write_kept(dir: &Path, kept: &Kept) -> io::Result<()> {
     write_json(&dir.join("kept.json"), &json!({"version": kept.version, "file": kept.file, "sha256": kept.sha256.map(|s| hex(&s))}))
 }
 
-/// At the start of version `running`, before the window: what came of the last update, and a
-/// start of a newly installed version counted until it has run a minute ([`settle`]).
+/// At the start of version `running`: what came of the last update. Early, before it is known
+/// whether this start will have a window ([`count_start`] does the rest): the longer an old version
+/// waits with it, the likelier another copy has installed a new one meanwhile, whose record would be
+/// taken here for that of an update that failed.
+///
+/// While an update is being installed (its lock is held, [`on_exit`], [`finish`]) nothing of it is
+/// touched: its record isn't one of an update that failed, and what it hands over is in use.
 pub fn at_start(folders: &Folders, running: &str) -> UpdateStart {
     let mut out = UpdateStart::default();
+    let Ok(_lock) = take_lock(folders, Duration::ZERO) else {
+        log::info!("an update is being installed; it is left alone");
+        return out;
+    };
     // What is left of an `.msi` installed from a copy of the program: it has done its work.
     let _ = fs::remove_dir_all(folders.helper().join("program"));
     let _ = fs::remove_dir_all(folders.mount());
     let _ = fs::remove_dir_all(folders.handed());
-    let Some(record) = read_record(folders) else { return out };
-    if record.to == running {
-        if !record.settled {
-            let starts = read_json(&folders.starts());
-            let same = starts.as_ref().and_then(|s| s.get("version")).and_then(Value::as_str) == Some(running);
-            let unfinished = if same { starts.as_ref().and_then(|s| s.get("unfinished")).and_then(Value::as_u64).unwrap_or(0) } else { 0 };
-            let kept = read_kept(&folders.previous()).filter(|k| k.version == record.from);
-            if unfinished >= UNFINISHED && !record.back && kept.is_some() {
-                out.didnt_start = Some((running.to_string(), record.from.clone()));
-            }
-            if let Err(e) = write_json(&folders.starts(), &json!({"version": running, "unfinished": unfinished.saturating_add(1).min(1_000)})) {
-                log::warn!("couldn't note this start of a newly installed MailCraft: {}", e.kind());
-            }
+    let Some(record) = read_record(folders).filter(|r| r.to != running) else { return out };
+    if record.from == running {
+        // What was to be installed when MailCraft last closed wasn't.
+        if record.back {
+            out.not_gone_back = Some(record.to.clone());
+        } else {
+            out.not_installed = Some(record.to.clone());
         }
-    } else {
-        if record.from == running {
-            // What was to be installed when MailCraft last closed wasn't.
-            if record.back {
-                out.not_gone_back = Some(record.to.clone());
-            } else {
-                out.not_installed = Some(record.to.clone());
-            }
-            log::warn!("MailCraft {} was to be installed and wasn't; {running} is still the one here", record.to);
-        }
-        let _ = fs::remove_file(folders.record());
-        let _ = fs::remove_file(folders.starts());
+        log::warn!("MailCraft {} was to be installed and wasn't; {running} is still the one here", record.to);
     }
+    let _ = fs::remove_file(folders.record());
+    let _ = fs::remove_file(folders.starts());
     out
 }
 
-/// Version `running` has run long enough, or was quit as it should be: its start worked.
+/// The record of the update to version `running`, while its start isn't known to work.
+fn unsettled(folders: &Folders, running: &str) -> Option<Record> {
+    read_record(folders).filter(|r| r.to == running && !r.settled)
+}
+
+/// Counts a start of a newly installed version until one has run a minute ([`settle`]), once it is
+/// known that this one makes a window (one that hands over to a window already open doesn't). When
+/// too many before it didn't last: the version running and the one kept to go back to.
+///
+/// Not beside a window of MailCraft that is there ([`window_is_there`]): the version works, and the
+/// starts not finished yet may be those windows' own.
+pub fn count_start(folders: &Folders, running: &str) -> Option<(String, String)> {
+    unsettled(folders, running)?;
+    let _lock = take_lock(folders, BRIEFLY).ok()?;
+    // (Again, now that nobody else writes it.)
+    let record = unsettled(folders, running)?;
+    if a_window_is_there(folders) {
+        return None;
+    }
+    let starts = read_json(&folders.starts());
+    let same = starts.as_ref().and_then(|s| s.get("version")).and_then(Value::as_str) == Some(running);
+    let unfinished = if same { starts.as_ref().and_then(|s| s.get("unfinished")).and_then(Value::as_u64).unwrap_or(0) } else { 0 };
+    if let Err(e) = write_json(&folders.starts(), &json!({"version": running, "unfinished": unfinished.saturating_add(1).min(1_000)})) {
+        log::warn!("couldn't note this start of a newly installed MailCraft: {}", e.kind());
+    }
+    let kept = read_kept(&folders.previous()).filter(|k| k.version == record.from);
+    (unfinished >= UNFINISHED && !record.back && kept.is_some()).then(|| (running.to_string(), record.from))
+}
+
+/// Version `running` has run long enough, or was quit as it should be: its start worked. Under the
+/// update lock, so that the record of a later update is never written over with this one's.
 pub fn settle(folders: &Folders, running: &str) {
-    let Some(mut record) = read_record(folders) else { return };
-    if record.to != running || record.settled {
+    if unsettled(folders, running).is_none() {
         return;
     }
+    let Ok(_lock) = take_lock(folders, BRIEFLY) else { return };
+    let Some(mut record) = unsettled(folders, running) else { return };
     record.settled = true;
     let _ = write_record(folders, &record);
     let _ = fs::remove_file(folders.starts());
 }
+
+/// Runs `there` once the window is there, and `settle` once it has been for `lasting`. `window`
+/// hears of it; when that ends without a word (no window could be made), this start never counts as
+/// one that worked, however long it took or a message saying so stays up.
+pub fn settle_after_window(window: &Receiver<()>, there: impl FnOnce(), lasting: Duration, settle: impl FnOnce()) {
+    if window.recv().is_ok() {
+        there();
+        std::thread::sleep(lasting);
+        settle();
+    }
+}
+
+/// Held, shared, while this program has a window.
+static WINDOW: OnceLock<File> = OnceLock::new();
+
+/// This program has its window: other starts can tell ([`count_start`]) until it ends. Until then
+/// they count as if it weren't there: a start that hangs before its window is one that failed.
+/// May wait, so not for the window's own thread.
+pub fn window_is_there(folders: &Folders) {
+    if let Some(file) = register_window(folders) {
+        let _ = WINDOW.set(file);
+    }
+}
+
+fn open_running(folders: &Folders) -> io::Result<File> {
+    mailcraft_engine::store::create_private_dir_all(&folders.root)?;
+    fs::OpenOptions::new().create(true).truncate(false).write(true).open(folders.running())
+}
+
+/// The file that says a window is there, for as long as it is kept: only ever with its lock.
+fn register_window(folders: &Folders) -> Option<File> {
+    let file = open_running(folders).ok()?;
+    // Waited for however long it takes, on a thread of its own: only another start that is looking
+    // has it otherwise (`a_window_is_there`), and a window that gave up would never be seen.
+    file.lock_shared().is_ok().then_some(file)
+}
+
+/// Whether a window of MailCraft is there with these folders; `false` where there is no way to
+/// tell. Asked with the update lock held, so that two starts asking don't take each other for one.
+fn a_window_is_there(folders: &Folders) -> bool {
+    open_running(folders).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
+/// `lock` tried for at most `most`: whether it was had, `Err` when somebody else kept it.
+/// `Ok(false)` where files can't be locked.
+fn keep_trying(most: Duration, mut lock: impl FnMut() -> Result<(), TryLockError>) -> Result<bool, Taken> {
+    let began = Instant::now();
+    loop {
+        match lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::Error(_)) => return Ok(false),
+            Err(TryLockError::WouldBlock) if began.elapsed() >= most => return Err(Taken),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Another program has the lock.
+#[derive(Debug)]
+struct Taken;
 
 /// Held by a program that has installed a new version and is about to exit, until it has.
 static HELD: OnceLock<File> = OnceLock::new();
@@ -275,40 +367,39 @@ fn open_lock(folders: &Folders) -> io::Result<File> {
     fs::OpenOptions::new().create(true).truncate(false).write(true).open(folders.lock())
 }
 
+/// The update lock, waited for for at most `most` and had until what this answers is dropped:
+/// whoever writes the record of an update or installs one has it. `Ok(None)` where there is no way
+/// to lock, as if alone.
+fn take_lock(folders: &Folders, most: Duration) -> Result<Option<File>, Taken> {
+    let Ok(file) = open_lock(folders) else { return Ok(None) };
+    Ok(keep_trying(most, || file.try_lock())?.then_some(file))
+}
+
 /// Take the lock a new version waits on, for as long as this program runs. Taken once, it is
-/// held: a second open of the file would be a lock of its own, refused.
+/// held: a second open of the file would be a lock of its own, refused. A start that is only
+/// looking at the last update is waited for.
 pub fn hold_lock(folders: &Folders) -> bool {
     if HELD.get().is_some() {
         return true;
     }
-    let Ok(file) = open_lock(folders) else { return false };
-    if file.try_lock().is_err() {
-        return false;
-    }
+    let Ok(Some(file)) = take_lock(folders, BRIEFLY) else { return false };
     HELD.set(file).is_ok() || HELD.get().is_some()
 }
 
 /// Wait (at most `most`) for the program that holds the lock to have gone. Whether it has.
 pub fn wait_for_lock(folders: &Folders, most: Duration) -> bool {
-    let Ok(file) = open_lock(folders) else { return true };
-    let began = Instant::now();
-    loop {
-        if file.try_lock().is_ok() {
-            let _ = file.unlock();
-            return true;
-        }
-        if began.elapsed() >= most {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    take_lock(folders, most).is_ok()
 }
 
 /// [`wait_for_lock`] as a new version does it, once.
 pub fn wait_for_the_old_one(folders: &Folders) {
     if !wait_for_lock(folders, WAIT_FOR_OLD) {
-        log::warn!("the version this one replaced was still running after {} seconds", WAIT_FOR_OLD.as_secs());
+        still_running();
     }
+}
+
+fn still_running() {
+    log::warn!("the version this one replaced was still running after {} seconds", WAIT_FOR_OLD.as_secs());
 }
 
 /// A program and its arguments, run without a shell.
@@ -464,14 +555,23 @@ impl Job {
 /// it to have gone, check the `.msi`, install it, keep it for going back, and start MailCraft
 /// again when it was asked to. Returns the process's exit code.
 pub fn finish(job: &Job, folders: &Folders) -> i32 {
-    wait_for_the_old_one(folders);
-    let installed = install_msi(job, folders, &mut |run| run.wait());
+    finish_with(job, folders, &mut |run| run.wait())
+}
+
+fn finish_with(job: &Job, folders: &Folders, run: &mut dyn FnMut(&Run) -> Option<i32>) -> i32 {
+    // Held until the installer is done, so that a start meanwhile leaves this update alone.
+    let lock = take_lock(folders, WAIT_FOR_OLD);
+    if lock.is_err() {
+        still_running();
+    }
+    let installed = install_msi(job, folders, run);
     if installed {
         let _ = keep_installed_msi(folders, job);
     }
     if let Some(start) = &job.start {
         let _ = start_program(start).spawn_detached();
     }
+    drop(lock); // (The version started waits for it.)
     if installed { 0 } else { 1 }
 }
 

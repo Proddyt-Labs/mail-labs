@@ -9,9 +9,9 @@
 
 use x509_cert::Certificate;
 use x509_cert::der::asn1::{Ia5StringRef, ObjectIdentifier, UintRef};
-use x509_cert::der::{Decode, Reader, SliceReader};
+use x509_cert::der::{Decode, Encode, Reader, SliceReader};
 use x509_cert::ext::pkix::name::GeneralName;
-use x509_cert::ext::pkix::{ExtendedKeyUsage, KeyUsage, SubjectAltName};
+use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAltName};
 
 use super::{KeyHolderError, MAX_CERTIFICATE_LEN};
 
@@ -106,6 +106,10 @@ pub struct HeldCertificate {
     pub can_sign: bool,
     /// Whether its key may unwrap content-encryption keys (RSA with key encipherment, or none named).
     pub can_decrypt: bool,
+    /// Whether it is a certification authority's by any sign (basic constraints say so, or its
+    /// key usage lets it sign certificates): never a mail signer's (`mailcraft_smime::sign`
+    /// refuses one).
+    pub authority: bool,
 }
 
 impl HeldCertificate {
@@ -136,6 +140,7 @@ impl HeldCertificate {
         let mut emails = Vec::new();
         let mut key_usage: Option<KeyUsage> = None;
         let mut for_mail = true;
+        let mut authority = false;
         for ext in extensions {
             let value = ext.extn_value.as_bytes();
             if ext.extn_id == ID_CE_SUBJECT_ALT_NAME {
@@ -149,6 +154,8 @@ impl HeldCertificate {
             } else if ext.extn_id == ID_CE_KEY_USAGE {
                 // A key usage that can't be read allows nothing.
                 key_usage = Some(KeyUsage::from_der(value).unwrap_or(KeyUsage(Default::default())));
+            } else if ext.extn_id == ID_CE_BASIC_CONSTRAINTS {
+                authority |= BasicConstraints::from_der(value).is_ok_and(|b| b.ca);
             } else if ext.extn_id == ID_CE_EXT_KEY_USAGE {
                 for_mail = match ExtendedKeyUsage::from_der(value) {
                     Ok(usages) => usages.0.iter().any(|u| *u == EMAIL_PROTECTION || *u == ANY_EXTENDED_KEY_USAGE),
@@ -166,6 +173,7 @@ impl HeldCertificate {
             }
         }
 
+        authority |= key_usage.as_ref().is_some_and(KeyUsage::key_cert_sign);
         let (can_sign, can_decrypt) = match &key_usage {
             None => (true, matches!(key, KeyKind::Rsa { .. })),
             Some(ku) => (ku.digital_signature() || ku.non_repudiation(), matches!(key, KeyKind::Rsa { .. }) && ku.key_encipherment()),
@@ -185,6 +193,7 @@ impl HeldCertificate {
             for_mail,
             can_sign,
             can_decrypt,
+            authority,
             fingerprint,
             der,
         })
@@ -196,8 +205,184 @@ impl HeldCertificate {
     }
 }
 
+/// The most certificates of authorities looked through for a signer's chain.
+pub const MAX_AUTHORITIES: usize = 512;
+/// The most bytes of them, together.
+pub const MAX_AUTHORITY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Keep `der` among `pool` when it fits: at most [`MAX_AUTHORITIES`] certificates of at most
+/// [`MAX_CERTIFICATE_LEN`] bytes each and [`MAX_AUTHORITY_BYTES`] together; whether there is room
+/// for more.
+pub fn gather(pool: &mut Vec<Vec<u8>>, der: Vec<u8>) -> bool {
+    let total: usize = pool.iter().map(Vec::len).sum();
+    if pool.len() >= MAX_AUTHORITIES {
+        return false;
+    }
+    if der.len() <= MAX_CERTIFICATE_LEN && total.saturating_add(der.len()) <= MAX_AUTHORITY_BYTES && !pool.contains(&der) {
+        pool.push(der);
+    }
+    true
+}
+
+/// The certificates of the authorities between the signer's certificate `leaf` and its root,
+/// in order, found among `pool` (what the system's store or the token holds besides): what an
+/// S/MIME signature carries so that a recipient who has only the root can check it (RFC 8551
+/// §2.4.1, RFC 5652 §5.1). An issuer is found by name, and by key where the certificates say
+/// which (the authority key identifier against the subject key identifier, RFC 5280 §4.2.1.1):
+/// of two authorities with one name, the one whose key issued it. Only a certificate of an
+/// authority (basic constraints with `cA`) is taken; the root itself (issued by itself: its
+/// issuer is its subject, and its key identifiers don't say another key issued it) is the
+/// recipient's to trust and isn't carried, while a certificate an authority's older key issued
+/// to its newer one (a rollover, the same name) is. At most `max`; a loop ends where it would go
+/// round. Whatever can't be read is passed over: the signature goes with what was found.
+pub fn chain(leaf: &[u8], pool: &[Vec<u8>], max: usize) -> Vec<Vec<u8>> {
+    let mut interned = Interned::new();
+    let Some(at) = Names::of(leaf, &mut interned) else { return Vec::new() };
+    // Each certificate is hashed once, here, not again at each step of the walk (#2414): the
+    // pool may hold one twice, and only its first is looked at; the signer's own certificate is
+    // never carried, though it may end the walk as a root.
+    let leaf = sha256(leaf);
+    let mut seen = std::collections::HashSet::new();
+    let authorities: Vec<(&Vec<u8>, Names, bool)> = pool
+        .iter()
+        .take(MAX_AUTHORITIES)
+        .filter_map(|der| {
+            let digest = sha256(der);
+            seen.insert(digest).then_some((der, digest != leaf))
+        })
+        .filter_map(|(der, carried)| Names::of(der, &mut interned).filter(|n| n.ca).map(|n| (der, n, carried)))
+        .collect();
+    let mut walk = Walk { authorities: &authorities, max, steps: MAX_CHAIN_STEPS, path: Vec::new(), first: None };
+    let path = if walk.from(&at) { walk.path } else { walk.first.unwrap_or_default() };
+    path.into_iter().filter_map(|i| authorities.get(i).map(|(der, _, _)| (*der).clone())).collect()
+}
+
+/// The most certificates [`chain`] looks at while it tries other paths, whatever the pool.
+const MAX_CHAIN_STEPS: usize = 4096;
+
+/// A search for a signer's chain: a path that ends at a root of the pool (or at `max`), trying
+/// the other authorities of one name and key when the first leads nowhere (a cross-certificate
+/// from an authority the pool hasn't). With none, the first path found, as far as it went.
+struct Walk<'a> {
+    /// Each certificate once, with whether it may be carried (it isn't the signer's).
+    authorities: &'a [(&'a Vec<u8>, Names, bool)],
+    max: usize,
+    /// What is left of [`MAX_CHAIN_STEPS`].
+    steps: usize,
+    /// The authorities so far, by their place in `authorities`.
+    path: Vec<usize>,
+    /// The first path that ended without a root.
+    first: Option<Vec<usize>>,
+}
+
+impl Walk<'_> {
+    /// Whether the path from `at` on ends at a root of the pool (within `max`); the path is then
+    /// `self.path`.
+    /// Recursion is as deep as `max`, and all of it at most [`MAX_CHAIN_STEPS`] steps.
+    fn from(&mut self, at: &Names) -> bool {
+        let issued = |n: &Names| {
+            n.subject == at.issuer
+                && match (&at.authority_key, &n.subject_key) {
+                    (Some(wanted), Some(key)) => wanted == key,
+                    _ => true,
+                }
+        };
+        let ends_at_root = self.authorities.iter().any(|(_, n, _)| issued(n) && n.is_root());
+        // At `max`: whole only when a root of the pool issued the last; else kept as the first
+        // path found, if it is, while the others are tried.
+        if self.path.len() >= self.max {
+            if !ends_at_root && self.first.is_none() {
+                self.first = Some(self.path.clone());
+            }
+            return ends_at_root;
+        }
+        // (A root is where it ends; another issuer of the same name and key, a rollover or a
+        // cross-certificate, goes on.)
+        let candidates: Vec<usize> = (0..self.authorities.len())
+            .filter(|i| self.authorities.get(*i).is_some_and(|(_, n, carried)| *carried && issued(n) && !n.is_root() && !self.path.contains(i)))
+            .collect();
+        for i in candidates {
+            if self.steps == 0 {
+                break;
+            }
+            self.steps -= 1;
+            let Some((_, next, _)) = self.authorities.get(i) else { continue };
+            self.path.push(i);
+            if self.from(next) {
+                return true;
+            }
+            self.path.pop();
+        }
+        if !ends_at_root && self.first.is_none() {
+            self.first = Some(self.path.clone());
+        }
+        ends_at_root
+    }
+}
+
+/// What [`chain`] reads of a certificate: its subject and issuer (each name as its DER), whether
+/// it is an authority's, and its key identifiers; each name and identifier as its number in
+/// [`Interned`], so that the walk compares two numbers where it would compare two names, at each
+/// step, however long the names are (#2414).
+#[derive(Clone)]
+struct Names {
+    subject: usize,
+    issuer: usize,
+    ca: bool,
+    subject_key: Option<usize>,
+    authority_key: Option<usize>,
+}
+
+/// The names and key identifiers of the certificates [`chain`] reads, each a number of its own:
+/// the same bytes, the same number.
+type Interned = std::collections::HashMap<Vec<u8>, usize>;
+
+/// The number of `bytes` in `interned`.
+fn intern(interned: &mut Interned, bytes: Vec<u8>) -> usize {
+    let next = interned.len();
+    *interned.entry(bytes).or_insert(next)
+}
+
+impl Names {
+    fn of(der: &[u8], interned: &mut Interned) -> Option<Names> {
+        use x509_cert::ext::pkix::{AuthorityKeyIdentifier, SubjectKeyIdentifier};
+        if der.len() > MAX_CERTIFICATE_LEN {
+            return None;
+        }
+        let cert = Certificate::from_der(der).ok()?;
+        let tbs = cert.tbs_certificate();
+        let extensions = tbs.extensions().map(|e| e.as_slice()).unwrap_or_default();
+        let value = |id: ObjectIdentifier| extensions.iter().take(MAX_EXTENSIONS).find(|e| e.extn_id == id).map(|e| e.extn_value.as_bytes());
+        let ca = value(ID_CE_BASIC_CONSTRAINTS).and_then(|v| BasicConstraints::from_der(v).ok()).is_some_and(|b| b.ca);
+        let subject_key = value(ID_CE_SUBJECT_KEY_IDENTIFIER).and_then(|v| SubjectKeyIdentifier::from_der(v).ok()).map(|k| k.0.as_bytes().to_vec());
+        let authority_key = value(ID_CE_AUTHORITY_KEY_IDENTIFIER)
+            .and_then(|v| AuthorityKeyIdentifier::from_der(v).ok())
+            .and_then(|k| k.key_identifier)
+            .map(|k| k.as_bytes().to_vec());
+        let (subject, issuer) = (tbs.subject().to_der().ok()?, tbs.issuer().to_der().ok()?);
+        Some(Names {
+            subject: intern(interned, subject),
+            issuer: intern(interned, issuer),
+            ca,
+            subject_key: subject_key.map(|k| intern(interned, k)),
+            authority_key: authority_key.map(|k| intern(interned, k)),
+        })
+    }
+
+    /// Issued by itself: its own name, and no key identifier that says another key issued it.
+    fn is_root(&self) -> bool {
+        self.subject == self.issuer
+            && match (&self.authority_key, &self.subject_key) {
+                (Some(by), Some(own)) => by == own,
+                _ => true,
+            }
+    }
+}
+
 /// SHA-256 of `bytes`.
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    #[cfg(test)]
+    super::tests::HASHES.with(|n| n.set(n.get().saturating_add(1)));
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
     let mut out = [0u8; 32];
     for (o, b) in out.iter_mut().zip(digest.as_ref()) {

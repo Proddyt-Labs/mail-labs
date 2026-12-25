@@ -8,7 +8,7 @@ use mailcraft_model::{Event, Freq, Recurrence};
 use mailcraft_time::{Date, DateTime, Timestamp, Weekday, Zone};
 use proptest::prelude::*;
 
-use crate::{IcsFile, WriteOptions, parse, write, write_in};
+use crate::{IcsFile, WriteOptions, parse, write, write_in, write_series};
 
 fn d(y: i32, m: u8, day: u8) -> Date {
     Date::new(y, m, day).unwrap()
@@ -417,4 +417,287 @@ fn a_series_that_ends_on_the_day_the_clocks_skip_its_last_hour_ends_that_day() {
         let last = |e: &Event| e.series_days(d(2027, 3, 20), d(2027, 4, 5), &offset_at).last().copied();
         assert_eq!(last(&back.events[0]), last(&event), "{}", here.id());
     }
+}
+
+/// Found by `events_in_zones_round_trip`: a series at midnight in Pacific/Apia, shown in a
+/// calendar at Etc/GMT+12, every two months on the 30th, skipping the occurrence of
+/// 30 December 2011. Apia skipped that day (its clocks went from the end of the 29th at -10:00
+/// to the 31st at +14:00), so the occurrence the rule names "midnight on the 30th" is at the
+/// instant the clock there shows as midnight on the 31st. Its `EXDATE` was written as the 31st
+/// and read back as the occurrence of the 31st: a skipped day that wasn't the one skipped. It
+/// is written and read as the rule names it.
+#[test]
+fn a_skipped_occurrence_on_a_day_the_zone_skipped_is_that_occurrence() {
+    let here = zone("Etc/GMT+12");
+    let offset_at = |instant: Timestamp| here.offset_at(instant);
+    let start = at(2010, 6, 29, 23, 0);
+    let rule = Recurrence { interval: 2, ..Recurrence::every(Freq::Monthly) };
+    let mut event = Event { uid: "u@example.org".into(), start, end: start, recurrence: Some(rule), ..Default::default() };
+    let instants = (here.instant(start), here.instant(start));
+    (event.start_zone, event.end_zone) = mailcraft_model::zoned::own_zones(Some(zone("Pacific/Apia")), None, instants, true, &offset_at);
+    event.exceptions = vec![d(2011, 12, 29)];
+    let text = write_in(&[&event], &[], &options(), Some(here));
+    assert!(text.contains("EXDATE;TZID=Pacific/Apia:20111230T000000\r\n"), "{text}");
+    let back = read_in(&text, here);
+    assert!(back.notes.is_empty(), "{:?}", back.notes);
+    assert_eq!(back.events, vec![event.clone()], "{text}");
+    // Another program (and MailCraft before) writes the time the clock shows: the same instant,
+    // and the day the rule names at it is the one skipped.
+    let shown = text.replace("EXDATE;TZID=Pacific/Apia:20111230T000000", "EXDATE;TZID=Pacific/Apia:20111231T000000");
+    assert_eq!(read_in(&shown, here).events, vec![event.clone()], "{shown}");
+    // A daily series names both the 30th and the 31st there, at the same instant: the time the
+    // clock shows is the 31st's occurrence, which is the 30th here.
+    let daily = Event { recurrence: Some(Recurrence::every(Freq::Daily)), ..event.clone() };
+    let shown = write_in(&[&daily], &[], &options(), Some(here))
+        .replace("EXDATE;TZID=Pacific/Apia:20111230T000000", "EXDATE;TZID=Pacific/Apia:20111231T000000");
+    assert_eq!(read_in(&shown, here).events[0].exceptions, [d(2011, 12, 30)], "{shown}");
+    // America/Nuuk springs from 23:00 to midnight on the last Saturday of March: a weekly series
+    // at 23:30 on Saturdays names 23:30 on 27 March 2027, which the clock shows as 0:30 on the
+    // 28th. Either way it is the 27th that is skipped.
+    let nuuk = zone("America/Nuuk");
+    let at_nuuk = |instant: Timestamp| nuuk.offset_at(instant);
+    let start = at(2027, 3, 6, 23, 30);
+    let rule = Recurrence { by_day: vec![Weekday::Sat], ..Recurrence::every(Freq::Weekly) };
+    let mut weekly =
+        Event { uid: "u@example.org".into(), start, end: start, recurrence: Some(rule), exceptions: vec![d(2027, 3, 27)], ..Default::default() };
+    let instants = (nuuk.instant(start), nuuk.instant(start));
+    (weekly.start_zone, weekly.end_zone) = mailcraft_model::zoned::own_zones(Some(nuuk), None, instants, true, &at_nuuk);
+    let text = write_in(&[&weekly], &[], &options(), Some(nuuk));
+    assert!(text.contains("EXDATE;TZID=America/Nuuk:20270327T233000\r\n"), "{text}");
+    assert_eq!(read_in(&text, nuuk).events, vec![weekly.clone()], "{text}");
+    let shown = text.replace("EXDATE;TZID=America/Nuuk:20270327T233000", "EXDATE;TZID=America/Nuuk:20270328T003000");
+    assert_eq!(read_in(&shown, nuuk).events, vec![weekly], "{shown}");
+}
+
+/// The same for the zones that skipped a day when they moved across the date line, and for
+/// zones whose clocks skip the hour before or after midnight, for series of each kind at a time
+/// the clocks skip that skip each of their days around the change, wherever the calendar is
+/// shown.
+#[test]
+fn series_across_a_skipped_day_skip_their_own_days() {
+    // The zone, the day the clocks skip a time, and an hour of the day they skip.
+    for (own, change, skipped) in [
+        ("Pacific/Apia", d(2011, 12, 30), 0),
+        ("Pacific/Fakaofo", d(2011, 12, 30), 0),
+        ("Pacific/Kiritimati", d(1994, 12, 31), 0),
+        ("Pacific/Kanton", d(1994, 12, 31), 0),
+        ("Pacific/Kwajalein", d(1993, 8, 21), 0),
+        ("America/Nuuk", d(2027, 3, 27), 23),
+        ("America/Santiago", d(2026, 9, 6), 0),
+        ("America/Havana", d(2026, 3, 8), 0),
+    ] {
+        let own = zone(own);
+        for here in Zone::choices() {
+            let offset_at = |instant: Timestamp| here.offset_at(instant);
+            for (freq, hour) in [(Freq::Daily, skipped), (Freq::Daily, 9), (Freq::Weekly, skipped), (Freq::Monthly, skipped)] {
+                // A series by the clock of its zone that begins some weeks before the change and
+                // has an occurrence on the day of it.
+                let begins = if freq == Freq::Monthly { change.add_months(-1) } else { change.add_days(-28) };
+                if begins.day != change.day {
+                    continue;
+                }
+                let first = DateTime::new(begins, hour, 30, 0).unwrap();
+                let start = here.wall(own.instant(first));
+                if here.wall(here.instant(start)) != start || own.instant(own.wall(here.instant(start))) != here.instant(start) {
+                    continue;
+                }
+                let rule = Recurrence { count: Some(70), ..Recurrence::every(freq) };
+                let mut event =
+                    Event { uid: "u@example.org".into(), start, end: start.add_minutes(30), recurrence: Some(rule), ..Default::default() };
+                let instants = (here.instant(start), here.instant(event.end));
+                (event.start_zone, event.end_zone) = mailcraft_model::zoned::own_zones(Some(own), None, instants, true, &offset_at);
+                event.exceptions = event.series_days(change.add_days(-5), change.add_days(5), &offset_at);
+                let text = write_in(&[&event], &[], &options(), Some(here));
+                let back = read_in(&text, here);
+                assert!(back.notes.is_empty(), "{} {:?}", here.id(), back.notes);
+                assert_eq!(back.events, vec![event.clone()], "{} in {}\n{text}", own.id(), here.id());
+            }
+        }
+    }
+}
+
+/// A changed day that the clocks of the series' zone skip is still the day it names (Samoa had no
+/// 30 December 2011), wherever the calendar is shown.
+#[test]
+fn a_changed_day_the_clocks_skip_is_written_as_the_day_it_names() {
+    let file = "BEGIN:VEVENT\r\nUID:s\r\nDTSTART;TZID=Pacific/Apia:20111228T000000\r\nRRULE:FREQ=DAILY;COUNT=9\r\nEND:VEVENT\r\n\
+        BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID;TZID=Pacific/Apia:20111230T000000\r\nSUMMARY:Moved\r\nDTSTART:20120101T120000Z\r\nEND:VEVENT\r\n";
+    for here in [Zone::UTC, zone("Pacific/Apia"), zone("America/New_York")] {
+        let events = read_in(&format!("BEGIN:VCALENDAR\r\n{file}END:VCALENDAR\r\n"), here).events;
+        let text = write_series(&events[0], &events[1..], &options(), Some(here), &|_| 0);
+        assert!(text.contains("SUMMARY:Moved") && text.contains("RECURRENCE-ID") && !text.contains("EXDATE"), "{}: {text}", here.id());
+        assert_eq!(read_in(&text, here).events[0].exceptions, events[0].exceptions, "{}: {text}", here.id());
+    }
+}
+
+/// The same for a series whose times have no zone, where the calendar is shown by that clock; and a
+/// whole-day series whose changed day is named with a time.
+#[test]
+fn a_changed_day_of_a_series_without_a_zone_is_the_day_it_names() {
+    for (start, named, moved, here) in [
+        ("DTSTART:20111228T000000", "20111230T000000", "DTSTART:20120101T120000", "Pacific/Apia"),
+        ("DTSTART;VALUE=DATE:20261012", "20261014T000000", "DTSTART;VALUE=DATE:20261015", "UTC"),
+        ("DTSTART;VALUE=DATE:20261012", "20261014T000000", "DTSTART;VALUE=DATE:20261015", "Asia/Tokyo"),
+        ("DTSTART;VALUE=DATE:20261012", "20261014T000000", "DTSTART;VALUE=DATE:20261015", "America/New_York"),
+    ] {
+        let here = zone(here);
+        let file = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\n{start}\r\nRRULE:FREQ=DAILY;COUNT=9\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID:{named}\r\nSUMMARY:Moved\r\n{moved}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let events = read_in(&file, here).events;
+        let text = write_series(&events[0], &events[1..], &options(), Some(here), &|_| 0);
+        assert!(text.contains("SUMMARY:Moved") && text.contains("RECURRENCE-ID") && !text.contains("EXDATE"), "{}: {text}", here.id());
+    }
+}
+
+/// A changed day of a whole-day series, named with a time, is that day in whichever zone the calendar
+/// is shown later, and never the deleted one beside it.
+#[test]
+fn a_whole_days_changed_day_stays_that_day_when_the_zone_changes() {
+    let file = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART;VALUE=DATE:20261012\r\nRRULE:FREQ=DAILY;COUNT=9\r\n\
+        EXDATE;VALUE=DATE:20261013\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID:20261014T000000\r\nSUMMARY:Moved\r\n\
+        DTSTART;VALUE=DATE:20261015\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let zones = ["UTC", "Asia/Tokyo", "America/New_York"].map(zone);
+    for (read, shown) in zones.iter().flat_map(|read| zones.iter().map(move |shown| (*read, *shown))) {
+        let events = read_in(file, read).events;
+        let text = write_series(&events[0], &events[1..], &options(), Some(shown), &|_| 0);
+        assert!(text.contains("RECURRENCE-ID;VALUE=DATE:20261014") && text.contains("SUMMARY:Moved"), "{} {}: {text}", read.id(), shown.id());
+        assert!(text.contains("EXDATE;VALUE=DATE:20261013") && text.matches("EXDATE").count() == 1, "{text}");
+    }
+}
+
+/// The same where the days are written as midnights in a zone, which those of another zone see on the
+/// day before or after: the series skips the day as written, and the moved one goes along.
+#[test]
+fn a_whole_day_named_by_a_midnight_in_a_zone_is_the_day_as_written() {
+    let zones = ["Europe/London", "Asia/Tokyo", "America/New_York", "America/Los_Angeles"];
+    for (written, read) in zones.iter().flat_map(|written| zones.iter().map(move |read| (*written, *read))) {
+        let whole = |start: &str, end: &str| {
+            format!("DTSTART;TZID={written}:{start}T000000\r\nDTEND;TZID={written}:{end}T000000\r\nX-MICROSOFT-CDO-ALLDAYEVENT:TRUE\r\n")
+        };
+        let file = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\n{}RRULE:FREQ=DAILY;COUNT=9\r\nEXDATE;TZID={written}:20261110T000000\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID;TZID={written}:20261111T000000\r\nSUMMARY:Moved\r\n{}END:VEVENT\r\nEND:VCALENDAR\r\n",
+            whole("20261109", "20261110"),
+            whole("20261112", "20261113"),
+        );
+        let events = read_in(&file, zone(read)).events;
+        let days = [10, 11].map(|day| at(2026, 11, day, 0, 0).date);
+        assert_eq!(events[0].exceptions, days, "{written} {read}");
+        assert_eq!(events[1].origin.original, Some(at(2026, 11, 11, 0, 0).to_timestamp(0)), "{written} {read}");
+        for shown in zones {
+            let text = write_series(&events[0], &events[1..], &options(), Some(zone(shown)), &|_| 0);
+            assert!(text.contains("RECURRENCE-ID;VALUE=DATE:20261111") && text.contains("SUMMARY:Moved"), "{written} {read} {shown}: {text}");
+            assert!(text.contains("EXDATE;VALUE=DATE:20261110") && text.matches("EXDATE").count() == 1, "{written} {read} {shown}: {text}");
+        }
+    }
+}
+
+/// A day of a whole-day series named by another time is the day here at that instant, and stays that
+/// day in whichever zone the calendar is shown later; so does one that an earlier version saved with
+/// the instant itself, where it was read.
+#[test]
+fn a_whole_day_named_by_a_time_stays_the_day_it_was_read_as() {
+    let file = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART;VALUE=DATE:20261107\r\nRRULE:FREQ=DAILY;COUNT=9\r\n\
+        EXDATE;VALUE=DATE:20261109\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID;TZID=Asia/Tokyo:20261111T080000\r\n\
+        SUMMARY:Moved\r\nDTSTART;VALUE=DATE:20261113\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let here = zone("America/New_York");
+    let mut events = read_in(file, here).events;
+    let goes_as_the_tenth = |events: &[Event], shown: Zone| {
+        let text = write_series(&events[0], &events[1..], &options(), Some(shown), &|_| 0);
+        assert!(text.contains("RECURRENCE-ID;VALUE=DATE:20261110") && text.contains("SUMMARY:Moved"), "{}: {text}", shown.id());
+        assert!(text.contains("EXDATE;VALUE=DATE:20261109") && text.matches("EXDATE").count() == 1, "{}: {text}", shown.id());
+    };
+    for shown in [here, zone("America/Los_Angeles"), zone("Asia/Tokyo"), Zone::UTC] {
+        goes_as_the_tenth(&events, shown);
+    }
+    events[1].origin.original = Some(at(2026, 11, 10, 23, 0).to_timestamp(0));
+    goes_as_the_tenth(&events, here);
+}
+
+/// Midnight UTC names the same whole day in every zone, for a day left out and for a changed one.
+#[test]
+fn a_whole_day_named_by_midnight_utc_is_that_day_in_every_zone() {
+    let file = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART;VALUE=DATE:20261107\r\nRRULE:FREQ=DAILY;COUNT=9\r\n\
+        EXDATE:20261109T000000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID:20261111T000000Z\r\n\
+        DTSTART;VALUE=DATE:20261113\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    for name in ["America/Los_Angeles", "UTC", "Asia/Tokyo"] {
+        assert_eq!(read_in(file, zone(name)).events[0].exceptions, [9, 11].map(|day| at(2026, 11, day, 0, 0).date), "{name}");
+    }
+}
+
+/// A changed day whose organizer has a name and no address is its series' organizer's.
+#[test]
+fn a_changed_day_whose_organizer_has_no_address_takes_its_series() {
+    let file = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nORGANIZER;CN=Ann:mailto:ann@example.org\r\nDTSTART:20261012T100000Z\r\n\
+        RRULE:FREQ=DAILY\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID:20261013T100000Z\r\nORGANIZER;CN=Ann:urn:x:1\r\n\
+        DTSTART:20261013T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let events = parse(file, &|_| 0).events;
+    assert_eq!(events[1].organizer.as_ref().map(|who| who.email.as_str()), Some("ann@example.org"));
+}
+
+/// Every changed day that names nobody is given its series' organizer, but not at a length that
+/// thousands of copies of would fill the memory.
+#[test]
+fn a_huge_organizer_is_not_copied_to_every_changed_day() {
+    let read = |name: &str, email: &str| {
+        let days: String = (0..500)
+            .map(|n| {
+                format!("BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID:20261013T10{:02}{:02}Z\r\nDTSTART:20261013T110000Z\r\nEND:VEVENT\r\n", n / 60, n % 60)
+            })
+            .collect();
+        let series =
+            format!("BEGIN:VEVENT\r\nUID:s\r\nORGANIZER;CN={name}:mailto:{email}\r\nDTSTART:20261012T100000Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n");
+        parse(&format!("BEGIN:VCALENDAR\r\n{series}{days}END:VCALENDAR\r\n"), &|_| 0).events
+    };
+    let held =
+        |events: &[Event]| events.iter().skip(1).filter_map(|e| e.organizer.as_ref()).map(|who| who.name.len() + who.email.len()).sum::<usize>();
+    for name in ["Bo".to_owned(), "é".repeat(250_000)] {
+        let events = read(&name, "bo@example.org");
+        assert!(events.len() == 501 && events.iter().all(|e| e.organizer.as_ref().is_some_and(|who| who.email == "bo@example.org")));
+        assert!(held(&events) <= 500 * 2_048);
+    }
+    // (Cut, not left out: without one the day would pass for the owner's own.)
+    let events = read("Bo", &format!("{}@example.org", "x".repeat(500_000)));
+    assert!(held(&events) <= 500 * 2_048 && events.iter().all(|e| e.organizer.as_ref().is_some_and(|who| who.email.starts_with("xxx"))));
+}
+
+/// A changed instance is written as one only when that is asked for, and one for a day: anything
+/// else that was handed over with the series is left out.
+#[test]
+fn a_changed_instance_is_written_as_one_with_its_series_when_asked() {
+    let file = "BEGIN:VEVENT\r\nUID:s\r\nDTSTART;VALUE=DATE:20261005\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+        BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID;VALUE=DATE:20261012\r\nDTSTART;VALUE=DATE:20261013\r\nEND:VEVENT\r\n\
+        BEGIN:VEVENT\r\nUID:s#20261012\r\nSUMMARY:Other\r\nDTSTART;VALUE=DATE:20261013\r\nEND:VEVENT\r\n";
+    let events = parse(file, &|_| 0).events;
+    let (series, moved, other) = (&events[0], &events[1], &events[2]);
+    let text = write_series(series, &[other.clone(), moved.clone(), moved.clone()], &options(), Some(Zone::UTC), &|_| 0);
+    assert_eq!((text.matches("UID:s\r\n").count(), text.matches("BEGIN:VEVENT").count()), (2, 2), "{text}");
+    assert!(text.contains("RECURRENCE-ID;VALUE=DATE:20261012\r\n") && !text.contains("EXDATE") && !text.contains("Other"), "{text}");
+    // A whole day is the same one where the calendar's zone has no name.
+    for nameless in [None, Some(Zone::LOCAL)] {
+        let text = write_series(series, std::slice::from_ref(moved), &options(), nameless, &|_| 0);
+        assert!(text.contains("RECURRENCE-ID;VALUE=DATE:20261012\r\n") && !text.contains("EXDATE"), "{text}");
+        // (Also when its name has the day written the other way that is read.)
+        let dashed = Event { uid: "s#2026-10-12".into(), ..moved.clone() };
+        assert_eq!(write_series(series, &[dashed], &options(), nameless, &|_| 0), text);
+    }
+    // Which day a time names is told there by the clock the calendar is shown by.
+    for (start, skipped, named) in [
+        ("20261012T100000Z", "EXDATE:20261013T100000Z", "20261013T100000Z"),
+        (";VALUE=DATE:20261012", "EXDATE;VALUE=DATE:20261013", "20261013T060000Z"),
+    ] {
+        let start = if start.starts_with(';') { format!("DTSTART{start}") } else { format!("DTSTART:{start}") };
+        let file = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\n{start}\r\nRRULE:FREQ=DAILY;COUNT=5\r\n{skipped}\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID:{named}\r\n{start}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let events = parse(&file, &|_| -300).events;
+        let text = write_series(&events[0], &events[1..], &options(), None, &|_| -300);
+        assert!(text.matches("BEGIN:VEVENT").count() == 2 && text.contains("RECURRENCE-ID") && !text.contains("EXDATE"), "{text}");
+    }
+    // A calendar that is saved has it as an event of its own.
+    let text = write_in(&[series, moved], &[], &options(), Some(Zone::UTC));
+    assert!(text.contains("UID:s#20261012\r\n") && text.contains("EXDATE;VALUE=DATE:20261012") && !text.contains("RECURRENCE-ID"), "{text}");
 }

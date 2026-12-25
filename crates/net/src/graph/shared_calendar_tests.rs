@@ -15,7 +15,14 @@ fn at(year: i32, month: u8, day: u8, hour: u8) -> Timestamp {
 }
 
 fn query(shared: &str, calendar: &str) -> EventsQuery {
-    EventsQuery { calendar: calendar.into(), from: at(2026, 10, 1, 0), to: at(2026, 11, 1, 0), series: Vec::new(), shared: shared.into() }
+    EventsQuery {
+        calendar: calendar.into(),
+        from: at(2026, 10, 1, 0),
+        to: at(2026, 11, 1, 0),
+        series: Vec::new(),
+        shared: shared.into(),
+        group: String::new(),
+    }
 }
 
 /// What the stand-in was asked, as the pieces of each address after the version.

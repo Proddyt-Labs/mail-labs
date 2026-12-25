@@ -30,7 +30,7 @@ fn app() -> (MailApp, u64, u64, u64) {
     let plain = add(2, "Lunch", "<p>Lunch on Friday?</p><style>p{color:#036}</style>");
     let mut app = MailApp::new(Session::at(mailbox, NOW, 0), Services::default());
     app.autosave = false;
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     (app, responsive, dark, plain)
 }
 
@@ -69,7 +69,9 @@ fn the_look_is_worked_out_once_per_message_width_class_and_theme() {
 
     // Panes of other widths, and back, again and again: a class is made once.
     let mut classes = std::collections::HashSet::from([wide]);
-    for w in [900.0, 1400.0, 1100.0, 700.0, 1400.0, 900.0, 700.0, 1100.0] {
+    // (The folder pane and the message list keep the widths the owner set, #2547, so the middle
+    // class of pane comes in windows a little wider than it did when they followed the window.)
+    for w in [900.0, 1400.0, 1000.0, 1100.0, 1150.0, 1200.0, 1250.0, 1300.0, 700.0, 900.0, 1400.0] {
         harness.set_size(egui::vec2(w, 900.0));
         frames(&mut harness, responsive, 12, &mut seen);
         classes.insert(view::current_look(&harness.ctx, Place::Pane, responsive).unwrap());
@@ -79,7 +81,7 @@ fn the_look_is_worked_out_once_per_message_width_class_and_theme() {
     // Dragging the edge by a few points, inside one class, makes nothing.
     let before = view::docs_made(&harness.ctx);
     let class = view::current_look(&harness.ctx, Place::Pane, responsive).unwrap();
-    for w in [1101.0, 1103.0, 1104.0, 1102.0] {
+    for w in [1401.0, 1403.0, 1404.0, 1402.0] {
         harness.set_size(egui::vec2(w, 900.0));
         frames(&mut harness, responsive, 4, &mut seen);
     }
@@ -212,7 +214,7 @@ fn the_look_is_for_the_width_the_body_is_laid_out_at() {
         let mut mailbox = Mailbox::with_local_account("Avery Quinn", "avery@lumen-works.example");
         served_by_example_org(&mut mailbox);
         let inbox = mailbox.inbox().unwrap();
-        let lists: String = (0..390).map(|i| format!("@media (max-width:{}px){{p{{color:#036}}}}", 100 + i * 3)).collect();
+        let lists: String = (0..390).map(|i| format!("@media (max-width:{}px){{p{{color:#036}}}}", 40 + i * 3)).collect();
         let html = format!("<style>{lists}</style><style media = \"(max-width: 5000px)\">p{{margin:0}}</style><p>Wide enough to see</p>");
         let mut m = html_message(0, ("Saltmarsh Dairy", "news@saltmarsh.example"), "Lists", &html);
         m.folder = inbox;
@@ -222,7 +224,7 @@ fn the_look_is_for_the_width_the_body_is_laid_out_at() {
     mailbox.repair();
     let mut app = MailApp::new(Session::at(mailbox, NOW, 0), Services::default());
     app.autosave = false;
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     let mut harness = window(app, (1100.0, 900.0));
     for w in [1100.0, 900.0, 700.0, 1000.0] {
         harness.set_size(egui::vec2(w, 900.0));
@@ -232,7 +234,7 @@ fn the_look_is_for_the_width_the_body_is_laid_out_at() {
         let laid = view::kept(&harness.ctx, id, |laid, _| laid.width()).unwrap();
         // The first list that holds is the narrowest `max-width` at or above the width.
         let first = look.verdicts().iter().position(|v| *v).expect("a list holds");
-        let edge = (100 + first * 3) as f32;
+        let edge = (40 + first * 3) as f32;
         assert!(edge >= laid - 0.5 && edge - laid <= 3.5, "window {w}: lists say {edge}, body is {laid}");
     }
 }
@@ -250,7 +252,7 @@ fn a_style_with_a_media_attribute_alone_follows_the_pane() {
     let id = mailbox.add_message(m).unwrap();
     let mut app = MailApp::new(Session::at(mailbox, NOW, 0), Services::default());
     app.autosave = false;
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     let mut harness = window(app, (1800.0, 900.0));
     select(&mut harness, id);
     harness.run_steps(12);

@@ -183,3 +183,17 @@ fn a_folder_with_more_messages_than_other_commands_may_answer_still_reads() {
     assert!(matches!(imap.uid_fetch_flags("1:*"), Err(ProtoError::Protocol(_))));
     assert_eq!(imap.response_cap, MAX_RESPONSES);
 }
+
+/// A set that is made of the right characters but names nothing is refused with a text a catalogue
+/// has (`said!`), as for the sizes alone, so that it is read in the owner's language (#653).
+#[test]
+fn a_set_that_names_nothing_is_refused_in_words_that_are_translated() {
+    for set in ["1:", ",1", "1::2"] {
+        let mut s = Script::new("");
+        let err = opened(&mut s, 0, 0).uid_fetch_sizes_dates(set).unwrap_err();
+        assert!(matches!(err, ProtoError::Protocol(ref m) if !m.is_verbatim() && m.to_string() == "not a set of messages"), "{set}: {err:?}");
+        let mut s = Script::new("");
+        let err = opened(&mut s, 0, 0).uid_fetch_sizes(set).unwrap_err();
+        assert!(matches!(err, ProtoError::Protocol(ref m) if !m.is_verbatim() && m.to_string() == "not a set of messages"), "{set}: {err:?}");
+    }
+}

@@ -124,6 +124,60 @@ fn switched_off_nothing_goes() {
 }
 
 #[test]
+fn a_403_about_speed_is_busy_and_any_other_is_lasting() {
+    let standin = standin();
+    let _routed = standin.route();
+    for (reason, detail_reason, kind, needle) in [
+        ("rateLimitExceeded", "", "busy", "busy"),
+        ("userRateLimitExceeded", "", "busy", "busy"),
+        ("quotaExceeded", "", "busy", "busy"),
+        ("", "RATE_LIMIT_EXCEEDED", "busy", "busy"),
+        ("accessNotConfigured", "", "forbidden", "Gmail's API isn't switched on for MailCraft's sign-in"),
+        ("", "SERVICE_DISABLED", "forbidden", "Gmail's API isn't switched on for MailCraft's sign-in"),
+        ("insufficientPermissions", "", "forbidden", "this Google sign-in lacks permission for Gmail; sign in again"),
+        ("", "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "forbidden", "this Google sign-in lacks permission for Gmail; sign in again"),
+        ("forbidden", "", "forbidden", "this account may not move mail between Gmail's categories"),
+        ("", "", "forbidden", "this account may not move mail between Gmail's categories"),
+    ] {
+        standin.state().reason = reason.into();
+        standin.state().detail_reason = detail_reason.into();
+        standin.state().faults.push_back(403);
+        let e = batch_modify(TOKEN, &[ID], GmailCategory::Forums).unwrap_err();
+        let label = format!("reason={reason:?}, detail_reason={detail_reason:?}: {e:?}");
+        if kind == "busy" {
+            assert!(matches!(e, NetError::Busy { .. }), "{label}");
+        } else {
+            assert!(matches!(e, NetError::Forbidden(_)), "{label}");
+        }
+        assert!(e.to_string().contains(needle), "{label}");
+    }
+}
+
+#[test]
+fn a_403_reason_comes_from_structured_fields_alone_never_free_text() {
+    let body = |v: serde_json::Value| v.to_string().into_bytes();
+    // Free text mentioning a quota, API disablement or missing permissions must not change the classification.
+    assert!(!is_rate_limit(&body(
+        serde_json::json!({"error": {"message": "quota project not set; rate limit docs", "errors": [{"reason": "accessNotConfigured"}]}})
+    )));
+    assert!(!is_rate_limit(b"quota exceeded, not json"));
+    assert!(is_rate_limit(&body(serde_json::json!({"error": {"errors": [{"reason": "userRateLimitExceeded"}]}}))));
+    assert!(is_rate_limit(&body(serde_json::json!({"error": {"details": [{"reason": "RATE_LIMIT_EXCEEDED"}]}}))));
+    assert!(is_rate_limit(&body(serde_json::json!({"error": {"status": "RESOURCE_EXHAUSTED"}}))));
+
+    let default_msg = "this account may not move mail between Gmail's categories";
+    let free_text = body(serde_json::json!({
+        "error": {
+            "message": "accessNotConfigured SERVICE_DISABLED insufficientPermissions ACCESS_TOKEN_SCOPE_INSUFFICIENT secret-token-leak"
+        }
+    }));
+    let err = classify_403(&free_text);
+    assert_eq!(err, NetError::Forbidden(default_msg.into()));
+    assert!(!err.to_string().contains("secret-token-leak"));
+    assert_eq!(classify_403(b"not json at all"), NetError::Forbidden(default_msg.into()));
+}
+
+#[test]
 fn a_google_token_goes_to_gmails_api_and_nowhere_else() {
     let ok = |text: &str| may_go_to(&Url::parse(text).unwrap()).is_ok();
     assert!(ok("https://gmail.googleapis.com"));

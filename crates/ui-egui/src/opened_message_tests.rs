@@ -19,7 +19,7 @@ const EML: &str = "From: Maya Lin <maya@lumen.example>\r\nTo: avery@lumen.exampl
 fn app() -> MailApp {
     let mut a = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
     a.autosave = false;
-    a.auto_sync = false;
+    a.session.driver.set_auto_sync(false);
     a
 }
 
@@ -197,4 +197,29 @@ fn the_window_shows_the_message_with_its_bar() {
     assert_eq!(file_windows(harness.state())[0]["title"], "Pictures");
     assert!(harness.state().session.mailbox.messages.values().all(|m| m.subject != "Pictures"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_calendar_link_opens_subscribe_with_the_address_and_subscribes_to_nothing() {
+    let mut a = app();
+    let calendars = a.session.mailbox.calendars.len();
+    a.open_from_system("webcal://lumen.example/club.ics");
+    match &a.dialog {
+        Some(crate::dialogs::Dialog::Subscribe { address, .. }) => assert_eq!(address, "webcal://lumen.example/club.ics"),
+        _ => panic!("no Subscribe dialog"),
+    }
+    assert_eq!(a.session.mailbox.calendars.len(), calendars);
+    // The status bar names the host, never the rest of the address.
+    let said = a.status_msg.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+    assert!(said.contains("lumen.example") && !said.contains("club.ics"), "{said}");
+    // A second link leaves the open dialog as it is.
+    a.open_from_system("webcal://other.example/x.ics");
+    assert!(matches!(&a.dialog, Some(crate::dialogs::Dialog::Subscribe { address, .. }) if address == "webcal://lumen.example/club.ics"));
+    // An address a subscription wouldn't take opens nothing.
+    a.set_dialog(None);
+    for bad in ["webcal://maya:secret@lumen.example/club.ics", "webcal://", "webcals://lumen.example/a b.ics"] {
+        a.open_from_system(bad);
+        assert!(a.dialog.is_none(), "{bad}");
+    }
+    assert_eq!(a.session.mailbox.calendars.len(), calendars);
 }

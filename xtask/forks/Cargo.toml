@@ -1,0 +1,37 @@
+# The crates MailCraft takes from a fork of its own (`[patch.crates-io]` in the workspace's
+# Cargo.toml), as they are on crates.io at the version each fork starts from. Never built: cargo-deny
+# checks an advisory only against a crate that comes from crates.io, so it passes over the forks,
+# and `cargo xtask deny` and audit.yml check this lock file in their place.
+#
+# `cargo xtask deny` (and a test) fails when a forked crate in the workspace's Cargo.lock isn't in
+# this one at the same version. After moving a fork: the version here, then
+# `cargo update --manifest-path xtask/forks/Cargo.toml`.
+[package]
+name = "mailcraft-forks"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+# Without default features: what these crates depend on is in the workspace's own lock file, as the
+# program uses it.
+dpi = { version = "=0.1.1", default-features = false }
+winit = { version = "=0.30.13", default-features = false }
+# wgpu asks for its own crates by a range: each is named, to stay at the fork's version.
+wgpu = { version = "=30.0.1", default-features = false }
+naga = { version = "=30.0.1", default-features = false }
+naga-types = { version = "=30.0.1", default-features = false }
+wgpu-core = { version = "=30.0.1", default-features = false }
+wgpu-core-deps-apple = { version = "=30.0.1", default-features = false }
+wgpu-core-deps-emscripten = { version = "=30.0.1", default-features = false }
+wgpu-core-deps-wasm = { version = "=30.0.1", default-features = false }
+wgpu-core-deps-windows-linux-android = { version = "=30.0.1", default-features = false }
+wgpu-hal = { version = "=30.0.1", default-features = false }
+wgpu-naga-bridge = { version = "=30.0.1", default-features = false }
+wgpu-types = { version = "=30.0.1", default-features = false }
+
+[workspace]

@@ -25,7 +25,8 @@
 //!    complete listing matches it by path (a special folder by its kind, any other by its name
 //!    under the folder it is in, as `graph_mail::adopt` does), so its favourite mark and the
 //!    rules that file into it stay. It is never made on the server; one that the listing doesn't
-//!    have goes ([`sweep_unlisted`]).
+//!    have goes ([`sweep_unlisted`]), and so does one whose name, cleaned, is more than one
+//!    folder's in its place, on the server or here (#454): which one it was can't be told.
 
 use std::collections::HashSet;
 
@@ -54,7 +55,9 @@ fn has_imap_microsoft(s: &Session) -> Option<&'static str> {
 /// message held in the Outbox waits for its owner, not for a run.
 pub fn waiting(s: &Session, account: Id) -> usize {
     let mb = &s.mailbox;
-    let outbox = mb.folder_of_kind(account, FolderKind::Outbox).map_or(0, |f| mb.messages_in(f).filter(|m| m.held.is_empty()).count());
+    let now = s.now();
+    let outbox =
+        mb.folder_of_kind(account, FolderKind::Outbox).map_or(0, |f| mb.messages_in(f).filter(|m| m.held.is_empty() && !m.waits_until(now)).count());
     outbox.saturating_add(left_behind(s, account))
 }
 
@@ -129,7 +132,8 @@ fn back_up(s: &mut Session, account: Id) -> Result<String, CmdError> {
         return Ok(path.to_string_lossy().into_owned());
     }
     let (target, copy) = prepare_backup(s, account)?;
-    crate::store::save_single(&target, &copy).map_err(|e| fail(copy_failed(&e)))?;
+    let from = s.path.clone().unwrap_or_default();
+    crate::store::save_copy(&from, &target, &copy).map_err(|e| fail(copy_failed(&e)))?;
     Ok(target.to_string_lossy().into_owned())
 }
 
@@ -144,6 +148,8 @@ fn back_up(_: &mut Session, _: Id) -> Result<String, CmdError> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn prepare_backup(s: &Session, account: Id) -> Result<(std::path::PathBuf, Mailbox), CmdError> {
     let path = s.path.clone().ok_or_else(|| fail("save the mailbox to a file first: the switch keeps a copy of it beside that file"))?;
+    // (Beside the file itself, not a link to it: where its encryption finds it.)
+    let path = crate::store::resolve(&path);
     let target = backup_path(&path, &s.today().iso()).ok_or_else(|| fail("there is no free name for the copy of the mailbox beside it"))?;
     let mut copy = s.mailbox.clone();
     if let Ok(a) = copy.account_mut(account) {
@@ -169,8 +175,46 @@ pub fn backup_path(path: &std::path::Path, date: &str) -> Option<std::path::Path
         .map(|name| dir.join(name))
         .find(|p| {
             // (Its content folder too: a copy that is one file must not be read with another's.)
-            !p.exists() && !crate::store::blob_dir(p).exists()
+            !p.exists() && !crate::store::has_folder_beside(p)
         })
+}
+
+/// The copies [`backup_path`] named beside the mailbox file at `path`; one a cloud drive put away, by
+/// its stand-in.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn backups_of(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    called_as_backups(path, |name| Some(crate::store::stood_in(name).unwrap_or(name)))
+}
+
+/// What is beside such copies, there or gone, whose name goes on from theirs with one of `ends` (the
+/// content folder of one that was opened).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parts_of_backups(path: &std::path::Path, ends: &[&str]) -> Vec<std::path::PathBuf> {
+    called_as_backups(path, |name| ends.iter().find_map(|end| name.strip_suffix(end)))
+}
+
+/// The entries beside the mailbox file at `path` whose names, by what `of` makes of them, are those
+/// of its backups.
+#[cfg(not(target_arch = "wasm32"))]
+fn called_as_backups(path: &std::path::Path, of: impl for<'a> Fn(&'a str) -> Option<&'a str>) -> Vec<std::path::PathBuf> {
+    let (Some(stem), Some(dir)) = (path.file_stem().and_then(|s| s.to_str()), path.parent()) else { return Vec::new() };
+    let listed = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
+    let start = format!("{stem} (backup ");
+    let end = format!(").{}", path.extension().and_then(|e| e.to_str()).unwrap_or(crate::io::MAILBOX_EXT));
+    // `2026-10-16`, or `2026-10-16, 2`.
+    let dated = |middle: &str| {
+        let (date, n) = middle.split_once(", ").unwrap_or((middle, "2"));
+        date.len() == 10 && date.bytes().all(|b| b.is_ascii_digit() || b == b'-') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    };
+    let ours = |name: &str| of(name).and_then(|name| name.strip_prefix(&start)?.strip_suffix(&end)).is_some_and(dated);
+    std::fs::read_dir(listed)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(100_000)
+        .filter(|e| e.file_name().to_str().is_some_and(ours))
+        .map(|e| dir.join(e.file_name()))
+        .collect()
 }
 
 /// What a switch did.
@@ -224,8 +268,22 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
     let mut loose: Vec<Id> = Vec::new();
     let mut unsent: Vec<Id> = Vec::new();
     let mut drop: Vec<Id> = Vec::new();
+    // A message whose copy of what was sent waits to go up, or was given up on carrying its
+    // marker, may have none there: it is kept, as what only is here is, never dropped for a copy
+    // that may not come down (#2657 review; the rules: `account.rs`, above
+    // `nowhere_for_sent_copies`). Its copy no longer goes up by IMAP.
+    let sent_copy = |marker: &str| marker.starts_with(mailcraft_model::sync::SENT_COPY_MARKER);
+    let waits: std::collections::HashSet<Id> = mb
+        .queued
+        .iter()
+        .filter_map(|q| match q {
+            mailcraft_model::Queued::PlaceMessage { message, marker, .. } if sent_copy(marker) => Some(*message),
+            _ => None,
+        })
+        .collect();
+    let unsure = |m: &mailcraft_model::Message| m.uid == 0 && (waits.contains(&m.id) || sent_copy(&m.placed));
     for m in mb.messages.values().filter(|m| m.account == account) {
-        if on_imap(m) {
+        if on_imap(m) && !unsure(m) {
             drop.push(m.id);
         } else if leaving.contains(&m.folder) || Some(m.folder) == outbox {
             // Goes with its folder, or stays in the Outbox.
@@ -238,16 +296,22 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
     for id in &drop {
         mb.forget_message(*id).map_err(|e| fail(e.to_string()))?;
     }
+    mb.queued.retain(|q| !matches!(q, mailcraft_model::Queued::PlaceMessage { account: a, marker, .. } if *a == account && sent_copy(marker)));
     done.dropped = drop.len();
     // The drafts: in Drafts, waiting to go up as the server's (made there with a marker of their own).
     done.drafts = unsent.len();
+    let tag = mb.draft_tag();
     for id in &unsent {
         let m = mb.message_mut(*id).map_err(|e| fail(e.to_string()))?;
         if let Some(d) = drafts {
             m.folder = d;
         }
-        m.server_draft =
-            Some(mailcraft_model::sync::ServerDraft { marker: super::graph_drafts::marker(*id, now), pending: true, saves: 1, ..Default::default() });
+        m.server_draft = Some(mailcraft_model::sync::ServerDraft {
+            marker: super::graph_drafts::marker(&tag, *id, now),
+            pending: true,
+            saves: 1,
+            ..Default::default()
+        });
     }
     // What only is here, in a local folder.
     let in_leaving = mb.messages.values().filter(|m| leaving.contains(&m.folder)).count();
@@ -260,7 +324,7 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
         for folder in mb.folders.iter_mut().filter(|f| leaving.contains(&f.id)) {
             folder.account = kept.account;
             if tops.contains(&folder.id) {
-                folder.parent = Some(kept.folder);
+                folder.set_parent(Some(kept.folder));
             }
         }
         for m in mb.messages.values_mut().filter(|m| m.folder == kept.folder || leaving.contains(&m.folder)) {
@@ -277,15 +341,22 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
         f.uid_validity = 0;
         f.uid_seen = 0;
         f.uid_from = 0;
+        f.uid_gaps.clear();
         f.server = None;
         f.awaiting_listing = f.kind == FolderKind::Custom && was_on_server;
     }
     // Nothing the IMAP server was still to be told is told anybody now.
     mb.pending.retain(|p| p.account() != account);
+    let calendars = super::dav_sync::calendars_here(mb, account);
     let a = mb.account_mut(account).map_err(|e| fail(e.to_string()))?;
     a.kind = AccountKind::Microsoft;
     (a.incoming, a.outgoing) = (None, None);
+    // (Microsoft keeps its calendars through Graph: no calendar and contacts server of its own.
+    // What one gave is kept as the mailbox's own, #2280 review.)
+    let dav_collections: Vec<String> = a.dav.take().into_iter().flat_map(|d| d.collections).map(|c| c.href).chain(calendars).collect();
     a.graph_switch = GraphSwitch::NotAsked;
+    mb.keep_dav_as_own(account, &dav_collections);
+    super::dav_sync::forget_server(s, account);
     // What the session kept of the messages that went.
     let mb = &s.mailbox;
     s.sel.messages.retain(|id| mb.messages.contains_key(id));
@@ -307,26 +378,55 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
 }
 
 /// Where the local folder for what only was here of `of` is.
-struct Kept {
-    account: Id,
-    folder: Id,
+pub(super) struct Kept {
+    pub(super) account: Id,
+    pub(super) folder: Id,
 }
 
 /// The local folder `Kept from <address>` at the top of the first account on this computer (one
-/// called "On this computer" is made when the mailbox has none), made for the switch.
-fn kept_folder(mb: &mut Mailbox, of: &Account) -> Result<Kept, CmdError> {
+/// called "On this computer" is made when the mailbox has none), made for the switch, and for what
+/// only is here in an Exchange server account's folder that its list leaves out (#747).
+pub(super) fn kept_folder(mb: &mut Mailbox, of: &Account) -> Result<Kept, CmdError> {
     let local = mb.local_account();
-    let base = clean_name(&format!("Kept from {}", if of.email.trim().is_empty() { of.name.as_str() } else { of.email.trim() }))
-        .unwrap_or_else(|| "Kept from the switch".into());
-    // (A slash parts names of a folder on this computer; an address has none, a name may.)
-    let base = base.replace('/', "-");
-    let taken = |mb: &Mailbox, name: &str| mb.folders.iter().any(|f| f.account == local && f.parent.is_none() && f.name.eq_ignore_ascii_case(name));
+    let base = kept_name(of);
+    let taken = |mb: &Mailbox, name: &str| mb.folders.iter().any(|f| f.account == local && f.parent.is_none() && same_name(&f.name, name));
     let name = (1..=100)
         .map(|n| if n == 1 { base.clone() } else { format!("{base} ({n})") })
         .find(|name| !taken(mb, name))
         .ok_or_else(|| fail("there is no free name for a local folder"))?;
     let folder = mb.add_folder(local, None, &name).map_err(|e| fail(e.to_string()))?;
     Ok(Kept { account: local, folder })
+}
+
+/// [`kept_folder`], but one already at the top of the local account under that name is used again
+/// (#747: an Exchange server account's Outbox may be left out of its list more than once).
+pub(super) fn kept_folder_again(mb: &mut Mailbox, of: &Account) -> Result<Kept, CmdError> {
+    let local = mb.local_account();
+    let base = kept_name(of);
+    match mb.folders.iter().find(|f| f.account == local && f.parent.is_none() && same_name(&f.name, &base)) {
+        Some(f) => Ok(Kept { account: local, folder: f.id }),
+        None => kept_folder(mb, of),
+    }
+}
+
+/// The folder [`kept_folder_again`] would use, when it is there already: none is made (#2208).
+pub(super) fn kept_folder_there(mb: &Mailbox, of: &Account) -> Option<Kept> {
+    let local = mb.accounts.iter().find(|a| a.kind == AccountKind::Local)?.id;
+    let base = kept_name(of);
+    mb.folders.iter().find(|f| f.account == local && f.parent.is_none() && same_name(&f.name, &base)).map(|f| Kept { account: local, folder: f.id })
+}
+
+/// Two folder names that are one to the mailbox: Unicode case aside, as `Mailbox::name_taken` has it.
+fn same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
+/// `Kept from <address>` (or the account's name), as a folder on this computer may be called.
+fn kept_name(of: &Account) -> String {
+    let base = clean_name(&format!("Kept from {}", if of.email.trim().is_empty() { of.name.as_str() } else { of.email.trim() }))
+        .unwrap_or_else(|| "Kept from the switch".into());
+    // (A slash parts names of a folder on this computer; an address has none, a name may.)
+    base.replace('/', "-")
 }
 
 /// After a complete listing of `account`: a folder that was on its IMAP server and that the

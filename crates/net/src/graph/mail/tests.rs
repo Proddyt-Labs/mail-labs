@@ -166,6 +166,43 @@ fn a_folder_made_before_whose_answer_was_lost_is_found_not_made_twice() {
 }
 
 #[test]
+fn a_folder_found_after_a_conflict_is_the_one_of_that_name() {
+    // (#454) A folder named with nothing that shows is listed as "Folder": one made here as
+    // "Folder" that the server has already is found as that one, not as it, listed first.
+    let server = StandIn::start().unwrap();
+    server.state().add_folder("\u{200b}", None);
+    let there = server.state().add_folder("Folder", None);
+    let result = run(&server, vec![FolderChange::Create { folder: 40, name: "Folder".into(), parent: String::new(), parent_folder: None }]);
+    match &result.changes[0].outcome {
+        ChangeOutcome::Done { folder } => assert_eq!(folder.id, there),
+        other => panic!("{other:?}"),
+    }
+    // Nor one of two spaces, listed as `Team Projects`; and what was moved into the folder made
+    // here goes into that one.
+    let inbox = server.state().well_known("inbox");
+    let id = server.state().mailbox.generate(&inbox, 1, 1_790_000_000)[0].clone();
+    let subject = server.state().mailbox.messages[&id].subject.clone();
+    let spaced = server.state().add_folder("Team  Projects", None);
+    let there = server.state().add_folder("Team Projects", None);
+    let request = GraphMailRequest {
+        changes: vec![FolderChange::Create { folder: 41, name: "Team Projects".into(), parent: String::new(), parent_folder: None }],
+        messages: vec![mailcraft_model::sync::MessageChange::Move { message: 1, id: id.clone(), to: String::new(), to_folder: Some(41) }],
+        ..request(Vec::new())
+    };
+    let result = sync_folders_with(&server.url(), TOKEN, &request, Arc::new(Gate::new()), QUICK);
+    match &result.changes[0].outcome {
+        ChangeOutcome::Done { folder } => assert_eq!(folder.id, there),
+        other => panic!("{other:?}"),
+    }
+    let moved = server.state().mailbox.messages.values().find(|m| m.subject == subject).map(|m| m.folder.clone());
+    assert_eq!(moved, Some(there.clone()));
+    // The listing says which of them the server names otherwise.
+    let listed = result.listing.unwrap();
+    let cleaned = |id: &str| listed.folders.iter().find(|f| f.id == id).map(|f| (f.name.as_str(), f.name_cleaned));
+    assert_eq!((cleaned(&spaced), cleaned(&there)), (Some(("Team Projects", true)), Some(("Team Projects", false))));
+}
+
+#[test]
 fn what_the_server_refuses_or_no_longer_has_is_said() {
     let server = StandIn::start().unwrap();
     let inbox = server.state().well_known("inbox");
@@ -418,12 +455,22 @@ fn any_json() -> impl Strategy<Value = Value> {
     })
 }
 
+#[test]
+fn a_folder_named_with_what_shows_nothing_is_a_folder() {
+    // (#454) Cleaned as every name is; one of nothing that shows is called Folder, one of nothing
+    // at all isn't one.
+    let named = |name: &str| entry_of(&json!({"id": "F1", "displayName": name, "childFolderCount": 0})).map(|e| e.name);
+    assert_eq!(named("Team\n  Projects").as_deref(), Some("Team Projects"));
+    assert_eq!(named("\u{200b}\u{3164}").as_deref(), Some("Folder"));
+    assert_eq!(named(" \t\u{7} "), None);
+}
+
 proptest! {
     #[test]
     fn any_answer_is_a_folder_or_nothing(value in any_json(), bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
         if let Some(entry) = entry_of(&value) {
             prop_assert!(!entry.id.is_empty() && entry.id.len() <= MAX_ID && entry.id.bytes().all(|b| b.is_ascii_graphic()));
-            prop_assert!(!entry.name.is_empty() && entry.name.chars().count() <= MAX_NAME && !entry.name.chars().any(char::is_control));
+            prop_assert!(!entry.name.is_empty() && entry.name.chars().count() <= mailcraft_model::MAX_NAME && !entry.name.chars().any(char::is_control));
         }
         // A page of anything at all: a list of entries, or an error, never a panic.
         if let Ok(page) = crate::graph::page_of(&bytes) {

@@ -14,6 +14,7 @@
 //! mailbox.mailcraft.blobs/    the content, one file per distinct body or attachment
 //!     3f/3f2a…                named by the SHA-256 of its bytes (64 lowercase hex digits), in a
 //!                             folder named by the first two
+//!     headers-<n>.pack        messages' header blocks, packed (#1376, store_pack.rs)
 //! ```
 //!
 //! - **What moves out:** a body or an attachment of more than [`INLINE_MAX`] bytes. A content file
@@ -61,6 +62,11 @@
 //!   message still in memory keeps on disk (an Undo step after it was deleted), though the file
 //!   no longer names it.
 //!
+//! - **Encrypted, when its owner chose that** ([`seal`], [`convert`]): the same parts, each sealed, the
+//!   content in `<file>.sealed` instead. Off by default. Which a mailbox is, its file's first bytes
+//!   say: a file whose key isn't here is neither read nor written over, and nothing beside it is
+//!   touched.
+//!
 //! Not in the browser, which has no folder to keep content in: there the mailbox stays one file.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -77,8 +83,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::io::{BackgroundSave, ContentSource, MAX_FILE, MAX_MAILBOX_JSON, OpenProgress, SaveProgress, SaveReport, SaveStage};
 
+#[path = "store_convert.rs"]
+pub mod convert;
+#[path = "store_export.rs"]
+mod export;
 #[path = "store_index.rs"]
 mod index;
+#[path = "store_pack.rs"]
+mod pack;
+#[path = "store_seal.rs"]
+pub mod seal;
 #[path = "store_stream.rs"]
 mod stream;
 
@@ -108,8 +122,8 @@ pub const MAX_CONTENT: u64 = 256 << 20;
 /// What the bodies get when the machine's memory can't be read (128 MB).
 pub const FALLBACK_BUDGET: u64 = 128 << 20;
 
-/// Most bytes of fetched content kept in memory for the next time they are wanted (128 MB).
-pub const CACHE_MAX: u64 = 128 << 20;
+/// Most bytes of fetched content kept in memory for the next time they are wanted (64 MB).
+pub const CACHE_MAX: u64 = 64 << 20;
 
 /// A fetched piece larger than this is handed over but not kept.
 const CACHE_ITEM_MAX: u64 = 64 << 20;
@@ -153,49 +167,280 @@ const SWEEP_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long [`Saver::flush`] waits for the disk before giving up.
 const FLUSH_WAIT: Duration = Duration::from_secs(120);
 
-/// Where the content of the mailbox file at `path` is kept: `<file>.blobs` beside it.
-pub fn blob_dir(path: &Path) -> PathBuf {
+/// `<file><end>` beside the file at `path`.
+fn beside(path: &Path, end: &str) -> PathBuf {
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(".blobs");
+    name.push(end);
     path.with_file_name(name)
 }
 
+/// How the folder of a plain mailbox's content is named after its file, and those of its other
+/// parts.
+const PLAIN: &str = ".blobs";
+const PLAIN_DAV: &str = ".dav";
+const WORDS: &str = ".words";
+/// An encrypted mailbox's calendar and contact documents.
+const SEALED_DAV: &str = ".sealed-dav";
+
+/// Where the content of the mailbox file at `path` is kept: `<file>.blobs` beside it, or
+/// `<file>.sealed` for an encrypted one ([`seal`]).
+pub fn blob_dir(path: &Path) -> PathBuf {
+    beside(path, if seal::of_file(path).is_some() { seal::FOLDER } else { PLAIN })
+}
+
+/// Where the documents a calendar server sent are kept as they came (#209, ADR 0026): `<file>.dav`
+/// beside the mailbox file, a folder for each account, a file for each resource named by a hash of
+/// its address. Never named by anything the server wrote.
+/// (`<file>.sealed-dav` beside an encrypted one.) Beside the file itself, whatever link it is opened
+/// through: what an earlier version kept beside the link is brought there as it is opened
+/// ([`crate::dav_raw::bring`]).
+pub fn dav_dir(path: &Path) -> PathBuf {
+    let path = &resolve(path);
+    beside(path, if seal::of_file(path).is_some() { SEALED_DAV } else { PLAIN_DAV })
+}
+
 /// Where the word index of the mailbox file at `path` is kept: `<file>.words` beside the file it
-/// stands for ([`crate::words`]).
+/// stands for ([`crate::words`]). An encrypted mailbox has none: its index is kept in memory alone
+/// ([`keeps_words`]).
 pub fn words_file(path: &Path) -> PathBuf {
-    let path = resolve(path);
-    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(".words");
-    path.with_file_name(name)
+    beside(&resolve(path), WORDS)
+}
+
+/// Whether a word index may be written for the mailbox whose [`words_file`] is `file`: not for an
+/// encrypted one, whose words it would give away.
+pub(crate) fn keeps_words(file: &Path) -> bool {
+    let Some(mailbox) = file.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(WORDS)).map(|n| file.with_file_name(n)) else {
+        return true;
+    };
+    // (Not there yet: a new mailbox, plain unless it is to be written encrypted.)
+    vault_of(&mailbox).is_ok_and(|vault| vault.is_none())
+}
+
+/// What the parts of the mailbox file `file` (where a link leads, [`resolve`]) are sealed with, for
+/// whatever is about to write one: `None` for a plain mailbox. Its first bytes decide. An error is
+/// one to stop at, with nothing written: an encrypted mailbox whose key isn't here, a file that
+/// can't be read, or one that was encrypted when this program last had it and isn't now.
+fn vault_of(file: &Path) -> Result<Option<Arc<seal::Vault>>, String> {
+    let known = seal::of_file(file);
+    match header_of(file)? {
+        None => Ok(known),
+        Some(None) if known.is_some() => Err(NOT_SEALED_NOW.into()),
+        Some(None) => Ok(None),
+        Some(Some(head)) => {
+            if let Some(vault) = known.filter(|v| v.fits(&head)) {
+                return Ok(Some(vault));
+            }
+            let vault = seal::of_id(&head.id).filter(|v| v.fits(&head)).ok_or(seal::LOCKED)?;
+            seal::set_file(file, Some(vault.clone()));
+            Ok(Some(vault))
+        }
+    }
+}
+
+/// What the parts of the mailbox at `path` are sealed with now ([`vault_of`]), for its other parts
+/// ([`crate::dav_raw`]).
+pub(crate) fn kept_with(path: &Path) -> Result<Option<Arc<seal::Vault>>, String> {
+    vault_of(&resolve(path))
+}
+
+/// Why nothing is written over a file that took an encrypted mailbox's place.
+const NOT_SEALED_NOW: &str =
+    "the mailbox was encrypted when it was opened here, and the file there now isn't; nothing was written: open the mailbox again";
+
+/// Why nothing is written over a mailbox that was encrypted, or decrypted, by another program.
+const SEALED_ELSEWHERE: &str = "the mailbox's encryption was turned on or off since it was opened here; nothing was written: open the mailbox again";
+
+/// The beginning of the mailbox file `file`: `None` when there is no file, `Some(None)` when it
+/// isn't an encrypted mailbox's.
+fn header_of(file: &Path) -> Result<Option<Option<seal::Header>>, String> {
+    match fs::symlink_metadata(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => {}
+    }
+    let mut head = [0u8; seal::HEADER_LEN as usize];
+    let mut f = crate::io::regular_file(file).map_err(|e| e.to_string())?;
+    let got = index::fill(&mut f, &mut head).map_err(|e| e.to_string())?;
+    seal::Header::read(head.get(..got).unwrap_or(&[])).transpose().map(Some)
+}
+
+/// The id of the encrypted mailbox at `path`, by which a host knows its key ([`seal::MailboxKeys`]);
+/// `None` when it isn't encrypted, or isn't there.
+pub fn sealed_id(path: &Path) -> Result<Option<seal::MailboxId>, String> {
+    Ok(header_of(&resolve(path))?.flatten().map(|head| head.id))
+}
+
+/// Whether the mailbox at `path` is encrypted and its key isn't here: it can't be opened, and
+/// nothing of it is written, until [`unlock`].
+pub fn is_locked(path: &Path) -> bool {
+    matches!(vault_of(&resolve(path)), Err(why) if why == seal::LOCKED)
+}
+
+/// Give the key of the encrypted mailbox at `path`: whether it is its key is checked against the
+/// file, of which nothing else is read. Kept in memory for as long as the program runs.
+pub fn unlock(path: &Path, key: &seal::MailboxKey) -> Result<(), String> {
+    let file = resolve(path);
+    let head = header_of(&file)?.flatten().ok_or("this mailbox isn't encrypted")?;
+    let vault = Arc::new(seal::Vault::new(head.id, key).map_err(|e| e.to_string())?);
+    if !vault.fits(&head) {
+        return Err(seal::WRONG_KEY.into());
+    }
+    seal::keep(vault.clone());
+    seal::set_file(&file, Some(vault));
+    Ok(())
+}
+
+/// [`unlock`] the mailbox at `path` with its key from `keys`, when it is encrypted and its key isn't
+/// here yet. An error says why it stays locked.
+pub fn unlock_with(path: &Path, keys: &dyn seal::MailboxKeys) -> Result<(), String> {
+    if !is_locked(path) {
+        return Ok(());
+    }
+    let id = sealed_id(path)?.ok_or(seal::LOCKED)?;
+    match keys.key(&id) {
+        Ok(Some(key)) => unlock(path, &key),
+        Ok(None) => Err(seal::LOCKED.into()),
+        Err(why) => Err(format!("{} ({why})", seal::LOCKED)),
+    }
+}
+
+/// Let go of the key of the encrypted mailbox at `path`: it is locked again, and nothing of it is
+/// read or written until it is unlocked. (What a host's tests do to be a program started anew.)
+pub fn lock_again(path: &Path) -> Result<(), String> {
+    if let Some(id) = sealed_id(path)? {
+        seal::forget(&id);
+        clear_cache();
+    }
+    Ok(())
+}
+
+/// Have the mailbox first saved at `to` encrypted as the one at `from` is, when it is, with the same
+/// key: a mailbox kept somewhere else from now on is what it was. An error, and nothing changed, when
+/// a file that isn't encrypted is at `to` already: saved over it, the mailbox would be in the clear.
+pub fn keep_sealed(from: &Path, to: &Path) -> Result<(), String> {
+    let vault = vault_of(&resolve(from))?;
+    let to = resolve(to);
+    if vault.is_some() {
+        seal::nameable(&to)?;
+        match header_of(&to)? {
+            None => seal::set_file(&to, vault),
+            Some(None) => return Err(PLAIN_THERE.into()),
+            Some(Some(_)) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Why an encrypted mailbox isn't saved over a file that isn't.
+const PLAIN_THERE: &str =
+    "this mailbox is encrypted, and the file there isn't; nothing was written: save it under another name, or remove that file first";
+
+/// Where whatever MailCraft keeps beside the mailbox file `path` is, in either form, there or not:
+/// its content, its documents, its word index, what is noted of its encryption, and the folders moved
+/// aside ([`convert::set_aside`]).
+pub fn parts_beside(path: &Path) -> Vec<PathBuf> {
+    let file = resolve(path);
+    let mut out: Vec<PathBuf> =
+        [PLAIN, PLAIN_DAV, seal::FOLDER, SEALED_DAV, WORDS, convert::CONVERTING, convert::NOTE].iter().map(|end| beside(&file, end)).collect();
+    out.extend(convert::moved_aside(&file, &[PLAIN, PLAIN_DAV, seal::FOLDER, SEALED_DAV]));
+    out
+}
+
+/// Whether a content folder of either form is beside `path`.
+pub(crate) fn has_folder_beside(path: &Path) -> bool {
+    [PLAIN, seal::FOLDER].iter().any(|end| fs::symlink_metadata(beside(path, end)).is_ok())
+}
+
+/// Write `mailbox`, kept at `from`, as a copy of its own at `to`, where nothing is: one
+/// self-contained file, or, of an encrypted mailbox, another encrypted with the same key (its
+/// content in a folder beside it), so that the copy gives nothing away.
+pub fn save_copy(from: &Path, to: &Path, mailbox: &Mailbox) -> Result<u64, String> {
+    if vault_of(&resolve(from))?.is_none() {
+        return save_single(to, mailbox);
+    }
+    keep_sealed(from, to)?;
+    copy_content(from, to, mailbox)?;
+    // (What is missing here is missing there: named, and unavailable. It is no reason to have no copy.)
+    lock(&shared(to).state).named_before.extend(kept_on_disk(mailbox).iter().map(|r| r.hash));
+    save(to, mailbox).map(|saved| saved.bytes)
+}
+
+/// Held to read by whatever writes a part of a mailbox outside a save (content written ahead, a
+/// document, the word index) from the look at how the mailbox is kept to the end of the writing;
+/// and whole by a conversion while it changes that, so that nothing is written in the clear beside
+/// a mailbox just encrypted.
+fn form_gate() -> &'static std::sync::RwLock<()> {
+    static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    &GATE
+}
+
+/// Run `write` while the form of no mailbox changes ([`form_gate`]).
+pub(crate) fn while_form_stays<T>(write: impl FnOnce() -> T) -> T {
+    let _held = form_gate().read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    write()
+}
+
+/// How many bytes `len` bytes take on disk: as many, or with what sealing them adds.
+fn stored_len(vault: Option<&seal::Vault>, len: u64) -> u64 {
+    if vault.is_some() { len.saturating_add(seal::EXTRA) } else { len }
 }
 
 /// Reads content of one mailbox file from the content folder beside it, checked as [`fetch`]
 /// checks it, without keeping it in the cache: for reading through many bodies once (the word
 /// index), which would otherwise push out of the cache what is wanted again.
 pub(crate) struct Reader {
+    path: PathBuf,
     dir: PathBuf,
     folders: Folders,
 }
 
 impl Reader {
     pub(crate) fn new(path: &Path) -> Reader {
-        Reader { dir: blob_dir(&resolve(path)), folders: Folders::new() }
+        Reader { path: path.to_path_buf(), dir: blob_dir(&resolve(path)), folders: Folders::new() }
     }
 
     pub(crate) fn read(&self, r: &ContentRef) -> Option<Vec<u8>> {
-        get(&self.dir, &Ref::from_model(r), &self.folders)
+        let r = Ref::from_model(r);
+        get(&self.dir, &r, &self.folders).or_else(|| get_moved(&self.path, &self.dir, &r))
     }
+}
+
+/// The content `r` of the mailbox at `path`, not found in the folder `was`: from the folder that is
+/// its now, when that is another (the mailbox was encrypted or decrypted meanwhile, [`convert`]).
+fn get_moved(path: &Path, was: &Path, r: &Ref) -> Option<Vec<u8>> {
+    let now = blob_dir(&resolve(path));
+    if now == was { None } else { get(&now, r, &Folders::new()) }
 }
 
 /// The file a mailbox path stands for: itself, or where it leads when it is a link. A mailbox
 /// kept somewhere else through a link stays there, with its content beside it, instead of the
-/// link being replaced by a file the first time it is saved.
-fn resolve(path: &Path) -> PathBuf {
+/// link being replaced by a file the first time it is saved. That holds for a link to a file not
+/// made yet too (a mailbox started through a link): its first save makes the file where the link
+/// leads, and the lock taken before then is the one beside that file (#2432).
+pub(crate) fn resolve(path: &Path) -> PathBuf {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| leads_to(path)),
         _ => path.to_path_buf(),
     }
 }
+
+/// Where the link `path` leads when there is nothing at its end: link by link, a relative one
+/// read from its own folder. Links that go round lead nowhere, and the link itself is kept.
+fn leads_to(path: &Path) -> PathBuf {
+    let mut at = path.to_path_buf();
+    // (A bound, as the system's own following has one.)
+    for _ in 0..MAX_LINKS {
+        let Ok(to) = fs::read_link(&at) else { return at };
+        at = match at.parent() {
+            Some(dir) => dir.join(to),
+            None => to,
+        };
+    }
+    path.to_path_buf()
+}
+
+/// The most links [`leads_to`] follows.
+const MAX_LINKS: usize = 32;
 
 // ---- names ----
 
@@ -291,15 +536,35 @@ struct Parts {
     attachments: Vec<Option<Part>>,
     /// The bytes a Digitally signed or Encrypted message came as ([`Message::original`], #30).
     original: Option<Part>,
+    /// The header lines nothing reads by name ([`Message::header_block`], HS), over [`INLINE_MAX`].
+    headers: Option<Part>,
+    /// Where in a pack the header block is (#1376); `None`: a content file of its own (written by
+    /// a development build of this format, until the next whole rewrite moves it into a pack).
+    headers_at: Option<pack::Loc>,
 }
 
 impl Parts {
     fn is_empty(&self) -> bool {
-        self.text.is_none() && self.html.is_none() && self.hidden.is_none() && self.attachments.iter().all(Option::is_none) && self.original.is_none()
+        self.text.is_none()
+            && self.html.is_none()
+            && self.hidden.is_none()
+            && self.attachments.iter().all(Option::is_none)
+            && self.original.is_none()
+            && self.headers.is_none()
     }
 
+    /// The parts kept as content files of their own (a header block in a pack is not one).
     fn all(&self) -> impl Iterator<Item = &Part> {
-        self.text.iter().chain(&self.html).chain(&self.hidden).chain(self.attachments.iter().flatten()).chain(&self.original)
+        self.all_with_kind().map(|(_, part)| part)
+    }
+
+    /// The same, each with whether it is the header block, told by the field it is kept in and
+    /// never by its bytes: an attachment may hold the very same ones (#1399).
+    fn all_with_kind(&self) -> impl Iterator<Item = (bool, &Part)> {
+        let ordinary =
+            self.text.iter().chain(&self.html).chain(&self.hidden).chain(self.attachments.iter().flatten()).chain(&self.original).map(|p| (false, p));
+        let loose_headers = self.headers.iter().filter(|_| self.headers_at.is_none()).map(|p| (true, p));
+        ordinary.chain(loose_headers)
     }
 
     /// As the mailbox file has it under `blobs`: `{"text":[hash,length],"attachments":[…,null]}`.
@@ -320,6 +585,11 @@ impl Parts {
         }
         if self.original.is_some() {
             fields.push(format!("\"original\":{}", one(&self.original)));
+        }
+        match (self.headers, self.headers_at) {
+            (Some(p), Some(at)) => fields.push(format!("\"headers\":[\"{}\",{},{},{}]", p.r.hash.hex(), p.r.len, at.pack, at.at)),
+            (Some(_), None) => fields.push(format!("\"headers\":{}", one(&self.headers))),
+            (None, _) => {}
         }
         format!("{{{}}}", fields.join(","))
     }
@@ -345,6 +615,10 @@ impl Parts {
         if let (Some(r), Some(bytes)) = (held(&self.original), m.original_bytes()) {
             out.push((r, bytes));
         }
+        // (A header block in a pack is written there as its record is worked out, `prepare`.)
+        if let Some(r) = held(&self.headers).filter(|_| self.headers_at.is_none() && !m.header_block.data.is_empty()) {
+            out.push((r, m.header_block.data.as_slice()));
+        }
         out
     }
 }
@@ -367,6 +641,51 @@ struct WireParts {
     #[serde(deserialize_with = "capped")]
     attachments: Vec<Option<(String, u64)>>,
     original: Option<(String, u64)>,
+    /// Format 4 (HS): a message's header block.
+    headers: Option<HeaderWire>,
+}
+
+/// A header block as a record names it: `[SHA-256, length, pack, offset]` (#1376), or
+/// `[SHA-256, length]` for one a development build of this format kept as a content file of its
+/// own. Anything else there is a damaged file, as for any other name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeaderWire {
+    hash: String,
+    len: u64,
+    at: Option<pack::Loc>,
+}
+
+impl HeaderWire {
+    /// As a content file's name is given.
+    fn name(&self) -> (String, u64) {
+        (self.hash.clone(), self.len)
+    }
+}
+
+impl<'de> Deserialize<'de> for HeaderWire {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<HeaderWire, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = HeaderWire;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the name of a header block")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<HeaderWire, A::Error> {
+                use serde::de::Error as _;
+                let hash: String = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let len: u64 = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let at = match seq.next_element::<u32>()? {
+                    None => None,
+                    Some(pack) => Some(pack::Loc { pack, at: seq.next_element()?.ok_or_else(|| A::Error::invalid_length(3, &self))? }),
+                };
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(A::Error::invalid_length(5, &self));
+                }
+                Ok(HeaderWire { hash, len, at })
+            }
+        }
+        d.deserialize_seq(Visit)
+    }
 }
 
 /// At most [`MAX_PARTS`] entries of a list; the rest is skipped without being kept.
@@ -397,8 +716,9 @@ fn parse_ref(wire: &(String, u64)) -> Option<Ref> {
 }
 
 impl WireParts {
-    /// Every name given, parsed or not.
+    /// Every name of a content file given, parsed or not (a header block in a pack is in none).
     fn hashes(&self) -> impl Iterator<Item = Digest> + '_ {
+        let loose_headers = self.headers.as_ref().filter(|h| h.at.is_none()).map(HeaderWire::name);
         self.text
             .iter()
             .chain(&self.html)
@@ -406,7 +726,13 @@ impl WireParts {
             .chain(self.attachments.iter().flatten())
             .chain(&self.original)
             .filter_map(parse_ref)
+            .chain(loose_headers.as_ref().and_then(parse_ref))
             .map(|r| r.hash)
+    }
+
+    /// The pack the header block is in, if it is in one.
+    fn pack(&self) -> Option<u32> {
+        self.header_wire().filter(|h| Digest::parse(&h.hash).is_some()).and_then(|h| h.at).map(|at| at.pack)
     }
 
     /// The parts as named, all taken to be in memory (what couldn't be read is marked after).
@@ -418,7 +744,15 @@ impl WireParts {
             hidden: one(&self.hidden),
             attachments: self.attachments.iter().map(one).collect(),
             original: one(&self.original),
+            headers: one(&self.header_wire().map(|h| h.name())),
+            headers_at: self.header_wire().filter(|h| Digest::parse(&h.hash).is_some()).and_then(|h| h.at),
         }
+    }
+
+    /// The name of the header block, unless it says more bytes than a block can be (a hostile
+    /// file): then there is none, and the message's other header lines are all it has.
+    fn header_wire(&self) -> Option<HeaderWire> {
+        self.headers.clone().filter(|h| h.len <= mailcraft_model::headers::MAX_HEADER_BLOCK as u64)
     }
 }
 
@@ -694,6 +1028,11 @@ struct Disk {
     /// Where the last commit ends.
     len: u64,
     tail: Tail,
+    /// The file is in an older format than [`INDEX_VERSION`]: its next save writes it whole
+    /// (what it names is known all the same, for a sweep).
+    old: bool,
+    /// An encrypted mailbox's file: what the next save appended to it follows.
+    chain: Option<seal::Chain>,
 }
 
 impl Disk {
@@ -707,6 +1046,8 @@ impl Disk {
             live: rest.1,
             len: index::HEADER_LEN,
             tail: Tail::Clean,
+            old: false,
+            chain: None,
         }
     }
 
@@ -780,6 +1121,9 @@ fn loaded_unless_retired(mailbox: &Mailbox) -> Option<Loaded> {
 
 #[derive(Default)]
 struct State {
+    /// How the mailbox was kept when it was last opened or saved here: encrypted under this id, or
+    /// (`Some(None)`) not. What is in memory names content in the folder of that form.
+    kept_as: Option<Option<seal::MailboxId>>,
     /// The content the mailbox file on disk names, as last read or written here, and by how
     /// many parts. A sweep, by this program or another, leaves these alone; anything else is
     /// written (or its time renewed) before a mailbox file names it.
@@ -847,6 +1191,18 @@ impl Pins {
         self.kept_where(|_| true)
     }
 
+    /// The header blocks that messages still in memory keep outside it (#1376).
+    fn kept_blocks(&mut self) -> Vec<Ref> {
+        self.held.retain(|w| w.strong_count() > 0);
+        self.after_tidy = self.held.len();
+        self.held
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter_map(|m| m.header_block.kept.filter(|_| m.header_block.data.is_empty()))
+            .map(|r| Ref::from_model(&r))
+            .collect()
+    }
+
     /// [`Pins::kept`], of the messages `which` chooses.
     fn kept_where(&mut self, which: impl Fn(&Message) -> bool) -> HashSet<Digest> {
         self.held.retain(|w| w.strong_count() > 0);
@@ -858,6 +1214,7 @@ impl Pins {
             }
             out.extend(m.attachments.iter().filter_map(|a| a.kept).map(|r| Digest(r.sha256)));
             out.extend(m.original.as_ref().and_then(|o| o.kept).map(|r| Digest(r.sha256)));
+            out.extend(m.header_block.kept.map(|r| Digest(r.sha256)));
         }
         out
     }
@@ -878,7 +1235,7 @@ struct Shared {
     /// Content that messages let go of when they went back to their headers and preview (#143),
     /// with the state of the session that let go of it: removed once a state at least that new
     /// is saved, unless something else still names it ([`forget_when_saved`]).
-    forgetting: Mutex<Vec<(u64, Digest)>>,
+    forgetting: Mutex<Vec<(u64, Ref)>>,
     /// Content written ahead of the messages that name it (`stash`, a .pst import), with the
     /// sequence number of the last time it was asked for: left alone by every sweep until a
     /// mailbox file saved from a state after that names it.
@@ -891,7 +1248,10 @@ const MAX_FORGETTING: usize = 4_000_000;
 
 /// Whether message `m` names content it keeps on disk rather than in memory.
 fn names_kept(m: &Message) -> bool {
-    m.kept.is_some() || m.attachments.iter().any(|a| a.kept.is_some()) || m.original.as_ref().is_some_and(|o| o.kept.is_some())
+    m.kept.is_some()
+        || m.attachments.iter().any(|a| a.kept.is_some())
+        || m.original.as_ref().is_some_and(|o| o.kept.is_some())
+        || m.header_block.kept.is_some()
 }
 
 /// Keep the content that `messages` keep on disk (named on them, not in memory) from being swept
@@ -1105,6 +1465,21 @@ impl AtomicFile {
         }
     }
 
+    /// Flushed to the disk, still under its temporary name: where to read it back before
+    /// [`AtomicFile::commit`].
+    fn settle(&mut self) -> std::io::Result<&Path> {
+        let out = self.out.as_mut().ok_or_else(|| std::io::Error::other("already written"))?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        Ok(&self.tmp)
+    }
+
+    /// For a test: left where it is under its temporary name, as when the program stops there.
+    #[cfg(test)]
+    fn abandon(self) {
+        std::mem::forget(self);
+    }
+
     /// Flushed to the disk, then renamed over the file it stands for.
     pub(crate) fn commit(mut self) -> std::io::Result<()> {
         let out = self.out.take().ok_or_else(|| std::io::Error::other("written twice"))?;
@@ -1136,6 +1511,10 @@ impl Drop for AtomicFile {
         // Not renamed over: what was written goes (whether or not it was renamed, it is no
         // longer under this name).
         drop(self.out.take());
+        #[cfg(test)]
+        if convert::UNREMOVABLE.get() {
+            return;
+        }
         let _ = fs::remove_file(&self.tmp);
     }
 }
@@ -1169,9 +1548,23 @@ fn own_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// What the content `hash` is called on disk under `dir`: that, or in an encrypted mailbox's folder
+/// a name only its key makes of it. `None`: the folder is sealed and its key isn't here.
+fn disk_name(dir: &Path, hash: &Digest) -> Option<Digest> {
+    Some(match seal::of_dir(dir).ok()? {
+        None => *hash,
+        Some(vault) => Digest(vault.name(seal::Role::Content, &hash.0)),
+    })
+}
+
 /// Where the content named `hash` lives under `dir`.
 fn blob_path(dir: &Path, hash: &Digest) -> Option<(PathBuf, PathBuf)> {
-    let name = hash.hex();
+    named_path(dir, &disk_name(dir, hash)?)
+}
+
+/// Where the content file called `name` is under `dir`.
+fn named_path(dir: &Path, name: &Digest) -> Option<(PathBuf, PathBuf)> {
+    let name = name.hex();
     let sub = dir.join(name.get(..2)?);
     let file = sub.join(&name);
     Some((sub, file))
@@ -1181,24 +1574,44 @@ fn blob_path(dir: &Path, hash: &Digest) -> Option<(PathBuf, PathBuf)> {
 /// whether it had to be written. A file of the right length that is already there is this
 /// content (nothing else is ever written under its name): only its time is renewed.
 fn put(dir: &Path, r: &Ref, bytes: &[u8]) -> std::io::Result<bool> {
+    let vault = seal::of_dir(dir)?;
     let (sub, file) = blob_path(dir, &r.hash).ok_or_else(|| std::io::Error::other("no name"))?;
-    let there = |file: &Path| fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_file() && m.len() == r.len);
+    let stored = stored_len(vault.as_deref(), r.len);
+    let there = |file: &Path| fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_file() && m.len() == stored);
     if there(&file) {
         let renewed = fs::OpenOptions::new().write(true).open(&file).and_then(|f| f.set_modified(SystemTime::now()));
         if renewed.is_ok() {
             return Ok(false);
         }
     }
-    // Twice at most: a folder that went missing between making it and writing into it (a sweep, a
-    // tidy-up tool) is made again.
+    let sealed;
+    let bytes = match &vault {
+        None => bytes,
+        Some(vault) => {
+            sealed = vault.seal(seal::Role::Content, &vault.name(seal::Role::Content, &r.hash.0), bytes)?;
+            sealed.as_slice()
+        }
+    };
+    // A folder that went missing between making it and writing into it (a sweep, a tidy-up tool)
+    // is made again, once. On Windows a virus scanner looking at a file just written (Bitdefender,
+    // Defender) can refuse it for a few seconds: tried again for up to about 3.5 s (#1311).
     let mut last = None;
-    for _ in 0..2 {
+    let mut missing = 0;
+    for attempt in 1..=8u64 {
         own_dir(&sub)?;
         match write_atomic(&file, bytes) {
             Ok(()) => return Ok(true),
             // Somebody else saving the same content at the same moment is no failure.
             Err(_) if there(&file) => return Ok(false),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => last = Some(e),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && missing < 1 => {
+                missing += 1;
+                last = Some(e);
+            }
+            // (A folder in its place is no scanner: that is not waited for.)
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 8 && !file.is_dir() => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(100 * attempt));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -1212,20 +1625,27 @@ fn put(dir: &Path, r: &Ref, bytes: &[u8]) -> std::io::Result<bool> {
 /// until a saved mailbox file names it ([`protect`], done here), or the program ends.
 pub fn stash(path: &Path, hash: &Digest, bytes: &[u8]) -> Result<ContentRef, String> {
     let r = Ref { hash: *hash, len: bytes.len() as u64 };
-    let dir = blob_dir(&resolve(path));
+    let file = resolve(path);
+    while_form_stays(|| {
+        vault_of(&file)?;
+        stash_in(path, &blob_dir(&file), &r, bytes)
+    })
+}
+
+fn stash_in(path: &Path, dir: &Path, r: &Ref, bytes: &[u8]) -> Result<ContentRef, String> {
     // A content folder that is a link is never written through.
-    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("{}: the content folder is a link", dir.display()));
     }
     // The folder beside the mailbox file, and no more: nothing is written where there is no place.
-    if let Err(e) = make_dir(&dir)
+    if let Err(e) = make_dir(dir)
         && !dir.is_dir()
     {
         return Err(format!("{}: {e}", dir.display()));
     }
     // (Even for content that is there: its time is renewed, and its presence is looked at.)
-    protect(path, hash);
-    put(&dir, &r, bytes).map_err(|e| format!("{}: {e}", dir.display()))?;
+    protect(path, &r.hash);
+    put(dir, r, bytes).map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(r.to_model())
 }
 
@@ -1237,6 +1657,24 @@ pub fn protect(path: &Path, hash: &Digest) {
     lock(&shared(path).ahead).insert(*hash, next_seq());
 }
 
+/// [`protect`], for every content `m` keeps on disk (named on it, not in memory): a message no
+/// saved file names yet, which may be replaced or changed before the save that names it.
+pub fn protect_kept(path: &Path, m: &Message) {
+    if !names_kept(m) {
+        return;
+    }
+    let mut refs: Vec<ContentRef> = Vec::new();
+    if let Some(k) = m.kept.as_deref() {
+        refs.extend(k.text.iter().chain(&k.html).chain(&k.hidden).copied());
+    }
+    refs.extend(m.attachments.iter().filter_map(|a| a.kept));
+    refs.extend(m.original.as_ref().and_then(|o| o.kept));
+    refs.extend(m.header_block.kept);
+    for r in &refs {
+        protect_ref(path, r);
+    }
+}
+
 /// [`protect`], for the content a message names by its [`ContentRef`].
 pub fn protect_ref(path: &Path, r: &ContentRef) {
     protect(path, &Digest(r.sha256));
@@ -1246,10 +1684,11 @@ pub fn protect_ref(path: &Path, r: &ContentRef) {
 /// from beside the mailbox file `from` to beside `to`, so that a save to `to` names them without
 /// reading any of them into memory (Save As of a large mailbox). Each file is looked at once.
 pub fn copy_content(from: &Path, to: &Path, mailbox: &Mailbox) -> Result<usize, String> {
-    let (src, dst) = (blob_dir(&resolve(from)), blob_dir(&resolve(to)));
-    if src == dst {
-        return Ok(0);
-    }
+    while_form_stays(|| copy_content_now(from, to, mailbox))
+}
+
+/// The content that messages of `mailbox` keep outside memory.
+fn kept_on_disk(mailbox: &Mailbox) -> HashSet<Ref> {
     let mut wanted: HashSet<Ref> = HashSet::new();
     for m in mailbox.messages.values() {
         if let Some(k) = m.kept.as_deref() {
@@ -1257,7 +1696,21 @@ pub fn copy_content(from: &Path, to: &Path, mailbox: &Mailbox) -> Result<usize, 
         }
         wanted.extend(m.attachments.iter().filter(|a| a.data.is_empty()).filter_map(|a| a.kept.as_ref()).map(Ref::from_model));
         wanted.extend(m.original.as_ref().filter(|o| o.data.is_empty()).and_then(|o| o.kept.as_ref()).map(Ref::from_model));
+        wanted.extend(m.header_block.kept.as_ref().filter(|_| m.header_block.data.is_empty()).map(Ref::from_model));
     }
+    wanted
+}
+
+fn copy_content_now(from: &Path, to: &Path, mailbox: &Mailbox) -> Result<usize, String> {
+    let (from, to) = (resolve(from), resolve(to));
+    let (sealed, sealed_there) = (vault_of(&from)?, vault_of(&to)?);
+    // (Sealed with the same key, or neither sealed: the files are the same there as here.)
+    let same = sealed.as_ref().map(|v| v.id()) == sealed_there.as_ref().map(|v| v.id());
+    let (src, dst) = (blob_dir(&from), blob_dir(&to));
+    if src == dst {
+        return Ok(0);
+    }
+    let wanted = kept_on_disk(mailbox);
     if wanted.is_empty() {
         return Ok(0);
     }
@@ -1269,12 +1722,20 @@ pub fn copy_content(from: &Path, to: &Path, mailbox: &Mailbox) -> Result<usize, 
     let mut copied = 0usize;
     for r in wanted {
         let (Some((_, from_file)), Some((sub, to_file))) = (blob_path(&src, &r.hash), blob_path(&dst, &r.hash)) else { continue };
-        let there = |f: &Path| fs::symlink_metadata(f).is_ok_and(|m| m.file_type().is_file() && m.len() == r.len);
-        // Only a plain file of the right length is content of ours; a link is never followed.
-        if !there(&from_file) {
+        let there = |f: &Path, sealed: &Option<Arc<seal::Vault>>| {
+            fs::symlink_metadata(f).is_ok_and(|m| m.file_type().is_file() && m.len() == stored_len(sealed.as_deref(), r.len))
+        };
+        if there(&to_file, &sealed_there) {
             continue;
         }
-        if there(&to_file) {
+        // Only a plain file of the right length is content of ours; a link is never followed. A
+        // header block in a pack there (#1376) becomes a file of its own here, which the first
+        // whole rewrite of that mailbox moves into its own pack.
+        if !same || !there(&from_file, &sealed) {
+            if let Some(bytes) = pack::read(&src, &r).or_else(|| if same { None } else { get_loose(&src, &r) }) {
+                put(&dst, &r, &bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
+                copied += 1;
+            }
             continue;
         }
         own_dir(&sub).map_err(|e| format!("{}: {e}", sub.display()))?;
@@ -1322,6 +1783,13 @@ pub fn remove_unwritten(path: &Path) -> usize {
         }
         let _ = fs::remove_dir(sub.path());
     }
+    // And the packs of header blocks (#1376).
+    for (n, _) in pack::on_disk(&dir) {
+        if pack::remove(&dir, n) {
+            removed += 1;
+        }
+    }
+    pack::forget(&dir);
     let _ = fs::remove_dir(&dir);
     lock(&shared(path).ahead).clear();
     removed
@@ -1342,8 +1810,8 @@ impl Folders {
         Folders(std::array::from_fn(|_| OnceLock::new()), OnceLock::new())
     }
 
-    fn real(&self, hash: &Digest, sub: &Path) -> bool {
-        let first = hash.0.first().copied().unwrap_or(0);
+    fn real(&self, sub: &Path) -> bool {
+        let first = sub.file_name().and_then(|n| n.to_str()).and_then(|n| u8::from_str_radix(n, 16).ok()).unwrap_or(0);
         self.0.get(usize::from(first)).is_some_and(|seen| *seen.get_or_init(|| fs::symlink_metadata(sub).is_ok_and(|m| m.file_type().is_dir())))
     }
 
@@ -1368,24 +1836,58 @@ fn open_plain(file: &Path) -> Option<(fs::File, u64)> {
     meta.file_type().is_file().then_some((opened, meta.len()))
 }
 
-/// The content `r` from under `dir`, if it is there and is what its name says: a plain file (not
-/// a link, and in a folder that isn't one either) of that length with that SHA-256.
+/// The content `r` from under `dir`, if it is there and is what its name says: a header block from
+/// the pack it is known to be in (#1376), or a plain file (not a link, and in a folder that isn't
+/// one either) of that length with that SHA-256.
 fn get(dir: &Path, r: &Ref, folders: &Folders) -> Option<Vec<u8>> {
+    if let Some(loc) = pack::find(dir, &r.hash) {
+        if let Some(bytes) = pack::read_at(dir, loc, r) {
+            return Some(bytes);
+        }
+        // A whole rewrite may have moved it to a fresh pack between the look and the read (and
+        // removed the pack it was in): once more, where it is now.
+        if let Some(again) = pack::find(dir, &r.hash).filter(|again| *again != loc)
+            && let Some(bytes) = pack::read_at(dir, again, r)
+        {
+            return Some(bytes);
+        }
+    }
+    get_in(dir, r, folders)
+}
+
+/// [`get`], from a content file of its own alone.
+fn get_loose(dir: &Path, r: &Ref) -> Option<Vec<u8>> {
+    get_in(dir, r, &Folders::new())
+}
+
+fn get_in(dir: &Path, r: &Ref, folders: &Folders) -> Option<Vec<u8>> {
     let (sub, file) = blob_path(dir, &r.hash)?;
-    if r.len > MAX_BLOB || !folders.real(&r.hash, &sub) {
+    if r.len > MAX_BLOB || !folders.real(&sub) {
         return None;
     }
-    let (file, on_disk) = open_plain(&file)?;
-    if on_disk != r.len {
+    let vault = seal::of_dir(dir).ok()?;
+    let stored = stored_len(vault.as_deref(), r.len);
+    let bytes = read_whole(&file, stored)?;
+    let bytes = match vault {
+        None => bytes,
+        Some(vault) => vault.open(seal::Role::Content, &vault.name(seal::Role::Content, &r.hash.0), bytes)?,
+    };
+    (bytes.len() as u64 == r.len && Digest::of(&bytes) == r.hash).then_some(bytes)
+}
+
+/// The plain file `file`, if it is exactly `len` bytes long.
+fn read_whole(file: &Path, expected: u64) -> Option<Vec<u8>> {
+    let (file, on_disk) = open_plain(file)?;
+    if on_disk != expected {
         return None;
     }
-    let len = usize::try_from(r.len).ok()?;
+    let len = usize::try_from(expected).ok()?;
     let mut bytes = Vec::new();
     // Memory that isn't there is content that is unavailable, not a crash.
     bytes.try_reserve_exact(len.checked_add(1)?).ok()?;
     // Never more than was promised, however the file grows while it is read.
-    file.take(r.len.checked_add(1)?).read_to_end(&mut bytes).ok()?;
-    (bytes.len() == len && Digest::of(&bytes) == r.hash).then_some(bytes)
+    file.take(expected.checked_add(1)?).read_to_end(&mut bytes).ok()?;
+    (bytes.len() == len).then_some(bytes)
 }
 
 /// Do `work` for each of `0..n`, on a few threads when there is a lot of it: content files are
@@ -1427,6 +1929,9 @@ pub struct Opened {
     pub split: bool,
     /// Bodies and attachments whose content file was found to be missing or damaged.
     pub unavailable: usize,
+    /// Messages among them with a part surely gone, asked of their server again whole (#3100,
+    /// `check_again::content_lost`).
+    pub again: usize,
     /// Bodies and attachments brought into memory.
     pub loaded: usize,
     /// Bodies and attachments left on disk, to be loaded when something needs them
@@ -1483,6 +1988,13 @@ impl Opened {
         }
         if self.unavailable > 0 {
             said.push(format!("{} bodies or attachments are missing from the mailbox's content folder, or damaged", self.unavailable));
+        }
+        if self.again > 0 {
+            said.push(if self.again == 1 {
+                "1 message is downloaded again from its server".to_string()
+            } else {
+                format!("{} messages are downloaded again from their server", self.again)
+            });
         }
         (!said.is_empty()).then(|| {
             let mut text = said.join("; ");
@@ -1545,7 +2057,7 @@ fn is_index(file: &Path) -> Result<bool, String> {
     let mut f = crate::io::regular_file(file).map_err(|e| e.to_string())?;
     let got = index::fill(&mut f, &mut head).map_err(|e| e.to_string())?;
     let head = head.get(..got).unwrap_or(&[]);
-    if head == crate::io::INDEX_MAGIC {
+    if head == crate::io::INDEX_MAGIC || head == crate::io::SEALED_MAGIC {
         return Ok(true);
     }
     if index::is_ours(head) {
@@ -1571,8 +2083,19 @@ pub fn open_with(path: &Path, progress: &OpenProgress) -> Result<Opened, String>
 /// the newest [`OPENING_ROWS`] messages of the Inbox alone are brought into memory (the rest
 /// load when they are wanted, as bodies beyond the budget always have), and the content files
 /// left on disk are looked for afterwards, by [`check_parts`] ([`Opened::unchecked`]).
+///
+/// A file in an older format (HS) is written in this one at once, the old one kept beside it
+/// (`store_before`): its header blocks were put beside it as it was read, and a window that is
+/// opened and closed without a change would otherwise put them there again at every opening.
 pub fn open_for_window(path: &Path, progress: &OpenProgress) -> Result<Opened, String> {
-    open_as(path, progress, Launch { checks_later: true, rows: Some(OPENING_ROWS) })
+    let old = crate::store_before::format_on_disk(path).is_some_and(|f| f < INDEX_VERSION);
+    let opened = open_as(path, progress, Launch { checks_later: true, rows: Some(OPENING_ROWS) })?;
+    if old && let Err(e) = save(path, &opened.mailbox) {
+        log::warn!("{}: couldn't be written in this version's format yet ({e}); it opens as it is", path.display());
+    }
+    // (What a change of its encryption, cut short, left beside it is told, and stays.)
+    convert::look_beside(path);
+    Ok(opened)
 }
 
 /// How a mailbox file is opened: as it always was ([`Launch::default`]), or for a window that
@@ -1711,6 +2234,19 @@ fn open_locked(st: &mut State, path: &Path, progress: &OpenProgress, launch: Lau
     let show = path.display();
     let file = resolve(path);
     let len = crate::io::regular_file(&file).and_then(|f| f.metadata().map_err(crate::io::ReadError::Io)).map_err(|e| format!("{show}: {e}"))?.len();
+    // How the file there now is kept, whatever was here before: an encrypted one whose key isn't
+    // here is not opened, and nothing known or on disk changes.
+    if header_of(&file).map_err(|e| format!("{show}: {e}"))?.is_some_and(|head| head.is_none()) {
+        // (Not one that somebody put where an encrypted one was, before its owner says so.)
+        if convert::in_sealed_place(path) {
+            return Err(convert::PLAIN_HERE.into());
+        }
+        seal::set_file(&file, None);
+    }
+    let vault = vault_of(&file).map_err(|e| format!("{show}: {e}"))?;
+    if file != path {
+        crate::dav_raw::bring(path, &file, vault.as_deref());
+    }
     // Read ahead, and the file is still what was read then: that is the mailbox.
     if let Some((ahead, stamp)) = st.ahead.take()
         && stamp.still(&file)
@@ -1725,6 +2261,7 @@ fn open_locked(st: &mut State, path: &Path, progress: &OpenProgress, launch: Lau
     // (Except what is still in memory from before, which an Undo step may bring back.)
     let (pins, named_before) = (std::mem::take(&mut st.pins), std::mem::take(&mut st.named_before));
     *st = State { newest: st.newest, swept: st.swept, pins, named_before, ..State::default() };
+    st.kept_as = Some(vault.map(|v| v.id()));
     if is_index(&file).map_err(|e| format!("{show}: {e}"))? {
         let opened = open_index(st, &file, len, progress, launch).map_err(|e| format!("{show}: {e}"))?;
         if progress.cancelled() {
@@ -1732,6 +2269,8 @@ fn open_locked(st: &mut State, path: &Path, progress: &OpenProgress, launch: Lau
         }
         return Ok((opened, true));
     }
+    // (The forms before this one name no pack of header blocks.)
+    pack::forget(&blob_dir(&file));
     // Only a file that starts like JSON is a mailbox of the forms before this one: anything else
     // (zeros left by a write the system cut short, another program's file) is not "too large".
     if !starts_like_json(&file).map_err(|e| format!("{show}: {e}"))? {
@@ -1801,6 +2340,7 @@ fn open_locked(st: &mut State, path: &Path, progress: &OpenProgress, launch: Lau
         mailbox,
         split,
         unavailable: filled.missing,
+        again: filled.again,
         loaded: filled.loaded,
         deferred: filled.deferred,
         unfinished: 0,
@@ -1815,7 +2355,7 @@ fn open_locked(st: &mut State, path: &Path, progress: &OpenProgress, launch: Lau
 
 /// One item of a mailbox file in this form, read.
 enum Parsed {
-    Message(Arc<Message>, Option<WireParts>),
+    Message(Arc<Message>, Option<Box<WireParts>>),
     Contact(Arc<Contact>),
     Event(Arc<Event>),
     Task(Arc<Task>),
@@ -1831,9 +2371,11 @@ fn parse_item(key: &Key, item: &index::Item, budget: &Arc<Budget>) -> Result<(Pa
     let fp = item.fp;
     let parsed = match key.0 {
         Coll::Message => {
-            let m: Message = load_limit::read_json(item.json(), budget).map_err(damaged)?;
+            let mut m: Message = load_limit::read_json(item.json(), budget).map_err(damaged)?;
+            // What nothing reads by name goes to the message's block (`mailcraft_model::headers`).
+            m.split_headers();
             let refs = item.refs();
-            let wire = if refs.is_empty() { None } else { Some(load_limit::read_json::<WireParts>(refs, budget).map_err(damaged)?) };
+            let wire = if refs.is_empty() { None } else { Some(Box::new(load_limit::read_json::<WireParts>(refs, budget).map_err(damaged)?)) };
             Parsed::Message(Arc::new(m), wire)
         }
         Coll::Contact => Parsed::Contact(Arc::new(load_limit::read_json(item.json(), budget).map_err(damaged)?)),
@@ -1841,6 +2383,43 @@ fn parse_item(key: &Key, item: &index::Item, budget: &Arc<Budget>) -> Result<(Pa
         Coll::Task => Parsed::Task(Arc::new(load_limit::read_json(item.json(), budget).map_err(damaged)?)),
     };
     Ok((parsed, fp))
+}
+
+/// A message read from a file in a format before [`INDEX_VERSION`] (HS): its header block, when
+/// it is more than [`INLINE_MAX`], written to a pack in the content folder (#1376) as soon as it
+/// is read and named on the message, so that opening such a file never holds every block in it
+/// until its first save writes the file anew. The file on disk is untouched meanwhile: should the
+/// program stop before that save, it opens as it did. A block that can't be written stays in
+/// memory.
+fn stash_block((parsed, fp): (Parsed, Fp), pack: Option<&Mutex<pack::Writer>>) -> (Parsed, Fp) {
+    match (pack, parsed) {
+        (Some(pack), Parsed::Message(mut m, wire)) if m.header_block.data.len() > INLINE_MAX => {
+            let r = Ref::of(&m.header_block.data);
+            // (Not flushed one by one, which for a large mailbox would keep its opening waiting on
+            // the disk: the file itself still holds every line until the save that first names
+            // these flushes the pack, `pack::Writer::sync`.)
+            let at = match lock(pack).place(&r, Some(&m.header_block.data)) {
+                Ok(Some(at)) => at,
+                Ok(None) => return (Parsed::Message(m, wire), fp),
+                Err(e) => {
+                    log::warn!("a message's header lines couldn't be written beside the mailbox ({e}); they stay in memory");
+                    return (Parsed::Message(m, wire), fp);
+                }
+            };
+            if let Some(m) = Arc::get_mut(&mut m) {
+                m.header_block = mailcraft_model::HeaderBlock { data: Arc::default(), kept: Some(r.to_model()) };
+            }
+            let mut wire = wire.unwrap_or_default();
+            wire.headers = Some(HeaderWire { hash: r.hash.hex(), len: r.len, at: Some(at) });
+            (Parsed::Message(m, Some(wire)), fp)
+        }
+        (_, parsed) => (parsed, fp),
+    }
+}
+
+/// What opens a file of the encrypted mailbox at `file` ([`index::replay_within`]).
+fn vault_for(file: &Path) -> impl Fn(&seal::MailboxId) -> Result<Arc<seal::Vault>, String> + '_ {
+    |id| seal::of_file(file).filter(|v| v.id() == *id).or_else(|| seal::of_id(id)).ok_or_else(|| seal::LOCKED.to_string())
 }
 
 /// Open a mailbox file in this form, `len` bytes long.
@@ -1858,7 +2437,7 @@ fn open_index(st: &mut State, file: &Path, len: u64, progress: &OpenProgress, la
     // What its bytes are is worked out on a thread of its own from the bytes read here (no more
     // than `len` of them), for the first save to wait for: nothing wants it before.
     let mut reader = std::io::BufReader::with_capacity(HASH_PIECE, Hashing::new(Counted { inner: f.take(len), progress }, file));
-    let replayed = index::replay_within(&mut reader, len, index::MAX_RECORDS, Some(&budget))?;
+    let replayed = index::replay_within(&mut reader, len, index::MAX_RECORDS, Some(&budget), &vault_for(file))?;
     // A sum only of the file read to its end by the replay itself: bytes read ahead into the
     // buffer and never taken (a save cut short) leave none, as a file not read through always has.
     let taken_whole = reader.buffer().is_empty();
@@ -1879,6 +2458,19 @@ fn open_index(st: &mut State, file: &Path, len: u64, progress: &OpenProgress, la
     // Each item parsed on one of a few threads (JSON is most of what opening costs), a slice at a
     // time from the lowest key, each slice's bytes let go once it is read: the file's bytes and
     // the mailbox they become are never both whole in memory.
+    // A file in an older format has its header blocks put in the content folder as they are read
+    // (`stash_block`), and is written in this one at its next save (`Disk::old`). Never through a
+    // content folder that is a link.
+    let old = replayed.version < INDEX_VERSION;
+    // Only for the window, which writes the file anew at once (`open_for_window`): an opening
+    // that only reads it (the command line, an agent) puts nothing beside it, and holds the
+    // blocks as before.
+    let stash_dir = Some(blob_dir(file)).filter(|dir| {
+        old && launch.rows.is_some()
+            && !fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink())
+            && (make_dir(dir).is_ok() || dir.is_dir())
+    });
+    let stash = stash_dir.as_deref().map(|dir| Mutex::new(pack::Writer::stashing(dir)));
     let mut items: Vec<(Key, index::Item)> = replayed.items.into_iter().collect();
     items.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
     let mut records: Vec<(Key, Fp, u64)> = Vec::with_capacity(items.len());
@@ -1887,7 +2479,9 @@ fn open_index(st: &mut State, file: &Path, len: u64, progress: &OpenProgress, la
     while !items.is_empty() {
         let mut slice = items.split_off(items.len().saturating_sub(OPEN_SLICE));
         slice.reverse();
-        let parsed = fan_out(slice.len(), |i| slice.get(i).map(|(key, item)| (*key, item.size(), parse_item(key, item, &budget))));
+        let parsed = fan_out(slice.len(), |i| {
+            slice.get(i).map(|(key, item)| (*key, item.size(), parse_item(key, item, &budget).map(|p| stash_block(p, stash.as_ref()))))
+        });
         // (The records' bytes are let go of, and what they cost given back.)
         budget.give_back(slice.iter().map(|(_, item)| item.cost()).fold(0u64, u64::saturating_add));
         drop(slice);
@@ -1898,7 +2492,7 @@ fn open_index(st: &mut State, file: &Path, len: u64, progress: &OpenProgress, la
             match item {
                 Parsed::Message(m, wire) => {
                     if let Some(wire) = wire {
-                        head.blobs.insert(key.1, wire);
+                        head.blobs.insert(key.1, *wire);
                     }
                     messages.push((key.1, m));
                 }
@@ -1918,7 +2512,22 @@ fn open_index(st: &mut State, file: &Path, len: u64, progress: &OpenProgress, la
     // What each message keeps outside, to know it again at the next save without working it out
     // (`fill` marks which of it is in memory).
     let mut parts: HashMap<Id, Parts> = head.blobs.iter().map(|(id, wire)| (*id, wire.parts())).collect();
+    // Where the header blocks are in the packs beside the file (#1376), for whatever reads one;
+    // what an opening put into a pack of its own is known as well, kept from every sweep as the
+    // pack in use, and flushed before the save that first names it.
     let dir = blob_dir(file);
+    let mut at: HashMap<Digest, pack::Loc> = HashMap::new();
+    let mut named: Option<u32> = None;
+    for p in parts.values() {
+        if let (Some(h), Some(loc)) = (p.headers, p.headers_at) {
+            at.entry(h.r.hash).or_insert(loc);
+            named = named.max(Some(loc.pack));
+        }
+    }
+    match stash {
+        Some(stash) => stash.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).install_stashed(at, named),
+        None => pack::install(&dir, named, at, false),
+    }
     let filled = fill(st, &dir, &mut mailbox, head, Some(&mut parts), launch);
     mailbox.version = 1;
     let fixed = mailbox.repair();
@@ -1951,7 +2560,7 @@ fn open_index(st: &mut State, file: &Path, len: u64, progress: &OpenProgress, la
     // something: then which is isn't known, each is worked out again at the next save, and what
     // was fixed is written.
     let mut disk = Disk::new(rest_fp);
-    (disk.len, disk.tail) = (replayed.good_len, replayed.tail);
+    (disk.len, disk.tail, disk.old, disk.chain) = (replayed.good_len, replayed.tail, old, replayed.chain);
     let trusted = fixed.is_empty();
     fn of<T>(item: Option<&Arc<T>>, trusted: bool) -> Weak<T> {
         item.filter(|_| trusted).map_or_else(Weak::new, Arc::downgrade)
@@ -1982,11 +2591,13 @@ fn open_index(st: &mut State, file: &Path, len: u64, progress: &OpenProgress, la
     }
     st.stamp = Stamp::with(file, len, sum);
     st.disk = Some(disk);
-    st.loaded = loaded_unless_retired(&mailbox);
+    // (A file in an older format is no copy of the mailbox to leave unwritten.)
+    st.loaded = if old { None } else { loaded_unless_retired(&mailbox) };
     Ok(Opened {
         mailbox,
         split: true,
         unavailable: filled.missing,
+        again: filled.again,
         loaded: filled.loaded,
         deferred: filled.deferred,
         unfinished,
@@ -2006,8 +2617,11 @@ pub(crate) fn forget_how_far_fetched(mailbox: &mut Mailbox) {
     for folder in &mut mailbox.folders {
         folder.uid_seen = 0;
         folder.uid_from = 0;
+        folder.uid_gaps.clear();
         // Fetched again, it is a first download: the junk lists leave it alone (#504).
         folder.whole = Some(false);
+        // What STATUS said can't pass over a folder whose mail is to be fetched again (#276).
+        folder.imap_status = None;
         if let Some(server) = &mut folder.server {
             server.delta.clear();
             server.caught_up = false;
@@ -2089,10 +2703,30 @@ pub(crate) fn with_budget<T>(budget: u64, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// How many bytes of bodies a mailbox brings into memory when it opens: a sixteenth of the
-/// machine's memory, [`FALLBACK_BUDGET`] when that can't be read, and never more than
-/// [`MAX_CONTENT`]. The newest mail gets it; the rest is read when it is wanted.
+/// The most bytes of bodies a device lets this program keep in memory (0: no limit set), from
+/// [`set_device_budget`]. Nothing sets it on the desktop.
+static DEVICE_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tell the store the most bytes of bodies the device can spare (`None`: no limit beyond the
+/// engine's own). [`body_budget`] is then the lower of the two.
+pub fn set_device_budget(bytes: Option<u64>) {
+    DEVICE_BUDGET.store(bytes.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many bytes of bodies a mailbox brings into memory when it opens: the engine's own budget
+/// ([`engine_body_budget`]), or what the device allows ([`set_device_budget`]) when that is lower.
 pub fn body_budget() -> u64 {
+    let engine = engine_body_budget();
+    match DEVICE_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => engine,
+        device => device.min(engine),
+    }
+}
+
+/// The engine's own budget, whatever the device says: a sixteenth of the machine's memory,
+/// [`FALLBACK_BUDGET`] when that can't be read, and never more than [`MAX_CONTENT`]. The newest
+/// mail gets it; the rest is read when it is wanted.
+pub fn engine_body_budget() -> u64 {
     #[cfg(test)]
     {
         let set = TEST_BUDGET.get();
@@ -2223,13 +2857,22 @@ struct Filled {
     deferred: usize,
     /// Parts whose file is missing or damaged.
     missing: usize,
+    /// Messages asked of their server again whole, a part of theirs surely gone (#3100).
+    again: usize,
+}
+
+/// How long content of `len` bytes is as a file under `dir`; `None` when the folder is sealed and its
+/// key isn't here.
+fn len_under(dir: &Path, len: u64) -> Option<u64> {
+    seal::of_dir(dir).ok().map(|vault| stored_len(vault.as_deref(), len))
 }
 
 /// Whether the content `r` is on disk under `dir`, by a look at the file alone (its kind and
 /// length, not its bytes).
 fn present(dir: &Path, r: &Ref, folders: &Folders) -> bool {
+    let Some(stored) = len_under(dir, r.len) else { return false };
     blob_path(dir, &r.hash).is_some_and(|(sub, file)| {
-        r.len <= MAX_BLOB && folders.real(&r.hash, &sub) && fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file() && m.len() == r.len)
+        r.len <= MAX_BLOB && folders.real(&sub) && fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file() && m.len() == stored)
     })
 }
 
@@ -2251,19 +2894,20 @@ fn missing_of(dir: &Path, on_disk: &[(Ref, u32)], folders: &Folders) -> Vec<(Ref
 /// stand-in for it) or isn't the length it must be. A look that fails any other way (a file
 /// another program holds, one that can't be looked at) is no answer, and says not.
 fn absent_in(dir: &Path, r: &Ref, folders: &Folders) -> bool {
+    let Some(stored) = len_under(dir, r.len) else { return false };
     blob_path(dir, &r.hash).is_some_and(|(sub, file)| {
-        folders.real(&r.hash, &sub)
+        folders.real(&sub)
             && match fs::symlink_metadata(&file) {
-                Err(e) => e.kind() == std::io::ErrorKind::NotFound && !evicted(&sub, &r.hash) && folders.whole(dir, &sub),
-                Ok(m) => !(m.file_type().is_file() && m.len() == r.len) && folders.whole(dir, &sub),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound && !evicted(&file) && folders.whole(dir, &sub),
+                Ok(m) => !(m.file_type().is_file() && m.len() == stored) && folders.whole(dir, &sub),
             }
     })
 }
 
-/// Whether a cloud drive keeps a stand-in for the content `hash` in `sub` (iCloud's
+/// Whether a cloud drive keeps a stand-in for the content file `file` (iCloud's
 /// `.<name>.icloud`): the file is away, not gone.
-fn evicted(sub: &Path, hash: &Digest) -> bool {
-    fs::symlink_metadata(sub.join(format!(".{}.icloud", hash.hex()))).is_ok()
+fn evicted(file: &Path) -> bool {
+    file.file_name().and_then(|n| n.to_str()).is_some_and(|name| fs::symlink_metadata(file.with_file_name(format!(".{name}.icloud"))).is_ok())
 }
 
 /// How many entries of the content folder's subfolders are looked at for a content file that
@@ -2306,7 +2950,13 @@ pub fn check_parts(path: &Path) -> crate::session::Missing {
     // (The originals found gone are named too, and counted nowhere: without one a message is
     // whole, #30. `Session::mark_unavailable` asks the server for each again.)
     let gone = absent_of(&dir, &originals, &folders);
-    crate::session::Missing { count, refs: missing.into_iter().map(|(r, _)| r).chain(gone).map(|r| r.to_model()).collect() }
+    // Of the rest, those surely gone are fetched again from a server that has their message
+    // (#3100, `Session::ask_for_lost_content`): no file, or one of another length, which can't be
+    // the content. One merely not seen in time, or there at its length with bytes that aren't
+    // what they were (a read that fails can't be told from a file held for a moment), is not.
+    let missing: Vec<Ref> = missing.into_iter().map(|(r, _)| r).collect();
+    let lost = absent_of(&dir, &missing, &folders).into_iter().map(|r| r.to_model()).collect();
+    crate::session::Missing { count, refs: missing.into_iter().chain(gone).map(|r| r.to_model()).collect(), gone: lost }
 }
 
 /// The bodies the memory budget holds that the opening of the file at `path` for a window left on
@@ -2323,7 +2973,12 @@ pub fn bodies_later(path: &Path) -> Vec<crate::session::BodyLater> {
 pub fn read_bodies(path: &Path, bodies: &[crate::session::BodyLater]) -> (Vec<crate::session::BodyRead>, Vec<ContentRef>) {
     let dir = blob_dir(&resolve(path));
     let folders = Folders::new();
-    let read = |r: Option<ContentRef>| r.map(|r| (r, get(&dir, &Ref::from_model(&r), &folders)));
+    let read = |r: Option<ContentRef>| {
+        r.map(|r| {
+            let wanted = Ref::from_model(&r);
+            (r, get(&dir, &wanted, &folders).or_else(|| get_moved(path, &dir, &wanted)))
+        })
+    };
     let mut failed = Vec::new();
     let mut ok = |part: Option<(ContentRef, Option<Vec<u8>>)>| match part? {
         (r, Some(bytes)) => Some((r, bytes)),
@@ -2388,6 +3043,7 @@ fn fill(st: &mut State, dir: &Path, mailbox: &mut Mailbox, head: Head, mut parts
     let mut slots: Vec<(Ref, u32)> = Vec::new();
     let mut index: HashMap<Ref, usize> = HashMap::new();
     let mut budget = body_budget();
+    let mut uncounted: HashMap<Digest, u32> = HashMap::new();
     // `want` borrows the slots it fills: it lives in a block of its own, which ends the borrow.
     let plan = {
         let mut want = |wire: &Option<(String, u64)>, load: bool, now: bool, live: &mut HashMap<Digest, u32>| -> Option<Want> {
@@ -2439,11 +3095,18 @@ fn fill(st: &mut State, dir: &Path, mailbox: &mut Mailbox, head: Head, mut parts
             // (A message's original, #30, is never brought in at opening: it is read when it is
             // written whole.)
             let original = want(&wire.original, false, true, &mut st.live);
-            plan.push((id, text, html, hidden, attachments, original));
+            // (Nor is its header block, HS: View Source and what writes a message whole read it.)
+            // (One in a pack, #1376, is no content file: it isn't counted among them.)
+            let header_wire = wire.header_wire();
+            let packed = header_wire.as_ref().is_some_and(|h| h.at.is_some());
+            let headers = want(&header_wire.map(|h| h.name()), false, true, if packed { &mut uncounted } else { &mut st.live });
+            plan.push((id, text, html, hidden, attachments, original, headers));
         }
         for (id, wire) in &head.blobs {
             if !mailbox.messages.contains_key(id) {
-                for part in wire.text.iter().chain(&wire.html).chain(&wire.hidden).chain(wire.attachments.iter().flatten()).chain(&wire.original) {
+                let parts = wire.text.iter().chain(&wire.html).chain(&wire.hidden).chain(wire.attachments.iter().flatten()).chain(&wire.original);
+                let loose_headers = wire.headers.as_ref().filter(|h| h.at.is_none()).map(HeaderWire::name);
+                for part in parts.chain(&loose_headers) {
                     want(&Some(part.clone()), false, true, &mut st.live);
                 }
             }
@@ -2462,7 +3125,7 @@ fn fill(st: &mut State, dir: &Path, mailbox: &mut Mailbox, head: Head, mut parts
         let pick = |w: &Option<Want>| w.as_ref().filter(|w| w.later).and_then(Want::kept);
         let later = plan
             .iter()
-            .filter_map(|(id, text, html, hidden, _, _)| {
+            .filter_map(|(id, text, html, hidden, _, _, _)| {
                 let (text, html, hidden) = (pick(text), pick(html), pick(hidden));
                 (text.is_some() || html.is_some() || hidden.is_some()).then_some(crate::session::BodyLater { id: *id, text, html, hidden })
             })
@@ -2474,7 +3137,7 @@ fn fill(st: &mut State, dir: &Path, mailbox: &mut Mailbox, head: Head, mut parts
     // (What the sender hid is not looked for: if it is gone there is no hidden text, which is not
     // a loss the owner is told of.)
     // (Nor is a message's original: without it the message is as one read before it was kept.)
-    for (_, text, html, _, attachments, _) in &plan {
+    for (_, text, html, _, attachments, _, _) in &plan {
         for want in text.iter().chain(html).chain(attachments.iter().flatten()) {
             if let (Some(r), None) = (want.r, want.slot) {
                 let at = *seen.entry(r).or_insert_with(|| {
@@ -2493,17 +3156,31 @@ fn fill(st: &mut State, dir: &Path, mailbox: &mut Mailbox, head: Head, mut parts
     let mut originals: Vec<Ref> = plan.iter().filter_map(|p| p.5.as_ref().and_then(|w| w.r)).collect();
     originals.sort_unstable_by_key(|r| r.hash.0);
     originals.dedup();
-    let (missing, gone_originals): (HashSet<Ref>, HashSet<Ref>) = if launch.checks_later {
+    let (missing, gone_originals, mut gone_parts): (HashSet<Ref>, HashSet<Ref>, HashSet<Ref>) = if launch.checks_later {
         st.unchecked = Some((dir.to_path_buf(), on_disk, originals));
-        (HashSet::new(), HashSet::new())
+        (HashSet::new(), HashSet::new(), HashSet::new())
     } else {
-        let missing = missing_of(dir, &on_disk, &folders).into_iter().map(|(r, _)| r).collect();
-        (missing, absent_of(dir, &originals, &folders).into_iter().collect())
+        let missing: Vec<Ref> = missing_of(dir, &on_disk, &folders).into_iter().map(|(r, _)| r).collect();
+        // (Of what is missing, what is surely gone: its message is fetched again, #3100.)
+        let gone_parts = absent_of(dir, &missing, &folders).into_iter().collect();
+        (missing.into_iter().collect(), absent_of(dir, &originals, &folders).into_iter().collect(), gone_parts)
     };
     let mut filled = Filled::default();
     // Three ways a part can stand after this: in memory (`Some(true)`), on disk (`Some(false)`),
     // missing (`None`).
     let readable: Vec<bool> = data.iter().map(Option::is_some).collect();
+    // A part read now that couldn't be is gone, cut short or damaged: only one surely gone (no
+    // file, or one of another length) has its message fetched again (#3100), as for one left on
+    // disk above.
+    let mut unread: Vec<Ref> = plan
+        .iter()
+        .flat_map(|(_, text, html, _, attachments, _, _)| text.iter().chain(html).chain(attachments.iter().flatten()))
+        .filter(|w| w.slot.is_some_and(|slot| !readable.get(slot).copied().unwrap_or(false)))
+        .filter_map(|w| w.r)
+        .collect();
+    unread.sort_unstable_by_key(|r| r.hash.0);
+    unread.dedup();
+    gone_parts.extend(absent_of(dir, &unread, &folders));
     let stand = |want: &Want, filled: &mut Filled| -> Option<bool> {
         match (want.slot, want.r) {
             (Some(slot), _) if readable.get(slot).copied().unwrap_or(false) => {
@@ -2529,7 +3206,7 @@ fn fill(st: &mut State, dir: &Path, mailbox: &mut Mailbox, head: Head, mut parts
         let bytes = Arc::try_unwrap(bytes).unwrap_or_else(|used_elsewhere| used_elsewhere.to_vec());
         Some(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     };
-    for (id, text, html, hidden, attachments, original) in plan {
+    for (id, text, html, hidden, attachments, original, headers) in plan {
         let Some(m) = mailbox.messages.get_mut(&id).map(Arc::make_mut) else { continue };
         let mut held = parts.as_deref_mut().and_then(|p| p.remove(&id));
         let mut kept = KeptBody::default();
@@ -2618,6 +3295,22 @@ fn fill(st: &mut State, dir: &Path, mailbox: &mut Mailbox, head: Head, mut parts
                 crate::cmd::mail::check_again::lost(kind, m);
             }
         }
+        // Its text, HTML or a file surely gone (#3100): a server that has it whole gives it again.
+        let gone = |w: &Option<Want>| w.as_ref().and_then(|w| w.r).is_some_and(|r| gone_parts.contains(&r));
+        if gone(&text) || gone(&html) || attachments.iter().any(gone) {
+            let kind = mailbox.accounts.iter().find(|a| a.id == m.account).map(|a| a.kind);
+            if crate::cmd::mail::check_again::content_lost(kind, m) {
+                filled.again = filled.again.saturating_add(1);
+            }
+        }
+        // The header block stays on disk, named on the message (HS); a name that isn't one: no
+        // block, and the message has the header lines it reads by name.
+        if let Some(want) = &headers {
+            m.header_block = mailcraft_model::HeaderBlock { data: Arc::default(), kept: want.kept() };
+            if let Some(p) = held.as_mut().and_then(|p| p.headers.as_mut()) {
+                p.held = false;
+            }
+        }
         if let (Some(parts), Some(held)) = (parts.as_deref_mut(), held) {
             parts.insert(id, held);
         }
@@ -2676,6 +3369,12 @@ pub fn cached_bytes() -> u64 {
     lock(cache()).bytes
 }
 
+/// How many bytes the cache of fetched content holds of the mailbox file at `path`.
+pub fn cached_bytes_of(path: &Path) -> u64 {
+    let dir = blob_dir(&resolve(path));
+    lock(cache()).items.iter().filter(|((d, _), _)| *d == dir).map(|((_, r), _)| r.len).sum()
+}
+
 /// Let go of everything cached (a mailbox was closed; tests).
 pub fn clear_cache() {
     *lock(cache()) = Cache::default();
@@ -2689,8 +3388,10 @@ pub fn fetch(path: &Path, r: &ContentRef) -> Result<Arc<Vec<u8>>, String> {
     if let Some(bytes) = lock(cache()).get(&dir, &r) {
         return Ok(bytes);
     }
-    let bytes =
-        get(&dir, &r, &Folders::new()).map(Arc::new).ok_or_else(|| format!("the file that keeps it is missing from {} or damaged", dir.display()))?;
+    let bytes = get(&dir, &r, &Folders::new())
+        .or_else(|| get_moved(path, &dir, &r))
+        .map(Arc::new)
+        .ok_or_else(|| format!("the file that keeps it is missing from {} or damaged", dir.display()))?;
     lock(cache()).put(&dir, r, bytes.clone());
     Ok(bytes)
 }
@@ -2708,7 +3409,17 @@ impl ContentSource for Content {
     fn fetch_fresh(&self, mailbox: &Path, r: &ContentRef) -> Result<Arc<Vec<u8>>, String> {
         let r = Ref::from_model(r);
         let dir = blob_dir(&resolve(mailbox));
-        get(&dir, &r, &Folders::new()).map(Arc::new).ok_or_else(|| format!("the file that keeps it is missing from {} or damaged", dir.display()))
+        get(&dir, &r, &Folders::new())
+            .or_else(|| get_moved(mailbox, &dir, &r))
+            .map(Arc::new)
+            .ok_or_else(|| format!("the file that keeps it is missing from {} or damaged", dir.display()))
+    }
+
+    fn gone(&self, mailbox: &Path, r: &ContentRef) -> bool {
+        let r = Ref::from_model(r);
+        let dir = blob_dir(&resolve(mailbox));
+        // (Never what a pack holds: the pack may be put away, or written anew by another program.)
+        pack::find(&dir, &r.hash).is_none() && absent_in(&dir, &r, &Folders::new())
     }
 }
 
@@ -2721,7 +3432,7 @@ pub fn load_all(path: &Path, mailbox: &mut Mailbox) -> Result<usize, String> {
     let ids: Vec<Id> = mailbox.messages.keys().copied().collect();
     for id in ids {
         let Some(m) = mailbox.messages.get(&id) else { continue };
-        if m.is_loaded() {
+        if m.is_loaded() && m.header_block.is_loaded() {
             continue;
         }
         let mut m = Message::clone(m);
@@ -2757,6 +3468,7 @@ pub fn load_all(path: &Path, mailbox: &mut Mailbox) -> Result<usize, String> {
                 n += 1;
             }
             a.kept = None;
+            a.kept_meeting = None;
         }
         // An original that can't be read leaves the copy without one (#30): the message is whole
         // without it, and is written from its parts.
@@ -2772,6 +3484,18 @@ pub fn load_all(path: &Path, mailbox: &mut Mailbox) -> Result<usize, String> {
                     log::warn!("{e}: the bytes it came as are left out");
                     m.original = None;
                 }
+            }
+        }
+        // A header block that can't be read is unavailable (HS): the message is whole without
+        // it, with the header lines it reads by name.
+        if let Some(r) = m.header_block.kept.filter(|_| m.header_block.data.is_empty()) {
+            match take(&r).map(|bytes| mailcraft_model::HeaderBlock::read(&bytes)) {
+                Ok(Some(block)) => {
+                    m.header_block = block;
+                    n += 1;
+                }
+                Ok(None) => log::warn!("message {id}: its header lines are damaged and are left out"),
+                Err(e) => log::warn!("{e}: its header lines are left out"),
             }
         }
         mailbox.messages.insert(id, Arc::new(m));
@@ -2796,6 +3520,14 @@ pub fn evictable(path: &Path, id: Id, m: &Message) -> Option<Message> {
         return None;
     }
     let parts = &st.disk.as_ref()?.messages.get(&id)?.parts;
+    // A part is let go of only when its file is there: a save leaves out one a virus scanner
+    // refused or took away (#1311), and the copy in memory is then the only one.
+    let dir = blob_dir(&resolve(path));
+    let vault = seal::of_dir(&dir).ok()?;
+    let there = |r: &Ref| {
+        blob_path(&dir, &r.hash)
+            .is_some_and(|(_, file)| fs::metadata(file).is_ok_and(|f| f.is_file() && f.len() == stored_len(vault.as_deref(), r.len)))
+    };
     let mut lean = Message::clone(m);
     let mut kept = m.kept.as_deref().copied().unwrap_or_default();
     let mut any = false;
@@ -2803,6 +3535,7 @@ pub fn evictable(path: &Path, id: Id, m: &Message) -> Option<Message> {
         && !m.body.text.is_empty()
         && m.body.text.len() as u64 == p.r.len
         && Ref::of(m.body.text.as_bytes()) == p.r
+        && there(&p.r)
     {
         lean.body.text = String::new();
         kept.text = Some(p.r.to_model());
@@ -2811,6 +3544,7 @@ pub fn evictable(path: &Path, id: Id, m: &Message) -> Option<Message> {
     if let (Some(p), Some(html)) = (parts.html, &m.body.html)
         && html.len() as u64 == p.r.len
         && Ref::of(html.as_bytes()) == p.r
+        && there(&p.r)
     {
         lean.body.html = None;
         kept.html = Some(p.r.to_model());
@@ -2820,6 +3554,7 @@ pub fn evictable(path: &Path, id: Id, m: &Message) -> Option<Message> {
         && !m.hidden_text.is_empty()
         && m.hidden_text.len() as u64 == p.r.len
         && Ref::of(m.hidden_text.as_bytes()) == p.r
+        && there(&p.r)
     {
         lean.hidden_text = String::new();
         kept.hidden = Some(p.r.to_model());
@@ -2827,12 +3562,13 @@ pub fn evictable(path: &Path, id: Id, m: &Message) -> Option<Message> {
     }
     for (a, p) in lean.attachments.iter_mut().zip(&parts.attachments) {
         let Some(p) = p else { continue };
-        if a.data.is_empty() || a.data.len() as u64 != p.r.len {
+        if a.data.is_empty() || a.data.len() as u64 != p.r.len || !there(&p.r) {
             continue;
         }
         let key = Arc::as_ptr(&a.data) as usize;
         let known = st.hashes.get(&key).filter(|(of, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(&a.data))).map(|(_, hash)| *hash);
         if known.unwrap_or_else(|| Digest::of(&a.data)) == p.r.hash {
+            note_kept_meeting(a);
             a.data = Arc::default();
             a.kept = Some(p.r.to_model());
             any = true;
@@ -2841,6 +3577,7 @@ pub fn evictable(path: &Path, id: Id, m: &Message) -> Option<Message> {
     if let (Some(p), Some(o)) = (parts.original, lean.original.as_mut())
         && !o.data.is_empty()
         && o.data.len() as u64 == p.r.len
+        && there(&p.r)
         && st
             .hashes
             .get(&(Arc::as_ptr(&o.data) as usize))
@@ -2849,6 +3586,21 @@ pub fn evictable(path: &Path, id: Id, m: &Message) -> Option<Message> {
             == p.r.hash
     {
         (o.data, o.kept) = (Arc::default(), Some(p.r.to_model()));
+        any = true;
+    }
+    // (And its header block, HS.)
+    let block = &lean.header_block.data;
+    if let Some(p) = parts.headers
+        && !block.is_empty()
+        && block.len() as u64 == p.r.len
+        && st
+            .hashes
+            .get(&(Arc::as_ptr(block) as usize))
+            .filter(|(of, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(block)))
+            .map_or_else(|| Digest::of(block), |(_, hash)| *hash)
+            == p.r.hash
+    {
+        lean.header_block = mailcraft_model::HeaderBlock { data: Arc::default(), kept: Some(p.r.to_model()) };
         any = true;
     }
     if !any {
@@ -2918,7 +3670,14 @@ fn save_locked(mut st: MutexGuard<'_, State>, shared: &Shared, path: &Path, mail
     if seq < st.newest {
         return Ok(Saved { unchanged: true, ..Saved::default() });
     }
-    let saved = write_index(&mut st, &resolve(path), mailbox, &shared.progress).map_err(|e| format!("{}: {e}", path.display()))?;
+    // (Nothing of an online archive is written: it is read from its server while connected, #1818.
+    // Worked out only for a save that writes, #1834 review.)
+    let on_disk = mailbox.for_disk();
+    let mailbox: &Mailbox = &on_disk;
+    // (The header blocks of messages held in memory, an Undo step, taken through this mailbox's own
+    // `Shared`: the file a link leads to has another.)
+    let held = lock(&shared.held).kept_blocks();
+    let saved = write_index(&mut st, &resolve(path), mailbox, &held, &shared.progress).map_err(|e| format!("{}: {e}", path.display()))?;
     st.newest = seq;
     // What the file names now needs no other protection.
     let mut ahead = lock(&shared.ahead);
@@ -2934,35 +3693,64 @@ fn save_locked(mut st: MutexGuard<'_, State>, shared: &Shared, path: &Path, mail
 /// Save `mailbox` to `path` as one self-contained file (an export, a copy to carry somewhere),
 /// written whole and atomically. Returns the bytes written.
 pub fn save_single(path: &Path, mailbox: &Mailbox) -> Result<u64, String> {
-    let bytes = crate::io::write_mailbox(mailbox)?;
-    // Never write a file a later open would refuse.
-    if bytes.len() as u64 > MAX_MAILBOX_JSON {
-        return Err(format!(
-            "the mailbox is {} MB, more than one file holds ({} MB); nothing was written. A mailbox this large is kept by saving it where it is kept (content in a folder beside the mailbox file), not as one file",
-            bytes.len() >> 20,
-            MAX_MAILBOX_JSON >> 20
-        ));
-    }
+    save_single_with(path, mailbox, |id| mailbox.messages.get(&id).cloned().ok_or_else(|| format!("no message with id {id}")))
+}
+
+/// [`save_single`], fetching content only while its message is being written. The caller keeps
+/// the source mailbox alive throughout the write; no fully loaded copy or whole-file buffer.
+pub(crate) fn save_single_with(path: &Path, mailbox: &Mailbox, load: impl Fn(Id) -> Result<Arc<Message>, String>) -> Result<u64, String> {
     let shared = shared(path);
+    // (A copy of the mailbox holds nothing of its online archives either, #1818.)
+    let on_disk = mailbox.for_disk();
     let mut st = lock(&shared.state);
-    write_atomic(&resolve(path), &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    // (An encrypted mailbox is never written over in the clear.)
+    match vault_of(&resolve(path)) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(format!("{}: an encrypted mailbox is kept there; save the copy under another name", path.display())),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    let mut file = AtomicFile::create(&resolve(path)).map_err(|e| format!("{}: {e}", path.display()))?;
+    // (A message `load` brings is as the mailbox in memory has it: one whose move into an online
+    // archive the server hasn't made is written where `for_disk` put it back, #1834 review.)
+    let placed = |id: Id| -> Result<Arc<Message>, String> {
+        let m = load(id)?;
+        match on_disk.message(id) {
+            Some(there) if (there.account, there.folder) != (m.account, m.folder) => {
+                let mut m = Arc::unwrap_or_clone(m);
+                m.lies_in(there.folder, there.account, there.uid, there.synced);
+                Ok(Arc::new(m))
+            }
+            _ => Ok(m),
+        }
+    };
+    let bytes = export::write(&mut file, &on_disk, placed, MAX_MAILBOX_JSON).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.commit().map_err(|e| format!("{}: {e}", path.display()))?;
     // The file is another one now: nothing known about the old one holds, and a state of it
     // still waiting to be written has had its turn.
     let (pins, named_before) = (std::mem::take(&mut st.pins), std::mem::take(&mut st.named_before));
     *st = State { newest: next_seq(), swept: st.swept, pins, named_before, ..State::default() };
-    Ok(bytes.len() as u64)
+    Ok(bytes)
 }
 
 /// The content files message `m` names as it would be saved: what it keeps on disk, and what of
 /// it in memory is large enough to go outside (#143: what goes when it is let go of).
+/// (Its header block among them, though it is kept in a pack, #1376: [`forget_due`] writes over it
+/// there.)
 pub fn content_names(id: Id, m: &Arc<Message>) -> Vec<ContentRef> {
-    let Ok(prepared) = prepare(id, m, &mut HashMap::new()) else { return Vec::new() };
+    let Ok(prepared) = prepare(id, m, &mut HashMap::new(), None) else { return Vec::new() };
     prepared.parts.all().map(|p| ContentRef { sha256: p.r.hash.0, len: p.r.len }).collect()
 }
 
 /// What a message comes to in the mailbox file: itself without the content that goes outside,
-/// and the names of that content.
-fn prepare(id: Id, m: &Arc<Message>, hashes: &mut HashMap<usize, (Weak<Vec<u8>>, Digest)>) -> Result<Prepared, String> {
+/// and the names of that content. Its header block goes into a pack through `pack` (#1376), as
+/// soon as it is worked out, so that its record names where it is; without one (only the names
+/// are wanted) nothing is written.
+fn prepare(
+    id: Id,
+    m: &Arc<Message>,
+    hashes: &mut HashMap<usize, (Weak<Vec<u8>>, Digest)>,
+    pack: Option<&mut pack::Writer>,
+) -> Result<Prepared, String> {
     let outside = |bytes: &[u8]| (bytes.len() > INLINE_MAX).then(|| Part { r: Ref::of(bytes), held: true });
     let on_disk = |r: &ContentRef| Part { r: Ref::from_model(r), held: false };
     // Content that stayed on disk when the mailbox was opened (or couldn't be read then) keeps
@@ -2989,6 +3777,8 @@ fn prepare(id: Id, m: &Arc<Message>, hashes: &mut HashMap<usize, (Weak<Vec<u8>>,
         },
         attachments: Vec::new(),
         original: None,
+        headers: None,
+        headers_at: None,
     };
     // A file's bytes are hashed once while the same bytes are in memory: a save after a read mark
     // doesn't hash every attachment and original again.
@@ -3013,6 +3803,19 @@ fn prepare(id: Id, m: &Arc<Message>, hashes: &mut HashMap<usize, (Weak<Vec<u8>>,
         Some(r) => Some(on_disk(r)),
         None => held(&o.data),
     });
+    // The header lines nothing reads by name (HS): what stayed on disk keeps its name; a block in
+    // memory goes outside as an attachment does, a small one stays in the record.
+    let block = &m.header_block;
+    parts.headers = match block.kept.as_ref().filter(|_| block.data.is_empty()) {
+        Some(r) => Some(on_disk(r)),
+        None => held(&block.data),
+    };
+    // Into a pack (#1376), unless it can't be had: then it stays named as it was.
+    if let (Some(p), Some(pack)) = (parts.headers, pack) {
+        let bytes = p.held.then_some(block.data.as_slice());
+        parts.headers_at =
+            pack.place(&p.r, bytes).map_err(|e| format!("message {id}: its header lines couldn't be written beside the mailbox ({e})"))?;
+    }
     if parts.attachments.iter().all(Option::is_none) {
         parts.attachments.clear();
     }
@@ -3029,6 +3832,7 @@ fn prepare(id: Id, m: &Arc<Message>, hashes: &mut HashMap<usize, (Weak<Vec<u8>>,
     let nothing: Arc<Vec<u8>> = Arc::default();
     for (a, part) in lean.attachments.iter_mut().zip(&parts.attachments) {
         if part.is_some() {
+            note_kept_meeting(a);
             a.data = nothing.clone();
         }
     }
@@ -3037,10 +3841,20 @@ fn prepare(id: Id, m: &Arc<Message>, hashes: &mut HashMap<usize, (Weak<Vec<u8>>,
     } else if !m.has_original() {
         lean.original = None;
     }
+    if parts.headers.is_some() {
+        lean.header_block = mailcraft_model::HeaderBlock::default();
+    }
     let json = serde_json::to_vec(&lean).map_err(|e| e.to_string())?;
     let refs = if parts.is_empty() { Vec::new() } else { parts.json().into_bytes() };
     let fp = index::put_fp((Coll::Message, id), &json, &refs).map_err(io_error)?;
     Ok(Prepared { of: Arc::downgrade(m), fp, parts, json, refs })
+}
+
+/// Remember what the message list's marks need to know before putting the bytes on disk.
+pub(crate) fn note_kept_meeting(a: &mut mailcraft_model::Attachment) {
+    if !a.data.is_empty() {
+        a.kept_meeting = crate::columns::meeting_mail(a);
+    }
 }
 
 /// A mailbox file never names content that isn't beside it: a part whose bytes aren't in memory
@@ -3052,7 +3866,13 @@ fn prepare(id: Id, m: &Arc<Message>, hashes: &mut HashMap<usize, (Weak<Vec<u8>>,
 /// it all the same, and says its content is unavailable when the mailbox is next opened, rather
 /// than every later save failing.
 fn on_disk_here(id: Id, parts: &Parts, st: &State, dir: &Path, folders: &Folders) -> Result<(), String> {
-    for p in parts.all().filter(|p| !p.held && !st.live.contains_key(&p.r.hash)) {
+    // (A header block that is gone is unavailable, never a save refused: the message has the lines
+    // it reads by name, #1376. Told by the field it is kept in, never by its bytes: an attachment
+    // may hold the very same ones, and is checked like any other, #1399.)
+    for (is_headers, p) in parts.all_with_kind().filter(|(_, p)| !p.held && !st.live.contains_key(&p.r.hash)) {
+        if is_headers {
+            continue;
+        }
         if present(dir, &p.r, folders) {
             continue;
         }
@@ -3204,6 +4024,8 @@ struct Changes<T> {
 struct Delta<'m> {
     /// The records and their commit, to append in one write.
     group: Vec<u8>,
+    /// What the save after this one follows, in an encrypted mailbox's file.
+    chain: Option<seal::Chain>,
     records: u32,
     /// Content to write first.
     wanted: HashMap<Ref, &'m [u8]>,
@@ -3242,10 +4064,14 @@ fn walk<'a, 'b, A: 'a, B>(
 
 /// Work out what `mailbox` changed since the file said `d`: an item that is the one the file
 /// says costs a step of a walk; any other is worked out and compared with what the file says.
-fn delta<'m>(st: &mut State, path: &Path, mailbox: &'m Mailbox, d: &Disk, progress: &Progress) -> Result<Delta<'m>, String> {
+fn delta<'m>(st: &mut State, path: &Path, mailbox: &'m Mailbox, d: &Disk, pack: &mut pack::Writer, progress: &Progress) -> Result<Delta<'m>, String> {
     let (dir, folders) = (blob_dir(path), Folders::new());
     progress.begin(SaveStage::Messages, mailbox.messages.len());
-    let mut group = Vec::new();
+    let vault = seal::of_file(path);
+    if vault.is_some() != d.chain.is_some() {
+        return Err(SEALED_ELSEWHERE.into());
+    }
+    let (mut group, chain) = index::Log::appended(Vec::new(), vault.as_deref().zip(d.chain.as_ref())).map_err(io_error)?;
     let mut records = 0u32;
     let (mut wanted, mut messages, mut relink) = (HashMap::new(), Vec::new(), Vec::new());
     let gone = walk(&mailbox.messages, &d.messages, |id, m, was| {
@@ -3253,7 +4079,7 @@ fn delta<'m>(st: &mut State, path: &Path, mailbox: &'m Mailbox, d: &Disk, progre
         if was.is_some_and(|w| w.entry.is(m)) {
             return Ok(());
         }
-        let p = prepare(*id, m, &mut st.hashes)?;
+        let p = prepare(*id, m, &mut st.hashes, Some(&mut *pack))?;
         if was.is_some_and(|w| w.entry.fp == p.fp) {
             relink.push((*id, p.of));
             return Ok(());
@@ -3287,7 +4113,7 @@ fn delta<'m>(st: &mut State, path: &Path, mailbox: &'m Mailbox, d: &Disk, progre
     if records > 0 {
         index::commit(&mut group, records).map_err(io_error)?;
     }
-    Ok(Delta { group, records, wanted, messages, relink, gone, contacts, events, tasks, rest })
+    Ok(Delta { group: group.out, chain, records, wanted, messages, relink, gone, contacts, events, tasks, rest })
 }
 
 /// [`delta`] for the contacts, events or tasks.
@@ -3295,7 +4121,7 @@ fn changes<T: Serialize>(
     map: &BTreeMap<Id, Arc<T>>,
     coll: Coll,
     was: &BTreeMap<Id, Entry<T>>,
-    group: &mut Vec<u8>,
+    group: &mut impl index::Sink,
     records: &mut u32,
 ) -> Result<Changes<T>, String> {
     let (mut put, mut relink) = (Vec::new(), Vec::new());
@@ -3400,11 +4226,45 @@ fn write_content(path: &Path, wanted: &HashMap<Ref, &[u8]>, saved: &mut Saved, p
                 saved.blob_bytes += r.len;
             }
             Some(Ok(false)) => {}
-            Some(Err(e)) => return Err(format!("content file {}: {e}", r.hash.hex())),
+            // A virus scanner took the file away as it was written, or refuses it: that one part is left out
+            // (it reads as unavailable, like any missing content) and the rest of the mailbox is
+            // saved, rather than every save failing for as long as the message is open.
+            Some(Err(e)) if refused_by_scanner(&dir, r, &e) => {
+                let name = disk_name(&dir, &r.hash).map(|n| n.hex()).unwrap_or_default();
+                log::warn!("content file {name}: refused or removed by a virus scanner as it was written ({e}); that part is left out");
+            }
+            Some(Err(e)) => return Err(format!("content file {}: {e}", disk_name(&dir, &r.hash).map(|n| n.hex()).unwrap_or_default())),
             None => return Err("the content couldn't be written".into()),
         }
     }
     Ok(())
+}
+
+/// Whether writing the content `r` under `dir` failed because something on this computer (a
+/// virus scanner) refused it or took it away: Windows says so (`ERROR_VIRUS_INFECTED`,
+/// `ERROR_VIRUS_DELETED`), or the file went while its folder stayed, after [`put`] tried twice,
+/// or Windows still said "access denied" for this one file after [`put`] waited for it while a
+/// file of another name can be made beside it (Bitdefender refuses what it flags that way, #1311).
+/// Anything else (a full disk, a folder that went or that can't be written to) still fails the save.
+fn refused_by_scanner(dir: &Path, r: &Ref, e: &std::io::Error) -> bool {
+    const VIRUS_INFECTED: i32 = 225;
+    const VIRUS_DELETED: i32 = 226;
+    if cfg!(windows) && matches!(e.raw_os_error(), Some(VIRUS_INFECTED | VIRUS_DELETED)) {
+        return true;
+    }
+    if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+        return blob_path(dir, &r.hash).is_some_and(|(_, file)| {
+            // Something else at its name (a folder) is no scanner.
+            if fs::symlink_metadata(&file).is_ok_and(|m| !m.is_file()) {
+                return false;
+            }
+            let probe = temp_beside(&file);
+            let made = create_private(&probe).is_ok();
+            let _ = fs::remove_file(&probe);
+            made
+        });
+    }
+    e.kind() == std::io::ErrorKind::NotFound && blob_path(dir, &r.hash).is_some_and(|(sub, _)| sub.is_dir())
 }
 
 /// Append `group` to the mailbox file at `path`, which must be `at` bytes long, flushed to the
@@ -3452,14 +4312,21 @@ fn too_big_to_open(len: u64) -> String {
     format!("the mailbox file would be {} MB, more than MailCraft opens ({} GB); nothing was written", len >> 20, MAX_INDEX >> 30)
 }
 
-fn write_index(st: &mut State, path: &Path, mailbox: &Mailbox, progress: &Progress) -> Result<Saved, String> {
-    let saved = write_index_once(st, path, mailbox, progress);
+fn write_index(st: &mut State, path: &Path, mailbox: &Mailbox, held: &[Ref], progress: &Progress) -> Result<Saved, String> {
+    let saved = write_index_once(st, path, mailbox, held, progress);
     // What was worked out of attachments no longer in memory is no use to anybody.
     st.hashes.retain(|_, (of, _)| of.strong_count() > 0);
     saved
 }
 
-fn write_index_once(st: &mut State, path: &Path, mailbox: &Mailbox, progress: &Progress) -> Result<Saved, String> {
+fn write_index_once(st: &mut State, path: &Path, mailbox: &Mailbox, held: &[Ref], progress: &Progress) -> Result<Saved, String> {
+    // An encrypted mailbox whose key isn't here is never written over, nor is one that changed form
+    // since: what is in memory names content of the form it was opened in.
+    let kept_as = vault_of(path)?.map(|v| v.id());
+    if st.kept_as.is_some_and(|was| was != kept_as) {
+        return Err(SEALED_ELSEWHERE.into());
+    }
+    st.kept_as = Some(kept_as);
     // What the file's bytes were when it was opened, while that is still being worked out:
     // every save waits for it.
     if let Some(stamp) = &mut st.stamp {
@@ -3476,6 +4343,11 @@ fn write_index_once(st: &mut State, path: &Path, mailbox: &Mailbox, progress: &P
         st.disk = None;
         st.legacy = None;
         st.streamed = false;
+        // Nor are the packs it names those known here (it may have written a fresh one and
+        // removed the one known): where its blocks are is read from it (#1376).
+        if changed {
+            refresh_packs(path);
+        }
     }
     if ours && st.loaded.as_ref().is_some_and(|loaded| loaded.is(mailbox)) {
         return Ok(Saved { unchanged: true, ..Saved::default() });
@@ -3490,38 +4362,71 @@ fn write_index_once(st: &mut State, path: &Path, mailbox: &Mailbox, progress: &P
         st.legacy.map(|v| if st.streamed { Keep::Streamed(v) } else { Keep::Legacy(v) })
     };
     let mut d = match prior {
-        Some(d) if d.appendable() => d,
+        Some(d) if d.appendable() && !d.old => d,
         prior => {
             pin_replaced(st, prior.as_ref(), opened.as_ref(), mailbox);
-            return compact(st, path, mailbox, keep, progress);
+            let pinned = pinned_blocks(st, held);
+            let live = pack_live(&blob_dir(path), prior.as_ref(), mailbox, &pinned);
+            return compact(st, path, mailbox, keep, live, &pinned, progress);
         }
     };
-    let mut delta = match delta(st, path, mailbox, &d, progress) {
+    let mut writer = pack::Writer::appending(&blob_dir(path));
+    let mut delta = match delta(st, path, mailbox, &d, &mut writer, progress) {
         Ok(delta) => delta,
         Err(e) => {
             st.disk = Some(d);
             return Err(e);
         }
     };
-    // The content first: a mailbox file never names what isn't on disk yet.
+    // The content first: a mailbox file never names what isn't on disk yet. (The header blocks
+    // went into their pack as the records were worked out, and are flushed here.)
     let mut saved = Saved::default();
     if let Err(e) = write_content(path, &delta.wanted, &mut saved, progress) {
         st.disk = Some(d);
         return Err(e);
     }
+    if delta.records > 0
+        && let Err(e) = writer.sync()
+    {
+        st.disk = Some(d);
+        return Err(format!("{}: the header lines couldn't be written ({e})", blob_dir(path).display()));
+    }
     let group = std::mem::take(&mut delta.group);
     let records = delta.records;
+    let chain = delta.chain.take();
     apply(&mut d, st, delta);
+    if records > 0 {
+        d.chain = chain;
+    }
     if records == 0 {
         st.disk = Some(d);
         saved.unchanged = saved.blobs == 0;
         return Ok(saved);
     }
     // When what was appended outgrows what the file says, or would pass what is opened, it is
-    // written whole instead (which refuses only when the mailbox itself is too big to open).
+    // written whole instead (which refuses only when the mailbox itself is too big to open); so
+    // is it when the pack of header blocks holds mostly what nothing names (#1376), which the
+    // whole rewrite gives back.
     d.len = d.len.saturating_add(group.len() as u64);
-    if d.outgrown() || d.len > MAX_INDEX {
-        return compact(st, path, mailbox, None, progress).map(|whole| Saved {
+    let dir = blob_dir(path);
+    // (A look at the pack's length, and only past the slack a walk through what the file names,
+    // each block taken as often as it is named: never more than is there, and quick.)
+    // (What this save took out is held by an Undo step from here: `apply` pinned it.)
+    let pinned = pinned_blocks(st, held);
+    let mut live = None;
+    let wasteful = pack::current(&dir).is_some_and(|n| {
+        let len = pack::len(&dir, n);
+        len > pack::PACK_SLACK && {
+            let live = *live.get_or_insert_with(|| pack_live(&dir, Some(&d), mailbox, &pinned));
+            len.saturating_sub(live) > pack::PACK_SLACK && len.saturating_sub(live) > live
+        }
+    });
+    if d.outgrown() || d.len > MAX_INDEX || wasteful {
+        // What this save put into the pack is flushed and known: the whole rewrite names it there
+        // rather than writing it again.
+        let _ = writer.done();
+        let live = live.unwrap_or_else(|| pack_live(&dir, Some(&d), mailbox, &pinned));
+        return compact(st, path, mailbox, None, live, &pinned, progress).map(|whole| Saved {
             blobs: saved.blobs + whole.blobs,
             blob_bytes: saved.blob_bytes + whole.blob_bytes,
             ..whole
@@ -3538,8 +4443,47 @@ fn write_index_once(st: &mut State, path: &Path, mailbox: &Mailbox, progress: &P
     });
     st.stamp = Stamp::of(path, d.len, sum);
     st.disk = Some(d);
+    // (A header block moves into a pack only at a whole rewrite: nothing to remove here.)
+    let _ = writer.done();
     saved.bytes = group.len() as u64;
     Ok(saved)
+}
+
+/// The header blocks messages still in memory keep in a pack (an Undo step; `held`, those of the
+/// mailbox's `Shared`): live as much as what the file names, in what a fresh pack is worth and in
+/// what it holds (#1376).
+fn pinned_blocks(st: &mut State, held: &[Ref]) -> Vec<Ref> {
+    let mut pinned = st.pins.kept_blocks();
+    pinned.extend_from_slice(held);
+    pinned
+}
+
+/// The bytes of the pack of header blocks in use beside the mailbox (`dir`) that the mailbox file
+/// names (`d`, as it says now) or that messages of `mailbox` keep there, or messages held in
+/// memory (`pinned`, an Undo step), each block once: what a whole rewrite would keep of it (#1376).
+fn pack_live(dir: &Path, d: Option<&Disk>, mailbox: &Mailbox, pinned: &[Ref]) -> u64 {
+    let Some(n) = pack::current(dir) else { return 0 };
+    let mut seen: HashSet<Digest> = HashSet::new();
+    let mut live = 0u64;
+    let mut count = |r: Ref, at: Option<pack::Loc>| {
+        if at.is_some_and(|at| at.pack == n) && seen.insert(r.hash) {
+            live = live.saturating_add(len_under(dir, r.len).unwrap_or(r.len));
+        }
+    };
+    for p in d.into_iter().flat_map(|d| d.messages.values()).map(|m| &m.parts) {
+        if let Some(h) = p.headers {
+            count(h.r, p.headers_at);
+        }
+    }
+    for m in mailbox.messages.values() {
+        if let Some(r) = m.header_block.kept.filter(|_| m.header_block.data.is_empty()).map(|r| Ref::from_model(&r)) {
+            count(r, pack::find(dir, &r.hash));
+        }
+    }
+    for r in pinned {
+        count(*r, pack::find(dir, &r.hash));
+    }
+    live
 }
 
 /// Why the mailbox file is kept aside before it is written whole.
@@ -3596,25 +4540,71 @@ const FORMAT: &str = "format";
 /// ends in what isn't a finished save, or that somebody else wrote, is kept aside first, unread
 /// bytes and all, or nothing is written; so is a file of an earlier form, the first time this
 /// form takes its place ([`Keep`]).
-fn compact(st: &mut State, path: &Path, mailbox: &Mailbox, keep: Option<Keep>, progress: &Progress) -> Result<Saved, String> {
+///
+/// Every header block it names goes into a pack (#1376), one kept as a content file of its own
+/// too; into a fresh pack when the one in use holds more than [`pack::PACK_SLACK`] beyond what is
+/// named (`pack_live` of it), flushed before the file that names it is renamed over the old one,
+/// which goes after.
+fn compact(
+    st: &mut State,
+    path: &Path,
+    mailbox: &Mailbox,
+    keep: Option<Keep>,
+    pack_live: u64,
+    pinned: &[Ref],
+    progress: &Progress,
+) -> Result<Saved, String> {
+    let dir = blob_dir(path);
+    let fresh = pack::current(&dir).is_some_and(|n| pack::len(&dir, n).saturating_sub(pack_live) > pack::PACK_SLACK);
+    let mut pack = pack::Writer::compacting(&dir, fresh);
+    let saved = compact_with(st, path, mailbox, keep, &mut pack, pinned, progress);
+    if !fresh {
+        return saved;
+    }
+    let Err(e) = saved else { return saved };
+    // (A fresh pack nothing names goes with the file that would have named it.)
+    if let Some(n) = pack.pack() {
+        pack::remove(&dir, n);
+    }
+    // A block that couldn't be read for it (no permission, a file in use, the disk) must not go
+    // with the old pack, nor stop every save until it can be: the file is written whole without a
+    // fresh pack, naming the blocks where they are, the old pack kept. A later save tries again.
+    log::warn!("{}: the space of its header lines couldn't be given back ({e}); written without", path.display());
+    let mut pack = pack::Writer::compacting(&dir, false);
+    compact_with(st, path, mailbox, keep, &mut pack, pinned, progress)
+}
+
+/// [`compact`], its header blocks going through `pack`.
+fn compact_with(
+    st: &mut State,
+    path: &Path,
+    mailbox: &Mailbox,
+    keep: Option<Keep>,
+    pack: &mut pack::Writer,
+    pinned: &[Ref],
+    progress: &Progress,
+) -> Result<Saved, String> {
     // (An earlier form of the file than this one is kept as `.format<n>` already.)
     let legacy = matches!(keep, Some(Keep::Legacy(_) | Keep::Streamed(_)));
     let keep = keep.map(Keep::name);
+    let dir = blob_dir(path);
     let rest = rest_json(mailbox)?;
-    let mut out = Summed::new(AtomicFile::create(path).map_err(io_error)?);
-    out.write_all(&index::header()).map_err(io_error)?;
+    // (Asked again under the same lock: `write_index_once` made sure of it.)
+    let vault = vault_of(path)?;
+    let (mut out, chain) = index::Log::whole(Summed::new(AtomicFile::create(path).map_err(io_error)?), vault.as_deref()).map_err(io_error)?;
     let (rest_size, rest_fp) = index::rest(&mut out, &rest).map_err(io_error)?;
     let mut d = Disk::new((rest_fp, rest_size));
+    d.chain = chain;
     drop(rest);
     let mut live = HashMap::new();
     let mut wanted = HashMap::new();
     let mut records: u32 = 1;
     let too_many = || "the mailbox holds too many items to be saved".to_string();
-    let (dir, folders) = (blob_dir(path), Folders::new());
+    let folders = Folders::new();
     progress.begin(SaveStage::Messages, mailbox.messages.len());
     for (id, m) in &mailbox.messages {
         progress.step();
-        let p = prepare(*id, m, &mut st.hashes)?;
+        let p = prepare(*id, m, &mut st.hashes, Some(&mut *pack))?;
         for (r, bytes) in p.parts.content(m) {
             if !st.live.contains_key(&r.hash) {
                 wanted.entry(r).or_insert(bytes);
@@ -3631,7 +4621,8 @@ fn compact(st: &mut State, path: &Path, mailbox: &Mailbox, keep: Option<Keep>, p
     compact_items(&mailbox.events, Coll::Event, &mut out, &mut d.events, &mut d.live, &mut records)?;
     compact_items(&mailbox.tasks, Coll::Task, &mut out, &mut d.tasks, &mut d.live, &mut records)?;
     let commit = index::commit(&mut out, records).map_err(io_error)?;
-    d.len = index::HEADER_LEN.saturating_add(d.live).saturating_add(commit);
+    let header = if vault.is_some() { seal::HEADER_LEN } else { index::HEADER_LEN };
+    d.len = header.saturating_add(d.live).saturating_add(commit);
     // Never write a file a later open would refuse (the temporary file goes, the old one stays).
     if d.len > MAX_INDEX {
         return Err(too_big_to_open(d.len));
@@ -3640,6 +4631,16 @@ fn compact(st: &mut State, path: &Path, mailbox: &Mailbox, keep: Option<Keep>, p
     let mut saved = Saved::default();
     write_content(path, &wanted, &mut saved, progress)?;
     drop(wanted);
+    // A fresh pack also holds the blocks messages still in memory keep there (an Undo step), so
+    // that going back to one finds its lines.
+    if pack.is_fresh() {
+        for r in pinned {
+            pack.place(r, None).map_err(|e| format!("{}: the header lines couldn't be written ({e})", dir.display()))?;
+        }
+    }
+    // The header blocks, those an opening put beside the file unflushed among them, flushed
+    // before the file names them.
+    pack.sync().map_err(|e| format!("{}: the header lines couldn't be written ({e})", dir.display()))?;
     // Before a newer format than the file's is first written over it: the file as it was, for
     // the MailCraft before this one (`store_before`).
     if !legacy {
@@ -3655,8 +4656,29 @@ fn compact(st: &mut State, path: &Path, mailbox: &Mailbox, keep: Option<Keep>, p
             Err(e) => log::warn!("the mailbox file as it was couldn't be kept aside ({e})"),
         }
     }
-    let Summed { inner, sum, len } = out;
+    let Summed { inner, sum, len } = out.out;
     inner.commit().map_err(io_error)?;
+    let (given_up, moved) = pack.done();
+
+    // What the pack took the place of goes, unless a file kept aside (after damage, another
+    // writer's changes, or for an earlier MailCraft) names it, or one can't be read through: then
+    // a sweep takes it once those are gone.
+    let aside = if given_up.is_some() || !moved.is_empty() { named_by_kept_aside(path) } else { None };
+    if let (Some(n), Some((_, packs))) = (given_up, &aside)
+        && !packs.contains(&n)
+    {
+        pack::remove(&dir, n);
+    }
+    // And so do the content files the blocks moved out of, unless anything else names them.
+    if let Some((names, _)) = &aside {
+        for r in moved.iter().filter(|r| !live.contains_key(&r.hash) && !names.contains(&r.hash)) {
+            if let Some((_, file)) = blob_path(&dir, &r.hash)
+                && fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file())
+            {
+                let _ = fs::remove_file(&file);
+            }
+        }
+    }
     let gone: Vec<Digest> = st.live.keys().filter(|hash| !live.contains_key(*hash)).copied().collect();
     st.named_before.extend(gone);
     st.live = live;
@@ -3673,7 +4695,7 @@ fn compact(st: &mut State, path: &Path, mailbox: &Mailbox, keep: Option<Keep>, p
 fn compact_items<T: Serialize>(
     map: &BTreeMap<Id, Arc<T>>,
     coll: Coll,
-    out: &mut impl std::io::Write,
+    out: &mut impl index::Sink,
     entries: &mut BTreeMap<Id, Entry<T>>,
     live: &mut u64,
     records: &mut u32,
@@ -3702,8 +4724,37 @@ pub struct Swept {
 
 /// The content the mailbox file at `path` names, read from the file itself. `None` when the file
 /// isn't in a form that keeps content outside, or when it ends in what isn't a finished save
-/// (which may name content the rest doesn't).
-fn named_by(path: &Path) -> Result<Option<HashSet<Digest>>, String> {
+/// (which may name content the rest doesn't). With the content files, the packs of header blocks
+/// it names (#1376).
+fn named_by(path: &Path) -> Result<Option<(HashSet<Digest>, HashSet<u32>)>, String> {
+    let (mut named, mut packs) = (HashSet::new(), HashSet::new());
+    let read = each_named(path, |wire| {
+        named.extend(wire.hashes());
+        packs.extend(wire.pack());
+    })?;
+    Ok(read.map(|()| (named, packs)))
+}
+
+/// Where the header blocks the mailbox file at `path` names are in the packs beside it, read from
+/// the file itself, taken as what is known of them: for a file another program wrote since it was
+/// read here (#1376). Nothing is taken from a file that can't be read through.
+fn refresh_packs(path: &Path) {
+    let (mut at, mut named) = (HashMap::new(), None);
+    let read = each_named(path, |wire| {
+        let parts = wire.parts();
+        if let (Some(h), Some(loc)) = (parts.headers, parts.headers_at) {
+            at.insert(h.r.hash, loc);
+            named = named.max(Some(loc.pack));
+        }
+    });
+    if let Ok(Some(())) = read {
+        pack::refresh(&blob_dir(path), named, at);
+    }
+}
+
+/// Each message's content names in the mailbox file at `path`, given to `each` as they are read;
+/// `None` as for [`named_by`].
+fn each_named(path: &Path, mut each: impl FnMut(&WireParts)) -> Result<Option<()>, String> {
     let len = fs::metadata(path).map_err(|e| e.to_string())?.len();
     if is_index(path)? {
         if len > MAX_INDEX {
@@ -3714,20 +4765,20 @@ fn named_by(path: &Path) -> Result<Option<HashSet<Digest>>, String> {
             return Err(load_limit::TOO_MUCH.into());
         }
         let file = fs::File::open(path).map_err(|e| e.to_string())?;
-        let replayed = index::replay_within(std::io::BufReader::with_capacity(1 << 20, file), len, index::MAX_RECORDS, Some(&budget))?;
+        let replayed =
+            index::replay_within(std::io::BufReader::with_capacity(1 << 20, file), len, index::MAX_RECORDS, Some(&budget), &vault_for(path))?;
         if matches!(replayed.tail, Tail::Bytes(_)) {
             return Ok(None);
         }
         // Only a file that opens is believed about what it names.
         load_limit::read_json::<Mailbox>(&replayed.rest.as_ref().ok_or("no mailbox record")?.0, &budget).map_err(|e| e.to_string())?;
         let items: Vec<(&Key, &index::Item)> = replayed.items.iter().collect();
-        let mut named = HashSet::new();
         for parsed in fan_out(items.len(), |i| items.get(i).map(|(key, item)| parse_item(key, item, &budget))) {
             if let (Parsed::Message(_, Some(wire)), _) = parsed.flatten().ok_or("the mailbox file couldn't be read")?? {
-                named.extend(wire.hashes());
+                each(&wire);
             }
         }
-        return Ok(Some(named));
+        return Ok(Some(()));
     }
     // (Only the form with a content folder names any; its head says which form this is.)
     if crate::store_before::format_on_disk(path) != Some(SPLIT_VERSION) {
@@ -3740,7 +4791,8 @@ fn named_by(path: &Path) -> Result<Option<HashSet<Digest>>, String> {
     if head.version != SPLIT_VERSION {
         return Ok(None);
     }
-    Ok(Some(head.blobs.values().flat_map(WireParts::hashes).collect()))
+    head.blobs.values().for_each(each);
+    Ok(Some(()))
 }
 
 /// Mailbox files kept aside beside one, most looked into by a sweep; with more, nothing is
@@ -3748,7 +4800,8 @@ fn named_by(path: &Path) -> Result<Option<HashSet<Digest>>, String> {
 const MAX_KEPT_ASIDE: usize = 64;
 
 /// The files kept aside beside the mailbox file `file` whose names go on from its own with one of
-/// `families` ([`DAMAGED`], [`CHANGED`], [`FORMAT`]), at most [`MAX_ENTRIES`] looked at.
+/// `families` ([`DAMAGED`], [`CHANGED`], [`FORMAT`]), at most [`MAX_ENTRIES`] looked at. One a cloud
+/// drive put away is among them, by its stand-in ([`stood_in`]).
 fn kept_aside(file: &Path, families: &[&str]) -> Vec<PathBuf> {
     let (Some(parent), Some(stem)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else { return Vec::new() };
     let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
@@ -3758,56 +4811,124 @@ fn kept_aside(file: &Path, families: &[&str]) -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .take(MAX_ENTRIES)
-        .filter(|e| e.file_name().to_str().is_some_and(|n| prefixes.iter().any(|p| n.starts_with(p.as_str()))))
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                let n = stood_in(n).unwrap_or(n);
+                prefixes.iter().any(|p| n.starts_with(p.as_str()))
+            })
+        })
         .map(|e| e.path())
         .collect()
 }
 
+/// The name of the file that `name`, a cloud drive's stand-in (iCloud's `.<name>.icloud`), stands
+/// for: it is away, not gone, and what is in it isn't known.
+pub(crate) fn stood_in(name: &str) -> Option<&str> {
+    name.strip_prefix('.')?.strip_suffix(".icloud").filter(|n| !n.is_empty())
+}
+
+/// Whether `file` is such a stand-in.
+fn is_stand_in(file: &Path) -> bool {
+    file.file_name().and_then(|n| n.to_str()).and_then(stood_in).is_some()
+}
+
 /// Every content name that appears anywhere in the bytes `r` gives (a `"`, 64 lowercase hex
-/// digits, a `"`), damaged or not, read in pieces: what a damaged file may name.
-fn names_in(mut r: impl std::io::Read, into: &mut HashSet<Digest>) -> std::io::Result<()> {
+/// digits, a `"`), damaged or not, read in pieces: what a damaged file may name. With them, the
+/// packs (#1376) a name followed by a header block's place names (`,length,pack,offset]`).
+fn names_in(mut r: impl std::io::Read, into: &mut HashSet<Digest>, packs: &mut HashSet<u32>) -> std::io::Result<()> {
     const NAME: usize = 66;
-    let mut buf: Vec<u8> = Vec::with_capacity((1 << 20) + NAME);
+    let mut buf: Vec<u8> = Vec::with_capacity((1 << 20) + NAME + PLACE);
     let mut piece = vec![0u8; 1 << 20];
     loop {
         let n = index::fill(&mut r, &mut piece)?;
         buf.extend_from_slice(piece.get(..n).unwrap_or(&[]));
+        let last = n < piece.len();
         let mut i = 0;
         while let Some(window) = buf.get(i..i + NAME) {
+            // (A name the next piece may finish the place of waits for it.)
+            if !last && buf.len() < i + NAME + PLACE {
+                break;
+            }
             if window.first() == Some(&b'"')
                 && window.last() == Some(&b'"')
                 && let Some(hash) = window.get(1..NAME - 1).and_then(|h| std::str::from_utf8(h).ok()).and_then(Digest::parse)
             {
                 into.insert(hash);
+                packs.extend(pack_after(buf.get(i + NAME..).unwrap_or(&[])));
             }
             i += 1;
         }
-        if n < piece.len() {
+        if last {
             return Ok(());
         }
         // What may be the start of a name the next piece ends.
-        buf.drain(..buf.len().saturating_sub(NAME - 1));
+        buf.drain(..i);
     }
+}
+
+/// The most a header block's place after its name takes: `,` and three numbers of at most 20
+/// digits, `,`, `,` and `]`.
+const PLACE: usize = 64;
+
+/// The pack named by `,length,pack,offset]` at the start of `bytes`, as a record writes a
+/// header block's place after its name.
+fn pack_after(bytes: &[u8]) -> Option<u32> {
+    let mut rest = bytes.get(..PLACE.min(bytes.len()))?;
+    let mut numbers = [0u64; 3];
+    for (i, number) in numbers.iter_mut().enumerate() {
+        rest = rest.strip_prefix(b",")?;
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || digits > 20 {
+            return None;
+        }
+        *number = std::str::from_utf8(rest.get(..digits)?).ok()?.parse().ok()?;
+        rest = rest.get(digits..)?;
+        if i == 2 && rest.first() != Some(&b']') {
+            return None;
+        }
+    }
+    u32::try_from(numbers[1]).ok().filter(|n| *n > 0)
 }
 
 /// What the mailbox files kept aside beside `file` name (damaged, changed by somebody else, or of
 /// an earlier form), by the look of every byte of them: they may name content the mailbox no
 /// longer does, which someone may want back, or an older MailCraft may open. `None` when one of
-/// them can't be read through (or there are too many): then nothing is swept.
-fn named_by_kept_aside(file: &Path) -> Option<HashSet<Digest>> {
+/// them can't be read through (a cloud drive put it away), or there are too many: then nothing is
+/// swept. With the content names, the packs of header blocks they name.
+fn named_by_kept_aside(file: &Path) -> Option<(HashSet<Digest>, HashSet<u32>)> {
     let kept = kept_aside(file, &[DAMAGED, CHANGED, FORMAT, crate::store_before::BEFORE, crate::store_before::AFTER]);
-    if kept.len() > MAX_KEPT_ASIDE {
+    if kept.len() > MAX_KEPT_ASIDE || kept.iter().any(|p| is_stand_in(p)) {
         return None;
     }
-    let mut named = HashSet::new();
+    let (mut named, mut packs) = (HashSet::new(), HashSet::new());
+    let sealed = seal::of_file(file).is_some();
     for path in kept {
-        let (f, len) = open_plain(&path)?;
+        let (mut f, len) = open_plain(&path)?;
         if len > MAX_INDEX {
             return None;
         }
-        names_in(std::io::BufReader::new(f).take(len), &mut named).ok()?;
+        let mut head = [0u8; seal::HEADER_LEN as usize];
+        let got = index::fill(&mut f, &mut head).ok()?;
+        let head = seal::Header::read(head.get(..got).unwrap_or(&[]));
+        // (Of the other form than the mailbox: what it names is in another folder.)
+        if head.is_some() != sealed {
+            continue;
+        }
+        if let Some(head) = head {
+            let vault = seal::of_file(file).filter(|v| head.as_ref().is_ok_and(|h| v.fits(h)))?;
+            // What can't be decrypted may name anything: then nothing goes.
+            let whole = index::each_payload(std::io::BufReader::new(f), len, &vault, &head.ok()?, |payload| {
+                let _ = names_in(payload, &mut named, &mut packs);
+            });
+            if !whole.ok()? {
+                return None;
+            }
+            continue;
+        }
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).ok()?;
+        names_in(std::io::BufReader::new(f).take(len), &mut named, &mut packs).ok()?;
     }
-    Some(named)
+    Some((named, packs))
 }
 
 /// The content `refs` names was let go of by messages of the mailbox at `path` in its state
@@ -3831,7 +4952,7 @@ fn forget_with_cap(path: &Path, rev: u64, refs: impl IntoIterator<Item = Content
     let mut left_over = 0usize;
     for r in refs {
         if forgetting.len() < cap {
-            forgetting.push((rev, Digest(r.sha256)));
+            forgetting.push((rev, Ref::from_model(&r)));
         } else {
             left_over = left_over.saturating_add(1);
         }
@@ -3848,19 +4969,23 @@ pub(crate) fn forget_with_cap_for_test(path: &Path, rev: u64, refs: Vec<ContentR
 /// ([`forget_when_saved`]) that nothing names any more is removed from disk now. What was removed.
 pub fn forget_due(path: &Path, rev: u64) -> Swept {
     let shared = shared(path);
-    let due: HashSet<Digest> = {
+    let due_refs: Vec<Ref> = {
         let mut forgetting = lock(&shared.forgetting);
-        let due = forgetting.iter().filter(|(at, _)| *at <= rev).map(|(_, d)| *d).collect();
+        let due = forgetting.iter().filter(|(at, _)| *at <= rev).map(|(_, r)| *r).collect();
         forgetting.retain(|(at, _)| *at > rev);
         due
     };
+    let due: HashSet<Digest> = due_refs.iter().map(|r| r.hash).collect();
     let mut swept = Swept::default();
     if due.is_empty() {
         return swept;
     }
     let mut st = lock(&shared.state);
     let file = resolve(path);
-    let Some(kept_aside) = named_by_kept_aside(&file) else { return swept };
+    if vault_of(&file).is_err() {
+        return swept;
+    }
+    let Some((kept_aside, _)) = named_by_kept_aside(&file) else { return swept };
     let known = st.disk.as_ref().is_some_and(Disk::appendable) && st.stamp.as_ref().is_some_and(|s| s.still(&file));
     // (A file read as a stream is of the one-file form, which names no content and can be
     // gigabytes: it is not read through again.)
@@ -3869,7 +4994,7 @@ pub fn forget_due(path: &Path, rev: u64) -> Swept {
     } else if st.streamed {
         None
     } else {
-        named_by(&file).ok().flatten()
+        named_by(&file).ok().flatten().map(|(named, _)| named)
     };
     // Without knowing what the file names, nothing goes: the sweep looks again later.
     let Some(mut named) = named else { return swept };
@@ -3880,8 +5005,26 @@ pub fn forget_due(path: &Path, rev: u64) -> Swept {
     named.extend(lock(&shared.held).kept_where(own));
     named.extend(lock(&shared.ahead).keys().copied());
     let dir = blob_dir(&file);
+    // A header block in a pack that nothing names any more has its bytes written over where they
+    // are (#1376): the space comes back with the next fresh pack, the lines go now. Only when what
+    // the file names is known here, every block it names in a pack among it.
+    if known {
+        let packed: HashSet<Digest> = st
+            .disk
+            .iter()
+            .flat_map(|d| d.messages.values())
+            .filter_map(|m| m.parts.headers.filter(|_| m.parts.headers_at.is_some()))
+            .map(|p| p.r.hash)
+            .collect();
+        let unnamed: Vec<Ref> = due_refs.iter().filter(|r| !named.contains(&r.hash) && !packed.contains(&r.hash)).copied().collect();
+        for r in pack::wipe(&dir, &unnamed) {
+            swept.removed += 1;
+            swept.bytes = swept.bytes.saturating_add(r.len);
+        }
+    }
     for hash in due.difference(&named) {
         let Some((_, stale)) = blob_path(&dir, hash) else { continue };
+
         // Only a plain file of ours: a link is never followed.
         let Ok(meta) = fs::symlink_metadata(&stale) else { continue };
         if meta.file_type().is_file() && fs::remove_file(&stale).is_ok() {
@@ -3910,9 +5053,11 @@ pub fn sweep(path: &Path, grace: Duration) -> Result<Swept, String> {
     let mut st = lock(&shared.state);
     st.swept = Some(Instant::now());
     let file = resolve(path);
+    // (Nothing beside an encrypted mailbox whose key isn't here is touched.)
+    vault_of(&file).map_err(|e| format!("{}: {e}", path.display()))?;
     let dir = blob_dir(&file);
     // What a file kept aside names may be wanted back: it stays.
-    let Some(kept_aside) = named_by_kept_aside(&file) else {
+    let Some((kept_aside, aside_packs)) = named_by_kept_aside(&file) else {
         log::info!("{}: not sweeping its content folder: a mailbox file kept beside it couldn't be read through", path.display());
         return Ok(Swept::default());
     };
@@ -3921,18 +5066,27 @@ pub fn sweep(path: &Path, grace: Duration) -> Result<Swept, String> {
     // (A file read as a stream is of the one-file form, which names no content and can be
     // gigabytes: it is not read through again.)
     let named = if known {
-        Some(st.live.keys().copied().collect())
+        let packs = st.disk.iter().flat_map(|d| d.messages.values()).filter_map(|m| m.parts.headers_at.map(|at| at.pack)).collect();
+        Some((st.live.keys().copied().collect(), packs))
     } else if st.streamed {
         None
     } else {
         named_by(&file).map_err(|e| format!("{}: {e}", path.display()))?
     };
-    let Some(mut named) = named else { return Ok(Swept::default()) };
+    let Some((mut named, mut packs)) = named else { return Ok(Swept::default()) };
     named.extend(kept_aside);
+    // (And the pack in use, which an opening may have written into before any save names it.)
+    packs.extend(pack::current(&dir));
     // What a message still in memory keeps on disk stays, though the file no longer names it.
     named.extend(st.pins.kept());
     named.extend(lock(&shared.held).kept());
     named.extend(lock(&shared.ahead).keys().copied());
+    // From here on, as the files are called on disk.
+    let count = named.len();
+    let named: HashSet<Digest> = named.iter().filter_map(|hash| disk_name(&dir, hash)).collect();
+    if named.len() != count {
+        return Ok(Swept::default());
+    }
     let now = SystemTime::now();
     // A time in the future is no age at all.
     let old = |meta: &fs::Metadata| meta.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= grace);
@@ -3971,6 +5125,16 @@ pub fn sweep(path: &Path, grace: Duration) -> Result<Swept, String> {
             } else if !stale {
                 swept.kept += 1;
             }
+        }
+    }
+    // Packs of header blocks nothing names (#1376): one a whole rewrite gave up, or that one cut
+    // short left. Not one a file kept aside names (after damage, another writer's changes, or for
+    // an earlier MailCraft).
+    packs.extend(aside_packs);
+    for (n, stale) in pack::on_disk(&dir) {
+        let Ok(meta) = fs::symlink_metadata(&stale) else { continue };
+        if !packs.contains(&n) && old(&meta) {
+            remove(&stale, &meta, &mut swept);
         }
     }
     // Temporary files of the mailbox file itself.

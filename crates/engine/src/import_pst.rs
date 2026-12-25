@@ -248,8 +248,7 @@ fn open_path(path: &str) -> Result<std::io::BufReader<std::fs::File>, CmdError> 
 /// The keys of every message and contact brought in from a .pst file ([`PST_ITEM_HEADER`],
 /// [`Contact::imported`]).
 pub fn known_keys(mb: &Mailbox) -> HashSet<String> {
-    let messages =
-        mb.messages.values().filter_map(|m| m.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(PST_ITEM_HEADER)).map(|(_, v)| v.clone()));
+    let messages = mb.messages.values().filter_map(|m| m.header(PST_ITEM_HEADER).map(str::to_string));
     messages.chain(known_plans_and_people(mb)).collect()
 }
 
@@ -378,6 +377,7 @@ impl Spiller {
                 let digest = crate::store::Digest::of(&a.data);
                 match crate::store::stash(path, &digest, &a.data) {
                     Ok(r) => {
+                        crate::store::note_kept_meeting(a);
                         a.kept = Some(r);
                         a.data = std::sync::Arc::default();
                     }
@@ -947,9 +947,9 @@ pub fn categories(xml: &str) -> Vec<(String, Rgb)> {
         if !tag.starts_with(char::is_whitespace) {
             continue;
         }
-        let Some(name) = attribute(tag, "name").and_then(|n| mailcraft_model::clean_name(&n)) else { continue };
+        let Some(name) = attribute(tag, "name").and_then(|n| mailcraft_model::remote::category_name(&n)) else { continue };
         let color = attribute(tag, "color").and_then(|c| c.trim().parse::<i64>().ok()).and_then(mailcraft_model::preset_category_color);
-        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+        if !out.iter().any(|(n, _)| mailcraft_model::sync::same_category(n, &name)) {
             out.push((name, color.unwrap_or(mailcraft_model::GREY_CATEGORY)));
         }
         if out.len() >= MAX_CATEGORIES {
@@ -1046,8 +1046,10 @@ fn calendar_place(s: &Session, v: &Value) -> Result<Option<Id>, CmdError> {
         Some(Value::Number(n)) => {
             let id = n.as_u64().ok_or_else(|| crate::cmd::bad("`places.calendar` is a calendar id or \"new\""))?;
             let calendar = s.mailbox.calendar(id).ok_or_else(|| failed!("no calendar with id {id}", id = id))?;
-            if !calendar.origin.is_local() {
-                return Err(fail("a .pst file is imported into a calendar on this computer only, never an account on a server"));
+            if !calendar.is_own() {
+                return Err(fail(
+                    "a .pst file is imported into a calendar of your own on this computer only, never an account on a server or a subscribed calendar",
+                ));
             }
             Ok(Some(id))
         }
@@ -1185,12 +1187,8 @@ impl Running {
     fn own_folder(&mut self, s: &mut Session, name: &str) -> Result<Id, CmdError> {
         let mb = &s.mailbox;
         let prefix = format!("{}:", self.identity);
-        let holding: HashSet<Id> = mb
-            .messages
-            .values()
-            .filter(|m| m.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(PST_ITEM_HEADER) && v.starts_with(&prefix)))
-            .map(|m| m.folder)
-            .collect();
+        let holding: HashSet<Id> =
+            mb.messages.values().filter(|m| m.header_values(PST_ITEM_HEADER).any(|v| v.starts_with(&prefix))).map(|m| m.folder).collect();
         let made_before = s.pst_tops.get(&self.identity).copied();
         for n in 1..100u32 {
             let candidate = if n == 1 { name.to_string() } else { format!("{name} ({n})") };
@@ -1311,7 +1309,7 @@ impl Running {
         }
         let prefix = format!("{}:", self.identity);
         let earlier = s.mailbox.events.values().find(|e| e.imported.starts_with(&prefix)).map(|e| e.calendar);
-        if let Some(id) = earlier.filter(|id| s.mailbox.calendar(*id).is_some_and(|c| c.origin.is_local())) {
+        if let Some(id) = earlier.filter(|id| s.mailbox.calendar(*id).is_some_and(|c| c.is_own())) {
             self.calendar = Some(id);
             return Ok(id);
         }
@@ -1466,7 +1464,7 @@ fn put(s: &mut Session, run: &mut Running, batch: Batch) -> Result<usize, CmdErr
             e.calendar = run.calendar(s, &batch.calendar_name)?;
         }
         // (Gone while the file was read: an event never falls to another, perhaps a server's.)
-        if !s.mailbox.calendar(e.calendar).is_some_and(|c| c.origin.is_local()) {
+        if !s.mailbox.calendar(e.calendar).is_some_and(|c| c.is_own()) {
             return Err(fail("the calendar the .pst file was being imported into was removed: the import stopped"));
         }
         let id = s.mailbox.add_event(e).map_err(|e| fail(e.to_string()))?;
@@ -1575,10 +1573,20 @@ pub fn end_staged(s: &mut Session) {
 #[cfg(not(target_arch = "wasm32"))]
 fn write_report(s: &Session, report: &Report) -> Option<String> {
     use std::io::Write;
-    let dir = s.path.as_ref()?.parent()?.to_path_buf();
+    // (Not beside an encrypted mailbox, whose folders' and messages' names it would tell.)
+    if !matches!(crate::store::sealed_id(s.path.as_ref()?), Ok(None)) {
+        return None;
+    }
+    // (Beside the file itself, not a link to it: where its encryption finds it.)
+    let file = crate::store::resolve(s.path.as_ref()?);
+    let dir = file.parent()?.to_path_buf();
     let when = mailcraft_time::format_iso_utc(s.now());
     let stem: String = folder_name(&report.file).chars().take(REPORT_NAME_CHARS).collect();
-    let text = report.to_text(&when);
+    let mut text = report.to_text(&when);
+    // (For [`reports_beside`]: a folder may hold more than one mailbox.)
+    if let Some(name) = file.file_name().and_then(|n| n.to_str()).filter(|n| !n.contains(char::is_control)) {
+        text.push_str(&format!("{MAILBOX}{name}\n"));
+    }
     for n in 1..=100u32 {
         let more = if n == 1 { String::new() } else { format!(" ({n})") };
         let name = crate::opening::export_name_or(&format!("{stem} import report {}{more}", when.replace(':', "-")), "txt", "pst import report");
@@ -1594,6 +1602,84 @@ fn write_report(s: &Session, report: &Report) -> Option<String> {
         }
     }
     None
+}
+
+/// How the last line of a report begins, which says whose it is: the mailbox file's name follows.
+#[cfg(not(target_arch = "wasm32"))]
+const MAILBOX: &str = "Mailbox file: ";
+
+/// What [`reports_beside`] found.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct Reports {
+    /// This mailbox's; and any that a cloud drive put away, by its stand-in: whose it is can't be seen.
+    pub(crate) ours: Vec<std::path::PathBuf>,
+    /// Those that may be another mailbox's, or this one's by a name it had before.
+    pub(crate) unsure: Vec<std::path::PathBuf>,
+}
+
+/// The reports [`write_report`] left beside the mailbox file `file`: called as it calls them, and
+/// beginning as it begins them. With another mailbox in the folder, one that doesn't say whose it is
+/// (those of released versions don't) may be the other's. One that names another mailbox is that
+/// one's while it is there; with none of that name, either may have been renamed since.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reports_beside(file: &std::path::Path) -> Reports {
+    use std::io::{Read as _, Seek as _};
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let begins = |path: &std::path::Path| {
+        let mut head = [0u8; report::BEGINS.len()];
+        crate::io::regular_file(path).is_ok_and(|mut f| f.read_exact(&mut head).is_ok()) && head == *report::BEGINS.as_bytes()
+    };
+    let named = |name: &str| name.contains(" import report ") && name.ends_with(".txt");
+    // (Whether it is this mailbox's; `None` where it doesn't say, or names one that isn't there.)
+    let its_own = |path: &std::path::Path| -> Option<bool> {
+        let mut end = Vec::new();
+        let read = crate::io::regular_file(path).ok().and_then(|mut f| {
+            let len = f.metadata().ok()?.len();
+            f.seek(std::io::SeekFrom::Start(len.saturating_sub(4096))).ok()?;
+            f.take(4096).read_to_end(&mut end).ok()
+        });
+        let end = String::from_utf8_lossy(&end);
+        read?;
+        let name = end.lines().last().and_then(|l| l.strip_prefix(MAILBOX))?;
+        if file.file_name().is_some_and(|f| f == name) {
+            return Some(true);
+        }
+        // (A name alone: the report may say anything.)
+        let there = std::path::Path::new(name).file_name().is_some_and(|f| f == name)
+            && [name.to_string(), format!(".{name}.icloud")].iter().any(|n| std::fs::symlink_metadata(parent.join(n)).is_ok());
+        there.then_some(false)
+    };
+    let backups = crate::cmd::graph_switch::backups_of(file);
+    let is_other = |name: &std::ffi::OsStr| {
+        std::path::Path::new(name).extension().is_some_and(|x| x == crate::io::MAILBOX_EXT)
+            && file.file_name() != Some(name)
+            && !backups.iter().any(|b| b.file_name() == Some(name))
+    };
+    let mut others = false;
+    let mut found = Vec::new();
+    let mut out = Reports::default();
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten().take(100_000) {
+        let name = entry.file_name();
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        others |= is_other(&name);
+        if name.to_str().and_then(crate::store::stood_in).is_some_and(named) {
+            out.ours.push(entry.path());
+        } else if name.to_str().is_some_and(named) && begins(&entry.path()) {
+            found.push(entry.path());
+        }
+    }
+    for path in found {
+        match its_own(&path) {
+            _ if !others => out.ours.push(path),
+            Some(true) => out.ours.push(path),
+            Some(false) => {}
+            None => out.unsure.push(path),
+        }
+    }
+    out
 }
 
 /// Most characters of the file's name in its report's name, so that "import report" and the

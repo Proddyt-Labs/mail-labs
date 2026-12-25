@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Each account's contacts apart (#631).
 
+use mailcraft_model::contact_sync::ContactFolder;
 use mailcraft_model::remote::{ContactsDownload, RemoteContact};
 use mailcraft_model::{Account, AccountChoice, AccountKind, Id, Labeled};
 use serde_json::{Value, json};
@@ -33,7 +34,7 @@ fn from_server(s: &mut Session, account: Id, id: &str, name: &str) -> Id {
         emails: vec![Labeled::new("work", format!("{id}@example.org"))],
         ..Default::default()
     };
-    merge_contacts(&mut s.mailbox, &ContactsDownload { account, email, complete: true, contacts: vec![contact] }).unwrap();
+    merge_contacts(&mut s.mailbox, &ContactsDownload { account, email, complete: true, contacts: vec![contact], ..Default::default() }).unwrap();
     s.mailbox.contacts.values().find(|c| c.display_name == name).unwrap().id
 }
 
@@ -116,7 +117,7 @@ fn an_account_that_goes_leaves_every_account_shown() {
 fn another_mailbox_starts_on_every_account() {
     let (mut s, work, ..) = session();
     run(&mut s, "view.peopleAccount", json!({"value": work}));
-    s.replace_mailbox(crate::sample::mailbox(NOW, 0));
+    s.replace_mailbox(crate::sample::mailbox(NOW, 0), None);
     assert_eq!(s.view.people_account, AccountChoice::All);
 }
 
@@ -133,17 +134,35 @@ fn the_selected_contact_stays_selected_only_where_it_is_listed() {
 }
 
 #[test]
-fn a_new_contact_stays_on_this_computer_and_the_list_moves_to_show_it() {
-    let (mut s, work, ..) = session();
+fn a_new_contact_goes_where_the_list_is_or_where_it_is_told_and_the_list_shows_it() {
+    let (mut s, work, home, ..) = session();
+    let main = |s: &Session, account: Id| s.mailbox.main_contact_folder(account).unwrap();
+    // The account the list shows (#1917, C8).
     run(&mut s, "view.peopleAccount", json!({"value": work}));
     let made = run(&mut s, "people.new", json!({"first": "Noor", "email": "noor@example.org"}))["id"].as_u64().unwrap();
-    assert!(s.mailbox.contact(made).unwrap().origin.is_local());
-    assert_eq!((shown_account(&s), s.sel.contact), (AccountChoice::Here, Some(made)));
-    assert!(sorted(&s, "").contains(&made));
-    // With every account shown, it is in the list already.
+    let c = s.mailbox.contact(made).unwrap();
+    assert_eq!((c.folder, c.origin.account), (main(&s, work), work));
+    assert_eq!((shown_account(&s), s.sel.contact), (AccountChoice::Account(work), Some(made)));
+    // With every account shown, the folder last used; it is in the list already.
     run(&mut s, "view.peopleAccount", json!({"value": "all"}));
-    run(&mut s, "people.new", json!({"first": "Oren"}));
-    assert_eq!(shown_account(&s), AccountChoice::All);
+    let oren = run(&mut s, "people.new", json!({"first": "Oren"}))["id"].as_u64().unwrap();
+    assert_eq!((s.mailbox.contact(oren).unwrap().folder, shown_account(&s)), (main(&s, work), AccountChoice::All));
+    // Told: another account's, or this computer, and the list moves to show it.
+    let homes = main(&s, home);
+    let there = run(&mut s, "people.new", json!({"first": "Pia", "folder": homes}))["id"].as_u64().unwrap();
+    assert_eq!(s.mailbox.contact(there).unwrap().origin.account, home);
+    let local = run(&mut s, "people.new", json!({"first": "Quin", "folder": 0}))["id"].as_u64().unwrap();
+    assert!(s.mailbox.contact(local).unwrap().origin.is_local());
+    assert_eq!((shown_account(&s), s.sel.contact), (AccountChoice::All, Some(local)));
+    run(&mut s, "view.peopleAccount", json!({"value": work}));
+    run(&mut s, "people.new", json!({"first": "Rae", "folder": 0}));
+    assert_eq!(shown_account(&s), AccountChoice::Here);
+    // The list on this computer: a new one is kept here.
+    let kept = run(&mut s, "people.new", json!({"first": "Sol"}))["id"].as_u64().unwrap();
+    assert_eq!(s.mailbox.contact(kept).unwrap().folder, 0);
+    for wrong in [json!(-1), json!("x"), json!(987_654), json!(1.5)] {
+        assert!(s.run("people.new", &json!({"first": "T", "folder": wrong})).is_err(), "{wrong}");
+    }
 }
 
 #[test]
@@ -179,8 +198,9 @@ fn an_imported_card_is_shown_on_this_computer() {
 #[test]
 fn a_merge_shows_the_contact_it_keeps() {
     let (mut s, work, ..) = session();
-    let one = run(&mut s, "people.new", json!({"first": "Rowan", "email": "rowan@example.org"}))["id"].as_u64().unwrap();
-    let two = run(&mut s, "people.new", json!({"first": "Rowan", "last": "Twice", "email": "rowan@example.org"}))["id"].as_u64().unwrap();
+    let one = run(&mut s, "people.new", json!({"first": "Rowan", "email": "rowan@example.org", "folder": 0}))["id"].as_u64().unwrap();
+    let two =
+        run(&mut s, "people.new", json!({"first": "Rowan", "last": "Twice", "email": "rowan@example.org", "folder": 0}))["id"].as_u64().unwrap();
     run(&mut s, "people.select", json!({"id": null}));
     run(&mut s, "view.peopleAccount", json!({"value": work}));
     run(&mut s, "people.merge", json!({"keep": one, "others": [two]}));
@@ -300,11 +320,82 @@ fn undoing_a_new_contact_puts_the_list_back_on_the_account() {
     let (mut s, work, _, at_work, _) = session();
     run(&mut s, "view.peopleAccount", json!({"value": work}));
     run(&mut s, "people.select", json!({"id": at_work}));
-    let made = run(&mut s, "people.new", json!({"first": "Noor"}))["id"].as_u64().unwrap();
+    let made = run(&mut s, "people.new", json!({"first": "Noor", "folder": 0}))["id"].as_u64().unwrap();
     assert_eq!(shown_account(&s), AccountChoice::Here);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.mailbox.contact(made).is_none());
     assert_eq!((shown_account(&s), s.sel.contact), (AccountChoice::Account(work), Some(at_work)));
     run(&mut s, "edit.redo", json!({}));
     assert_eq!((shown_account(&s), s.sel.contact), (AccountChoice::Here, Some(made)));
+}
+
+#[test]
+fn the_accounts_with_contacts_go_in_the_folder_panes_order() {
+    // #775: they went in the order the accounts were added, whatever the folder pane showed.
+    let (mut s, work, home, ..) = session();
+    run(&mut s, "account.move", json!({"id": home, "before": work}));
+    assert_eq!(contact_accounts(&s.mailbox), [home, work]);
+}
+
+/// With All accounts shown and no contacts folder used before, a new contact goes to the first
+/// account down the folder pane that keeps contacts (#775): it went to the one added first.
+#[test]
+fn a_new_contact_with_nothing_to_go_by_goes_to_the_first_account_down_the_folder_pane() {
+    let (mut s, work, home, ..) = session();
+    run(&mut s, "account.move", json!({"id": home, "before": work}));
+    assert_eq!((shown_account(&s), s.mailbox.contact_place), (AccountChoice::All, None));
+    let made = run(&mut s, "people.new", json!({"first": "Noor"}))["id"].as_u64().unwrap();
+    assert_eq!(s.mailbox.contact(made).unwrap().origin.account, home);
+}
+
+/// An account whose contacts come from a contacts server (CardDAV, #209) goes in the folder
+/// pane's order too. A new contact with nothing to go by passes over it while its address books
+/// may only be read, to the next account down the pane.
+#[test]
+fn an_account_on_a_contacts_server_goes_in_the_folder_panes_order_too() {
+    let (mut s, work, home, ..) = session();
+    s.dav_enabled = true;
+    let bo = imap(&mut s);
+    run(&mut s, "account.davSet", json!({"id": bo, "contactHomes": ["https://dav.example.org/card/bo/"]}));
+    let id = s.mailbox.alloc_id();
+    let book = "https://dav.example.org/card/bo/people/";
+    s.mailbox.contact_folders.push(ContactFolder { id, account: bo, name: "People".into(), remote: book.into(), ..Default::default() });
+    run(&mut s, "account.move", json!({"id": bo, "before": work}));
+    assert_eq!(contact_accounts(&s.mailbox), [bo, work, home]);
+    assert_eq!((shown_account(&s), s.mailbox.contact_place), (AccountChoice::All, None));
+    let made = run(&mut s, "people.new", json!({"first": "Noor"}))["id"].as_u64().unwrap();
+    assert_eq!(s.mailbox.contact(made).unwrap().origin.account, work);
+}
+
+/// On this computer stays chosen beside a JMAP account once its server has listed an address
+/// book: its contacts are read from its server too.
+#[test]
+fn this_computer_stays_chosen_beside_a_jmap_account_with_an_address_book() {
+    let mut s = Session::at(crate::sample::mailbox(NOW, 0), NOW, 0);
+    let jmap = json!({"email": "jo@example.org", "kind": "jmap", "jmap": {"session": "https://jmap.example.org/jmap/session", "bearer": true}});
+    let jo = run(&mut s, "account.add", jmap)["id"].as_u64().unwrap();
+    from_server(&mut s, jo, "j1", "Jo Jmap");
+    run(&mut s, "view.peopleAccount", json!({"value": "here"}));
+    assert_eq!(shown_account(&s), AccountChoice::Here);
+}
+
+/// Whether On this computer can stay chosen is asked of every contact the list counts, so it
+/// takes one pass over the accounts, however many a mailbox file holds (up to 1,000; the window
+/// adds 50): here the one that keeps contacts comes last.
+#[test]
+fn on_this_computer_is_asked_in_one_pass_over_the_accounts() {
+    let mut s = Session::empty();
+    let ms = add(&mut s, "ms@example.org");
+    let kept = s.mailbox.account(ms).unwrap().clone();
+    s.mailbox.accounts.retain(|a| a.id != ms);
+    for i in 0..999 {
+        s.mailbox.add_account(Account { email: format!("u{i}@example.org"), kind: AccountKind::Imap, ..Default::default() });
+    }
+    s.mailbox.add_account(Account { email: "ms@example.org".into(), ..kept });
+    run(&mut s, "view.peopleAccount", json!({"value": "here"}));
+    let started = std::time::Instant::now();
+    for _ in 0..60_000 {
+        assert_eq!(shown_account(&s), AccountChoice::Here);
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
 }

@@ -43,7 +43,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use mailcraft_ui_egui::data_removal::{DataWipe, Why, WipeReport};
+use mailcraft_ui_egui::data_removal::{Area, DataWipe, Why, WipeProgress, WipeReport};
 
 /// Folders deeper than this are not walked (a mailbox's content folder is two deep).
 const MAX_DEPTH: usize = 64;
@@ -135,6 +135,10 @@ pub struct Wipe {
 
 impl DataWipe for Wipe {
     fn erase(&self, mailbox: Option<&Path>) -> WipeReport {
+        self.erase_reporting(mailbox, &WipeProgress::default())
+    }
+
+    fn erase_reporting(&self, mailbox: Option<&Path>, progress: &WipeProgress) -> WipeReport {
         begin();
         if let Some(pictures) = &self.pictures {
             pictures.stop();
@@ -143,18 +147,26 @@ impl DataWipe for Wipe {
         if let Some(logger) = crate::logging::current() {
             logger.no_file();
         }
-        let report = erase(&self.roots, mailbox);
+        let report = erase_reporting(&self.roots, mailbox, progress);
         log::info!("MailCraft's data was removed from this computer ({} entries, {} problems)", report.removed, report.failed.len());
         report
     }
 }
 
 /// Remove everything under `roots`; `mailbox` is the file the window had open.
+#[cfg(test)]
 pub fn erase(roots: &Roots, mailbox: Option<&Path>) -> WipeReport {
+    erase_reporting(roots, mailbox, &WipeProgress::default())
+}
+
+/// [`DataWipe::erase`]'s work, telling `progress` which part is being removed and how many entries are gone.
+pub fn erase_reporting(roots: &Roots, mailbox: Option<&Path>, progress: &WipeProgress) -> WipeReport {
     let mut report = WipeReport::default();
     let mut budget = MAX_ENTRIES;
+    // (While it is there: once a link is gone, where it led can't be told.)
+    let led_to = mailbox.map(mailcraft_engine::store::convert::file_of);
     for root in &roots.list {
-        clear(root, &mut report, &mut budget);
+        clear(root, &mut report, &mut budget, progress);
     }
     // Only when what was in them is gone: `remove_dir` takes an empty folder and nothing else.
     for parent in &roots.parents {
@@ -162,13 +174,13 @@ pub fn erase(roots: &Roots, mailbox: Option<&Path>) -> WipeReport {
             let _ = fs::remove_dir(&parent.path);
         }
     }
-    if let Some(file) = mailbox
+    if let Some(file) = led_to.as_deref()
         && !inside(file, roots.settings.as_deref())
     {
         // The file, and what sits beside it (its content folder and word index): all private
         // mail, all left, all said.
         report.left.push((file.display().to_string(), Why::KeptByOwner));
-        for beside in [mailcraft_engine::store::blob_dir(file), mailcraft_engine::store::words_file(file)] {
+        for beside in mailcraft_engine::store::parts_beside(file) {
             if fs::symlink_metadata(&beside).is_ok() {
                 report.left.push((beside.display().to_string(), Why::KeptByOwner));
             }
@@ -199,6 +211,26 @@ fn tier(name: &str, is_dir: bool) -> u8 {
     }
 }
 
+/// What the window says is being removed while `path`, one of `root`'s entries of this `tier`,
+/// goes.
+fn area_of(root: &Root, tier: u8, path: &Path) -> Area {
+    if root.name == "Attachments" {
+        return Area::Opened;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    match tier {
+        0 => Area::Mailbox,
+        1 if name.ends_with(".words") => Area::WordIndex,
+        1 => Area::Content,
+        _ => match name {
+            "logs" => Area::Logs,
+            crate::picture_cache::FOLDER => Area::Pictures,
+            "updates" => Area::Updates,
+            _ => Area::Settings,
+        },
+    }
+}
+
 /// Whether `root` is a folder this module will remove from: absolute, named as it must be, with
 /// no `..` in it, a real folder and no link.
 fn checked(root: &Root) -> Result<(), Option<Why>> {
@@ -219,7 +251,7 @@ fn checked(root: &Root) -> Result<(), Option<Why>> {
 }
 
 /// Remove what is in `root` (and the folder, when `root.itself`).
-fn clear(root: &Root, report: &mut WipeReport, budget: &mut usize) {
+fn clear(root: &Root, report: &mut WipeReport, budget: &mut usize, progress: &WipeProgress) {
     match checked(root) {
         Ok(()) => {}
         Err(why) => {
@@ -256,14 +288,18 @@ fn clear(root: &Root, report: &mut WipeReport, budget: &mut usize) {
             continue;
         }
         let before = report.failed.len();
-        remove_entry(&root.path, &path, 0, report, budget);
+        progress.enter(area_of(root, tier, &path));
+        remove_entry(&root.path, &path, 0, report, budget, progress);
         if tier == 0 && report.failed.len() > before {
             mailbox_stays = true;
         }
     }
     if root.itself {
         match fs::remove_dir(&root.path) {
-            Ok(()) => report.removed += 1,
+            Ok(()) => {
+                report.removed += 1;
+                progress.counted();
+            }
             // (Something in it could not go: said above.)
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -277,7 +313,7 @@ fn clear(root: &Root, report: &mut WipeReport, budget: &mut usize) {
 
 /// Remove `path`, which lies in `root`: a file or a link is removed itself, a folder with what
 /// is in it.
-fn remove_entry(root: &Path, path: &Path, depth: usize, report: &mut WipeReport, budget: &mut usize) {
+fn remove_entry(root: &Path, path: &Path, depth: usize, report: &mut WipeReport, budget: &mut usize, progress: &WipeProgress) {
     if *budget == 0 {
         if report.failed.last().is_none_or(|(_, why)| *why != Why::TooMany) {
             report.failed.push((root.display().to_string(), Why::TooMany));
@@ -306,7 +342,7 @@ fn remove_entry(root: &Path, path: &Path, depth: usize, report: &mut WipeReport,
         // The link itself; never what it leads to. (A link to a folder is removed with
         // `remove_dir` on Windows.)
         let gone = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
-        done(gone, path, report);
+        done(gone, path, report, progress);
     } else if meta.is_dir() {
         if depth >= MAX_DEPTH {
             report.failed.push((path.display().to_string(), Why::TooDeep));
@@ -316,14 +352,14 @@ fn remove_entry(root: &Path, path: &Path, depth: usize, report: &mut WipeReport,
             Ok(entries) => {
                 for entry in entries {
                     match entry {
-                        Ok(entry) => remove_entry(root, &entry.path(), depth + 1, report, budget),
+                        Ok(entry) => remove_entry(root, &entry.path(), depth + 1, report, budget, progress),
                         Err(e) => report.failed.push((path.display().to_string(), Why::Io(e.to_string()))),
                     }
                 }
             }
             Err(e) => report.failed.push((path.display().to_string(), Why::Io(e.to_string()))),
         }
-        done(fs::remove_dir(path), path, report);
+        done(fs::remove_dir(path), path, report, progress);
     } else {
         #[allow(unused_mut)]
         let mut gone = fs::remove_file(path);
@@ -338,13 +374,16 @@ fn remove_entry(root: &Path, path: &Path, depth: usize, report: &mut WipeReport,
                 gone = fs::remove_file(path);
             }
         }
-        done(gone, path, report);
+        done(gone, path, report, progress);
     }
 }
 
-fn done(result: std::io::Result<()>, path: &Path, report: &mut WipeReport) {
+fn done(result: std::io::Result<()>, path: &Path, report: &mut WipeReport, progress: &WipeProgress) {
     match result {
-        Ok(()) => report.removed += 1,
+        Ok(()) => {
+            report.removed += 1;
+            progress.counted();
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => report.failed.push((path.display().to_string(), Why::Io(e.to_string()))),
     }

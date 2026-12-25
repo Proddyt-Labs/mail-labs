@@ -36,9 +36,9 @@
 
     <Icon Id="MailcraftIcon.ico" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="MailcraftIcon.ico" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/UCS-Care-Group/mailcraft" />
-    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/UCS-Care-Group/mailcraft" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/UCS-Care-Group/mailcraft/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/UCSLabs/mailcraft" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/UCSLabs/mailcraft" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/UCSLabs/mailcraft/issues" />
 
     <!-- Installer UI (#198): WixUI_Minimal is welcome + license, progress, then a finish page so
          people can see the install worked. Its dialogs and bitmaps are WiX's own
@@ -94,9 +94,10 @@
       <!-- What MailCraft opens. Each file type gets a MailCraft ProgId (name, icon, open command)
            and is listed under the extension's OpenWithProgids, so MailCraft shows in Explorer's "Open
            with"; messages, calendar files and contact cards are also MailCraft's Capabilities
-           (RegisteredApplications), as is the mailto: link type, so MailCraft appears in Settings ›
-           Default apps, where the owner makes it the mail program. Nothing here sets a default for a
-           type another program may own: the installer never takes over .eml, .ics, .vcf or mailto:.
+           (RegisteredApplications), as are the mailto:, webcal: and webcals: link types, so MailCraft
+           appears in Settings › Default apps, where the owner makes it the mail program. Nothing here
+           sets a default for a type another program may own: the installer never takes over .eml,
+           .ics, .vcf, mailto: or webcal:.
            A mailbox file (.mailcraft) is MailCraft's own and opens with it. A second start hands the
            file or link to the window that is already open (apps/mailcraft/src/single_instance.rs).
            Removed again on uninstall. -->
@@ -143,12 +144,30 @@
         <RegistryValue Root="HKLM" Key="Software\Classes\MailCraft.Url.mailto" Name="URL Protocol" Value="" Type="string" />
         <RegistryValue Root="HKLM" Key="Software\Classes\MailCraft.Url.mailto\shell\open\command" Value="&quot;[#MailcraftExe]&quot; &quot;%1&quot;" Type="string" />
         <RegistryValue Root="HKLM" Key="Software\MailCraft\Capabilities\URLAssociations" Name="mailto" Value="MailCraft.Url.mailto" Type="string" />
+
+        <!-- webcal: and webcals: links (#2914): a calendar on the web, which opens Subscribe to
+             Internet Calendar with the address in it. Listed like mailto:, and no more a default. -->
+        <ProgId Id="MailCraft.Url.webcal" Description="MailCraft Calendar Link" Icon="MailcraftExe" IconIndex="0" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\MailCraft.Url.webcal" Name="URL Protocol" Value="" Type="string" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\MailCraft.Url.webcal\shell\open\command" Value="&quot;[#MailcraftExe]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKLM" Key="Software\MailCraft\Capabilities\URLAssociations" Name="webcal" Value="MailCraft.Url.webcal" Type="string" />
+        <ProgId Id="MailCraft.Url.webcals" Description="MailCraft Calendar Link" Icon="MailcraftExe" IconIndex="0" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\MailCraft.Url.webcals" Name="URL Protocol" Value="" Type="string" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\MailCraft.Url.webcals\shell\open\command" Value="&quot;[#MailcraftExe]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKLM" Key="Software\MailCraft\Capabilities\URLAssociations" Name="webcals" Value="MailCraft.Url.webcals" Type="string" />
       </Component>
       <Component Id="MailcraftUpdatePolicy" Guid="3B0C9E57-5A2D-4F0B-9C0E-7D8E2F61A4C3" Condition="DISABLEAUTOMATICUPDATES = 1">
         <RegistryValue Root="HKLM" Key="Software\Policies\MailCraft" Name="DisableAutomaticUpdates" Value="1" Type="integer" KeyPath="yes" />
       </Component>
       <Component Id="MailcraftCli">
         <File Id="MailcraftCliExe" Source="$(var.BinDir)\mailcraft-cli.exe" KeyPath="yes" />
+      </Component>
+      <!-- Third-party notice and the spelling dictionary's copyright, beside the binaries. -->
+      <Component Id="MailcraftThirdPartyNotice">
+        <File Id="ThirdPartyNotice" Source="$(var.BinDir)\NOTICE" KeyPath="yes" />
+      </Component>
+      <Component Id="MailcraftDictionaryNotice">
+        <File Id="DictionaryNotice" Source="$(var.BinDir)\LICENSE-en_US-dictionary.txt" KeyPath="yes" />
       </Component>
     </ComponentGroup>
   </Fragment>

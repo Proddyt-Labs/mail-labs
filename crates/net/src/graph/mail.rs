@@ -40,7 +40,7 @@ use mailcraft_model::sync::{
     ChangeOutcome, FolderChange, FolderChangeDone, FolderListing, GraphFolder, GraphMailRequest, GraphMailResult, MAX_FOLDER_CHANGES,
     MAX_LISTED_FOLDERS, OWN_FOLDER_CODES, SyncPhase,
 };
-use mailcraft_model::{FolderKind, clean_name};
+use mailcraft_model::{FolderKind, clean_name, listed_folder_name};
 use serde_json::{Value, json};
 
 use super::pace::{Gate, Kind, Priority, Retry};
@@ -56,9 +56,8 @@ const FOLDER_FIELDS: &str = "id,displayName,parentFolderId,childFolderCount,isHi
 const FOLDER_PAGE: &str = "100";
 /// Deepest a folder is followed (the mailbox's own limit).
 const MAX_DEPTH: usize = 32;
-/// Longest id taken from the server, and longest name sent to it.
+/// Longest id taken from the server.
 const MAX_ID: usize = 1_024;
-const MAX_NAME: usize = 255;
 /// The folders asked for by their well-known names, with what each is here. `msgfolderroot` is
 /// the top of the mailbox: what lies in it directly is at the top here.
 ///
@@ -116,7 +115,22 @@ pub fn sync_mail(token: &str, request: &GraphMailRequest, cancel: &AtomicBool, e
 /// (#306): once in the run, the request it refused asked again with the new one. A second
 /// refusal ends the run as [`sync_mail`]'s would.
 pub fn sync_mail_renewing(token: &str, renew: Renew<'_>, request: &GraphMailRequest, cancel: &AtomicBool, emit: &mut dyn FnMut(GraphMailResult)) {
-    sync_mail_renewing_with(&graph_base(), token, Some(renew), request, Gate::for_mailbox(&request.email), Retry::STANDARD, cancel, emit);
+    sync_mail_routed(token, renew, None, request, cancel, emit);
+}
+
+/// [`sync_mail_renewing`], with `smtp` for what a personal account sends over SMTP (#2603,
+/// [`GraphMailRequest::send_by_smtp`]). Without it, what such an account has to send waits: it
+/// never goes through Graph.
+pub fn sync_mail_routed(
+    token: &str,
+    renew: Renew<'_>,
+    smtp: Option<&SmtpRoute>,
+    request: &GraphMailRequest,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(GraphMailResult),
+) {
+    let gate = Gate::for_mailbox(&request.email);
+    sync_mail_renewing_with(&graph_base(), token, Some(renew), smtp, request, gate, Retry::STANDARD, cancel, emit);
 }
 
 /// [`sync_mail`] at `base`, through `gate`, asking again as `retry` says.
@@ -129,15 +143,17 @@ pub(crate) fn sync_mail_with(
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(GraphMailResult),
 ) {
-    sync_mail_renewing_with(base, token, None, request, gate, retry, cancel, emit);
+    sync_mail_renewing_with(base, token, None, None, request, gate, retry, cancel, emit);
 }
 
-/// [`sync_mail_with`], renewing the token once with `renew` when there is one.
+/// [`sync_mail_with`], renewing the token once with `renew` when there is one, and sending over
+/// `smtp` what is to go that way.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_mail_renewing_with(
     base: &str,
     token: &str,
     renew: Option<Renew<'_>>,
+    smtp: Option<&SmtpRoute>,
     request: &GraphMailRequest,
     gate: Arc<Gate>,
     retry: Retry,
@@ -149,7 +165,7 @@ pub(crate) fn sync_mail_renewing_with(
     if let Some(inbox) = &request.inbox_pass {
         return inbox_pass(base, token, &bearer, request, inbox, gate, retry, cancel, emit);
     }
-    let mut folders = folders_with(base, token, &bearer, request, gate.clone(), retry);
+    let mut folders = folders_with(base, token, &bearer, smtp, request, gate.clone(), retry);
     // No listing, or a server that wants to be left alone: that is the run.
     let (listed, complete) = match &folders.listing {
         Some(listing) if folders.busy_for.is_none() => (listing.folders.clone(), listing.complete),
@@ -167,6 +183,7 @@ pub(crate) fn sync_mail_renewing_with(
                 let (threads, busy_for) = threads::conversations(&graph, request, cancel);
                 (last.threads, last.busy_for) = (threads, busy_for);
             }
+            renamed_into(&graph, request, cancel, &mut last, emit);
             last
         }
         Err(e) => GraphMailResult {
@@ -209,8 +226,38 @@ fn inbox_pass(
         },
     };
     // (Only the Inbox was read: that is not every folder of the mailbox.)
-    (last.partial, last.whole, last.inbox_pass) = (true, false, true);
+    (last.partial, last.whole, last.inbox_pass, last.inbox_pass_end) = (true, false, true, true);
     emit(last);
+}
+
+/// Then a renamed category, for the mail that isn't kept here (#851): the owner's own mailbox
+/// alone, and not while the server asks to be left alone or the owner stopped the run. What
+/// came of it goes into `last`; how far it has got goes out through `emit` as it goes, for
+/// Send/Receive Progress.
+pub(super) fn renamed_into(
+    graph: &Graph<'_>,
+    request: &GraphMailRequest,
+    cancel: &AtomicBool,
+    last: &mut GraphMailResult,
+    emit: &mut dyn FnMut(GraphMailResult),
+) {
+    let quiet = last.busy_for.is_none() && !last.stopped && !cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let Some(rename) = request.rename.as_ref().filter(|_| quiet && !request.shared && !graph.shared()) else { return };
+    let items = super::recategorize::Items { lists: vec![graph.mail_path("/messages")], item: graph.batch_path("/messages/") };
+    let (account, email) = (request.account, request.email.clone());
+    let mut progress = |done: u32, total: u32| {
+        let renaming = Some(mailcraft_model::sync::RenameProgress { done, total });
+        emit(GraphMailResult { account, email: email.clone(), partial: true, renaming, ..Default::default() });
+    };
+    let came = super::recategorize::rename(graph, &items, rename, Some(cancel), &mut progress);
+    last.renamed = Some(came.renamed);
+    last.busy_for = came.busy_for;
+    // (Stopped by the owner part-way: said as for the rest of the run.)
+    last.stopped |= came.stopped;
+    // (Said, as for any other part of the run that the sign-in stops.)
+    if came.token_refused {
+        last.errors.push("Couldn't rename the category on Microsoft's server: the sign-in was refused.".into());
+    }
 }
 
 /// Every piece of a run of [`sync_mail_with`] put together, in order: what a caller that takes a
@@ -229,9 +276,18 @@ pub(crate) fn whole_run(
     pieces
 }
 
+/// [`whole_run`], sending over `smtp` what is to go that way (#2603).
+#[cfg(test)]
+pub(crate) fn whole_run_smtp(base: &str, token: &str, smtp: Option<&SmtpRoute>, request: &GraphMailRequest, gate: Arc<Gate>) -> Vec<GraphMailResult> {
+    let mut pieces = Vec::new();
+    let cancel = AtomicBool::new(false);
+    sync_mail_renewing_with(base, token, None, smtp, request, gate, Retry::STANDARD, &cancel, &mut |piece| pieces.push(piece));
+    pieces
+}
+
 /// [`sync_folders`] at `base`, through `gate`, asking again as `retry` says.
 pub(crate) fn sync_folders_with(base: &str, token: &str, request: &GraphMailRequest, gate: Arc<Gate>, retry: Retry) -> GraphMailResult {
-    folders_with(base, token, &Bearer::new(token, None), request, gate, retry)
+    folders_with(base, token, &Bearer::new(token, None), None, request, gate, retry)
 }
 
 /// Graph for a run's mail, showing the run's `bearer` (`token` is the one it began with).
@@ -247,7 +303,15 @@ fn for_mail<'a>(
 }
 
 /// [`sync_folders_with`], showing the run's `bearer`.
-fn folders_with(base: &str, token: &str, bearer: &Bearer<'_>, request: &GraphMailRequest, gate: Arc<Gate>, retry: Retry) -> GraphMailResult {
+fn folders_with(
+    base: &str,
+    token: &str,
+    bearer: &Bearer<'_>,
+    smtp: Option<&SmtpRoute>,
+    request: &GraphMailRequest,
+    gate: Arc<Gate>,
+    retry: Retry,
+) -> GraphMailResult {
     let started = Instant::now();
     let mut out = GraphMailResult { account: request.account, email: request.email.clone(), ..Default::default() };
     let priority = if request.background { Priority::Background } else { Priority::Owner };
@@ -259,7 +323,7 @@ fn folders_with(base: &str, token: &str, bearer: &Bearer<'_>, request: &GraphMai
         }
     };
     let mut marks = Marks::default();
-    let mut out = folders_in(&graph, request, &gate, out, &mut marks);
+    let mut out = folders_in(&graph, request, smtp, &gate, out, &mut marks);
     // What the folders' part of a run took (#276): sending what waits (changes, drafts, mail to
     // send) from the moment the special folders are known to the listing; the rest is Folders.
     let (total, requests) = (started.elapsed(), graph.requests_asked());
@@ -288,7 +352,14 @@ struct Marks {
 }
 
 /// The folders' part of a run, as far as it goes: `out` has the answer so far.
-fn folders_in(graph: &Graph<'_>, request: &GraphMailRequest, gate: &Arc<Gate>, mut out: GraphMailResult, marks: &mut Marks) -> GraphMailResult {
+fn folders_in(
+    graph: &Graph<'_>,
+    request: &GraphMailRequest,
+    smtp: Option<&SmtpRoute>,
+    gate: &Arc<Gate>,
+    mut out: GraphMailResult,
+    marks: &mut Marks,
+) -> GraphMailResult {
     let started = Instant::now();
     let stop = |out: &mut GraphMailResult, e: &NetError| {
         if let NetError::Busy { retry_after, .. } = e {
@@ -415,8 +486,25 @@ fn folders_in(graph: &Graph<'_>, request: &GraphMailRequest, gate: &Arc<Gate>, m
             return out;
         }
     }
-    // Then what waits in the Outbox (R3.4.2): never asked twice by itself.
-    if let Err(e) = send::sends(graph, sends, &mut out.sent) {
+    // Then what waits in the Outbox (R3.4.2): never asked twice by itself. A personal account's
+    // goes over SMTP, never through Graph (#2603); without a way to, it waits.
+    if request.send_by_smtp {
+        match smtp {
+            Some(route) => {
+                if let Err(e) = smtp_send::sends(graph, route, sends, &mut out.sent, &mut out.errors) {
+                    out.errors.push(format!("{}: {e}", mailcraft_i18n::said!("Couldn't send through Outlook.com's mail server")));
+                }
+            }
+            None if !sends.is_empty() => {
+                log::info!("graph sending: the mail to send goes over SMTP, and there is no way to this run; it waits");
+                out.errors.push(
+                    mailcraft_i18n::said!("Mail waits to be sent: there's no permission to send it through Outlook.com's mail server this run")
+                        .to_string(),
+                );
+            }
+            None => {}
+        }
+    } else if let Err(e) = send::sends(graph, sends, &mut out.sent) {
         log::info!("graph sending: sending stopped; the rest waits for the next run");
         if let NetError::SharedRefused(_) = e {
             stop(&mut out, &e);
@@ -428,6 +516,37 @@ fn folders_in(graph: &Graph<'_>, request: &GraphMailRequest, gate: &Arc<Gate>, m
         out.errors.push(format!("Couldn't send through Microsoft: {e}"));
         if e.is_refused_sign_in() || matches!(e, NetError::Busy { .. }) {
             return out;
+        }
+    }
+    // The drafts that copies for Bcc recipients left behind, of messages no longer in the Outbox
+    // (#30 part 7): best effort, once a run.
+    if let Some(keep) = &request.bcc_keep
+        && let Err(e) = drafts::purge_orphan_copies(graph, keep)
+    {
+        log::info!("graph drafts: the drafts left by Bcc copies couldn't be looked for ({e})");
+    }
+    // The clear copies in Drafts of messages sent Encrypted since (#30 part 7): best effort; one
+    // not looked for to its end is looked for again next run. One that fails is no reason to leave
+    // the others (CodeRabbit on #1116); a refused sign-in or a busy server ends the run.
+    for marker in request.clear_copies.iter().take(MAX_CLEAR_COPIES) {
+        let mut looked = mailcraft_model::sync::ClearCopies::default();
+        match drafts::purge_clear_copies(graph, marker, &mut looked) {
+            Ok(()) => out.cleared.push(looked),
+            Err(e) => {
+                log::info!("graph drafts: a clear copy of a message sent Encrypted couldn't be looked for ({e})");
+                // (Said as a look not finished: the marker waits its turn behind the others, and is
+                // looked for again, #2222; what it took away before is still said, CodeRabbit on
+                // #2236.)
+                out.cleared.push(mailcraft_model::sync::ClearCopies { unfinished: true, marker: marker.clone(), ..looked });
+                if e.is_refused_sign_in() || matches!(e, NetError::Busy { .. }) {
+                    if let NetError::Busy { retry_after, .. } = &e {
+                        out.busy_for =
+                            Some(retry_after.unwrap_or(0).max(gate.paused_for().map_or(0, |left| u32::try_from(left.as_secs()).unwrap_or(u32::MAX))));
+                    }
+                    out.errors.push(format!("Couldn't look in Drafts on Microsoft's server: {e}"));
+                    return out;
+                }
+            }
         }
     }
     marks.sent = Some((started.elapsed(), graph.requests_asked()));
@@ -630,12 +749,16 @@ pub(crate) struct Entry {
     pub unread: u32,
     /// Both counts were given (#276).
     pub counted: bool,
+    /// The server's own name for it isn't `name` ([`GraphFolder::name_cleaned`]).
+    pub name_cleaned: bool,
 }
 
 /// [`Entry`] of one JSON value of a list, or of the answer to a change.
 pub(crate) fn entry_of(value: &Value) -> Option<Entry> {
     let id = id_of(text(value, "id"))?;
-    let name = clean_name(&text(value, "displayName").chars().take(MAX_NAME).collect::<String>())?;
+    let own = text(value, "displayName");
+    let name = listed_folder_name(own)?;
+    let name_cleaned = name != own;
     // A count that isn't given is read as "maybe": the folder is looked into.
     let children = value.get("childFolderCount").map_or(Some(1), Value::as_u64)?;
     let hidden = value.get("isHidden").and_then(Value::as_bool).unwrap_or(false);
@@ -643,7 +766,7 @@ pub(crate) fn entry_of(value: &Value) -> Option<Entry> {
     let count = |name: &str| value.get(name).and_then(Value::as_u64).map(|n| u32::try_from(n).unwrap_or(u32::MAX));
     let (total, unread) = (count("totalItemCount"), count("unreadItemCount"));
     let counted = total.is_some() && unread.is_some();
-    Some(Entry { id, name, children, unseen: hidden || search, total: total.unwrap_or(0), unread: unread.unwrap_or(0), counted })
+    Some(Entry { id, name, children, unseen: hidden || search, total: total.unwrap_or(0), unread: unread.unwrap_or(0), counted, name_cleaned })
 }
 
 /// Every folder of the mailbox, parents first, a level of the tree at a time. A listing that was
@@ -716,6 +839,7 @@ fn listing(graph: &Graph<'_>, known: &Known) -> Result<FolderListing, (FolderLis
                         unread: entry.unread,
                         counted: entry.counted,
                         well_known,
+                        name_cleaned: entry.name_cleaned,
                     });
                 }
             }
@@ -841,10 +965,9 @@ fn children_of(graph: &Graph<'_>, parents: &[String], query: &str, most: usize) 
 fn make_change(graph: &Graph<'_>, known: &Known, made: &HashMap<u64, String>, change: &FolderChange) -> Result<Option<ChangeOutcome>, NetError> {
     // The server's id of a folder it is asked about: one it wrote, and nothing else.
     let checked = |id: &str| id_of(id).ok_or_else(|| NetError::Config("a folder change names a folder the server can't have".into()));
-    let name_of = |name: &str| clean_name(&name.chars().take(MAX_NAME).collect::<String>());
     match change {
         FolderChange::Create { folder: _, name, parent, parent_folder } => {
-            let Some(name) = name_of(name) else { return Ok(Some(refused("a folder needs a name"))) };
+            let Some(name) = clean_name(name) else { return Ok(Some(refused("a folder needs a name"))) };
             let parent = match (parent.is_empty(), parent_folder) {
                 (false, _) => checked(parent)?,
                 (true, Some(local)) => match made.get(local) {
@@ -871,7 +994,7 @@ fn make_change(graph: &Graph<'_>, known: &Known, made: &HashMap<u64, String>, ch
             }
         }
         FolderChange::Rename { folder: _, id, name } => {
-            let Some(name) = name_of(name) else { return Ok(Some(refused("a folder needs a name"))) };
+            let Some(name) = clean_name(name) else { return Ok(Some(refused("a folder needs a name"))) };
             let id = checked(id)?;
             let body = json!({"displayName": name}).to_string();
             let url = graph.url(&format!("{}/{}", folders(graph), http::encode(&id)));
@@ -990,7 +1113,8 @@ fn own_folder() -> ChangeOutcome {
     ChangeOutcome::OwnFolder { why: "the server keeps this folder and doesn't let it be moved or deleted".to_string() }
 }
 
-/// The folder called `name` (in any case) in `parent` (a server id; empty: the top).
+/// The folder called `name` (in any case) in `parent` (a server id; empty: the top), by the
+/// server's own name: the one it has of the name it was sent.
 fn child_named(graph: &Graph<'_>, known: &Known, parent: &str, name: &str) -> Result<Option<GraphFolder>, NetError> {
     let query = http::form(&[("$top", FOLDER_PAGE), ("$select", FOLDER_FIELDS)]);
     let path = if parent.is_empty() {
@@ -1001,7 +1125,10 @@ fn child_named(graph: &Graph<'_>, known: &Known, parent: &str, name: &str) -> Re
     let mut found = None;
     let wanted = name.to_lowercase();
     graph.list(Doing::Folders, graph.url(&path), &[], MAX_LISTED_FOLDERS, &mut |value| {
-        if let Some(entry) = entry_of(value).filter(|entry| found.is_none() && entry.name.to_lowercase() == wanted) {
+        // (Not by the name it is listed by here: `Team  Projects` is listed as `Team Projects`,
+        // and one of nothing that shows as "Folder", #454.)
+        let named = text(value, "displayName").to_lowercase() == wanted;
+        if let Some(entry) = entry_of(value).filter(|_| found.is_none() && named) {
             let kind = known.kinds.get(&entry.id).copied().unwrap_or_default();
             found = Some(GraphFolder { id: entry.id, parent: parent.to_string(), name: entry.name, kind, ..Default::default() });
         }
@@ -1011,11 +1138,17 @@ fn child_named(graph: &Graph<'_>, known: &Known, parent: &str, name: &str) -> Re
 
 mod delete_check;
 mod down;
+/// How many messages' clear copies are looked for in one run ([`GraphMailRequest::clear_copies`]).
+const MAX_CLEAR_COPIES: usize = 10;
+
 mod drafts;
 mod fetch;
 mod place;
 mod search;
 mod send;
+pub(in crate::graph) use send::{MAY_NOT_SEND, send_unfiled, send_with_receipt};
+mod smtp_send;
+pub use smtp_send::SmtpRoute;
 mod threads;
 mod up;
 
@@ -1023,11 +1156,17 @@ pub use fetch::fetch_messages;
 pub use search::search_messages;
 
 #[cfg(test)]
+mod bcc_send_tests;
+#[cfg(test)]
 mod delete_check_tests;
+#[cfg(test)]
+mod delivery_receipt_tests;
 #[cfg(test)]
 mod down_tests;
 #[cfg(test)]
 mod draft_content_tests;
+#[cfg(test)]
+mod fetch_error_tests;
 #[cfg(test)]
 mod header_order_tests;
 #[cfg(test)]
@@ -1041,10 +1180,20 @@ mod search_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]
+mod signed_send_tests;
+#[cfg(test)]
 mod skip_tests;
+#[cfg(test)]
+mod smtp_send_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod threads_tests;
 #[cfg(test)]
 mod well_known_tests;
+#[cfg(test)]
+mod window_continue_tests;
+#[cfg(test)]
+mod window_plain_tests;
+#[cfg(test)]
+mod window_tests;

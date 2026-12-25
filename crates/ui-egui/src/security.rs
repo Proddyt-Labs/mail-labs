@@ -240,7 +240,7 @@ fn imported(app: &mut MailApp, result: Result<Imported, String>) {
     match result {
         Ok(Imported::System) => {
             if dialog_busy {
-                app.dialog = None;
+                app.set_dialog(None);
             }
             let said = tl!("Imported: the system keeps it, and it is listed with your certificates.").to_string();
             app.status(said.clone());
@@ -249,7 +249,7 @@ fn imported(app: &mut MailApp, result: Result<Imported, String>) {
         }
         Ok(Imported::Kept { key, public }) => {
             if dialog_busy {
-                app.dialog = None;
+                app.set_dialog(None);
             }
             let Some(key) = key.sane() else {
                 app.security.said = Some((false, tl!("The import gave back something that isn't a key's name in the credential store.").to_string()));
@@ -376,6 +376,7 @@ pub(crate) fn owners_press(app: &mut MailApp, id: &str, p: &Value) -> Option<Res
             mark_key_verified(app, &s("address"), &s("fingerprint"), verified)
         }
         "ui.removePrivateKey" => remove_private_key(app, p),
+        "ui.rememberSignIn" if p.get("forgetNames").and_then(Value::as_bool) == Some(true) && !app.driven => app.give_up_names(),
         _ => return None,
     })
 }
@@ -400,51 +401,54 @@ fn remove_private_key(app: &mut MailApp, p: &Value) -> Result<Value, String> {
             ),
             &[("format", format_name(key.format)), ("who", &crate::own_keys::clip(&who))],
         );
-        app.dialog = Some(Dialog::Confirm {
+        app.set_dialog(Some(Dialog::Confirm {
             command: "ui.removePrivateKey".to_string(),
             params: json!({"fingerprint": key.fingerprint}),
-            ask: Question::new(tl!("Remove Your Key"), text, tl!("Remove"), json!({"confirmed": true})),
-        });
+            ask: Box::new(Question::new(tl!("Remove Your Key"), text, tl!("Remove"), json!({"confirmed": true}))),
+        }));
         return Ok(json!({"pending": "confirm"}));
     }
     // The owner's own answer: never input the control channel injected, or one of its requests.
     if app.driven {
         return Err(tl!("Your own key is removed only by you, in the window").to_string());
     }
+    // The entry couldn't be deleted, and the owner gives it up.
+    let given_up = p.get("stopTracking").and_then(Value::as_bool) == Some(true);
     let gone = match (&app.services.secrets, crate::own_keys::is_store_name(&key.store_key)) {
-        (Some(store), true) => {
-            store.delete(&key.store_key);
-            store.get(&key.store_key).is_none()
-        }
+        _ if given_up => true,
+        (Some(store), true) => crate::delete_and_check(store.as_ref(), vec![key.store_key.clone()]).is_empty(),
         // (Nothing of the store's but a key's own name is ever deleted.)
         (None, _) | (_, false) => true,
     };
     if !gone {
         let said = tl!("The key couldn't be removed from the system's credential store.").to_string();
-        app.security.said = Some((false, said.clone()));
-        return Err(said);
+        let text = format!(
+            "{said}\n\n{}",
+            tl!("Unlock the store and try again, or let MailCraft stop keeping track of the key: it may then still be there.")
+        );
+        app.security.said = Some((false, said));
+        app.set_dialog(Some(Dialog::Confirm {
+            command: "ui.removePrivateKey".to_string(),
+            params: json!({"fingerprint": key.fingerprint}),
+            ask: Box::new(Question::new(tl!("Remove Your Key"), text, tl!("Stop Tracking"), json!({"confirmed": true, "stopTracking": true}))),
+        }));
+        return Ok(json!({"pending": "confirm"}));
     }
     app.ui.imported_keys.retain(|k| k.store_key != key.store_key);
-    let said = tl!("The key was removed from this computer.").to_string();
+    let said = if given_up {
+        tl!("MailCraft no longer keeps track of this key. It may still be in the system's credential store, in an entry named MailCraft.")
+    } else {
+        tl!("The key was removed from this computer.")
+    }
+    .to_string();
     app.status(said.clone());
     app.security.said = Some((true, said));
     Ok(json!({"removed": key.fingerprint}))
 }
 
-/// Take every imported key out of the credential store (Remove MailCraft's data from this
-/// computer): the names of those still there afterwards.
-pub(crate) fn forget_imported(app: &mut MailApp) -> Vec<String> {
-    let keys = std::mem::take(&mut app.ui.imported_keys);
-    let Some(store) = &app.services.secrets else { return Vec::new() };
-    let mut left = Vec::new();
-    for key in keys.into_iter().filter(|k| crate::own_keys::is_store_name(&k.store_key)) {
-        store.delete(&key.store_key);
-        if store.get(&key.store_key).is_some() {
-            left.push(key.store_key.clone());
-            app.ui.imported_keys.push(key);
-        }
-    }
-    left
+/// The imported keys with an entry in the store, taken from the settings.
+pub(crate) fn take_imported(app: &mut MailApp) -> Vec<crate::own_keys::ImportedKey> {
+    std::mem::take(&mut app.ui.imported_keys).into_iter().filter(|k| crate::own_keys::is_store_name(&k.store_key)).collect()
 }
 
 /// `ui.verifyKey`: the dialog for the OpenPGP key kept for `address` with `fingerprint`.
@@ -457,7 +461,7 @@ fn verify_key(app: &mut MailApp, address: &str, fingerprint: &str) -> Result<Val
         return Err(tl!("An S/MIME certificate is trusted through its certification authority and isn't marked Verified").to_string());
     }
     let dialog = VerifyDialog { address: address.clone(), fingerprint: key.fingerprint.clone(), verified: key.verified };
-    app.dialog = Some(Dialog::Security(Box::new(SecurityDialog::Verify(dialog))));
+    app.set_dialog(Some(Dialog::Security(Box::new(SecurityDialog::Verify(dialog)))));
     Ok(json!({"dialog": "verifyKey", "address": address}))
 }
 
@@ -476,7 +480,7 @@ fn mark_key_verified(app: &mut MailApp, address: &str, fingerprint: &str, verifi
         return Err(tl!("A key is marked Verified only in the dialog that shows its fingerprint, by you").to_string());
     }
     app.session.set_key_verified(&address, fingerprint, verified).map_err(|e| e.to_string())?;
-    app.dialog = None;
+    app.set_dialog(None);
     app.status(if verified { tl!("The key is marked as verified.") } else { tl!("The key is not marked as verified.") });
     Ok(json!({"address": address, "verified": verified}))
 }
@@ -502,7 +506,7 @@ pub(crate) fn picked(app: &mut MailApp, purpose: &str, name: &str, bytes: Result
             let format = if purpose == PURPOSE_SMIME { SignatureFormat::Smime } else { SignatureFormat::OpenPgp };
             let dialog =
                 ImportDialog { format, name, file, passphrase: Zeroizing::new(String::new()), shown: false, error: String::new(), busy: false };
-            app.dialog = Some(Dialog::Security(Box::new(SecurityDialog::Import(dialog))));
+            app.set_dialog(Some(Dialog::Security(Box::new(SecurityDialog::Import(dialog)))));
         }
         PURPOSE_PUBLIC => {
             let r = app.run("keys.import", json!({"name": name, "data": encode(&bytes)}));
@@ -695,12 +699,14 @@ pub(crate) fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
     public_keys(app, ui, t);
 }
 
-fn place_name(place: &KeyPlace) -> String {
+/// Where one of the owner's keys is, in words (also Digital Signatures's list).
+pub(crate) fn place_name(place: &KeyPlace) -> String {
     match place {
         KeyPlace::WindowsStore => tl!("Windows certificate store").to_string(),
         KeyPlace::Keychain => tl!("Keychain").to_string(),
         KeyPlace::Token(label) => crate::i18n::fmt(tl!("Smartcard {label}"), &[("label", &crate::own_keys::clip(label))]),
         KeyPlace::Gnupg => tl!("GnuPG").to_string(),
+        KeyPlace::GnupgCard => tl!("GnuPG, on a smartcard").to_string(),
         KeyPlace::Imported => tl!("Imported here").to_string(),
     }
 }
@@ -894,6 +900,7 @@ fn public_key_row(app: &mut MailApp, ui: &mut Ui, i: usize, address: &str, key: 
         ui.label(RichText::new(said).color(hue).size(11.5));
         let source = match key.source {
             KeySource::Imported => tl!("imported"),
+            KeySource::Chosen => tl!("chosen by you"),
             _ => tl!("collected from mail"),
         };
         let mut facts = vec![source.to_string()];
@@ -940,8 +947,10 @@ pub(crate) fn card_key_line(app: &MailApp, ui: &mut Ui, key: &ContactKey, t: &To
             ui.label(RichText::new(tl!("can't be read")).color(t.text_dim).size(11.5));
             return;
         }
-        if !facts.name.is_empty() {
-            ui.add(egui::Label::new(RichText::new(crate::own_keys::clip(&facts.name)).color(t.text).size(12.0)).truncate());
+        // Who it is for: its name, else (a certificate that names only an address) its address.
+        let holder = if facts.name.is_empty() { facts.addresses.first().cloned().unwrap_or_default() } else { facts.name.clone() };
+        if !holder.is_empty() {
+            ui.add(egui::Label::new(RichText::new(crate::own_keys::clip(&holder)).color(t.text).size(12.0)).truncate());
         }
         if !facts.issuer.is_empty() {
             ui.label(

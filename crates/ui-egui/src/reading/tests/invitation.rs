@@ -102,7 +102,7 @@ fn carrying(subject: &str, calendar: Vec<u8>) -> Message {
 fn mail_app(messages: Vec<Message>) -> (MailApp, u64, Vec<u64>) {
     let mut app = MailApp::new(Session::at(Mailbox::default(), NOW, 0), Services::default());
     app.autosave = false;
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     let account = app.execute("account.add", json!({"email": OWNER, "name": "Avery Quinn", "incoming": {"host": "imap.mail.example"}})).unwrap();
     let account = account["id"].as_u64().unwrap();
     let ids = deliver(&mut app, account, messages);
@@ -247,10 +247,10 @@ BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n
         "",
     ]
     .join("\r\n");
-    let (mut app, account, _) = mail_app(Vec::new());
+    // Read as a message that came down from the server is (a file imported into the account's
+    // folder would stay on this computer, in Imported, #1401).
+    let (mut app, account, _) = mail_app(vec![mailcraft_mime_model::parse_fetched(eml.as_bytes())]);
     let inbox = app.session.mailbox.folder_of_kind(account, FolderKind::Inbox).unwrap();
-    let data = mailcraft_engine::cmd::base64_encode(eml.as_bytes());
-    app.execute("file.import", json!({"name": "request.eml", "data": data, "folder": inbox})).unwrap();
     app.session.view.folder = inbox;
     let request = app.session.mailbox.messages.values().find(|m| m.subject == "Design review").map(|m| m.id).unwrap();
     assert_eq!(super::super::invitation::list_marks(app.session.mailbox.message(request).unwrap()), (Some("meetingRequest"), false));
@@ -393,7 +393,8 @@ fn an_account_that_cannot_send_answers_in_its_calendar_only() {
     let inbox = mailbox.inbox().unwrap();
     let request = mailbox.add_message(Message { folder: inbox, ..Meeting::default().mail() }).unwrap();
     let mut app = MailApp::new(Session::at(mailbox, NOW, 0), Services::default());
-    (app.autosave, app.auto_sync) = (false, false);
+    app.autosave = false;
+    app.session.driver.set_auto_sync(false);
     let mut harness = window(app, (1280.0, 900.0));
     select(&mut harness, request);
     assert_eq!(said(&mut harness, request)["canSend"], false);
@@ -425,9 +426,10 @@ fn sync(app: &mut MailApp) {
         app.poll_calendar();
     }
     // (Also for an app that starts nothing by itself: this look is the test's own.)
-    let by_itself = std::mem::replace(&mut app.auto_sync, true);
+    let by_itself = app.session.driver.auto_sync();
+    app.session.driver.set_auto_sync(true);
     app.calendar_tick_at(true, crate::now_ms() + later);
-    app.auto_sync = by_itself;
+    app.session.driver.set_auto_sync(by_itself);
     for _ in 0..4 {
         app.poll_calendar();
     }
@@ -453,7 +455,7 @@ const THURSDAY: i64 = NOW + 22 * 3_600;
 fn on_a_server_the_request_and_the_calendars_item_are_one_meeting() {
     // The server has put the meeting on the calendar (the same UID, in other letters).
     let (mut app, server, account) = microsoft(vec![invited("g-1", "UID-DESIGN-REVIEW", THURSDAY)]);
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     let request = deliver(&mut app, account, vec![Meeting::default().mail()])[0];
     let mut harness = window(app, (1280.0, 900.0));
     select(&mut harness, request);
@@ -487,6 +489,20 @@ fn on_a_server_the_request_and_the_calendars_item_are_one_meeting() {
 
 #[test]
 fn a_meeting_the_server_has_not_brought_yet_is_asked_for_and_offers_nothing_meanwhile() {
+    // #2807: Look Again must also find "uid-december" inside the GlobalObjectId Graph returned.
+    let exchange = concat!(
+        "040000008200E00074C5B7101A82E008",
+        "0000000000000000000000000000000000000000",
+        "19000000",
+        "7643616C2D55696401000000",
+        "7569642D646563656D62657200"
+    );
+    for uid in ["uid-december", exchange] {
+        look_again(uid);
+    }
+}
+
+fn look_again(server_uid: &str) {
     // In December: far from the days the calendar keeps current by itself.
     let december = Meeting { uid: "uid-december".into(), start: "DTSTART:20261210T140000Z", end: "DTEND:20261210T150000Z", ..Default::default() };
     let (mut app, server, account) = microsoft(Vec::new());
@@ -507,10 +523,10 @@ fn a_meeting_the_server_has_not_brought_yet_is_asked_for_and_offers_nothing_mean
     assert!(round[0].ops.is_empty() && !round[0].directory);
     // It is there now. The owner asks: it comes down, and the answers are offered.
     let thursday = 1_796_911_200;
-    server.lock().unwrap().events.push(invited("g-2", "uid-december", thursday));
+    server.lock().unwrap().events.push(invited("g-2", server_uid, thursday));
     press(&mut harness, "invitationFind", request);
     harness.run_steps(8);
-    assert!(events(harness.state(), "Design review").iter().any(|e| e.uid == "uid-december"));
+    assert!(events(harness.state(), "Design review").iter().any(|e| e.uid == server_uid));
     assert!(ANSWERS.iter().all(|kind| hit(&harness, kind, request).is_some()));
     assert!(!says(&harness, "isn't on your calendar here yet"));
     assert!(server.lock().unwrap().mail.is_empty());
@@ -523,7 +539,8 @@ fn asking_the_calendar_about_a_meeting_sends_nothing_and_waits_its_turn() {
     use crate::{GraphRequest, GraphResult};
     // A host that notes what it is asked, and answers when the test lets it.
     let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
-    (app.autosave, app.auto_sync) = (false, false);
+    app.autosave = false;
+    app.session.driver.set_auto_sync(false);
     type Asked = (usize, bool, bool, Option<(i64, i64)>, bool);
     let asked: Arc<Mutex<Vec<Asked>>> = Default::default();
     let held: Arc<Mutex<Vec<mpsc::Sender<GraphResult>>>> = Default::default();
@@ -566,15 +583,15 @@ fn asking_the_calendar_about_a_meeting_sends_nothing_and_waits_its_turn() {
     mailcraft_engine::cmd::remote::apply_events(&mut app.session, &download.for_account(&owner)).unwrap();
     let review = app.session.mailbox.events.values().find(|e| e.title == "Budget review").map(|e| e.id).unwrap();
     app.execute("calendar.move", json!({"id": review, "start": "2026-10-15T09:00"})).unwrap();
-    assert!(app.calendar_changes(account).is_some() && app.calendar_job_around(account, day).is_err());
+    assert!(app.session.calendar_changes(account).is_some() && app.calendar_job_around(account, day).is_err());
     app.session.mailbox.event_changes.clear();
     // Nor while a Send/Receive is about to ask, nor before the owner has allowed the calendar.
-    app.sync_queue.push_back((account, true));
+    app.session.driver.round.queue.push_back((account, true));
     assert!(app.calendar_job_around(account, day).is_err());
-    app.sync_queue.clear();
-    app.graph_consent_needed.insert(account);
+    app.session.driver.round.queue.clear();
+    app.session.driver.calendar.consent_needed.insert(account);
     assert!(app.calendar_job_around(account, day).is_err());
-    app.graph_consent_needed.remove(&account);
+    app.session.driver.calendar.consent_needed.remove(&account);
     assert_eq!(asked.lock().unwrap().len(), 1);
     // An account that signs in nowhere, a day at the end of time, a build without a host.
     assert!(app.calendar_job_around(1, day).is_err() && app.calendar_job_around(u64::MAX, day).is_err());
@@ -586,6 +603,37 @@ fn asking_the_calendar_about_a_meeting_sends_nothing_and_waits_its_turn() {
     assert!(app.calendar_job_around(account, day).is_err());
     // Asking as it did left alone when the days on screen were last asked for.
     assert!(app.session.driver.calendar.book.checked(account).is_none());
+}
+
+/// A meeting called off that only a calendar server's calendar shows (#209) is on the calendar, and
+/// can't be taken out from here: that is what is said.
+#[test]
+fn a_cancelled_meeting_a_calendar_server_shows_is_not_said_to_be_off_the_calendar() {
+    let cancel = Meeting { method: "CANCEL", ..Default::default() };
+    let (mut app, account, ids) = mail_app(vec![cancel.mail()]);
+    let href = "https://dav.example.org/cal/avery/".to_string();
+    let origin = |id: &str| mailcraft_model::Origin { account, id: id.into(), ..Default::default() };
+    let collections = vec![mailcraft_model::DavCollectionState { href: href.clone(), ..Default::default() }];
+    let mb = &mut app.session.mailbox;
+    mb.account_mut(account).unwrap().dav = Some(mailcraft_model::DavServer { collections, ..Default::default() });
+    mb.calendars.push(mailcraft_model::Calendar { id: 9_000, origin: origin(&href), visible: true, ..Default::default() });
+    let at = |hour| mailcraft_time::DateTime::new(mailcraft_time::Date::new(2026, 10, 15).unwrap(), hour, 0, 0).unwrap();
+    let event = mailcraft_model::Event {
+        calendar: 9_000,
+        uid: cancel.uid.clone(),
+        title: "Design review".into(),
+        start: at(14),
+        end: at(15),
+        origin: origin(&format!("{href}a.ics")),
+        ..Default::default()
+    };
+    mb.add_event(event).unwrap();
+    let mut harness = window(app, (1280.0, 900.0));
+    select(&mut harness, ids[0]);
+    assert!(says(&harness, "This meeting was called off by its organizer."));
+    assert!(!says(&harness, "It is not on your calendar."));
+    assert!(says(&harness, "This meeting is in a calendar that can't be changed from here."));
+    assert!(hit(&harness, "invitationRemove", ids[0]).is_none());
 }
 
 #[test]
@@ -660,7 +708,9 @@ fn the_calendar_button_shows_the_day_and_the_option_files_the_request_away() {
     let (app, account, ids) =
         mail_app(vec![Meeting::default().mail(), Meeting { uid: "uid-other".into(), title: "Budget", ..Default::default() }.mail()]);
     let (first, second) = (ids[0], ids[1]);
-    let mut harness = window(app, (1280.0, 420.0));
+    // (Wide: the bar keeps "Calendar…" in view with a system font of any width. The panes keep a gap
+    // at each side now, so the reading pane is narrower than it was, and 1280 was at the edge of it.)
+    let mut harness = window(app, (1500.0, 420.0));
     select(&mut harness, first);
     // Unless the owner turns it on, an answered request stays where it is.
     assert!(!harness.state().session.prefs.delete_answered_requests);
@@ -786,6 +836,42 @@ fn the_message_list_marks_meeting_mail() {
         mail_app(vec![Meeting::default().mail(), Meeting { method: "CANCEL", ..Default::default() }.mail(), reply("ACCEPTED"), with_file]);
     let mut harness = window(app, (1280.0, 900.0));
     harness.run_steps(4);
+}
+
+/// #2290: a mailbox opened again leaves calendar parts on disk. Each row wears the mark it wore
+/// before, without its part being read; one whose kind no one noted (an older file) wears the
+/// paperclip, never nothing.
+#[test]
+fn the_message_list_marks_meeting_mail_whose_part_is_on_disk() {
+    let long = |method, more: &str| Meeting { method, more: format!("{more}\nDESCRIPTION:{}", "x".repeat(2_000)), ..Default::default() }.mail();
+    let reply = |said: &str| long("REPLY", &format!("ATTENDEE;PARTSTAT={said};CN=Maya:mailto:maya@example.org"));
+    let mut with_file = long("REQUEST", "");
+    with_file.attachments.push(Attachment::new("agenda.pdf", "application/pdf", vec![1, 2, 3]));
+    let cases = [
+        (long("REQUEST", ""), (Some("meetingRequest"), false)),
+        (long("COUNTER", ""), (Some("meetingRequest"), false)),
+        (long("CANCEL", ""), (Some("meetingCancelled"), false)),
+        (reply("ACCEPTED"), (Some("meetingAccepted"), false)),
+        (reply("DECLINED"), (Some("meetingDeclined"), false)),
+        (reply("TENTATIVE"), (Some("meetingTentative"), false)),
+        (reply("DELEGATED"), (Some("meetingRequest"), false)),
+        (with_file, (Some("meetingRequest"), true)),
+        (long("PUBLISH", ""), (None, true)),
+    ];
+    let (app, _, ids) = mail_app(cases.iter().map(|(m, _)| m.clone()).collect());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailbox.mailcraft");
+    mailcraft_engine::store::save(&path, &app.session.mailbox).unwrap();
+    let mailbox = mailcraft_engine::store::open(&path).unwrap().mailbox;
+    for (id, (_, marks)) in ids.iter().zip(&cases) {
+        let m = mailbox.message(*id).unwrap();
+        assert!(!m.attachments[0].is_loaded());
+        assert_eq!(super::super::invitation::list_marks(m), *marks, "{}", m.subject);
+        let mut unnoted = m.clone();
+        let part = &mut unnoted.attachments[0];
+        *part = Attachment { kept: part.kept, ..Attachment::new("invite.ics", "text/calendar", Vec::new()) };
+        assert_eq!(super::super::invitation::list_marks(&unnoted), (None, true));
+    }
 }
 
 /// Invitations nobody should have sent.

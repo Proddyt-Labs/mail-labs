@@ -93,7 +93,7 @@ fn the_host_s_own_reasons_are_said_as_before() {
         "couldn't make a secure connection to 127.0.0.1: the server doesn't offer STARTTLS"
     );
     // Nobody listening: the system's own words follow.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (closed, _held) = crate::fake::refusing_port();
     let nobody = test_account(&account(Some(closed), None, Security::None), PASSWORD).unwrap_err();
     assert!(nobody.to_string().starts_with("couldn't reach 127.0.0.1: "), "{nobody}");
 }

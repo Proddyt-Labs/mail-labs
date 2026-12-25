@@ -273,7 +273,7 @@ impl Event {
     /// none, so that it goes on repeating by the clock it was made by, and the days it names
     /// one by one are moved by as many days as its first occurrence moves; the number of days is
     /// returned for what else names days of that series.
-    fn rebased(&self, from: Zone, to: Zone) -> Option<(Event, i64)> {
+    pub fn rebased(&self, from: Zone, to: Zone) -> Option<(Event, i64)> {
         if self.all_day {
             return None;
         }
@@ -368,7 +368,7 @@ impl Mailbox {
         }
         // What waits to be sent, and what was sent and is yet to be seen on the server (the
         // event a deletion took away): the same moments as before.
-        let waiting = self.event_changes.iter_mut().filter_map(|change| change.base.as_deref_mut());
+        let waiting = self.event_changes.iter_mut().flat_map(|change| change.base.as_deref_mut().into_iter().chain(&mut change.tried));
         let sent = self.event_checks.iter_mut().filter_map(|check| check.base.as_deref_mut());
         for base in waiting.chain(sent) {
             if let Some((fresh, _)) = base.rebased(from, to) {

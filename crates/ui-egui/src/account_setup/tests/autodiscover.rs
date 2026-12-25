@@ -39,7 +39,7 @@ fn ews_jobs(app: &mut MailApp) -> Log<(String, String, String)> {
     let log = asked.clone();
     let running: Log<mpsc::Sender<EwsSetupEvent>> = Default::default();
     app.services.ews_setup = Some(Box::new(move |job: EwsSetupJob| {
-        log.lock().unwrap().push((job.email.clone(), job.url.clone(), job.password.clone()));
+        log.lock().unwrap().push((job.email.clone(), job.url.clone(), job.password.to_string()));
         let (tx, rx) = mpsc::channel();
         running.lock().unwrap().push(tx);
         rx
@@ -324,6 +324,8 @@ fn imap_after_the_question_takes_the_servers_the_domain_s_own_records_name() {
         exchangers: vec![HOSTED_MX.into()],
         incoming: server("imap.lumen.example", 993, Security::Tls),
         outgoing: server("smtp.lumen.example", 465, Security::Tls),
+        username: String::new(),
+        oauth_issuer: String::new(),
     };
     discoveries(&mut a, Some(Ok(discovered)));
     autodiscovers(&mut a, Some(Ok(vec![HOSTED_AUTODISCOVER])));

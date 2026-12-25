@@ -1,0 +1,278 @@
+// SPDX-FileCopyrightText: MailCraft contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A `GET` whose answer has no end to wait for: an event stream (RFC 8620 §7.3, #2405). The head of
+//! the answer has a deadline; its body, read a chunk at a time as it comes, has none but silence: a
+//! read that brings nothing within the time its caller gives is called off, and so is any wait once
+//! the caller says stop. Unlike [`super::stream`] (the update download) there is no total patience
+//! and no sink: the body goes back to the caller piece by piece, for as long as the server goes on.
+
+use std::io::{ErrorKind, Read, Write};
+use std::time::{Duration, Instant};
+
+use super::{LINE_PATIENCE, MAX_INTERRUPTS, MAX_STREAM_CHUNK, Reader, Url, closed, head_of, io_problem, nonsense, problem, read_head, write_all};
+use crate::NetError;
+use crate::transport::Stream;
+
+/// A connection read with [`Stream::read_watched`]: every read ends once `go_on` says no, also in the
+/// middle of a TLS record that comes a byte at a time.
+struct Watched<'a, 'b> {
+    stream: &'a mut Stream<'static>,
+    go_on: &'b mut dyn FnMut() -> bool,
+}
+
+impl Read for Watched<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read_watched(buf, self.go_on)
+    }
+}
+
+/// How long one read waits before the caller's stop and the clock are looked at again.
+pub(crate) const LOOK: Duration = Duration::from_millis(250);
+
+/// What a listen that was told to stop ends with.
+const STOPPED: &str = "the stream was stopped";
+/// What a body that said nothing for longer than it was given ends with.
+const SILENT: &str = "the server went silent";
+
+/// What a listen that was told to stop ends with.
+pub(crate) fn stopped() -> NetError {
+    problem(STOPPED)
+}
+
+/// Whether `error` says that the caller stopped the listen.
+pub(crate) fn is_stopped(error: &NetError) -> bool {
+    matches!(error, NetError::Proto(mailcraft_proto::ProtoError::Io(why)) if why.to_string() == STOPPED)
+}
+
+/// Whether `error` says that the body said nothing for as long as it was given.
+pub(crate) fn is_silent(error: &NetError) -> bool {
+    matches!(error, NetError::Proto(mailcraft_proto::ProtoError::Io(why)) if why.to_string() == SILENT)
+}
+
+/// The head of the answer: what [`super::Reply`] keeps of one, without a body.
+pub(crate) type Head = super::Reply;
+
+/// How the body is framed, and where in it the reading is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    /// In chunks, at the line that gives the next one's size.
+    SizeLine,
+    /// In chunks, this many octets of the chunk to go.
+    Chunk(u64),
+    /// In chunks, at the line ending after a chunk's octets.
+    ChunkEnd,
+    /// By its `Content-Length`: this many octets to go.
+    Length(u64),
+    /// To the end of the connection.
+    ToClose,
+    /// Over.
+    Done,
+}
+
+/// The body of an open answer, read as it comes. Dropped, the connection is closed.
+pub(crate) struct Flow {
+    stream: Stream<'static>,
+    buf: Vec<u8>,
+    start: usize,
+    framing: Framing,
+    /// The connection has ended.
+    ended: bool,
+}
+
+/// Send a `GET` of `url` with `headers` on `stream` (whose reads give up after [`LOOK`] or so) and read
+/// the head of its answer, which has `within` from the request to come whole; while it waits, `stop`
+/// is looked at a few times a second. The body is not read: it is given back to be read as it comes.
+pub(crate) fn open(
+    mut stream: Stream<'static>,
+    url: &Url,
+    headers: &[(&str, &str)],
+    within: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<(Head, Flow), NetError> {
+    let started = Instant::now();
+    // (A `GET` has no body; the connection is not kept for another request.)
+    write_all(&mut stream, head_of("GET", url, headers, None, false).as_bytes())?;
+    stream.flush().map_err(|e| io_problem(&e))?;
+    let mut go_on = || !stop() && started.elapsed() < within;
+    let (head, rest) = {
+        let mut watched = Watched { stream: &mut stream, go_on: &mut go_on };
+        let mut reader = Reader { stream: &mut watched, buf: Vec::new(), start: 0, ended: false, started, patience: within };
+        let head = (|| {
+            let mut head = read_head(&mut reader)?;
+            for _ in 0..4 {
+                if !(100..200).contains(&head.status) {
+                    break;
+                }
+                head = read_head(&mut reader)?;
+            }
+            Ok::<_, NetError>(head)
+        })();
+        let head = match head {
+            Err(_) if stop() => return Err(problem(STOPPED)),
+            other => other?,
+        };
+        let rest = (reader.pending().to_vec(), reader.ended);
+        (head, rest)
+    };
+    let framing = if (100..200).contains(&head.status) {
+        return Err(nonsense("the server didn't answer"));
+    } else if matches!(head.status, 204 | 304) {
+        Framing::Done
+    } else if head.chunked {
+        Framing::SizeLine
+    } else if let Some(length) = head.length {
+        Framing::Length(length)
+    } else {
+        Framing::ToClose
+    };
+    let reply = Head {
+        status: head.status,
+        body: Vec::new(),
+        retry_after: head.retry_after,
+        location: head.location,
+        challenges: head.challenges,
+        policy_reason: head.policy_reason,
+        content_type: head.content_type,
+        dav: head.dav,
+        etag: head.etag,
+        date: head.date,
+    };
+    log::debug!("{} answered {} (a stream)", url.host, reply.status);
+    Ok((reply, Flow { stream, buf: rest.0, start: 0, framing, ended: rest.1 }))
+}
+
+impl Flow {
+    fn pending(&self) -> &[u8] {
+        self.buf.get(self.start..).unwrap_or(&[])
+    }
+
+    /// The next octets of the body (at most [`MAX_STREAM_CHUNK`]), `None` at its end. Nothing for
+    /// `within` since the last octets came is [`is_silent`]; `stop` is looked at a few times a
+    /// second, and once it says so the read ends ([`is_stopped`]). A body cut off before it said it ends is [`super::is_closed`].
+    pub(crate) fn next(&mut self, within: Duration, stop: &dyn Fn() -> bool) -> Result<Option<Vec<u8>>, NetError> {
+        // Silence is measured from the last octets that came, not from the call.
+        let mut started = Instant::now();
+        // A line of the framing that has begun is whole in moments.
+        let mut begun: Option<Instant> = None;
+        loop {
+            if stop() {
+                return Err(problem(STOPPED));
+            }
+            match self.framing {
+                Framing::Done => return Ok(None),
+                Framing::Length(0) => {
+                    self.framing = Framing::Done;
+                    return Ok(None);
+                }
+                // A chunk read whole: its line end may be in hand already, with what follows it.
+                Framing::Chunk(0) => {
+                    self.framing = Framing::ChunkEnd;
+                    continue;
+                }
+                Framing::Chunk(left) | Framing::Length(left) if !self.pending().is_empty() => {
+                    let n = usize::try_from(left).unwrap_or(usize::MAX).min(self.pending().len()).min(MAX_STREAM_CHUNK);
+                    let out = self.pending().get(..n).unwrap_or(&[]).to_vec();
+                    self.start = self.start.saturating_add(n);
+                    let left = left.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+                    self.framing = if matches!(self.framing, Framing::Chunk(_)) { Framing::Chunk(left) } else { Framing::Length(left) };
+                    return Ok(Some(out));
+                }
+                Framing::ToClose if !self.pending().is_empty() => {
+                    let n = self.pending().len().min(MAX_STREAM_CHUNK);
+                    let out = self.pending().get(..n).unwrap_or(&[]).to_vec();
+                    self.start = self.start.saturating_add(n);
+                    return Ok(Some(out));
+                }
+                Framing::SizeLine | Framing::ChunkEnd => {
+                    if let Some(end) = self.pending().iter().position(|b| *b == b'\n') {
+                        let line = self.pending().get(..end).unwrap_or(&[]);
+                        let line = line.strip_suffix(b"\r").unwrap_or(line).to_vec();
+                        self.start = self.start.saturating_add(end).saturating_add(1);
+                        begun = None;
+                        self.framing = self.after_line(&line)?;
+                        continue;
+                    }
+                    if self.pending().len() > 257 {
+                        return Err(nonsense("the server's answer has a line that is too long"));
+                    }
+                    if !self.pending().is_empty() && begun.get_or_insert_with(Instant::now).elapsed() >= LINE_PATIENCE {
+                        return Err(problem(SILENT));
+                    }
+                }
+                _ => {}
+            }
+            // More is needed.
+            if !self.fill(started, within, stop)? {
+                return match self.framing {
+                    // A body that runs to the end of the connection has ended.
+                    Framing::ToClose => {
+                        self.framing = Framing::Done;
+                        Ok(None)
+                    }
+                    _ => Err(closed()),
+                };
+            }
+            started = Instant::now();
+        }
+    }
+
+    /// Where the framing goes after a line of it.
+    fn after_line(&self, line: &[u8]) -> Result<Framing, NetError> {
+        let broken = || nonsense("the server's answer is garbled");
+        if self.framing == Framing::ChunkEnd {
+            return if line.is_empty() { Ok(Framing::SizeLine) } else { Err(broken()) };
+        }
+        if line.len() > 256 {
+            return Err(nonsense("the server's answer has a line that is too long"));
+        }
+        let line = String::from_utf8_lossy(line);
+        let digits = line.split(';').next().unwrap_or("").trim();
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(broken());
+        }
+        // (A size beyond u64 is read as the most there is: the silence and the caller's limit end it.)
+        let size = u64::from_str_radix(digits, 16).unwrap_or(u64::MAX);
+        // The last chunk: its trailers, if any, are not waited for.
+        Ok(if size == 0 { Framing::Done } else { Framing::Chunk(size) })
+    }
+
+    /// Read some more: `false` at the end of the connection.
+    fn fill(&mut self, started: Instant, within: Duration, stop: &dyn Fn() -> bool) -> Result<bool, NetError> {
+        if self.ended {
+            return Ok(false);
+        }
+        if self.start > 0 {
+            self.buf.drain(..self.start.min(self.buf.len()));
+            self.start = 0;
+        }
+        let mut chunk = [0u8; 4096];
+        let mut interrupts = 0;
+        loop {
+            match self.stream.read_watched(&mut chunk, &mut || !stop() && started.elapsed() < within) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.buf.extend_from_slice(chunk.get(..n.min(chunk.len())).unwrap_or(&[]));
+                    return Ok(true);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted && interrupts < MAX_INTERRUPTS => interrupts += 1,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if stop() {
+                        return Err(problem(STOPPED));
+                    }
+                    if started.elapsed() >= within {
+                        return Err(problem(SILENT));
+                    }
+                }
+                // A server that hangs up without TLS's goodbye has ended all the same.
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(io_problem(&e)),
+            }
+        }
+        self.ended = true;
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+#[path = "http_listen_tests.rs"]
+mod tests;

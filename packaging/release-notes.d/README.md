@@ -7,6 +7,9 @@ the notes):
 - `fixes/<issue>.md` for a line under **Fixes**;
 - `new/<issue>.md` for a line under **What's new**.
 
+A line about a phone app only has a platform marker in the file's name, `<issue>.android.md` or
+`<issue>.ios.md`; the notes then show it as `- **Android:** …`.
+
 `<issue>` is the issue it resolves, or the pull request's own number, or a short name when it has
 neither. The file holds the line exactly as it reads under the heading, issue linked in full:
 
@@ -15,5 +18,5 @@ neither. The file holds the line exactly as it reads under the heading, issue li
 ```
 
 `cargo xtask release-notes` shows the notes with every fragment joined in, newest first;
-`cargo xtask ci` checks that they join. Before tagging, `cargo xtask release-notes --write` moves
-them into `packaging/release-notes.md` and removes them ([`docs/releasing.md`](../../docs/releasing.md)).
+`cargo xtask ci` checks that they join. A release run's draft gets its notes this way; after the
+release is published, they go into `packaging/release-notes.md` and the fragments are removed ([`docs/releasing.md`](../../docs/releasing.md)).

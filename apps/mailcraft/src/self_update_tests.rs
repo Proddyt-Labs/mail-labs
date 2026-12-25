@@ -4,6 +4,22 @@
 
 use super::*;
 
+/// What `main` does with both parts of a start that makes its own window.
+fn whole_start(folders: &Folders, running: &str) -> UpdateStart {
+    let start = at_start(folders, running);
+    UpdateStart { didnt_start: count_start(folders, running), ..start }
+}
+
+/// 0.4.3 installed 0.5.0 and kept itself.
+fn updated(name: &str) -> (Folders, Record) {
+    let folders = Folders::new(scratch(name));
+    let record = Record { from: "0.4.3".into(), to: "0.5.0".into(), back: false, settled: false };
+    write_record(&folders, &record).unwrap();
+    fs::create_dir_all(folders.previous()).unwrap();
+    write_kept(&folders.previous(), &Kept { version: "0.4.3".into(), file: "m.AppImage".into(), sha256: None }).unwrap();
+    (folders, record)
+}
+
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("mailcraft-self-update-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -76,31 +92,31 @@ fn a_failed_start_twice_running_offers_going_back() {
     let dir = scratch("starts");
     let folders = Folders::new(dir.clone());
     // Nothing installed: nothing is said, nothing written.
-    assert_eq!(at_start(&folders, "0.5.0"), UpdateStart::default());
+    assert_eq!(whole_start(&folders, "0.5.0"), UpdateStart::default());
     assert!(!folders.starts().exists());
     // 0.4.3 installed 0.5.0 and kept itself.
     write_record(&folders, &Record { from: "0.4.3".into(), to: "0.5.0".into(), back: false, settled: false }).unwrap();
     fs::create_dir_all(folders.previous()).unwrap();
     write_kept(&folders.previous(), &Kept { version: "0.4.3".into(), file: "m.AppImage".into(), sha256: None }).unwrap();
     // Two starts that didn't last; the third offers.
-    assert_eq!(at_start(&folders, "0.5.0"), UpdateStart::default());
-    assert_eq!(at_start(&folders, "0.5.0"), UpdateStart::default());
-    assert_eq!(at_start(&folders, "0.5.0").didnt_start, Some(("0.5.0".into(), "0.4.3".into())));
+    assert_eq!(whole_start(&folders, "0.5.0"), UpdateStart::default());
+    assert_eq!(whole_start(&folders, "0.5.0"), UpdateStart::default());
+    assert_eq!(whole_start(&folders, "0.5.0").didnt_start, Some(("0.5.0".into(), "0.4.3".into())));
     // A run that lasted: the start worked, and nothing more is counted.
     settle(&folders, "0.5.0");
     assert!(!folders.starts().exists());
-    assert_eq!(at_start(&folders, "0.5.0"), UpdateStart::default());
+    assert_eq!(whole_start(&folders, "0.5.0"), UpdateStart::default());
     assert!(!folders.starts().exists());
     // Without a kept version to go back to, nothing is offered.
     write_record(&folders, &Record { from: "0.4.3".into(), to: "0.5.0".into(), back: false, settled: false }).unwrap();
     fs::remove_dir_all(folders.previous()).unwrap();
     for _ in 0..4 {
-        assert_eq!(at_start(&folders, "0.5.0").didnt_start, None);
+        assert_eq!(whole_start(&folders, "0.5.0").didnt_start, None);
     }
     // Gone back: the version gone back to isn't offered going back again.
     write_record(&folders, &Record { from: "0.5.0".into(), to: "0.4.3".into(), back: true, settled: false }).unwrap();
     for _ in 0..4 {
-        assert_eq!(at_start(&folders, "0.4.3").didnt_start, None);
+        assert_eq!(whole_start(&folders, "0.4.3").didnt_start, None);
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -111,15 +127,15 @@ fn an_update_that_didnt_happen_is_said_once() {
     let folders = Folders::new(dir.clone());
     write_record(&folders, &Record { from: "0.4.3".into(), to: "0.5.0".into(), back: false, settled: false }).unwrap();
     // Windows' prompt answered no: 0.4.3 starts again.
-    assert_eq!(at_start(&folders, "0.4.3").not_installed.as_deref(), Some("0.5.0"));
-    assert_eq!(at_start(&folders, "0.4.3"), UpdateStart::default());
+    assert_eq!(whole_start(&folders, "0.4.3").not_installed.as_deref(), Some("0.5.0"));
+    assert_eq!(whole_start(&folders, "0.4.3"), UpdateStart::default());
     write_record(&folders, &Record { from: "0.5.0".into(), to: "0.4.3".into(), back: true, settled: false }).unwrap();
-    assert_eq!(at_start(&folders, "0.5.0").not_gone_back.as_deref(), Some("0.4.3"));
+    assert_eq!(whole_start(&folders, "0.5.0").not_gone_back.as_deref(), Some("0.4.3"));
     // A hostile or broken record is none.
     fs::write(folders.record(), b"{\"from\": \"0.4.3\", \"to\": \"../../x\"}").unwrap();
-    assert_eq!(at_start(&folders, "0.4.3"), UpdateStart::default());
+    assert_eq!(whole_start(&folders, "0.4.3"), UpdateStart::default());
     fs::write(folders.record(), vec![b'['; 100_000]).unwrap();
-    assert_eq!(at_start(&folders, "0.4.3"), UpdateStart::default());
+    assert_eq!(whole_start(&folders, "0.4.3"), UpdateStart::default());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -582,4 +598,118 @@ fn a_read_only_folder_is_copied_as_one_that_can_be_removed() {
     assert_eq!(mode, 0o755);
     fs::remove_dir_all(&to).unwrap();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_start_counts_as_working_only_once_its_window_has_lasted() {
+    let settled = |there: bool, lasting: Duration| {
+        let (window_there, window) = std::sync::mpsc::channel();
+        if there {
+            window_there.send(()).unwrap();
+        }
+        drop(window_there);
+        let (mut seen, mut settled) = (None, None);
+        settle_after_window(&window, || seen = Some(Instant::now()), lasting, || settled = Some(Instant::now()));
+        (seen, settled)
+    };
+    let lasting = Duration::from_millis(50);
+    let (Some(seen), Some(worked)) = settled(true, lasting) else { panic!("the window was there") };
+    assert!(worked.duration_since(seen) >= lasting);
+    // No graphics system could draw it: never, however long that took.
+    assert_eq!(settled(false, Duration::ZERO), (None, None));
+}
+
+#[test]
+fn starts_beside_a_window_that_is_there_are_not_failed_ones() {
+    let (folders, _) = updated("beside-a-window");
+    let count = || count_start(&folders, "0.5.0");
+    // Four mailboxes opened within the first minute: nothing failed, nothing is offered.
+    let windows: Vec<_> = (0..4).map(|_| (count(), register_window(&folders).unwrap())).collect();
+    assert!(windows.iter().all(|w| w.0.is_none()));
+    assert_eq!(read_json(&folders.starts()).unwrap()["unfinished"], 1);
+    // One of them is still there.
+    let last = windows.into_iter().next_back();
+    assert_eq!((count(), count()), (None, None));
+    // None is: the first, that never settled, and the next count, and the one after offers.
+    drop(last);
+    assert_eq!(count(), None);
+    assert!(count().is_some());
+}
+
+#[test]
+fn a_start_that_never_gets_its_window_does_not_hide_the_others() {
+    let (folders, _) = updated("stalled");
+    // One that hangs before its window, and one that fails, are both counted.
+    assert_eq!(count_start(&folders, "0.5.0"), None);
+    assert_eq!(count_start(&folders, "0.5.0"), None);
+    assert!(count_start(&folders, "0.5.0").is_some());
+}
+
+#[test]
+fn a_window_that_comes_late_is_seen_by_the_next_start() {
+    let (folders, _) = updated("late-window");
+    // Two starts at once, both counted before either has its window.
+    assert_eq!(count_start(&folders, "0.5.0"), None);
+    assert_eq!(count_start(&folders, "0.5.0"), None);
+    // One of them gets it: the third start offers nothing, though two are unfinished.
+    let window = register_window(&folders);
+    assert_eq!(count_start(&folders, "0.5.0"), None);
+    drop(window);
+    assert!(count_start(&folders, "0.5.0").is_some());
+}
+
+#[test]
+fn a_window_is_registered_though_another_start_is_looking() {
+    let folders = Folders::new(scratch("looking"));
+    let looking = open_running(&folders).unwrap();
+    looking.try_lock().unwrap();
+    let registering = std::thread::spawn({
+        let folders = folders.clone();
+        move || register_window(&folders)
+    });
+    // For longer than any other lock is waited for: the window isn't given up on.
+    std::thread::sleep(BRIEFLY + Duration::from_millis(200));
+    assert!(!registering.is_finished());
+    drop(looking);
+    let registered = registering.join().unwrap();
+    assert!(registered.is_some() && a_window_is_there(&folders));
+    drop(registered);
+    assert!(!a_window_is_there(&folders));
+}
+
+#[test]
+fn an_update_being_installed_is_left_alone_by_another_start() {
+    let (folders, record) = updated("being-installed");
+    fs::create_dir_all(folders.handed()).unwrap();
+    let installer = take_lock(&folders, Duration::ZERO).unwrap();
+    // Neither by the version replaced, nor by the new one.
+    for running in ["0.4.3", "0.5.0"] {
+        assert_eq!(whole_start(&folders, running), UpdateStart::default());
+    }
+    settle(&folders, "0.5.0");
+    assert_eq!(read_record(&folders), Some(record));
+    assert!(folders.handed().exists() && !folders.starts().exists());
+    // It has gone, and 0.4.3 is still the one here: the update didn't happen.
+    drop(installer);
+    assert_eq!(whole_start(&folders, "0.4.3").not_installed.as_deref(), Some("0.5.0"));
+    assert_eq!(read_record(&folders), None);
+    assert!(!folders.handed().exists());
+}
+
+#[test]
+fn the_installers_helper_has_the_lock_while_the_installer_runs() {
+    let (folders, record) = updated("helper-lock");
+    let msi = folders.root.join("mailcraft-0.5.0-windows-x64.msi");
+    fs::write(&msi, b"msi").unwrap();
+    let job = Job { msi, sha256: sum(b"msi"), from: "0.4.3".into(), to: "0.5.0".into(), back: false, start: None };
+    let mut ran = false;
+    let code = finish_with(&job, &folders, &mut |_| {
+        ran = true;
+        // The old version started again meanwhile.
+        assert_eq!(at_start(&folders, "0.4.3"), UpdateStart::default());
+        assert_eq!(read_record(&folders), Some(record.clone()));
+        Some(0)
+    });
+    assert_eq!((ran, code), (true, 0));
+    assert!(wait_for_lock(&folders, Duration::ZERO));
 }

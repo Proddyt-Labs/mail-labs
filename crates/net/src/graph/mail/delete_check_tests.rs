@@ -130,9 +130,8 @@ fn a_server_busy_partway_through_the_check_leaves_the_deletion_waiting() {
 fn a_server_that_cant_be_reached_is_asked_nothing_and_nothing_is_taken_for_done() {
     let (server, top, sub, messages) = server();
     // (A port nothing listens on.)
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    let (closed, _held) = crate::fake::refusing_port();
+    let url = format!("http://127.0.0.1:{closed}");
     let result = run_at(&url, vec![delete(&top, &[&top, &sub], &messages)]);
     assert!(result.changes.is_empty(), "the deletion waits: {:?}", result.changes);
     assert!(!result.errors.is_empty());

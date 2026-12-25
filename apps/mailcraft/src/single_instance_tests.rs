@@ -105,7 +105,7 @@ fn a_first_that_cannot_be_reached_is_said_so_and_the_mailbox_is_not_opened_twice
     // No word of where it listens, then a port nobody answers on, then a wrong key.
     std::fs::remove_file(beside(&mailbox, "instance")).unwrap();
     assert!(matches!(start_within(&mailbox, &[], Duration::from_millis(300)), Start::Unreachable(_)));
-    let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let (closed, _held) = crate::test_ports::refusing_port();
     std::fs::write(beside(&mailbox, "instance"), json!({"port": closed, "key": "k"}).to_string()).unwrap();
     assert!(matches!(start_within(&mailbox, &[], Duration::from_millis(300)), Start::Unreachable(_)));
     for junk in ["", "{", "[]", r#"{"port": 0, "key": "k"}"#, r#"{"port": 70000, "key": "k"}"#, r#"{"port": "x"}"#] {
@@ -176,6 +176,13 @@ fn only_mail_links_and_readable_files_of_kinds_mailcraft_opens_pass() {
     // Links: mailto in any case, as it came (the compose command reads it).
     assert_eq!(checked("mailto:maya@lumen.example?subject=Hi").as_deref(), Some("mailto:maya@lumen.example?subject=Hi"));
     assert_eq!(checked("MAILTO:maya@lumen.example").as_deref(), Some("MAILTO:maya@lumen.example"));
+    // A calendar link, when its address is one a subscription takes.
+    assert_eq!(checked("webcal://lumen.example/club.ics").as_deref(), Some("webcal://lumen.example/club.ics"));
+    assert_eq!(checked("WEBCALS://lumen.example/club.ics").as_deref(), Some("WEBCALS://lumen.example/club.ics"));
+    // A calendar link is no message file, whatever its address ends in: it doesn't count towards
+    // the message files opened at once.
+    assert!(!is_message_file("webcal://lumen.example/feed.eml") && !is_message_file("mailto:maya@lumen.example?subject=a.eml"));
+    assert!(is_message_file(&eml));
     for path in [&eml, &ics, &vcf, &mbox, &kept] {
         assert_eq!(checked(path).as_deref(), Some(path.as_str()), "{path}");
     }
@@ -190,6 +197,9 @@ fn only_mail_links_and_readable_files_of_kinds_mailcraft_opens_pass() {
         String::new(),
         "https://lumen.example/a.eml".to_string(),
         "javascript:alert(1)".to_string(),
+        "webcal://maya:secret@lumen.example/club.ics".to_string(),
+        "webcal://".to_string(),
+        "webcal://lumen.example/a b.ics".to_string(),
         "mailto:x@lumen.example\r\nBcc: y@evil.example".to_string(),
         "mailto:x@lumen.example\u{0}".to_string(),
         format!("mailto:{}", "a".repeat(MAX_ARG)),
@@ -329,4 +339,56 @@ fn a_lock_for_a_mailbox_not_opened_goes_and_the_sample_holds_one_without_listeni
     assert!(!sample.claimer().claim(&a), "the first window's");
     drop((mine, sample));
     let _ = std::fs::remove_dir_all(a.parent().unwrap());
+}
+
+/// The window's lock is the one `mailcraft-cli mcp --file` takes (#2184): it is taken while the
+/// window holds the file, and free once the window lets go.
+#[test]
+fn the_windows_lock_is_the_one_a_headless_server_takes() {
+    let mailbox = temp_mailbox("shared-lock");
+    let guard = first_of(start(&mailbox, &[]));
+    assert!(mailcraft_engine::mailbox_lock::lock(&mailbox).is_err());
+    drop(guard);
+    assert!(mailcraft_engine::mailbox_lock::lock(&mailbox).is_ok_and(|f| f.is_some()));
+    let _ = std::fs::remove_dir_all(mailbox.parent().unwrap());
+}
+
+/// A start through a link to a held mailbox reaches the window, not a missing `.instance` file.
+#[cfg(unix)]
+#[test]
+fn a_start_through_a_link_is_handed_to_the_window_that_has_the_file() {
+    let mailbox = temp_mailbox("linked");
+    std::fs::create_dir_all(mailbox.parent().unwrap()).unwrap();
+    std::fs::write(&mailbox, b"").unwrap();
+    let alias = mailbox.with_file_name("alias.mailcraft");
+    std::os::unix::fs::symlink(&mailbox, &alias).unwrap();
+    let guard = first_of(start(&alias, &[]));
+    assert!(matches!(start_within(&mailbox, &[], Duration::from_secs(5)), Start::Handed));
+    assert!(guard.handed_over().is_some());
+    let _ = std::fs::remove_dir_all(mailbox.parent().unwrap());
+}
+
+/// #514: a GetURL Apple event's link opens only when it is a `mailto:` link that a later start's
+/// would pass; every other scheme, a file's address and a path among them, is dropped.
+#[test]
+fn a_link_from_the_system_is_a_mailto_link_or_nothing() {
+    assert_eq!(link_from_system("mailto:maya@lumen.example?subject=Hi").as_deref(), Some("mailto:maya@lumen.example?subject=Hi"));
+    assert_eq!(link_from_system("MailTo:maya@lumen.example").as_deref(), Some("MailTo:maya@lumen.example"));
+    let mailbox = temp_mailbox("from-system");
+    std::fs::create_dir_all(mailbox.parent().unwrap()).unwrap();
+    let eml = file_beside(&mailbox, "a.eml");
+    assert!(checked(&eml).is_some(), "a later start would open it");
+    for url in [
+        eml.clone(),
+        format!("file://{eml}"),
+        "webcal://lumen.example/club.ics".to_string(),
+        "https://lumen.example/".to_string(),
+        "mailto".to_string(),
+        "mailto:maya@lumen.example\nBcc: eve@lumen.example".to_string(),
+        format!("mailto:{}", "a".repeat(MAX_ARG)),
+        String::new(),
+    ] {
+        assert_eq!(link_from_system(&url), None, "{url:?}");
+    }
+    let _ = std::fs::remove_dir_all(mailbox.parent().unwrap());
 }

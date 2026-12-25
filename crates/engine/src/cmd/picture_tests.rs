@@ -355,6 +355,36 @@ fn a_draft_written_by_hand_cannot_bring_in_what_a_picture_may_not_be() {
     assert!(c.pictures.is_empty() && c.body.text().pictures().is_empty(), "neither is taken as a picture");
 }
 
+/// #2414: a draft that shows one part that may not be a picture two hundred thousand times opens
+/// at once: the part is refused once, not copied and checked again for each time.
+#[test]
+fn a_draft_showing_a_refused_part_many_times_opens_quickly() {
+    use mailcraft_model::{Attachment, Body};
+    let mut s = session();
+    let drafts = s.mailbox.folder_of_kind(s.mailbox.default_account().unwrap().id, mailcraft_model::FolderKind::Drafts).unwrap();
+    let junk =
+        Attachment { content_id: "pic-1001.x@mailcraft.invalid".into(), inline: true, ..Attachment::new("a.png", "image/png", vec![7; 4 << 20]) };
+    let m = mailcraft_model::Message {
+        account: s.mailbox.default_account().unwrap().id,
+        folder: drafts,
+        draft: true,
+        subject: "hand".into(),
+        body: Body {
+            text: "x".into(),
+            html: Some(format!("<html><body><div>x{}</div></body></html>", format!("<img src=\"cid:{}\">", junk.content_id).repeat(200_000))),
+        },
+        attachments: vec![junk],
+        ..Default::default()
+    };
+    let id = s.mailbox.add_message(m).unwrap();
+    let started = std::time::Instant::now();
+    run(&mut s, "mail.editDraft", json!({"id": id}));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
+    let c = compose(&s);
+    assert!(c.pictures.is_empty() && c.body.text().pictures().is_empty(), "not taken as a picture");
+    assert_eq!(c.attachments.len(), 1, "kept as an attachment");
+}
+
 #[test]
 fn agents_give_the_picture_as_data_never_as_a_path() {
     use crate::agent::{Class, Verdict, check};
@@ -392,6 +422,243 @@ fn hostile_params_never_panic() {
     }
     // Whatever got in is a sound message: it still sends.
     assert!(s.run("compose.send", &json!({})).is_ok());
+}
+
+fn width(s: &Session, id: u64) -> Option<u16> {
+    compose(s).pictures.iter().find(|p| u64::from(p.id) == id).and_then(|p| p.width)
+}
+
+#[test]
+fn a_picture_is_resized_and_sent_at_that_width() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8)), "alt": "Chart"}))["id"].as_u64().unwrap();
+    compose_clean(&mut s);
+    let out = run(&mut s, "compose.picture.set", json!({"id": id, "width": 200}));
+    assert_eq!(out, json!({"id": id, "width": 200}));
+    assert_eq!(width(&s, id), Some(200));
+    assert!(compose(&s).dirty);
+    // Wider than a picture is made: the widest it may be.
+    run(&mut s, "compose.picture.set", json!({"id": id, "width": 99_999}));
+    assert_eq!(width(&s, id), Some(mailcraft_model::pictures::MAX_SHOWN_WIDTH));
+    run(&mut s, "compose.picture.set", json!({"id": id, "width": 200}));
+    let sent = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+    let html = s.mailbox.message(sent).unwrap().body.html.clone().unwrap();
+    assert!(html.contains("width=\"200\""), "{html}");
+}
+
+#[test]
+fn its_own_width_again_is_null() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8)), "width": 300}))["id"].as_u64().unwrap();
+    run(&mut s, "compose.picture.set", json!({"id": id, "width": null}));
+    assert_eq!(width(&s, id), None);
+    let sent = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+    assert!(!s.mailbox.message(sent).unwrap().body.html.clone().unwrap().contains("width="));
+}
+
+#[test]
+fn undo_in_the_message_puts_the_width_back_and_typing_leaves_it_alone() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8)), "width": 300}))["id"].as_u64().unwrap();
+    let mailbox_undo = s.can_undo();
+    run(&mut s, "compose.picture.set", json!({"id": id, "width": 120}));
+    // The same width again is no step.
+    run(&mut s, "compose.picture.set", json!({"id": id, "width": 120}));
+    run(&mut s, "compose.type", json!({"text": " more"}));
+    let typed = compose(&s).body.plain();
+    run(&mut s, "compose.undo", json!({}));
+    assert_eq!(width(&s, id), Some(120), "undoing the typing leaves the size");
+    run(&mut s, "compose.undo", json!({}));
+    assert_eq!(width(&s, id), Some(300));
+    assert_eq!(objects(&s), 1, "the picture is still there");
+    run(&mut s, "compose.redo", json!({}));
+    assert_eq!(width(&s, id), Some(120));
+    run(&mut s, "compose.redo", json!({}));
+    assert_eq!(compose(&s).body.plain(), typed);
+    assert_eq!(s.can_undo(), mailbox_undo, "not a step of the mailbox's undo");
+}
+
+#[test]
+fn a_draft_keeps_the_width_it_was_given() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8))}))["id"].as_u64().unwrap();
+    run(&mut s, "compose.picture.set", json!({"id": id, "width": 240}));
+    run(&mut s, "compose.saveDraft", json!({}));
+    let draft = compose(&s).draft.expect("saved");
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": draft}));
+    assert_eq!(compose(&s).pictures.iter().map(|p| p.width).collect::<Vec<_>>(), [Some(240)]);
+}
+
+#[test]
+fn what_isnt_a_picture_of_the_message_or_a_width_is_refused_and_nothing_changes() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8))}))["id"].as_u64().unwrap();
+    let before = compose(&s).clone();
+    for (params, why) in [
+        (json!({"id": id + 1, "width": 100}), "no picture"),
+        (json!({"id": 1, "width": 100}), "no picture"),
+        (json!({"id": id, "width": 0}), "width"),
+        (json!({"id": id, "width": -5}), "width"),
+        (json!({"id": id, "width": 12.5}), "width"),
+        (json!({"id": id, "width": "wide"}), "width"),
+        (json!({"id": id}), "width"),
+        (json!({"width": 100}), "id"),
+        (json!({"id": -1, "width": 100}), "id"),
+        (json!({"id": u64::MAX, "width": 100}), "id"),
+    ] {
+        let e = s.run("compose.picture.set", &params).unwrap_err().to_string();
+        assert!(e.contains(why), "{params}: {e}");
+    }
+    assert_eq!(*compose(&s), before);
+    // A picture deleted from the text is no longer the message's to size.
+    run(&mut s, "compose.delete", json!({}));
+    assert!(s.run("compose.picture.set", &json!({"id": id, "width": 100})).is_err());
+}
+
+#[test]
+fn sizing_is_off_without_an_html_message() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8))}))["id"].as_u64().unwrap();
+    assert!(s.enabled("compose.picture.set"));
+    run(&mut s, "compose.formatPlain", json!({}));
+    assert!(!s.enabled("compose.picture.set"));
+    assert!(s.run("compose.picture.set", &json!({"id": id, "width": 100})).unwrap_err().to_string().contains("plain text"));
+    let mut s = session();
+    assert!(!s.enabled("compose.picture.set"));
+    assert!(s.run("compose.picture.set", &json!({"id": FIRST_ID, "width": 100})).is_err());
+}
+
+#[test]
+fn an_agent_sizes_a_picture_only_in_a_message_that_isnt_the_owners() {
+    use crate::agent::{Verdict, check};
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8))}))["id"].as_u64().unwrap();
+    assert_eq!(check(&s, "compose.picture.set", &json!({"id": id, "width": 100}), &[]), Verdict::Run);
+    s.agent = Some(Vec::new());
+    assert!(s.run("compose.picture.set", &json!({"id": id, "width": 100})).is_err(), "the owner's message is theirs (#494)");
+    assert_eq!(width(&s, id), None);
+    s.compose.as_mut().unwrap().owner_changed = false;
+    assert!(s.run("compose.picture.set", &json!({"id": id, "width": 100})).is_ok());
+}
+
+#[test]
+fn hostile_sizes_never_panic() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8))}))["id"].as_u64().unwrap();
+    for v in [
+        json!(null),
+        json!([]),
+        json!({"id": id, "width": 1e300}),
+        json!({"id": id, "width": u64::MAX}),
+        json!({"id": id, "width": [1]}),
+        json!({"id": [id], "width": 5}),
+        json!({"id": id, "width": 1}),
+    ] {
+        let _ = s.run("compose.picture.set", &v);
+    }
+    while s.run("compose.undo", &json!({})).is_ok() {}
+    while s.run("compose.redo", &json!({})).is_ok() {}
+    assert!(s.run("compose.send", &json!({})).is_ok());
+}
+
+fn gif_bytes() -> Vec<u8> {
+    let mut v = b"GIF89a....".to_vec();
+    v.resize(v.len() + 40, 3);
+    v
+}
+
+#[test]
+fn a_still_frame_is_replaced_by_the_gif_and_keeps_its_place_width_and_description() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8)), "file": "picture.png", "alt": "A wave", "width": 150}))["id"]
+        .as_u64()
+        .unwrap();
+    let text = compose(&s).body.plain();
+    let out = run(&mut s, "compose.picture.replace", json!({"id": id, "data": b64(&gif_bytes()), "file": "wave.gif"}));
+    assert_eq!(out["id"], id);
+    let p = &compose(&s).pictures[0];
+    assert_eq!((p.mime.as_str(), p.name.as_str(), p.alt.as_str(), p.width), ("image/gif", "wave.gif", "A wave", Some(150)));
+    assert_eq!(p.data.as_slice(), gif_bytes().as_slice());
+    assert_eq!(compose(&s).body.plain(), text, "the text is as it was");
+    assert!(compose(&s).dirty);
+}
+
+#[test]
+fn a_replacement_that_is_no_picture_or_too_big_or_for_a_picture_not_there_changes_nothing() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8))}))["id"].as_u64().unwrap();
+    let before = compose(&s).clone();
+    let too_big = {
+        let mut v = gif_bytes();
+        v.resize(mailcraft_model::pictures::MAX_PICTURE_BYTES + 1, 0);
+        v
+    };
+    for (params, why) in [
+        (json!({"id": id, "data": b64(b"not a picture at all")}), "PNG, JPEG, GIF or WebP"),
+        (json!({"id": id, "data": b64(&too_big)}), "at most"),
+        (json!({"id": id + 1, "data": b64(&gif_bytes())}), "no picture"),
+        (json!({"id": id}), "data"),
+        (json!({"data": b64(&gif_bytes())}), "id"),
+        (json!({"id": -1, "data": b64(&gif_bytes())}), "id"),
+        (json!({"id": id, "data": "!!!"}), ""),
+    ] {
+        let e = s.run("compose.picture.replace", &params).unwrap_err().to_string();
+        assert!(e.contains(why), "{params}: {e}");
+    }
+    assert_eq!(*compose(&s), before);
+    // A picture deleted from the text is no longer the message's to replace.
+    run(&mut s, "compose.delete", json!({}));
+    assert!(s.run("compose.picture.replace", &json!({"id": id, "data": b64(&gif_bytes())})).is_err());
+}
+
+#[test]
+fn pictures_deleted_from_the_text_do_not_stand_in_the_way_of_a_replacement() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8)), "file": "picture.png"}))["id"].as_u64().unwrap();
+    // Pictures the text no longer holds, kept for undo: together they fill the message's cap.
+    let gone = |n: u32| mailcraft_model::signature::Picture {
+        id: FIRST_ID + 100 + n,
+        name: "gone.png".into(),
+        mime: "image/png".into(),
+        data: std::sync::Arc::new(vec![7; 5 * 1024 * 1024]),
+        width: None,
+        alt: String::new(),
+    };
+    s.compose.as_mut().unwrap().pictures.extend((0..4).map(gone));
+    let mut gif = gif_bytes();
+    gif.resize(4 * 1024 * 1024, 1);
+    run(&mut s, "compose.picture.replace", json!({"id": id, "data": b64(&gif), "file": "wave.gif"}));
+    let kept = &compose(&s).pictures;
+    assert_eq!(kept.len(), 1, "the deleted pictures were let go, as adding one does");
+    assert_eq!((kept[0].id, kept[0].mime.as_str()), (u32::try_from(id).unwrap(), "image/gif"));
+    // Held ones still count: a replacement that is too much beside them is refused.
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8))}))["id"].as_u64().unwrap();
+    for size in [5 * 1024 * 1024, 5 * 1024 * 1024, 5 * 1024 * 1024, 4_900_000] {
+        let mut big = png_bytes(8);
+        big.resize(size, 7);
+        run(&mut s, "insert.picture", json!({"data": b64(&big)}));
+    }
+    let mut gif = gif_bytes();
+    gif.resize(5 * 1024 * 1024, 1);
+    let e = s.run("compose.picture.replace", &json!({"id": id, "data": b64(&gif)})).unwrap_err().to_string();
+    assert!(e.contains("together"), "{e}");
+}
+
+#[test]
+fn replacing_is_off_without_an_html_message() {
+    let mut s = message();
+    let id = run(&mut s, "insert.picture", json!({"data": b64(&png_bytes(8))}))["id"].as_u64().unwrap();
+    assert!(s.enabled("compose.picture.replace"));
+    run(&mut s, "compose.formatPlain", json!({}));
+    assert!(!s.enabled("compose.picture.replace"));
+    assert!(s.run("compose.picture.replace", &json!({"id": id, "data": b64(&gif_bytes())})).is_err());
+}
+
+/// The message as if just saved: what a command changes shows in `dirty`.
+fn compose_clean(s: &mut Session) {
+    s.compose.as_mut().unwrap().dirty = false;
 }
 
 #[test]

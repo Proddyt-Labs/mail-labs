@@ -1,0 +1,41 @@
+# The secret scan (gitleaks: `ci.yml`, `security-baseline.yml`). Every rule gitleaks ships, less
+# what is known to be made up or published. Keep an entry to one rule and the files it is about:
+# a real secret in any other place must be found.
+title = "MailCraft"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up tokens and ids in test-only code: the same files CodeQL leaves out (.github/codeql/codeql-config.yml), and the Android app's tests"
+targetRules = ["generic-api-key"]
+paths = [
+  '''(^|/)tests\.rs$''',
+  '''_tests\.rs$''',
+  '''^apps/mailcraft/src/[a-z_]+_flow\.rs$''',
+  '''^apps/mailcraft-android/app/src/(androidTest|test)/''',
+]
+
+[[allowlists]]
+description = "Private keys made for a test, and RFC 9980's published test vectors"
+targetRules = ["private-key"]
+paths = [
+  '''^crates/engine/src/private_keys_fixtures_tests\.rs$''',
+  '''^crates/keylock/testdata/rfc9980-a[0-9]-sk\.asc$''',
+  '''^crates/vcard/src/key_tests\.rs$''',
+  '''^xtask/src/play_upload_tests\.rs$''',
+]
+
+[[allowlists]]
+description = "Code that looks for a key's first line: the label is there, a key isn't"
+targetRules = ["private-key"]
+condition = "AND"
+regexTarget = "line"
+regexes = [
+  '''^\s*/// \(`-----BEGIN PGP PRIVATE KEY BLOCK-----`''',
+  '''\.split_once\("-----BEGIN PRIVATE KEY-----"\)''',
+]
+paths = [
+  '''^crates/vcard/src/key\.rs$''',
+  '''^xtask/src/play_upload\.rs$''',
+]

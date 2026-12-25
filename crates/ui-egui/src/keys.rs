@@ -323,6 +323,15 @@ pub(crate) fn gate(ctx: &egui::Context, blocked: bool) {
             // (What has the keyboard now is in it, or over it: under it, it was given up above.)
             return Some(Owner { layer: top, field: focus });
         }
+        // A picture's corner held in a text being written: Escape is that drag's, as though the
+        // text had the keyboard, so that nothing of its window (File, a message that closes on
+        // Escape) takes it.
+        if key == Key::Escape
+            && let Some((layer, id)) = escape_held(ctx)
+        {
+            let layer = if layer.order == Order::Background { main_layer() } else { window_of(ctx, layer).unwrap_or(layer) };
+            return Some(Owner { layer, field: Some(id) });
+        }
         if key == Key::Escape && ctx.memory(|m| m.areas().is_visible(&crate::sync_panel::layer())) {
             return Some(Owner { layer: crate::sync_panel::layer(), field: None });
         }
@@ -425,6 +434,22 @@ fn ask(ctx: &egui::Context, layer: LayerId, key: Key, want: Want, take: bool) ->
         }
         mine
     })
+}
+
+/// Says, in a pass, that the widget `id` of `layer` holds Escape for itself while something is
+/// held (a picture's corner being dragged): the next new press of Escape in this viewport is its,
+/// for it to take with [`take_escape_any`]. Said again in every pass it is held.
+pub(crate) fn hold_escape(ctx: &egui::Context, layer: LayerId, id: egui::Id) {
+    let held = (ctx.viewport_id(), ctx.cumulative_pass_nr(), layer, id);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mailcraft-escape-held"), held));
+}
+
+/// What holds Escape now ([`hold_escape`]): said in this pass or the one before, in this viewport.
+fn escape_held(ctx: &egui::Context) -> Option<(LayerId, egui::Id)> {
+    let (viewport, pass) = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+    ctx.data(|d| d.get_temp::<(ViewportId, u64, LayerId, egui::Id)>(egui::Id::unique("mailcraft-escape-held")))
+        .filter(|(v, p, _, _)| *v == viewport && p.saturating_add(1) >= pass)
+        .map(|(_, _, layer, id)| (layer, id))
 }
 
 /// Whether Escape was pressed for `layer`, with no widget of it keeping the keyboard: it closes
@@ -617,9 +642,50 @@ pub fn combo(m: Modifiers, key: &str) -> String {
     s
 }
 
+/// Whether the key press `events[at]` made a letter, not a command (#2697): on a Mac, Option+S
+/// on a Polish keyboard types "ś", and the system hands that over as the text event right after
+/// the key. An Option chord with text is typing, and is nobody's shortcut. (On Windows and Linux
+/// Alt makes no other character, only the layout's own letter, so Alt+S stays Send there; with
+/// Ctrl or Cmd it is a command everywhere.) `mac`: `ctx.os() == Mac`, the browser build on a Mac
+/// included.
+pub(crate) fn typed_by_chord(mac: bool, events: &[Event], at: usize) -> bool {
+    let Some(Event::Key { pressed: true, modifiers, .. }) = events.get(at) else { return false };
+    mac && modifiers.alt
+        && !modifiers.command
+        && !modifiers.ctrl
+        && matches!(events.get(at.saturating_add(1)), Some(Event::Text(text)) if !text.is_empty())
+}
+
+/// Whether `events` has a press of `key` that [`typed_by_chord`] says typed a letter.
+pub(crate) fn key_typed(mac: bool, events: &[Event], key: Key) -> bool {
+    events.iter().enumerate().any(|(at, e)| matches!(e, Event::Key { key: k, .. } if *k == key) && typed_by_chord(mac, events, at))
+}
+
+/// Whether the window is on a Mac: the system's, or the browser's.
+pub(crate) fn on_mac(ctx: &egui::Context) -> bool {
+    ctx.os() == egui::os::OperatingSystem::Mac
+}
+
 /// The commands that move the focus in the message list (#426): the list scrolls to the row they
 /// move to, and with Shift they extend the selection.
 pub const MOVES_IN_LIST: &[&str] = &["mail.next", "mail.previous", "mail.first", "mail.last", "mail.pageDown", "mail.pageUp"];
+
+/// The commands that change how the message list is ordered or laid out (#1511): its arrangement
+/// and direction, conversations, groups, single line, preview lines, the ready-made views, tighter
+/// spacing (and Reset View, which puts them back). The rows move or change their height, so the
+/// list scrolls to the selected message and puts it in the middle, instead of leaving it where it
+/// was. (The filter and the reading pane's place are not among them.)
+pub const REARRANGES_LIST: &[&str] = &[
+    "view.sort",
+    "view.reverseSort",
+    "view.conversations",
+    "view.groups",
+    "view.oneLine",
+    "view.previewLines",
+    "view.changeView",
+    "view.density",
+    "view.reset",
+];
 
 /// What a key gives the command it runs: with Shift, a move in the message list extends the
 /// selection, and a page is the rows that fit in the list.
@@ -653,9 +719,9 @@ pub(crate) fn drop_repeats(i: &mut egui::InputState, keys: &[Key]) {
 }
 
 /// Whether the window takes command keys now: not while File (backstage), a dialog or an agent's
-/// question is open (#503). The menu bar asks the same, so its items are greyed then.
+/// question is open (#503), or MailCraft's data is being removed (#1876). The menu bar asks the same, so its items are greyed then.
 pub fn takes_commands(app: &MailApp) -> bool {
-    !app.ui.backstage && app.dialog.is_none() && app.asking.is_empty()
+    !app.ui.backstage && app.dialog.is_none() && app.asking.is_empty() && app.data_removal.is_none()
 }
 
 /// What the window runs for a command asked for by a key or from the menu bar: nothing when the
@@ -686,10 +752,11 @@ pub fn resolve(app: &MailApp, key: &str) -> Option<&'static str> {
     hits.into_iter().find(|c| (c.enabled)(&app.session).is_none()).map(|c| c.id)
 }
 
-/// The same key in the other modules: Delete on a selected event, contact or task.
+/// The same key in the other modules: Delete on a selected event (or a set of them), contact or
+/// task.
 fn module_delete(app: &MailApp) -> Option<&'static str> {
     match app.session.view.module {
-        Module::Calendar if app.session.sel.event.is_some() => Some("calendar.delete"),
+        Module::Calendar if app.session.sel.event.is_some() || !app.session.sel.events.is_empty() => Some("calendar.delete"),
         Module::People if app.session.sel.contact.is_some() => Some("people.delete"),
         Module::Tasks if app.session.sel.task.is_some() => Some("tasks.delete"),
         _ => None,
@@ -735,12 +802,26 @@ pub fn global_shortcuts(app: &mut MailApp, ctx: &egui::Context) {
     // An open list (a menu, a date field's calendar) keeps the keys that move in it, with Shift or
     // Ctrl too: the message list doesn't move under it (#329).
     let list = egui::Popup::is_any_open(ctx);
-    for e in events {
+    let mac = on_mac(ctx);
+    for (at, e) in events.iter().enumerate() {
         // A key that opened a dialog (Delete's question) leaves the frame's other keys to it (#503).
         if !takes_commands(app) {
             break;
         }
-        let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { continue };
+        // On Windows the system's cut key is Shift+Delete (alongside Ctrl+X): the window layer
+        // turns the press into a cut instead of a key, so the permanent delete's shortcut
+        // arrives as a cut (#1438). Run it as the key would, when a widget isn't keeping the
+        // keyboard (a text field keeps its own cut) and the cut is the shift one (Ctrl+X stays
+        // the text fields' cut).
+        if matches!(e, egui::Event::Cut)
+            && !typing
+            && ctx.input(|i| i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt)
+            && let Some(id) = resolve(app, "Shift+Delete").and_then(|id| window_command(app, id))
+        {
+            let _ = app.run(id, json!({}));
+            continue;
+        }
+        let egui::Event::Key { key, pressed: true, modifiers, .. } = *e else { continue };
         // Escape alone is handed out above (an open menu keeps it, to close).
         if key == Key::Escape && modifiers.is_none() {
             continue;
@@ -750,6 +831,28 @@ pub fn global_shortcuts(app: &mut MailApp, ctx: &egui::Context) {
             Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown | Key::Home | Key::End | Key::Space
         );
         if list && moving {
+            continue;
+        }
+        // In a message the pointer last went down in, the keys that move scroll it instead of
+        // moving in the message list (#1739).
+        if moving
+            && !typing
+            && let Some(scroll) = crate::reading::scroll_of(key, modifiers)
+            && let Some(place) = app.text_selection.scroll_target(ctx.viewport_id(), crate::reading::images::frame(ctx))
+        {
+            app.text_selection.scroll(place, scroll);
+            ctx.request_repaint();
+            continue;
+        }
+        // Space and Shift+Space page the reading pane from the list too, so a message is read
+        // without a click in it first; the arrows stay the list's (#2022).
+        if key == Key::Space
+            && !typing
+            && let Some(scroll) = crate::reading::scroll_of(key, modifiers)
+            && let Some(place) = app.text_selection.pane_shown(ctx.viewport_id(), crate::reading::images::frame(ctx))
+        {
+            app.text_selection.scroll(place, scroll);
+            ctx.request_repaint();
             continue;
         }
         let Some(name) = key_name(key) else { continue };
@@ -774,7 +877,10 @@ pub fn global_shortcuts(app: &mut MailApp, ctx: &egui::Context) {
                     | Key::End
             );
             let chord = modifiers.command || modifiers.alt;
-            if in_body && modifiers.command && crate::compose::editor::owns_chord(key) {
+            if typed_by_chord(mac, &events, at) {
+                continue;
+            }
+            if in_body && modifiers.command && crate::compose::editor::owns_chord(app, ctx, key, modifiers) {
                 continue;
             }
             if !(function || chord && !editing) {
@@ -787,7 +893,10 @@ pub fn global_shortcuts(app: &mut MailApp, ctx: &egui::Context) {
         if k == "Delete"
             && let Some(id) = module_delete(app)
         {
-            let _ = app.run(id, json!({}));
+            // A typed set of more than one is deleted as that set, never as the one series its
+            // focus might name: the occurrence scope keeps its one accurate question.
+            let params = if id == "calendar.delete" && app.session.sel.events.len() > 1 { json!({ "scope": "occurrence" }) } else { json!({}) };
+            let _ = app.run(id, params);
             continue;
         }
         // In a message that is being read (the pointer last went down in it, or is over it),
@@ -799,6 +908,12 @@ pub fn global_shortcuts(app: &mut MailApp, ctx: &egui::Context) {
             continue;
         }
         if let Some(id) = resolve(app, &k).and_then(|id| window_command(app, id)) {
+            // With a message being written in the reading pane, the list's keys (Up, Page Down,
+            // Ctrl+A…) neither move a selection it hides nor take the message away (#727): a
+            // click on a row does that.
+            if (MOVES_IN_LIST.contains(&id) || id == "mail.selectAll") && crate::windows::compose_window::pane_compose(app).is_some() {
+                continue;
+            }
             let params = key_params(app, id, modifiers);
             let _ = app.run(id, params);
         }

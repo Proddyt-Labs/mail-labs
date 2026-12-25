@@ -50,6 +50,7 @@ fn fill(scratch: &Scratch) {
     scratch.file("config/mailcraft/mailbox.mailcraft", "headers");
     scratch.file("config/mailcraft/mailbox.mailcraft.blobs/3f/3f2a", "body");
     scratch.file("config/mailcraft/mailbox.mailcraft.words", "w");
+    scratch.file("config/mailcraft/mailbox.mailcraft.dav/7/ab12", "a calendar server's document");
     scratch.file("config/mailcraft/ui.json", "{}");
     scratch.file("config/mailcraft/logs/mailcraft.log", "log");
     scratch.file("config/mailcraft/pictures/ab/abcd", "png");
@@ -255,13 +256,15 @@ fn the_content_and_word_index_of_a_mailbox_kept_elsewhere_are_left_and_said() {
     let theirs = scratch.file("usb/mail.mailcraft", "theirs");
     scratch.file("usb/mail.mailcraft.blobs/aa/aabb", "body");
     scratch.file("usb/mail.mailcraft.words", "w");
+    scratch.file("usb/mail.mailcraft.dav/7/ab12", "raw");
 
     let report = erase(&roots(&scratch), Some(&theirs));
 
     assert!(scratch.join("usb/mail.mailcraft.blobs/aa/aabb").exists() && scratch.join("usb/mail.mailcraft.words").exists());
     let named: Vec<&str> = report.left.iter().map(|(p, _)| p.as_str()).collect();
-    assert_eq!(named.len(), 3, "{named:?}");
+    assert_eq!(named.len(), 4, "{named:?}");
     assert!(named.iter().any(|p| p.ends_with("mail.mailcraft.blobs")) && named.iter().any(|p| p.ends_with("mail.mailcraft.words")));
+    assert!(named.iter().any(|p| p.ends_with("mail.mailcraft.dav")) && scratch.join("usb/mail.mailcraft.dav/7/ab12").exists());
 }
 
 #[test]
@@ -303,4 +306,50 @@ fn a_removal_stops_the_pictures_from_writing_and_marks_the_data_as_removed() {
     assert!(!pictures.put("https://example.org/a.png", &png));
     pictures.flush();
     assert!(!scratch.join("config/mailcraft").exists());
+}
+
+#[test]
+fn the_progress_counts_what_goes_and_names_the_part_it_is_at() {
+    let scratch = Scratch::new("progress");
+    fill(&scratch);
+    let progress = WipeProgress::default();
+    assert_eq!((progress.removed(), progress.area()), (0, Area::Starting));
+    let report = erase_reporting(&roots(&scratch), None, &progress);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(progress.removed(), report.removed);
+    // The opened attachments are the last root.
+    assert_eq!(progress.area(), Area::Opened);
+}
+
+#[test]
+fn each_part_of_the_settings_folder_is_named() {
+    let root = Root { path: PathBuf::from("/s/mailcraft"), name: "mailcraft", itself: true };
+    let area = |tier, name: &str| area_of(&root, tier, &root.path.join(name));
+    assert_eq!(area(0, "mailbox.mailcraft"), Area::Mailbox);
+    assert_eq!(area(1, "mailbox.mailcraft.blobs"), Area::Content);
+    assert_eq!(area(1, "mailbox.mailcraft.words"), Area::WordIndex);
+    assert_eq!(area(2, "logs"), Area::Logs);
+    assert_eq!(area(2, crate::picture_cache::FOLDER), Area::Pictures);
+    assert_eq!(area(2, "updates"), Area::Updates);
+    assert_eq!(area(2, "ui.json"), Area::Settings);
+}
+
+/// The mailbox in the settings folder is a link to one kept elsewhere: that one stays, and is told.
+#[cfg(unix)]
+#[test]
+fn a_mailbox_a_link_led_to_is_left_and_told() {
+    let scratch = Scratch::new("mailbox-link");
+    fill(&scratch);
+    let real = scratch.file("Documents/post.mailcraft", "mail");
+    let content = scratch.file("Documents/post.mailcraft.sealed/3f/3f2a", "body");
+    let link = scratch.join("config/mailcraft/mailbox.mailcraft");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let report = erase(&roots(&scratch), Some(&link));
+    assert!(real.exists() && content.exists() && fs::symlink_metadata(&link).is_err());
+    let told: Vec<_> = report.left.iter().map(|(file, _)| file.clone()).collect();
+    // (Told by where it really is: macOS's temporary folder is itself reached through a link.)
+    let documents = fs::canonicalize(scratch.join("Documents")).unwrap();
+    let there = |name: &str| documents.join(name).display().to_string();
+    assert_eq!(told, [there("post.mailcraft"), there("post.mailcraft.sealed")]);
 }

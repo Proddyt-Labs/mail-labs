@@ -23,8 +23,13 @@ use mailcraft_model::remote::{FreeBusyAsk, OPENED_PREFIX, OpenedWhy, RemoteCalen
 use mailcraft_model::{CalendarOwner, Rights};
 use serde_json::Value;
 
-use super::{ASK_TIMEOUT, CALENDAR_FIELDS, Graph, MAX_PAGE, calendar_of, schedule_at, shared_mailbox_path};
+use super::{ASK_TIMEOUT, CALENDAR_FIELDS, Graph, MAX_PAGE, calendar_of, group_path, is_group_address, schedule_at, shared_mailbox_path};
 use crate::http;
+
+/// What an answer of Graph's says, as JSON (`null` when it isn't any).
+fn json_of(reply: &http::Reply) -> Value {
+    serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null)
+}
 
 /// The address a calendar's id names, when it is one that was opened by address.
 pub(super) fn address_of(calendar: &str) -> Option<String> {
@@ -66,20 +71,126 @@ pub(super) fn open_calendar_at(base: &str, token: &str, address: &str) -> Opened
         Err(e) if e.is_refused_sign_in() => return Opened::SignInRefused,
         Err(_) => return Opened::Refused(OpenedWhy::Unreachable),
     };
+    let said = json_of(&reply);
+    // A Microsoft 365 group's address (#2360): its calendar is only at `/groups/{id}`, and Graph
+    // says so by its code, not by the status.
+    if reply.status != 200 && is_group_address(&said) {
+        return Opened::Refused(OpenedWhy::IsGroup);
+    }
     match reply.status {
-        200 => {
-            let entry = serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null);
-            match listed_as(&entry, &address, &id) {
-                Some(calendar) => Opened::Read(Box::new(calendar)),
-                None => Opened::Refused(OpenedWhy::Unreachable),
-            }
-        }
+        200 => match listed_as(&said, &address, &id) {
+            Some(calendar) => Opened::Read(Box::new(calendar)),
+            None => Opened::Refused(OpenedWhy::Unreachable),
+        },
         401 => Opened::SignInRefused,
         // The calendar can't be read: perhaps its time is shared as free and busy, and that can.
         403 => match free_busy_only(base, token, &address) {
             Some(calendar) => Opened::Read(Box::new(calendar)),
             None => Opened::Refused(OpenedWhy::NoRights),
         },
+        404 => Opened::Refused(OpenedWhy::NoSuchPerson),
+        _ => Opened::Refused(OpenedWhy::Unreachable),
+    }
+}
+
+/// What looking up the Microsoft 365 group at an address found (#2353).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupLookup {
+    /// A Microsoft 365 group (a unified group) has that address: its id in Graph.
+    Found(String),
+    /// No Microsoft 365 group has it: a distribution list or a security group may, which has no
+    /// calendar.
+    NotFound,
+    /// The sign-in doesn't carry the permission to read groups (`Group.Read.All`).
+    NoPermission,
+    /// The sign-in itself was refused (it ran out or was taken back).
+    SignInRefused,
+    /// It couldn't be asked just now, or the answer couldn't be read: nothing is known.
+    Unreachable,
+}
+
+/// Most groups an answer to looking one up by its address is read for: one is the answer; a few
+/// more cover a server that lists a distribution list beside it.
+const MOST_GROUPS_LOOKED_AT: usize = 5;
+
+/// Look up the Microsoft 365 group whose address is `address` (#2353), with a token that may read
+/// groups: `GET /groups?$filter=mail eq '{address}'`, one request, its address written as an
+/// OData string (a `'` doubled) and the whole query as a form. Only a unified group with that very
+/// address (whatever its case) and an id that is one ([`mailcraft_model::remote::group_id`]) is
+/// found. Nothing is changed.
+pub fn group_of(token: &str, address: &str) -> GroupLookup {
+    group_of_at(&super::graph_base(), token, address)
+}
+
+/// [`group_of`] from Graph at `base`.
+pub(super) fn group_of_at(base: &str, token: &str, address: &str) -> GroupLookup {
+    let Some(address) = mailcraft_model::mailbox_address(address) else { return GroupLookup::NotFound };
+    let Ok(graph) = Graph::at(base, token) else { return GroupLookup::SignInRefused };
+    let filter = format!("mail eq '{}'", address.replace('\'', "''"));
+    let top = MOST_GROUPS_LOOKED_AT.to_string();
+    let query = http::form(&[("$filter", filter.as_str()), ("$select", "id,mail,groupTypes"), ("$top", top.as_str())]);
+    let url = graph.url(&format!("/v1.0/groups?{query}"));
+    let reply = match graph.ask(&url, "GET", &[], None, ASK_TIMEOUT, MAX_PAGE) {
+        Ok(reply) => reply,
+        Err(e) if e.is_refused_sign_in() => return GroupLookup::SignInRefused,
+        Err(_) => return GroupLookup::Unreachable,
+    };
+    match reply.status {
+        200 => {}
+        401 => return GroupLookup::SignInRefused,
+        403 => return GroupLookup::NoPermission,
+        _ => return GroupLookup::Unreachable,
+    }
+    let said = json_of(&reply);
+    let Some(groups) = said.get("value").and_then(Value::as_array) else { return GroupLookup::Unreachable };
+    let unified = |group: &&Value| {
+        let types = group.get("groupTypes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        types.iter().take(MOST_GROUPS_LOOKED_AT).any(|kind| kind.as_str().is_some_and(|kind| kind.eq_ignore_ascii_case("Unified")))
+    };
+    let same = |group: &&Value| group.get("mail").and_then(Value::as_str).is_some_and(|mail| mail.trim().eq_ignore_ascii_case(&address));
+    let found = groups.iter().take(MOST_GROUPS_LOOKED_AT).filter(same).filter(unified);
+    let id = found.filter_map(|group| group.get("id").and_then(Value::as_str)).find_map(mailcraft_model::remote::group_id);
+    id.map_or(GroupLookup::NotFound, GroupLookup::Found)
+}
+
+/// Ask the server for the calendar of the Microsoft 365 group `group` (its id) that the owner
+/// opened by its address `address` (#2353): `GET /groups/{id}/calendar`, with a token that may
+/// read groups. It is kept under the id a calendar opened by `address` has, named and owned as
+/// the server says (the group), with the group's id beside it, and it can only be read: Graph
+/// says a group's calendar can't be changed (`canEdit` is false) even to a member who may, and
+/// MailCraft writes nothing to one. Nothing is changed.
+pub fn open_group_calendar(token: &str, address: &str, group: &str) -> Opened {
+    open_group_calendar_at(&super::graph_base(), token, address, group)
+}
+
+/// [`open_group_calendar`] from Graph at `base`.
+pub(super) fn open_group_calendar_at(base: &str, token: &str, address: &str, group: &str) -> Opened {
+    let Some(address) = mailcraft_model::mailbox_address(address) else { return Opened::Refused(OpenedWhy::NoSuchPerson) };
+    let Some(group) = mailcraft_model::remote::group_id(group) else { return Opened::Refused(OpenedWhy::IsGroup) };
+    let id = mailcraft_model::remote::opened_id(&address);
+    let Ok(root) = group_path(&group).map(|path| format!("/v1.0{path}/calendar")) else { return Opened::Refused(OpenedWhy::IsGroup) };
+    let Ok(graph) = Graph::at(base, token) else { return Opened::SignInRefused };
+    let url = graph.url(&format!("{root}?{}", http::form(&[("$select", CALENDAR_FIELDS)])));
+    let reply = match graph.ask(&url, "GET", &[], None, ASK_TIMEOUT, MAX_PAGE) {
+        Ok(reply) => reply,
+        Err(e) if e.is_refused_sign_in() => return Opened::SignInRefused,
+        Err(_) => return Opened::Refused(OpenedWhy::Unreachable),
+    };
+    match reply.status {
+        200 => {
+            let entry = json_of(&reply);
+            match listed_as(&entry, &address, &id) {
+                Some(mut calendar) => {
+                    calendar.rights = Rights::Read;
+                    calendar.group_id = group;
+                    Opened::Read(Box::new(calendar))
+                }
+                None => Opened::Refused(OpenedWhy::Unreachable),
+            }
+        }
+        401 => Opened::SignInRefused,
+        // (A private group the owner isn't a member of, or a sign-in that may not read groups.)
+        403 => Opened::Refused(OpenedWhy::NoRights),
         404 => Opened::Refused(OpenedWhy::NoSuchPerson),
         _ => Opened::Refused(OpenedWhy::Unreachable),
     }

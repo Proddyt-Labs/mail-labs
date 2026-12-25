@@ -26,7 +26,16 @@ fn a_whole_session() {
     let ext = smtp.hello("[127.0.0.1]").unwrap();
     assert_eq!(
         ext,
-        Extensions { starttls: true, auth_plain: true, auth_login: true, auth_xoauth2: true, size: Some(35_882_577), eight_bit_mime: true }
+        Extensions {
+            starttls: true,
+            auth_plain: true,
+            auth_login: true,
+            auth_xoauth2: true,
+            auth_oauthbearer: false,
+            size: Some(35_882_577),
+            eight_bit_mime: true,
+            dsn: false
+        }
     );
     assert_eq!(smtp.extensions(), &ext);
     smtp.auth("ada@example.org", "hunter2").unwrap();
@@ -238,6 +247,43 @@ fn an_unexpected_second_question_cancels_the_sign_in() {
 }
 
 #[test]
+fn only_a_permanent_refusal_of_sign_in_is_an_auth_error() {
+    // A 4xx says "try later" (RFC 4954 §6): the password isn't known to be wrong, so it must not
+    // look like a refused sign-in, whichever step of the exchange it comes at.
+    for (offer, replies) in [
+        ("AUTH PLAIN", "454 4.7.0 Temporary authentication failure\r\n"),
+        ("AUTH PLAIN", "421 4.3.2 Service shutting down\r\n"),
+        ("AUTH LOGIN", "454 4.7.0 Temporary authentication failure\r\n"),
+        ("AUTH LOGIN", "334 VXNlcm5hbWU6\r\n454 4.7.0 Temporary authentication failure\r\n"),
+        ("AUTH LOGIN", "334 VXNlcm5hbWU6\r\n334 UGFzc3dvcmQ6\r\n454 4.7.0 Temporary authentication failure\r\n"),
+        ("AUTH PLAIN", "432 4.7.12 A password transition is needed\r\n"),
+    ] {
+        let mut s = Script::new(format!("250-x\r\n250 {offer}\r\n{replies}"));
+        let mut smtp = Smtp::resume(&mut s);
+        smtp.hello("localhost").unwrap();
+        let err = smtp.auth("ada", "hunter2").unwrap_err();
+        assert!(matches!(err, ProtoError::Rejected(_)), "{offer} {replies:?}: {err:?}");
+        assert!(!format!("{err} {err:?}").contains("hunter2"));
+    }
+    // The same for an access token.
+    let mut s = Script::new("250-x\r\n250 AUTH XOAUTH2\r\n454 4.7.0 Temporary authentication failure\r\n");
+    let mut smtp = Smtp::resume(&mut s);
+    smtp.hello("localhost").unwrap();
+    assert!(matches!(smtp.auth_xoauth2("ada", "tok.en-123"), Err(ProtoError::Rejected(_))));
+    let reasons = STANDARD.encode(r#"{"status":"503","schemes":"bearer"}"#);
+    let mut s = Script::new(format!("250-x\r\n250 AUTH XOAUTH2\r\n334 {reasons}\r\n454 4.7.0 Try again later\r\n"));
+    let mut smtp = Smtp::resume(&mut s);
+    smtp.hello("localhost").unwrap();
+    assert!(matches!(smtp.auth_xoauth2("ada", "tok.en-123"), Err(ProtoError::Rejected(_))));
+
+    // A permanent refusal (5xx) is still a refused sign-in.
+    let mut s = Script::new("250-x\r\n250 AUTH PLAIN\r\n535 5.7.8 Authentication credentials invalid\r\n");
+    let mut smtp = Smtp::resume(&mut s);
+    smtp.hello("localhost").unwrap();
+    assert!(matches!(smtp.auth("ada", "hunter2"), Err(ProtoError::Auth(_))));
+}
+
+#[test]
 fn helo_is_the_fallback() {
     let mut s = Script::new("220 old.example.org\r\n502 what?\r\n250 old.example.org\r\n");
     let mut smtp = Smtp::connect(&mut s).unwrap();
@@ -263,10 +309,22 @@ fn a_client_name_that_could_break_the_line_is_replaced() {
 fn extensions_are_read_whatever_their_case() {
     let mut s = Script::new("250-x\r\n250-starttls\r\n250-Size\r\n250-auth plain\r\n250 8bitmime\r\n");
     let ext = Smtp::resume(&mut s).hello("localhost").unwrap();
-    assert_eq!(ext, Extensions { starttls: true, auth_plain: true, auth_login: false, auth_xoauth2: false, size: Some(0), eight_bit_mime: true });
+    assert_eq!(
+        ext,
+        Extensions {
+            starttls: true,
+            auth_plain: true,
+            auth_login: false,
+            auth_xoauth2: false,
+            auth_oauthbearer: false,
+            size: Some(0),
+            eight_bit_mime: true,
+            dsn: false
+        }
+    );
     let mut s = Script::new("250-x\r\n250 auth=login xoauth2 OAUTHBEARER\r\n");
     let ext = Smtp::resume(&mut s).hello("localhost").unwrap();
-    assert_eq!(ext, Extensions { auth_login: true, auth_xoauth2: true, ..Default::default() });
+    assert_eq!(ext, Extensions { auth_login: true, auth_xoauth2: true, auth_oauthbearer: true, ..Default::default() });
 }
 
 #[test]
@@ -347,6 +405,40 @@ fn refusals_at_each_step() {
     // The greeting.
     let mut s = Script::new("554 no service for you\r\n");
     assert_eq!(Smtp::connect(&mut s).unwrap_err(), ProtoError::Rejected("554 no service for you".into()));
+}
+
+/// #2347: a 5xx refusal of the message, at any step, is for good; a 4xx, a 530 asking for a
+/// sign-in, and a send that went are not. The next send starts afresh.
+#[test]
+fn a_refusal_for_good_is_told_from_one_to_try_again() {
+    let cases = [
+        ("552 5.3.4 too big\r\n", true),
+        ("250 ok\r\n550 5.1.1 no such user\r\n250 reset\r\n", true),
+        ("250 ok\r\n250 ok\r\n554 no\r\n250 reset\r\n", true),
+        ("250 ok\r\n250 ok\r\n354 go\r\n550 Attached file 'a.eml' has disallowed extension.\r\n", true),
+        ("250 ok\r\n450 4.2.1 mailbox busy\r\n250 reset\r\n", false),
+        ("250 ok\r\n250 ok\r\n354 go\r\n451 4.3.0 try later\r\n", false),
+        ("530 5.7.0 authentication required\r\n", false),
+    ];
+    for (replies, for_good) in cases {
+        let mut s = Script::new(replies);
+        let mut smtp = Smtp::resume(&mut s);
+        rejected(smtp.send("a@example.org", &["b@example.org"], b"x"));
+        assert_eq!(smtp.refused_for_good(), for_good, "{replies:?}");
+    }
+    // A send that goes after one refused for good is not refused.
+    let mut s = Script::new("552 5.3.4 too big\r\n250 ok\r\n250 ok\r\n354 go\r\n250 queued\r\n");
+    let mut smtp = Smtp::resume(&mut s);
+    rejected(smtp.send("a@example.org", &["b@example.org"], b"x"));
+    assert!(smtp.refused_for_good());
+    smtp.send("a@example.org", &["b@example.org"], b"x").unwrap();
+    assert!(!smtp.refused_for_good());
+    // Nor one cut off without an answer, after one that was.
+    let mut s = Script::new("552 5.3.4 too big\r\n250 ok\r\n");
+    let mut smtp = Smtp::resume(&mut s);
+    rejected(smtp.send("a@example.org", &["b@example.org"], b"x"));
+    assert!(matches!(smtp.send("a@example.org", &["b@example.org"], b"x"), Err(ProtoError::Io(_))));
+    assert!(!smtp.refused_for_good());
 }
 
 #[test]
@@ -450,5 +542,73 @@ proptest! {
         // Taking the stuffing out gives the size that was announced.
         let unstuffed: usize = body.split_inclusive(|b| *b == b'\n').map(|l| l.len() - usize::from(l.starts_with(b"."))).sum();
         prop_assert_eq!(unstuffed, size);
+    }
+}
+
+/// A session that sends one message whose last reply is `reply`: the Message-ID it names.
+fn queued_as_after(reply: &str) -> Option<String> {
+    let mut s = Script::new(format!("220 ready\r\n{EHLO}250 OK\r\n250 OK\r\n354 go ahead\r\n{reply}\r\n"));
+    let mut smtp = Smtp::connect(&mut s).unwrap();
+    smtp.hello("[127.0.0.1]").unwrap();
+    smtp.send("ada@example.org", &["bob@example.org"], b"Subject: Hi\r\n\r\nHello.\r\n").unwrap();
+    smtp.queued_as().map(str::to_string)
+}
+
+/// #2952 review: Microsoft's servers say the Message-ID they gave the message as they take it.
+#[test]
+fn the_message_id_the_server_gave_is_read_from_its_reply() {
+    assert_eq!(
+        queued_as_after(
+            "250 2.0.0 OK <AM0PR01MB1234ABCD@AM0PR01MB1234.eurprd01.prod.outlook.example> [Hostname=AM0PR01MB1234.eurprd01.prod.outlook.example]"
+        )
+        .as_deref(),
+        Some("AM0PR01MB1234ABCD@AM0PR01MB1234.eurprd01.prod.outlook.example")
+    );
+    assert_eq!(queued_as_after("250-2.0.0 OK\r\n250 <one@host.example>").as_deref(), Some("one@host.example"));
+}
+
+/// A reply that names none, or something that isn't plainly a Message-ID, names none.
+#[test]
+fn a_reply_that_names_no_message_id_names_none() {
+    for reply in [
+        "250 queued as 1",
+        "250 2.0.0 OK",
+        "250 OK <>",
+        "250 OK <no-at-sign>",
+        "250 OK <@host.example>",
+        "250 OK <local@>",
+        "250 OK <a@b@c.example>",
+        "250 OK <a<b@c.example>",
+        "250 OK <a\u{7f}b@c.example>",
+        "250 OK <café@c.example>",
+        "250 OK a@b.example",
+    ] {
+        assert_eq!(queued_as_after(reply), None, "{reply}");
+    }
+    let long = format!("250 OK <{}@c.example>", "a".repeat(1_000));
+    assert_eq!(queued_as_after(&long), None);
+}
+
+/// What one send was told is never another's.
+#[test]
+fn the_message_id_is_the_last_sends_alone() {
+    let mut s = Script::new(format!(
+        "220 ready\r\n{EHLO}250 OK\r\n250 OK\r\n354 go ahead\r\n250 OK <one@host.example>\r\n250 OK\r\n550 5.1.1 no such user\r\n"
+    ));
+    let mut smtp = Smtp::connect(&mut s).unwrap();
+    smtp.hello("[127.0.0.1]").unwrap();
+    smtp.send("ada@example.org", &["bob@example.org"], b"Subject: Hi\r\n\r\nHello.\r\n").unwrap();
+    assert_eq!(smtp.queued_as(), Some("one@host.example"));
+    assert!(smtp.send("ada@example.org", &["nobody@example.org"], b"Subject: Hi\r\n\r\nHello.\r\n").is_err());
+    assert_eq!(smtp.queued_as(), None);
+}
+
+proptest! {
+    #[test]
+    fn any_reply_to_the_message_never_panics(line in "[ -~\u{80}-\u{10ffff}]{0,300}") {
+        let reply = format!("250 {}", line.replace(['\r', '\n'], " "));
+        if let Some(id) = queued_as_after(&reply) {
+            prop_assert!(id.len() <= 998 && id.contains('@') && id.bytes().all(|b| b.is_ascii_graphic()));
+        }
     }
 }

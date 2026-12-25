@@ -222,6 +222,60 @@ fn what_graph_says_when_the_favorites_may_not_be_read() {
 }
 
 #[test]
+fn a_favorites_refusal_logs_the_status_and_only_a_safe_error_code() {
+    thread_local! {
+        static LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+    struct Kept;
+    impl log::Log for Kept {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() == log::Level::Info && metadata.target() == "mailcraft_net::graph"
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                LINES.with(|kept| {
+                    if let Some(lines) = kept.borrow_mut().as_mut() {
+                        lines.push(record.args().to_string());
+                    }
+                });
+            }
+        }
+        fn flush(&self) {}
+    }
+    static LOGGER: Kept = Kept;
+    log::set_logger(&LOGGER).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+    LINES.set(Some(Vec::new()));
+
+    let token = "FakeGraphAccess.Example.0123456789";
+    for code in ["ErrorAccessDenied", token, "Example.0123456789"] {
+        let body = json!({"error": {"code": code, "message": "Private mailbox detail", "innerError": {"request-id": "invented-request-id"}}});
+        let server = crate::fake::FakeHttp::answering(crate::fake::json_answer("403 Forbidden", &body.to_string()));
+        let error = favorites_at(&server.url(""), token, &|_| {}).unwrap_err();
+        assert!(matches!(error, NetError::Forbidden(_)), "{error:?}");
+    }
+    let folder = "ExampleFolderId".to_string();
+    for code in ["ErrorAccessDenied", folder.as_str()] {
+        let body = json!({"responses": [{"id": "0", "status": 403, "body": {"error": {"code": code, "message": "Private folder detail"}}}]});
+        let server = crate::fake::FakeHttp::answering(crate::fake::json_answer("200 OK", &body.to_string()));
+        let graph = Graph::at(&server.url(""), token).unwrap();
+        let error = graph.folder_batch(&[&folder], ASK_TIMEOUT).unwrap_err();
+        assert!(matches!(error, NetError::Forbidden(_)), "{error:?}");
+        assert!(!error.to_string().contains(&folder));
+    }
+    assert_eq!(
+        LINES.take().unwrap(),
+        [
+            "graph favorites: Microsoft Graph refused a request (status 403, code=ErrorAccessDenied)",
+            "graph favorites: Microsoft Graph refused a request (status 403)",
+            "graph favorites: Microsoft Graph refused a request (status 403)",
+            "graph favorites: Microsoft Graph refused a request (status 403, code=ErrorAccessDenied)",
+            "graph favorites: Microsoft Graph refused a request (status 403)",
+        ]
+    );
+}
+
+#[test]
 fn a_question_that_is_told_to_come_back_later_is_asked_once_more() {
     // Three of the first batch are told "later", with how long: they are asked again after
     // that long, and the list is whole and in order.
