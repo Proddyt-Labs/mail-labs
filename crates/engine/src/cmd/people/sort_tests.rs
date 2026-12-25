@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: MailCraft contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! People arranged by first name (#1702): "Aisha Rahman" before "Ben Ahmad", favourites first,
+//! and arranging by name still goes by the last name.
+
+use mailcraft_model::{AccountChoice, Contact, Id};
+use serde_json::json;
+
+use super::sorted_of;
+use crate::{PeopleSort, Session};
+
+const NOW: i64 = 1_790_000_000;
+
+/// A mailbox with only these contacts, by first and last name (or a display name alone).
+fn session(people: &[(&str, &str, &str)]) -> (Session, Vec<Id>) {
+    let mut s = Session::at(crate::sample::mailbox(NOW, 0), NOW, 0);
+    s.mailbox.contacts.clear();
+    let ids = people
+        .iter()
+        .map(|(first, last, shown)| {
+            s.mailbox.add_contact(Contact { first: (*first).into(), last: (*last).into(), display_name: (*shown).into(), ..Default::default() })
+        })
+        .collect();
+    (s, ids)
+}
+
+fn names(s: &Session) -> Vec<String> {
+    sorted_of(s, "", AccountChoice::All).iter().filter_map(|id| s.mailbox.contact(*id)).map(Contact::name).collect()
+}
+
+#[test]
+fn by_first_name_the_list_runs_as_the_names_are_shown() {
+    let (mut s, _) = session(&[("Chong Wei", "Tan", ""), ("Ben", "Ahmad", ""), ("Aisha", "Rahman", ""), ("", "", "Zed Display")]);
+    assert_eq!(names(&s), ["Ben Ahmad", "Aisha Rahman", "Chong Wei Tan", "Zed Display"], "by name is by the last name");
+    assert_eq!(s.run("people.arrange", &json!({"by": "firstName"})).unwrap()["by"], "firstName");
+    assert_eq!(s.view.people_sort, PeopleSort::FirstName);
+    assert_eq!(names(&s), ["Aisha Rahman", "Ben Ahmad", "Chong Wei Tan", "Zed Display"]);
+    s.run("people.arrange", &json!({"by": "name"})).unwrap();
+    assert_eq!(names(&s), ["Ben Ahmad", "Aisha Rahman", "Chong Wei Tan", "Zed Display"]);
+}
+
+#[test]
+fn favourites_stay_first_by_first_name() {
+    let (mut s, ids) = session(&[("Aisha", "Rahman", ""), ("Zara", "Ali", "")]);
+    s.mailbox.contact_mut(ids[1]).unwrap().favorite = true;
+    s.run("people.arrange", &json!({"by": "firstName"})).unwrap();
+    assert_eq!(names(&s), ["Zara Ali", "Aisha Rahman"]);
+}
+
+/// By first name, a contact sits where the name its row shows puts it: a display name, when it
+/// has one, rather than the first and last names behind it.
+#[test]
+fn by_first_name_a_contact_goes_by_the_name_its_row_shows() {
+    let (mut s, _) = session(&[("Aisha", "Rahman", "Dr Rahman"), ("Ben", "Ahmad", ""), ("", "", "Lumen Studio")]);
+    s.run("people.arrange", &json!({"by": "firstName"})).unwrap();
+    assert_eq!(names(&s), ["Ben Ahmad", "Dr Rahman", "Lumen Studio"]);
+}
+
+#[test]
+fn an_arrangement_it_doesnt_know_is_refused() {
+    let (mut s, _) = session(&[("Aisha", "Rahman", "")]);
+    assert!(s.run("people.arrange", &json!({"by": "nickname"})).is_err());
+    assert_eq!(s.view.people_sort, PeopleSort::Name);
+}

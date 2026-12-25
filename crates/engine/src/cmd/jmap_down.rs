@@ -31,7 +31,7 @@ use std::sync::Arc;
 use mailcraft_model::sync::{
     FolderListing, GraphFetchResult, GraphFolder, GraphMessage, JmapKnown, JmapMailResult, MAX_JMAP_WINDOW, MAX_LISTED_FOLDERS, MessagePage,
 };
-use mailcraft_model::{Address, FlagStatus, FolderKind, Id, Importance, Mailbox, Message};
+use mailcraft_model::{Address, FlagStatus, FolderKind, Id, Importance, Listed, Mailbox, Message};
 
 use super::graph_down::{self, Down, ServerIndex};
 
@@ -47,7 +47,7 @@ pub(crate) const MAX_PREVIEW: usize = 256;
 /// Longest name and address kept, in characters, and most addresses of a `To` or a `Cc`.
 const MAX_NAME: usize = 256;
 const MAX_ADDRESS: usize = 320;
-const MAX_PEOPLE: usize = 500;
+pub(crate) const MAX_PEOPLE: usize = 500;
 /// Longest a busy server is waited for, in seconds: a day.
 pub(crate) const MAX_BUSY: u32 = 86_400;
 /// Most messages of a batch fetched whole, the largest taken (Download messages in full goes up to
@@ -148,6 +148,17 @@ pub(crate) fn people(list: &[Address]) -> Vec<Address> {
     list.iter().take(MAX_PEOPLE).filter_map(person).collect()
 }
 
+/// Whether `text` on one line ([`line`]) is longer than `most` characters: a blank and a character after
+/// it, at the most, say so past the cut.
+fn longer(text: &str, most: usize) -> bool {
+    line(text, most.saturating_add(2)).chars().count() > most
+}
+
+/// Whether nobody of `list` was left out of what was `kept` of it ([`people`]), and no name or address cut.
+fn all_kept(list: &[Address], kept: &[Address]) -> bool {
+    kept.len() == list.len() && !list.iter().any(|a| longer(&a.name, MAX_NAME) || longer(&a.email, MAX_ADDRESS))
+}
+
 /// The lines of trouble a piece tells of, held to their number and length.
 pub(crate) fn lines(said: &[String]) -> Vec<String> {
     said.iter().take(MAX_LINES).map(|said| line(said, MAX_LINE)).filter(|said| !said.is_empty()).collect()
@@ -160,6 +171,10 @@ fn bounded_message(m: &mut GraphMessage, folder: &str) -> bool {
     if !is_id(&m.server.id) {
         return false;
     }
+    // Past what is kept of a list, or a recipient left out, what it said is left out; and so is the
+    // end of a subject past what is kept of one (#566).
+    let (to, cc) = (people(&m.to), people(&m.cc));
+    m.cut |= to.len() < m.to.len() || cc.len() < m.cc.len() || longer(&m.subject, MAX_TEXT);
     let server = &mut m.server;
     server.folder = folder.to_string();
     if server.flag != FlagStatus::Flagged {
@@ -174,11 +189,22 @@ fn bounded_message(m: &mut GraphMessage, folder: &str) -> bool {
     server.thread = mailcraft_model::sync::thread_id(&server.thread);
     (server.thread_asked, server.thread_tries) = (false, 0);
     m.message_id = line(&m.message_id, MAX_TEXT);
-    m.subject = line(&m.subject, MAX_TEXT);
     m.preview = line(&m.preview, MAX_PREVIEW);
-    m.from = person(&m.from).unwrap_or_default();
-    m.to = people(&m.to);
-    m.cc = people(&m.cc);
+    let (subject, from) = (line(&m.subject, MAX_TEXT), person(&m.from));
+    // A field that had something left out or cut short here isn't the whole of what was listed (#1520).
+    // White space made plain is no such thing.
+    let listed = &mut m.sealed_listing;
+    for (field, whole) in [
+        (&mut listed.from, all_kept(std::slice::from_ref(&m.from), from.as_slice())),
+        (&mut listed.to, all_kept(&m.to, &to)),
+        (&mut listed.cc, all_kept(&m.cc, &cc)),
+        (&mut listed.subject, !longer(&m.subject, MAX_TEXT)),
+    ] {
+        if !whole {
+            *field = (*field).min(Listed::Part);
+        }
+    }
+    (m.subject, m.from, m.to, m.cc) = (subject, from.unwrap_or_default(), to, cc);
     true
 }
 
@@ -231,8 +257,8 @@ fn bounded_listing(listing: &mut FolderListing) {
 }
 
 /// A piece of a JMAP run held to its sizes, as the module documentation says; what became of
-/// changes too ([`super::jmap_up::bounded`]). A piece is the end of a run that went well (`whole`)
-/// only if it is the last, came whole, and tells of no trouble.
+/// changes and of mail sent too ([`super::jmap_up::bounded`]). A piece is the end of a run that
+/// went well (`whole`) only if it is the last, came whole, and tells of no trouble.
 pub(crate) fn bounded(mut result: JmapMailResult) -> JmapMailResult {
     super::jmap_up::bounded(&mut result);
     if let Some(listing) = result.listing.as_mut() {
@@ -330,20 +356,15 @@ pub(crate) fn take_window(mb: &mut Mailbox, index: &mut ServerIndex, account: Id
             _ => None,
         })
         .collect();
-    window.messages.retain_mut(|there| {
+    window.messages.retain(|there| {
         if going.contains(&there.server.id) {
             return false;
         }
         if more_than_marks(there) {
             return true;
         }
-        match index.find(mb, account, &there.server.id).and_then(|id| mb.message(id)) {
-            Some(here) => {
-                there.has_attachments = here.attachments_on_server;
-                true
-            }
-            None => false,
-        }
+        // It says nothing of attachments (`None`), which leaves them as they are (#575).
+        index.find(mb, account, &there.server.id).and_then(|id| mb.message(id)).is_some()
     });
     graph_down::take_page(mb, index, account, &window, down);
 }
@@ -355,7 +376,7 @@ fn swept(m: &Message, account: Id, read: &HashSet<String>) -> bool {
 
 /// A draft that is here whole: it may have been changed here, and what is written in a draft
 /// doesn't go up yet, so what the server does with its copy doesn't take it away.
-fn draft_here(m: &Message) -> bool {
+pub(super) fn draft_here(m: &Message) -> bool {
     m.draft && !m.unfetched
 }
 

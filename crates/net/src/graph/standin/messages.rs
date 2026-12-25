@@ -43,6 +43,7 @@ use super::{Answer, Asked, Refusal, State, bad, not_found, refuse, stamp};
 pub(super) const PROPERTIES: &[&str] = &[
     "id",
     "receivedDateTime",
+    "createdDateTime",
     "sentDateTime",
     "subject",
     "from",
@@ -57,6 +58,7 @@ pub(super) const PROPERTIES: &[&str] = &[
     "internetMessageId",
     "hasAttachments",
     "isDraft",
+    "isDeliveryReceiptRequested",
     "changeKey",
     "conversationId",
     "bccRecipients",
@@ -106,6 +108,8 @@ pub struct Message {
     pub reply_to: Vec<String>,
     /// It asks for a read receipt (`isReadReceiptRequested`).
     pub read_receipt: bool,
+    /// It asks for a delivery receipt (`isDeliveryReceiptRequested`).
+    pub delivery_receipt: bool,
     /// Its body, and whether that is HTML (else text). Empty: the preview is its text.
     pub body: String,
     pub html: bool,
@@ -132,6 +136,7 @@ impl Message {
         let mut all = json!({
             "id": shown(&self.id, immutable),
             "receivedDateTime": format!("{}Z", stamp(self.received).trim_end_matches(".0000000")),
+            "createdDateTime": format!("{}Z", stamp(self.received).trim_end_matches(".0000000")),
             "sentDateTime": format!("{}Z", stamp(self.received.saturating_sub(30)).trim_end_matches(".0000000")),
             "subject": self.subject,
             "from": address(&self.from),
@@ -146,6 +151,7 @@ impl Message {
             "internetMessageId": self.internet_id,
             "hasAttachments": self.attachments.iter().any(|a| !a.inline),
             "isDraft": self.draft,
+            "isDeliveryReceiptRequested": self.delivery_receipt,
             "changeKey": self.change_key(),
             "conversationId": self.conversation_id(),
             "bccRecipients": self.bcc.iter().map(|to| address(to)).collect::<Vec<_>>(),
@@ -203,12 +209,13 @@ impl Message {
         }
         let date = mailcraft_time::DateTime::from_timestamp(self.received, 0);
         format!(
-            "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+            "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: {}\r\n{}MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
             self.from,
             self.to.join(", "),
             self.subject,
             date.iso(),
             self.internet_id,
+            super::drafts::thread_headers(self),
             self.preview
         )
     }
@@ -231,6 +238,10 @@ fn shown(id: &str, immutable: bool) -> String {
     }
 }
 
+/// Most messages a delta round with a filter holds (Microsoft Learn, "Get incremental changes to
+/// messages in a folder").
+const FILTERED_CAP: usize = 5_000;
+
 /// What a round of a folder's delta goes through, in order.
 #[derive(Clone, Debug)]
 enum Key {
@@ -252,6 +263,8 @@ struct Round {
     select: Option<Vec<String>>,
     newest_first: bool,
     size: bool,
+    /// `$filter=receivedDateTime ge …`: only messages received at or after this time.
+    from: Option<Timestamp>,
 }
 
 /// What a `$deltatoken` stands for: the folder, and the changes it has seen.
@@ -262,6 +275,22 @@ struct Seen {
     select: Option<Vec<String>>,
     newest_first: bool,
     size: bool,
+    from: Option<Timestamp>,
+}
+
+/// The earliest received time `receivedDateTime ge <time>` (or `gt`, a second later) names.
+pub(super) fn received_from(filter: &str) -> Option<Timestamp> {
+    let mut words = filter.split_whitespace();
+    let (name, op, value) = (words.next()?, words.next()?, words.next()?);
+    if words.next().is_some() || name != "receivedDateTime" {
+        return None;
+    }
+    let at = mailcraft_time::iso_to_timestamp(value, 0)?;
+    match op {
+        "ge" => Some(at),
+        "gt" => Some(at.saturating_add(1)),
+        _ => None,
+    }
 }
 
 /// The stand-in's messages, and the rounds of delta under way.
@@ -286,13 +315,26 @@ pub struct Mail {
     pub resets: usize,
     /// Most messages a page of delta holds, whatever is asked for; 0 for as asked.
     pub page_cap: usize,
+    /// Most messages a first round of delta with a `$filter` holds, as Microsoft Learn documents
+    /// ("Applying `$filter` in a delta query returns only up to 5,000 messages"); 0 for that.
+    pub filtered_cap: usize,
+    /// The next link of a plain list of a folder's messages names another server (a link that
+    /// can't be followed).
+    pub foreign_next: bool,
     /// The top of every folder's delta is refused (`400 ErrorInvalidRequest`), whatever it asks.
     pub refuse_delta: bool,
+    /// A new message written with the property behind `In-Reply-To` or `References` is refused
+    /// (`400 ErrorInvalidProperty`), as Exchange might one day (#1814).
+    pub refuse_thread_properties: bool,
     /// A change of nothing but a message's read state comes in the next round as its id and
     /// `isRead` alone, as Exchange Online reports one (see the top of this file).
     pub read_alone: bool,
     /// Uploads of large attachments under way, by the token of their address ([`super::drafts`]).
     pub(super) uploads: HashMap<String, super::drafts::Upload>,
+    /// The ids of messages taken away with `permanentDelete` (not kept recoverable).
+    pub purged: Vec<String>,
+    /// `permanentDelete` is refused (`403`), as a mailbox that doesn't offer it does.
+    pub no_permanent_delete: bool,
 }
 
 impl Mail {
@@ -409,9 +451,12 @@ impl Mail {
 
     /// The messages of `folder` changed after `since` up to `upto`, and what left it then,
     /// in the order of their changes; or, for a first round, all of its messages.
-    fn keys(&self, folder: &str, since: Option<u64>, upto: u64, newest_first: bool) -> Vec<Key> {
-        let mut messages: Vec<&Message> =
-            self.messages.values().filter(|m| m.folder == folder && m.changed <= upto && since.is_none_or(|s| m.changed > s)).collect();
+    fn keys(&self, folder: &str, since: Option<u64>, upto: u64, newest_first: bool, from: Option<Timestamp>) -> Vec<Key> {
+        let mut messages: Vec<&Message> = self
+            .messages
+            .values()
+            .filter(|m| m.folder == folder && m.changed <= upto && since.is_none_or(|s| m.changed > s) && from.is_none_or(|f| m.received >= f))
+            .collect();
         match since {
             None if newest_first => messages.sort_by(|a, b| b.received.cmp(&a.received).then_with(|| a.id.cmp(&b.id))),
             None => messages.sort_by(|a, b| a.received.cmp(&b.received).then_with(|| a.id.cmp(&b.id))),
@@ -491,7 +536,11 @@ impl State {
                 }
                 let Some(seen) = self.mailbox.seen.get(token).filter(|s| s.folder == folder).cloned() else { return Err(self.expired()) };
                 let upto = self.mailbox.changes;
-                let keys = self.mailbox.keys(&folder, Some(seen.upto), upto, seen.newest_first);
+                let mut keys = self.mailbox.keys(&folder, Some(seen.upto), upto, seen.newest_first, seen.from);
+                // A round of a filtered delta is cut at the same limit when it goes on from a saved link.
+                if seen.from.is_some() {
+                    keys.truncate(if self.mailbox.filtered_cap == 0 { FILTERED_CAP } else { self.mailbox.filtered_cap });
+                }
                 Round {
                     folder: folder.clone(),
                     upto,
@@ -501,11 +550,14 @@ impl State {
                     select: seen.select,
                     newest_first: seen.newest_first,
                     size: seen.size,
+                    from: seen.from,
                 }
             }
             _ => {
-                if let Some((other, _)) =
-                    asked.query.iter().find(|(name, _)| !matches!(name.as_str(), "$select" | "$top" | "$orderby" | "$deltatoken" | "$expand"))
+                if let Some((other, _)) = asked
+                    .query
+                    .iter()
+                    .find(|(name, _)| !matches!(name.as_str(), "$select" | "$top" | "$orderby" | "$deltatoken" | "$expand" | "$filter"))
                 {
                     return Err(bad(format!("The query parameter '{other}' is not one this stand-in answers for a message delta.")));
                 }
@@ -537,9 +589,19 @@ impl State {
                         "Parsing OData Select and Expand failed: Value cannot be null. (Parameter 'initialState')",
                     ));
                 }
+                // A message delta filters on the received time alone, with `ge` or `gt`.
+                let from = match asked.param("$filter") {
+                    None => None,
+                    Some(filter) => {
+                        Some(received_from(filter).ok_or_else(|| bad("A message delta filters only on 'receivedDateTime ge' or 'gt' a time."))?)
+                    }
+                };
                 let upto = self.mailbox.changes;
-                let keys = self.mailbox.keys(&folder, None, upto, newest_first);
-                Round { folder: folder.clone(), upto, keys: Arc::new(keys), at: 0, page, select, newest_first, size: false }
+                let mut keys = self.mailbox.keys(&folder, None, upto, newest_first, from);
+                if from.is_some() {
+                    keys.truncate(if self.mailbox.filtered_cap == 0 { FILTERED_CAP } else { self.mailbox.filtered_cap });
+                }
+                Round { folder: folder.clone(), upto, keys: Arc::new(keys), at: 0, page, select, newest_first, size: false, from }
             }
         };
         // The page size: what `Prefer` says, else what the first request said, within limits.
@@ -554,8 +616,14 @@ impl State {
         let mut list = json!({"@odata.context": format!("{}/v1.0/$metadata#Collection(message)", self.base), "value": value});
         if done && self.mailbox.replays == 0 {
             let token = self.mailbox.token();
-            let seen =
-                Seen { folder: folder.clone(), upto: round.upto, select: round.select.clone(), newest_first: round.newest_first, size: round.size };
+            let seen = Seen {
+                folder: folder.clone(),
+                upto: round.upto,
+                select: round.select.clone(),
+                newest_first: round.newest_first,
+                size: round.size,
+                from: round.from,
+            };
             self.mailbox.seen.insert(token.clone(), seen);
             list["@odata.deltaLink"] = json!(format!("{base}?$deltatoken={token}"));
         } else {

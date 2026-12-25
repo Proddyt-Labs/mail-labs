@@ -30,23 +30,27 @@
 //! Stop, and another mailbox opened, call off the exchange under way at once ([`Fetch`]). What is
 //! decided here without the browser is in `jmap_rules.rs`, tested on the host.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::task::Poll;
 
 use mailcraft_jmap::fetch::{failed_fetch, fetch_messages};
+use mailcraft_jmap::pictures::Proxies;
 use mailcraft_jmap::{Connection, Credentials, Error, TransportError, failed_run, sync_mail};
 use mailcraft_model::sync::{GraphFetchResult, JmapMailRequest, JmapMailResult};
 use mailcraft_model::{Account, AccountKind};
-use mailcraft_ui_egui::jmap_mail::{JmapFetchJob, JmapJob};
+use mailcraft_ui_egui::jmap_mail::{JmapFetchJob, JmapJob, JmapPictureJob, NoPicture};
 use mailcraft_ui_egui::{MailApp, Services};
 use serde_json::json;
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 use crate::fetch::Fetch;
-use crate::jmap_rules::{Next, PageAccount, again, named, redirect_line, stopped};
+use crate::jmap_rules::{Next, PICTURE_MS, PageAccount, again, named, no_picture, redirect_line, stopped};
+use crate::push::Later;
 
 /// The most accounts a page may name.
 const MAX_ACCOUNTS: usize = 50;
@@ -108,13 +112,14 @@ impl Hook {
             return None;
         }
         let asked = self.secret.as_ref()?.call2(&self.hook, &JsValue::from_str(email), &JsValue::from_str(session.trim())).ok()?;
-        // (A value, a promise or anything with a `then`; and not for ever.)
+        // (A value, a promise or anything with a `then`; and not for ever. The timer is cleared once the
+        // page has answered: a watch asks before every opening.)
         let window = web_sys::window()?;
-        let late = js_sys::Promise::new(&mut |resolve, _| {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, PAGE_ANSWERS_MS);
-        });
-        let answer = js_sys::Promise::race(&js_sys::Array::of2(&js_sys::Promise::resolve(&asked), &late));
-        JsFuture::from(answer).await.ok()?.as_string().filter(|secret| !secret.is_empty())
+        let late = Later::ms(&window, PAGE_ANSWERS_MS);
+        let answer = js_sys::Promise::race(&js_sys::Array::of2(&js_sys::Promise::resolve(&asked), &late.promise));
+        let answer = JsFuture::from(answer).await;
+        drop(late);
+        answer.ok()?.as_string().filter(|secret| !secret.is_empty())
     }
 
     /// Add the page's accounts that aren't in the mailbox yet. One that can't be added is said in
@@ -151,6 +156,16 @@ pub(crate) fn install(services: &mut Services, ctx: &egui::Context, hook: Option
         wasm_bindgen_futures::spawn_local(fetch_whole(job, hook_fetch.clone(), ctx_fetch.clone(), tx));
         rx
     }));
+    let (ctx_pictures, hook_pictures, proxies) = (ctx.clone(), hook.clone(), Rc::new(Proxies::default()));
+    services.jmap_pictures = Some(Box::new(move |job: JmapPictureJob| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ctx, hook, proxies) = (ctx_pictures.clone(), hook_pictures.clone(), proxies.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = tx.send(picture(&job, hook.as_deref(), &proxies).await);
+            ctx.request_repaint();
+        });
+        rx
+    }));
     if let Some(hook) = hook.filter(|hook| hook.secret.is_some()) {
         services.jmap_host_credentials = Some(Box::new(move |a: &Account| hook.holds(a)));
     }
@@ -167,7 +182,7 @@ fn credentials(email: &str, bearer: bool, secret: &str) -> Option<Credentials> {
 
 /// The page's credential for the account at `email` on `session`'s server, when there is a page
 /// and it holds one.
-async fn asked(hook: Option<&Hook>, email: &str, session: &str) -> Option<String> {
+pub(crate) async fn asked(hook: Option<&Hook>, email: &str, session: &str) -> Option<String> {
     hook?.secret(email, session).await
 }
 
@@ -183,7 +198,7 @@ async fn run(job: JmapJob, hook: Option<Rc<Hook>>, ctx: egui::Context, tx: Sende
     let held = typed.is_empty();
     let (mut turned_down, mut tried_again): (Option<(String, JmapMailResult)>, bool) = (None, false);
     loop {
-        let fresh = if held { asked(hook.as_deref(), &request.email, &request.session).await } else { Some(typed.clone()) };
+        let fresh = if held { asked(hook.as_deref(), &request.email, &request.session).await } else { Some(typed.to_string()) };
         let secret = match crate::jmap_rules::next(fresh, turned_down.take()) {
             Next::Go(secret) => secret,
             Next::End(last) => return send(*last),
@@ -230,6 +245,55 @@ async fn one_run(request: &JmapMailRequest, secret: &str, cancel: &Arc<AtomicBoo
     }
 }
 
+/// A picture of a message, through the account's server or not at all (#1524): a page can't fetch one from
+/// elsewhere. The window decodes the bytes itself; nothing of it becomes an address of the page (`blob:`).
+/// All of it within [`PICTURE_MS`]: what is still under way then is called off.
+async fn picture(job: &JmapPictureJob, hook: Option<&Hook>, proxies: &Proxies) -> Result<Vec<u8>, NoPicture> {
+    if let Some(why) = &job.hold {
+        return Err(why.clone());
+    }
+    let late = Later::ms(&web_sys::window().ok_or(NoPicture::Failed)?, PICTURE_MS);
+    // (A refusal is said even when there was no time left for another credential of the page's.)
+    let refused = RefCell::new(None);
+    let mut got = std::pin::pin!(picture_at_length(job, hook, proxies, &refused));
+    let mut over = std::pin::pin!(JsFuture::from(late.promise.clone()));
+    std::future::poll_fn(|cx| match got.as_mut().poll(cx) {
+        Poll::Ready(got) => Poll::Ready(got),
+        Poll::Pending => over.as_mut().poll(cx).map(|_| Err(refused.take().unwrap_or(NoPicture::Unreachable))),
+    })
+    .await
+}
+
+/// [`picture`], however long it takes. As in a run, when the server turns the page's credential down and the
+/// page then has another one, that is tried, once.
+async fn picture_at_length(
+    job: &JmapPictureJob,
+    hook: Option<&Hook>,
+    proxies: &Proxies,
+    refused: &RefCell<Option<NoPicture>>,
+) -> Result<Vec<u8>, NoPicture> {
+    let through = async |secret: &str| {
+        let credentials = credentials(&job.email, job.bearer, secret).ok_or(NoPicture::SignIn)?;
+        match proxies.picture(Fetch::new(Arc::default()), &job.session, &job.email, credentials, &job.url).await {
+            Ok(picture) => picture.ok_or(NoPicture::NotOffered),
+            Err(failure) => Err(no_picture(&failure)),
+        }
+    };
+    if !job.secret.is_empty() {
+        return through(&job.secret).await;
+    }
+    let secret = asked(hook, &job.email, &job.session).await.ok_or(NoPicture::SignIn)?;
+    let got = through(&secret).await;
+    match &got {
+        Err(why @ (NoPicture::Refused | NoPicture::Denied)) => *refused.borrow_mut() = Some(why.clone()),
+        _ => return got,
+    }
+    match asked(hook, &job.email, &job.session).await.filter(|other| *other != secret) {
+        Some(other) => through(&other).await,
+        None => got,
+    }
+}
+
 /// The line of a failure that is the browser's doing, in place of the client's.
 fn said_in_a_browser(errors: &mut Vec<String>, error: &Error, downloading: bool) {
     if let Some(line) = redirect_line(error, downloading) {
@@ -240,7 +304,7 @@ fn said_in_a_browser(errors: &mut Vec<String>, error: &Error, downloading: bool)
 /// Messages of one account fetched whole, with the typed secret or the page's.
 async fn fetch_whole(job: JmapFetchJob, hook: Option<Rc<Hook>>, ctx: egui::Context, tx: Sender<GraphFetchResult>) {
     let JmapFetchJob { request, secret, cancel } = job;
-    let secret = if secret.is_empty() { asked(hook.as_deref(), &request.email, &request.session).await } else { Some(secret) };
+    let secret = if secret.is_empty() { asked(hook.as_deref(), &request.email, &request.session).await } else { Some(secret.to_string()) };
     let fetched = match secret.and_then(|secret| credentials(&request.email, request.bearer, &secret)) {
         // Called off while the page was asked: nothing is read.
         Some(_) if cancel.load(Ordering::Relaxed) => {

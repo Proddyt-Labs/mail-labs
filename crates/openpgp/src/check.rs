@@ -15,6 +15,7 @@ use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::line_writer::LineBreak;
 use pgp::normalize_lines::NormalizedReader;
 use pgp::packet::{Signature, SignatureConfig, SignatureType, SignatureVersion, SignatureVersionSpecific, Subpacket, SubpacketData};
+use pgp::ser::Serialize;
 use pgp::types::{KeyVersion, SignatureBytes, VerifyingKey};
 use sha2::digest::{Digest, DynDigest};
 
@@ -135,7 +136,8 @@ pub struct Coverage {
     /// message be Verified.
     pub whole: bool,
     /// The MIME part signed, as the place of each part on the way down from the message (empty:
-    /// the message itself; `[0]`: its first part).
+    /// the message itself, or a part the caller found and handed in, which it knows the place of;
+    /// `[0]`: its first part).
     pub path: Vec<usize>,
     /// For a cleartext-signed text: where the block is in that part's text (decoded from its
     /// transfer encoding), from its first line to the end of its last.
@@ -228,6 +230,49 @@ pub(crate) fn check(packets: &[u8], data: &[u8], cx: &Context<'_>) -> Outcome {
         }
     }
     best.unwrap_or_else(|| Outcome::cant(CantCheck::Unreadable))
+}
+
+/// Whether `packets` are one signature and nothing more, with nothing in it that anybody but `signer`,
+/// whose signature it is, could have chosen: written as rPGP writes what it read of it (so no bytes
+/// it passes over), and nothing in the unhashed area but `signer`'s own key id and fingerprint, each
+/// once (GHSA-fq73-px8r-vrp4).
+pub(crate) fn is_only(packets: &[u8], signer: &Signer) -> bool {
+    let read = crate::guard(|| {
+        let mut all = DetachedSignature::from_bytes_many(packets).ok()?;
+        let signature = all.next()?.ok()?.signature;
+        let body = signature.to_bytes().ok()?;
+        Some((signature, body))
+    });
+    let Some(Some((signature, body))) = read else { return false };
+    let Some(config) = signature.config() else { return false };
+    let key = signer.subkey.as_ref().unwrap_or(&signer.fingerprint);
+    let (mut id, mut fingerprint) = (0usize, 0usize);
+    let own = config.unhashed_subpackets.iter().all(|p| match &p.data {
+        SubpacketData::IssuerKeyId(at) => {
+            id = id.saturating_add(1);
+            KeyId::of(at) == signer.key_id
+        }
+        SubpacketData::IssuerFingerprint(at) => {
+            fingerprint = fingerprint.saturating_add(1);
+            Fingerprint::of(at) == *key
+        }
+        _ => false,
+    });
+    own && id <= 1 && fingerprint <= 1 && packets.strip_suffix(body.as_slice()).is_some_and(|header| is_header(header, body.len()))
+}
+
+/// Whether `header` is that of a signature packet of `len` bytes, in the shortest form (RFC 9580
+/// §4.2.1, §4.2.2), or in the older one with two octets of length, which GnuPG long wrote for any.
+fn is_header(header: &[u8], len: usize) -> bool {
+    let two = u16::try_from(len).map(u16::to_be_bytes);
+    match (header, two) {
+        ([0x88 | 0xC2, one], _) if len < 192 || (header.first() == Some(&0x88) && len < 256) => usize::from(*one) == len,
+        ([0x89, rest @ ..], Ok(two)) => rest == two,
+        ([0xC2, a, b], _) if (192..8384).contains(&len) => {
+            usize::from(*a).saturating_sub(192).saturating_mul(256).saturating_add(usize::from(*b)).saturating_add(192) == len
+        }
+        _ => false,
+    }
 }
 
 /// The issuers a list of subpackets names.

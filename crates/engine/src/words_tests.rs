@@ -380,6 +380,40 @@ mod in_step {
         found(guard.as_ref().unwrap(), query, words::ALL)
     }
 
+    /// Mail that came reads into the index at once only as much HTML as [`READ_NOW_WORK`] holds
+    /// (seventh review, GHSA-xh67-66vf-wmp6): the rest goes to the background, and a search made
+    /// meanwhile counts what it couldn't read of it, never takes it for no match.
+    #[test]
+    fn mail_that_came_is_read_into_the_index_within_a_budget() {
+        let tmp = Temp::new("read-now-budget");
+        let (path, first, _) = kept(&tmp);
+        let mut s = session(&path);
+        s.wait_for_word_index();
+        let folder = s.mailbox.folders.iter().find(|f| f.account == first && f.kind == FolderKind::Inbox).unwrap().id;
+        let sheet = "<style>@media (max-width:600px){.c{color:#123}} @media (prefers-color-scheme: dark){.c{color:#eee}}</style>";
+        let para = "<p class=c>Autumn offers on everything in store, this week only.</p>";
+        let filler = para.repeat((1 << 20) / para.len());
+        for i in 0..12 {
+            let mut m = message(0, &format!("Offer {i}"), "Shop", "");
+            (m.folder, m.account) = (folder, first);
+            m.body.html = Some(format!("{sheet}<p>Quokkaoffer {i}</p>{filler}"));
+            s.mailbox.add_message(m).unwrap();
+        }
+        s.search_work = 0;
+        s.view.search = "zebrafish".into();
+        s.view.scope = crate::Scope::Everywhere;
+        let before = mailcraft_model::shown::remembered::worked();
+        let _ = s.rows();
+        let worked = mailcraft_model::shown::remembered::worked() - before;
+        // Four looks of a megabyte each: four bodies' worth, the fifth begun within it.
+        assert!((1..=5).contains(&worked), "{worked} bodies read at once");
+        // What wasn't read is said to be unsearched (unless the background has read it already).
+        assert!(s.unsearched <= 12 - worked, "{} unsearched", s.unsearched);
+        s.wait_for_word_index();
+        s.view.search = "quokkaoffer".into();
+        assert_eq!((s.rows().len(), s.unsearched), (12, 0), "the background read the rest");
+    }
+
     /// #301: a whole address after `from:` finds that sender's mail alone, answered from the word
     /// index: its words narrow the messages, and the address is looked at on each.
     #[test]
@@ -514,6 +548,32 @@ mod in_step {
         assert!(super::super::remove(&path).is_ok() && !file.exists());
     }
 
+    /// The mail of an online archive is kept on this computer in no form, its words neither: the
+    /// index on the disk leaves it out, and a search finds it in memory (#1834 review).
+    #[test]
+    fn an_online_archives_mail_keeps_its_words_off_the_disk() {
+        let tmp = Temp::new("archive");
+        let (path, _, _) = kept(&tmp);
+        let mut s = session(&path);
+        let ews = mailcraft_model::EwsServer { url: "https://mail.example.org/EWS/Exchange.asmx".into(), ..Default::default() };
+        let owner = s.mailbox.add_account(Account {
+            name: "Exchange".into(),
+            email: "avery@corp.example".into(),
+            kind: mailcraft_model::AccountKind::Exchange,
+            ews: Some(ews),
+            ..Default::default()
+        });
+        let archive = s.mailbox.add_archive(owner).unwrap();
+        let folder = s.mailbox.add_folder(archive, None, "2019").unwrap();
+        let budget = s.mailbox.add_message(Message { folder, account: archive, ..message(0, "Budget", "Kit", "The quetzal figures.") }).unwrap();
+        s.mailbox_changed();
+        assert_eq!(finds(&mut s, "quetzal"), Vec::<Id>::new(), "not in the index");
+        assert!(s.words().unwrap().complete(), "and not waiting for it either");
+        let file = crate::store::words_file(&path);
+        assert!(!std::fs::read(&file).unwrap().windows(7).any(|w| w == b"quetzal"), "nor in its file");
+        assert!(s.rows().iter().any(|r| r.members.contains(&budget)), "found all the same");
+    }
+
     #[test]
     fn removing_an_account_takes_its_words_off_the_disk() {
         let tmp = Temp::new("account");
@@ -556,6 +616,231 @@ mod in_step {
         assert!(!holds(&file), "gone at the first step");
         assert_eq!(finds(&mut s, "zymurgy").len(), 1);
         assert!(finds(&mut s, "nightingale").is_empty());
+    }
+
+    #[test]
+    fn let_go_of_words_parks_until_search_account_removal_path_change_or_wake() {
+        let tmp = Temp::new("parked");
+        let (path, _, work) = kept(&tmp);
+        let file = crate::store::words_file(&path);
+        let mut s = session(&path);
+        s.wait_for_word_index();
+        assert_eq!(s.word_index(), crate::WordIndex::Complete);
+        assert!(file.is_file());
+        let len = std::fs::metadata(&file).unwrap().len();
+
+        assert!(s.let_go_of_words());
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+        assert!(file.is_file(), "the file stays on disk");
+
+        // An empty-search list refresh leaves the index parked.
+        s.view.search.clear();
+        let _ = s.rows();
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+
+        // A search reloads it from disk and finds the message.
+        let meeting = id_of(&s, "Meeting");
+        assert_eq!(finds(&mut s, "zymurgy"), [meeting]);
+        assert_ne!(s.word_index(), crate::WordIndex::Off, "unparked on search");
+        s.wait_for_word_index();
+        assert_eq!(s.word_index(), crate::WordIndex::Complete);
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), len);
+
+        // While parked, wake_words allows the next refresh to reopen it.
+        assert!(s.let_go_of_words());
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+        s.wake_words();
+        s.view.search.clear();
+        let _ = s.rows();
+        s.wait_for_word_index();
+        assert_eq!(s.word_index(), crate::WordIndex::Complete);
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), len);
+
+        // While parked, switching to another mailbox path unparks automatically.
+        let other_tmp = Temp::new("parked-other");
+        let (other_path, _, _) = kept(&other_tmp);
+        assert!(s.let_go_of_words());
+        s.path = Some(other_path);
+        s.view.search.clear();
+        let _ = s.rows();
+        s.wait_for_word_index();
+        assert_eq!(s.word_index(), crate::WordIndex::Complete);
+
+        // While parked, removing an account unparks and purges that account's words from disk.
+        s.path = Some(path.clone());
+        s.wait_for_word_index();
+        assert!(s.let_go_of_words());
+        let holds = |f: &std::path::Path| std::fs::read(f).unwrap().windows(11).any(|w| w == b"nightingale");
+        assert!(holds(&file));
+        s.run("account.remove", &json!({"id": work})).unwrap();
+        s.view.search.clear();
+        let _ = s.rows();
+        assert_ne!(s.word_index(), crate::WordIndex::Off, "unparked on account removal");
+        s.wait_for_word_index();
+        assert!(!holds(&file), "account words purged even while parked");
+        assert_eq!(s.word_index(), crate::WordIndex::Complete);
+    }
+
+    #[test]
+    fn let_go_of_words_waits_while_the_index_is_still_building() {
+        let tmp = Temp::new("parked-building");
+        let (path, _, _) = kept(&tmp);
+        let mut s = session(&path);
+        s.view.search.clear();
+        let _ = s.rows();
+        if s.word_index() != crate::WordIndex::Complete {
+            assert!(!s.let_go_of_words());
+            assert_ne!(s.word_index(), crate::WordIndex::Off);
+        }
+        s.wait_for_word_index();
+        assert!(s.let_go_of_words());
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+    }
+
+    #[test]
+    fn wake_words_invalidates_cached_rows_only_when_unparking() {
+        let tmp = Temp::new("wake-cache");
+        let (path, _, _) = kept(&tmp);
+        let mut s = session(&path);
+        s.wait_for_word_index();
+        assert!(s.let_go_of_words());
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+
+        // Cache an empty-search list while parked.
+        s.view.search.clear();
+        let _ = s.rows();
+        let builds_while_parked = s.list_builds();
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+
+        // Waking transitions Some -> None and invalidates list_cache so rows() reopens the index.
+        s.wake_words();
+        let _ = s.rows();
+        assert_ne!(s.word_index(), crate::WordIndex::Off, "rows() reopened the index after wake_words");
+        let builds_after_wake = s.list_builds();
+        assert!(builds_after_wake > builds_while_parked);
+
+        // Calling wake_words() again when not parked does not invalidate list_cache.
+        s.wait_for_word_index();
+        let _ = s.rows();
+        let builds_steady = s.list_builds();
+        s.wake_words();
+        let _ = s.rows();
+        assert_eq!(s.list_builds(), builds_steady);
+    }
+
+    #[test]
+    fn let_go_of_words_advances_maintenance_without_rows_and_preserves_removed_account_evidence() {
+        let tmp = Temp::new("parked-maint");
+        let (path, _, work) = kept(&tmp);
+        let file = crate::store::words_file(&path);
+        let holds = |f: &std::path::Path| std::fs::read(f).unwrap().windows(11).any(|w| w == b"nightingale");
+
+        // Case 1: background finished reading (building=false, complete=false because left==1).
+        // let_go_of_words() advances in_step() directly and releases without requiring rows().
+        let mut s = session(&path);
+        s.view.search.clear();
+        let _ = s.rows();
+        for _ in 0..200 {
+            if s.words().is_some_and(|w| !w.building()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(s.words().is_some_and(|w| !w.building()));
+        assert!(s.let_go_of_words(), "advances maintenance and releases when background finished");
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+        assert!(holds(&file));
+
+        // Case 2: account removed while parked, then let_go_of_words() called a second time.
+        // Cleanup evidence must not be lost: either the background reopen is still running
+        // (returning false) or it already finished and purged the account.
+        s.run("account.remove", &json!({"id": work})).unwrap();
+        if !s.let_go_of_words() {
+            assert_ne!(s.word_index(), crate::WordIndex::Off, "kicked off non-blocking reopen");
+            for _ in 0..200 {
+                if s.words().is_some_and(|w| !w.building()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(s.let_go_of_words(), "purged removed account and released");
+        }
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+        assert!(!holds(&file), "removed account words purged from disk");
+    }
+
+    #[test]
+    fn let_go_of_words_purges_removed_account_while_index_is_loaded() {
+        let tmp = Temp::new("loaded-remove");
+        let (path, _, work) = kept(&tmp);
+        let file = crate::store::words_file(&path);
+        let holds = |f: &std::path::Path| std::fs::read(f).unwrap().windows(11).any(|w| w == b"nightingale");
+
+        let mut s = session(&path);
+        s.wait_for_word_index();
+        assert!(holds(&file));
+        s.run("account.remove", &json!({"id": work})).unwrap();
+        assert!(s.let_go_of_words());
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+        assert!(!holds(&file), "account purged directly during let_go_of_words");
+    }
+
+    /// Another mailbox opened (a control or MCP `file.open`) while the index of the one before is
+    /// held: letting go of it writes nothing of the new mailbox into the old one's file (#2883
+    /// review).
+    #[test]
+    fn let_go_of_words_never_writes_another_mailbox_into_the_index() {
+        let tmp = Temp::new("other-mailbox");
+        let (path, _, _) = kept(&tmp);
+        let file = crate::store::words_file(&path);
+        let holds = |word: &[u8]| std::fs::read(&file).unwrap().windows(word.len()).any(|w| w == word);
+        let mut s = session(&path);
+        s.wait_for_word_index();
+        assert!(holds(b"nightingale"));
+
+        // The other mailbox lacks the first one's second account.
+        let other = Temp::new("other-mailbox-b");
+        let other_path = other.0.join("mailbox.mailcraft");
+        let mut mb = Mailbox::with_local_account("Avery", "avery@mail.example");
+        let folder = mb.inbox().unwrap();
+        mb.add_message(Message { folder, ..message(0, "Birds", "Kit", "The quetzal came by.") }).unwrap();
+        crate::store::save(&other_path, &mb).unwrap();
+        s.mailbox = crate::store::open(&other_path).unwrap().mailbox;
+        s.path = Some(other_path);
+
+        assert!(s.let_go_of_words());
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+        assert!(!holds(b"quetzal"), "the other mailbox's words went into this one's index");
+        assert!(holds(b"nightingale"), "this one's index was left as it was");
+    }
+
+    /// A search left in the box when the index was let go of is answered without it: a list
+    /// worked out again (a rule, a command) doesn't bring the index back; a new search does
+    /// (#2883 review).
+    #[test]
+    fn only_a_new_search_brings_a_parked_index_back() {
+        let tmp = Temp::new("old-search");
+        let (path, _, _) = kept(&tmp);
+        let mut s = session(&path);
+        let meeting = id_of(&s, "Meeting");
+        assert_eq!(finds(&mut s, "zymurgy"), [meeting]);
+        assert!(s.let_go_of_words());
+        assert_eq!(s.word_index(), crate::WordIndex::Off);
+
+        // A command (a rule, the control channel) has the list worked out again.
+        let builds = s.list_builds();
+        s.run("mail.flag", &json!({"id": meeting})).unwrap();
+        let rows = s.rows();
+        assert!(s.list_builds() > builds);
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [meeting], "answered without the index");
+        assert_eq!(s.word_index(), crate::WordIndex::Off, "the search left in the box kept it parked");
+        assert!(s.let_go_of_words(), "a search answered without the index doesn't hold it");
+
+        s.view.search = "quokka ".into();
+        let lunch = id_of(&s, "Lunch");
+        let rows = s.rows();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [lunch]);
+        assert_ne!(s.word_index(), crate::WordIndex::Off, "a new search brought it back");
     }
 }
 
@@ -828,4 +1113,452 @@ fn the_fingerprint_follows_what_the_sender_hid() {
     assert_ne!(fingerprint(&plain), fingerprint(&hiding));
     assert_ne!(fingerprint(&hiding), fingerprint(&other));
     assert_eq!(fingerprint(&plain), fingerprint(&Message { hidden_text: String::new(), ..plain.clone() }));
+}
+
+#[test]
+fn the_index_reads_what_the_pane_shows_its_html_kept_on_disk_or_not() {
+    let mut m = message(5, "Friday", "Ada", "Wire the money today.");
+    let html = "<p>Lunch on Friday?</p>";
+    m.body.html = Some(html.into());
+    let doc = |text: &str| Doc::of(&m, text).words.into_iter().map(|(w, _)| w).collect::<Vec<_>>();
+    let shown = body_in_memory(&m).unwrap().into_owned();
+    assert_eq!(shown, "Lunch on Friday?");
+    let words = doc(&shown);
+    assert!(words.contains(&"lunch".to_string()) && !words.contains(&"money".to_string()), "{words:?}");
+    // Its HTML kept on disk, its short text in memory: read from there, the same fingerprint.
+    let r = mailcraft_model::ContentRef { sha256: sha256(html.as_bytes()), len: html.len() as u64 };
+    let mut lean = m.clone();
+    lean.body.html = None;
+    lean.kept = Some(Box::new(mailcraft_model::KeptBody { html: Some(r), ..Default::default() }));
+    assert_eq!(fingerprint(&lean), fingerprint(&m));
+    assert!(body_in_memory(&lean).is_none() && body_on_disk(&lean));
+    assert_eq!(body_text(&lean, &|asked| (*asked == r).then(|| html.as_bytes().to_vec())), "Lunch on Friday?");
+    // HTML that can't be read leaves nothing to read, never the text part beside it.
+    assert_eq!(body_text(&lean, &|_| None), "");
+    // Another HTML is another fingerprint: read again.
+    let mut other = m.clone();
+    other.body.html = Some("<p>Dinner?</p>".into());
+    assert_ne!(fingerprint(&other), fingerprint(&m));
+}
+
+type Files = Vec<(mailcraft_model::ContentRef, Vec<u8>)>;
+
+/// A message whose HTML (and, when given, text) is kept on disk, with what is in those files.
+fn on_disk_message(id: u64, text: Option<&str>, html: &str) -> (Message, Files) {
+    let mut m = message(id, &format!("Offer {id}"), "Shop", "");
+    let mut files = Files::new();
+    let mut keep = |bytes: &[u8]| {
+        let r = mailcraft_model::ContentRef { sha256: sha256(bytes), len: bytes.len() as u64 };
+        files.push((r, bytes.to_vec()));
+        r
+    };
+    let text = text.map(|t| keep(t.as_bytes()));
+    let html = keep(html.as_bytes());
+    m.body.html = None;
+    if text.is_some() {
+        m.body.text.clear();
+    }
+    m.kept = Some(Box::new(mailcraft_model::KeptBody { text, html: Some(html), ..Default::default() }));
+    (m, files)
+}
+
+fn found_in(files: &Files, asked: &mailcraft_model::ContentRef) -> Option<Vec<u8>> {
+    files.iter().find(|(r, _)| r == asked).map(|(_, b)| b.clone())
+}
+
+const ONE_LOOK: &str = "<p>Quokka 2150 single look</p>";
+const TWO_LOOKS: &str = "<style>@media (max-width:600px){.c{color:#123}}</style><p class=c>Quokka 2150 two looks</p>";
+
+/// #2150: each look at HTML read from disk is charged, as for HTML in memory: a body with two
+/// looks costs twice its bytes, one with a single look once.
+#[test]
+fn html_read_from_disk_is_charged_once_per_look() {
+    let spent = |html: &str| {
+        let (m, files) = on_disk_message(7, None, html);
+        let mut budget = ShownBudget::of(1 << 30);
+        let text = body_text_within(&m, &|asked| found_in(&files, asked), &mut budget);
+        assert!(text.is_some_and(|t| t.contains("Quokka")));
+        (1u64 << 30) - budget.work
+    };
+    assert_eq!(spent(ONE_LOOK), ONE_LOOK.len() as u64);
+    assert_eq!(spent(TWO_LOOKS), TWO_LOOKS.len() as u64 * 2);
+}
+
+/// A text kept on disk is charged by its size beside the HTML, whatever the HTML's looks.
+#[test]
+fn a_text_read_from_disk_is_charged_beside_its_html() {
+    let text = "Quokka 2150 text part kept on disk";
+    let (m, files) = on_disk_message(9, Some(text), "<p>Quokka 2150 beside a text</p>");
+    let mut budget = ShownBudget::of(1 << 30);
+    assert!(body_text_within(&m, &|asked| found_in(&files, asked), &mut budget).is_some());
+    let html = "<p>Quokka 2150 beside a text</p>";
+    assert_eq!((1u64 << 30) - budget.work, (text.len() + html.len()) as u64);
+}
+
+/// A read that fails is charged as one that worked, and leaves the body empty.
+#[test]
+fn a_failed_read_from_disk_is_charged() {
+    let (m, _) = on_disk_message(10, None, TWO_LOOKS);
+    let mut budget = ShownBudget::of(1 << 30);
+    assert_eq!(body_text_within(&m, &|_| None, &mut budget).as_deref(), Some(""));
+    assert_eq!((1u64 << 30) - budget.work, TWO_LOOKS.len() as u64);
+}
+
+/// HTML read from disk that grows past what is left once decoded (a byte that isn't UTF-8 becomes a
+/// three-byte replacement) isn't worked out, but its read is still charged its kept size.
+#[test]
+fn html_read_from_disk_that_decodes_past_the_budget_is_still_charged() {
+    let (m, _) = on_disk_message(13, None, &"x".repeat(100));
+    let mut budget = ShownBudget::of(150);
+    assert!(body_text_within(&m, &|_| Some(vec![0xff; 100]), &mut budget).is_none());
+    assert_eq!(budget.work, 50);
+}
+
+/// What would be read from disk is checked against the budget before anything is read: a body
+/// that doesn't fit, or a spent budget, reads nothing.
+#[test]
+fn nothing_is_read_from_disk_that_the_budget_cannot_hold() {
+    let (m, _) = on_disk_message(8, Some("Quokka 2150 text"), &format!("<p>Quokka 2150 {}</p>", "x".repeat(100)));
+    let reads = std::cell::Cell::new(0usize);
+    let counting = |_: &mailcraft_model::ContentRef| {
+        reads.set(reads.get() + 1);
+        Some(b"<p>Quokka</p>".to_vec())
+    };
+    for work in [0, 10, 100, 125] {
+        let mut budget = ShownBudget::of(work);
+        assert!(body_text_within(&m, &counting, &mut budget).is_none(), "work {work}");
+        assert_eq!((reads.get(), budget.work), (0, work), "work {work}");
+    }
+}
+
+/// The index reads into itself, for mail that came, only as much HTML read from disk as
+/// [`READ_NOW_WORK`] holds, each look counting: bodies of two looks fit half as often as bodies of
+/// one, and the rest is left to the background.
+#[test]
+fn in_step_charges_each_look_of_a_body_read_from_disk() {
+    let tmp = Temp::new("in-step-looks");
+    let path = tmp.0.join("mailbox.mailcraft");
+    let mut mb = Mailbox::with_local_account("Avery", "avery@mail.example");
+    let (account, folder) = (mb.accounts[0].id, mb.folders.iter().find(|f| f.kind == mailcraft_model::FolderKind::Inbox).unwrap().id);
+    let filler = "<p class=c>Autumn offers on everything in store, this week only.</p>".repeat((1 << 18) / 66);
+    let mut files = Files::new();
+    for i in 0..40u64 {
+        let html = format!("<style>@media (max-width:600px){{.c{{color:#123}}}}</style><p>Quokkaoffer {i}</p>{filler}");
+        let (mut m, f) = on_disk_message(i + 1, None, &html);
+        (m.folder, m.account) = (folder, account);
+        files.extend(f);
+        mb.add_message(m).unwrap();
+    }
+    let mut words = Words::open(&path, Vec::new());
+    words.wait();
+    let step = words.in_step(&mb, &|m, budget| body_text_within(m, &|asked| found_in(&files, asked), budget));
+    words.wait();
+    assert!((31..=34).contains(&step.read), "{} of 40 read at once", step.read);
+    assert_eq!(step.read + step.left, 40);
+}
+
+/// A body whose shown text is remembered is still read from disk, and charged its size once.
+#[test]
+fn a_remembered_body_read_from_disk_is_still_charged() {
+    let html = "<p>Quokka 2150 remembered body</p>";
+    let (m, files) = on_disk_message(11, None, html);
+    let spent = || {
+        let mut budget = ShownBudget::of(1 << 30);
+        assert!(body_text_within(&m, &|asked| found_in(&files, asked), &mut budget).is_some_and(|t| t.contains("Quokka")));
+        (1u64 << 30) - budget.work
+    };
+    assert_eq!(spent(), html.len() as u64);
+    assert_eq!(spent(), html.len() as u64, "worked out before, read again");
+}
+
+/// A text on disk beside HTML in memory is not read when the HTML will not fit anyway.
+#[test]
+fn a_text_on_disk_is_not_read_when_the_html_in_memory_does_not_fit() {
+    let (mut m, _) = on_disk_message(12, Some("Quokka 2150 text"), "<p>unused</p>");
+    m.kept.as_mut().unwrap().html = None;
+    m.body.html = Some(format!("<p>Quokka 2150 {}</p>", "y".repeat(119)));
+    let reads = std::cell::Cell::new(0usize);
+    let counting = |_: &mailcraft_model::ContentRef| {
+        reads.set(reads.get() + 1);
+        Some(b"Quokka".to_vec())
+    };
+    let mut budget = ShownBudget::of(50);
+    assert!(body_text_within(&m, &counting, &mut budget).is_none());
+    assert_eq!((reads.get(), budget.work), (0, 50));
+}
+
+#[test]
+fn duplicate_words_in_sorted_unsorted_or_split_records_are_rejected() {
+    let tmp = Temp::new("dup-words");
+    let file = tmp.file();
+    let with = |records: &[(u8, Vec<u8>)]| {
+        let mut out = header().to_vec();
+        for (kind, p) in records {
+            record(&mut out, *kind, p);
+        }
+        std::fs::write(&file, out).unwrap();
+        Index::open(&file)
+    };
+    let words_rec = |ws: &[&str]| {
+        let mut p = Vec::new();
+        put_varint(&mut p, ws.len() as u64);
+        for w in ws {
+            put_varint(&mut p, w.len() as u64);
+            p.extend_from_slice(w.as_bytes());
+        }
+        (WORDS, p)
+    };
+    // Sorted adjacent duplicate.
+    assert!(with(&[words_rec(&["alpha", "alpha", "beta"])]).is_err());
+    // Unsorted duplicate within one record.
+    assert!(with(&[words_rec(&["gamma", "alpha", "beta", "gamma"])]).is_err());
+    // Duplicate across two separate WORDS records.
+    assert!(with(&[words_rec(&["alpha", "delta"]), words_rec(&["beta", "alpha"])]).is_err());
+}
+
+#[test]
+fn unsorted_incremental_words_support_prefix_lookup_after_open() {
+    let tmp = Temp::new("unsorted-words");
+    let file = tmp.file();
+    let words_rec = |ws: &[&str]| {
+        let mut p = Vec::new();
+        put_varint(&mut p, ws.len() as u64);
+        for w in ws {
+            put_varint(&mut p, w.len() as u64);
+            p.extend_from_slice(w.as_bytes());
+        }
+        (WORDS, p)
+    };
+    let doc = |id: u64, entries: &[(u64, u8)]| {
+        let mut p = Vec::new();
+        p.extend_from_slice(&id.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        put_varint(&mut p, entries.len() as u64);
+        for (w, mask) in entries {
+            put_varint(&mut p, *w);
+            p.push(*mask);
+        }
+        (DOC, p)
+    };
+    let mut out = header().to_vec();
+    let (k, p) = words_rec(&["zebra", "apple"]);
+    record(&mut out, k, &p);
+    let (k, p) = words_rec(&["apricot", "mango", "application"]);
+    record(&mut out, k, &p);
+    let (k, p) = doc(10, &[(0, words::BODY), (1, words::SUBJECT)]);
+    record(&mut out, k, &p);
+    let (k, p) = doc(20, &[(2, words::BODY), (4, words::SUBJECT)]);
+    record(&mut out, k, &p);
+    let (k, p) = doc(30, &[(3, words::BODY)]);
+    record(&mut out, k, &p);
+    std::fs::write(&file, out).unwrap();
+
+    let index = Index::open(&file).unwrap();
+    assert_eq!(index.word_count(), 5);
+    assert_eq!(found(&index, "ap", words::ALL), [10, 20]);
+    assert_eq!(found(&index, "app", words::SUBJECT), [10, 20]);
+    assert_eq!(found(&index, "apr", words::BODY), [20]);
+    assert_eq!(found(&index, "zeb", words::BODY), [10]);
+    assert_eq!(found(&index, "man", words::ALL), [30]);
+}
+
+#[test]
+fn postings_slab_and_overflow_doc_appends_round_trip() {
+    let tmp = Temp::new("slab-overflow");
+    let file = tmp.file();
+    let mut words_p = Vec::new();
+    put_varint(&mut words_p, 2);
+    for w in ["alpha", "beta"] {
+        put_varint(&mut words_p, w.len() as u64);
+        words_p.extend_from_slice(w.as_bytes());
+    }
+    let mut slots_p = Vec::new();
+    put_varint(&mut slots_p, 2);
+    for id in [1u64, 2] {
+        slots_p.extend_from_slice(&id.to_le_bytes());
+        slots_p.extend_from_slice(&0u64.to_le_bytes());
+        slots_p.push(1);
+    }
+    let mut postings_p = Vec::new();
+    put_varint(&mut postings_p, 1);
+    put_varint(&mut postings_p, 0);
+    let raw_post = [0u8, words::SUBJECT, 1, words::BODY];
+    put_varint(&mut postings_p, raw_post.len() as u64);
+    postings_p.extend_from_slice(&raw_post);
+
+    // Append a DOC record after POSTINGS that hits word 0 ("alpha") and word 1 ("beta").
+    let mut doc_p = Vec::new();
+    doc_p.extend_from_slice(&3u64.to_le_bytes());
+    doc_p.extend_from_slice(&0u64.to_le_bytes());
+    put_varint(&mut doc_p, 2);
+    put_varint(&mut doc_p, 0);
+    doc_p.push(words::BODY);
+    put_varint(&mut doc_p, 1);
+    doc_p.push(words::SUBJECT);
+
+    let mut out = header().to_vec();
+    record(&mut out, WORDS, &words_p);
+    record(&mut out, SLOTS, &slots_p);
+    record(&mut out, POSTINGS, &postings_p);
+    record(&mut out, DOC, &doc_p);
+    std::fs::write(&file, out).unwrap();
+
+    let mut index = Index::open(&file).unwrap();
+    assert_eq!(found(&index, "alpha", words::ALL), [1, 2, 3]);
+    assert_eq!(found(&index, "alpha", words::SUBJECT), [1]);
+    assert_eq!(found(&index, "alpha", words::BODY), [2, 3]);
+    assert_eq!(found(&index, "beta", words::SUBJECT), [3]);
+
+    // Insert another message into overflow, compact, and reopen.
+    let m4 = message(4, "alpha", "Ada", "beta");
+    index.insert(Doc::of(&m4, &m4.body.text), None);
+    assert_eq!(found(&index, "alpha", words::SUBJECT), [1, 4]);
+    assert_eq!(found(&index, "beta", words::BODY), [4]);
+    index.compact();
+    let reopened = Index::open(&file).unwrap();
+    assert_eq!(found(&reopened, "alpha", words::ALL), [1, 2, 3, 4]);
+    assert_eq!(found(&reopened, "alpha", words::SUBJECT), [1, 4]);
+    assert_eq!(found(&reopened, "alpha", words::BODY), [2, 3]);
+    assert_eq!(found(&reopened, "beta", words::ALL), [3, 4]);
+}
+
+#[test]
+fn doc_followed_by_postings_for_same_word_is_rejected() {
+    let tmp = Temp::new("doc-then-postings");
+    let file = tmp.file();
+    let mut words_p = Vec::new();
+    put_varint(&mut words_p, 1);
+    put_varint(&mut words_p, 5);
+    words_p.extend_from_slice(b"alpha");
+
+    let mut doc_p = Vec::new();
+    doc_p.extend_from_slice(&1u64.to_le_bytes());
+    doc_p.extend_from_slice(&0u64.to_le_bytes());
+    put_varint(&mut doc_p, 1);
+    put_varint(&mut doc_p, 0);
+    doc_p.push(words::BODY);
+
+    let mut postings_p = Vec::new();
+    put_varint(&mut postings_p, 1);
+    put_varint(&mut postings_p, 0);
+    let raw_post = [0u8, words::SUBJECT];
+    put_varint(&mut postings_p, raw_post.len() as u64);
+    postings_p.extend_from_slice(&raw_post);
+
+    let mut out = header().to_vec();
+    record(&mut out, WORDS, &words_p);
+    record(&mut out, DOC, &doc_p);
+    record(&mut out, POSTINGS, &postings_p);
+    std::fs::write(&file, out).unwrap();
+
+    assert!(Index::open(&file).is_err());
+}
+
+#[test]
+fn large_incremental_insert_merges_flushes_reopens_and_compacts() {
+    let tmp = Temp::new("merge-extra");
+    let file = tmp.file();
+    let mut index = Index::new(Some(file.clone()));
+    let total = MERGE_EXTRA + 2_000;
+    let mut id = 1u64;
+    let mut start = 0usize;
+    while start < total {
+        let end = (start + 2_000).min(total);
+        let body: String = (start..end).map(|i| format!("tok{i:06} ")).collect();
+        let m = message(id, "bulk", "Ada", &body);
+        index.insert(Doc::of(&m, &m.body.text), None);
+        id += 1;
+        start = end;
+    }
+    assert!(index.word_count() >= total);
+    assert_eq!(found(&index, "tok000000", words::BODY), [1]);
+    let last_word = format!("tok{:06}", total - 1);
+    assert_eq!(found(&index, &last_word, words::BODY), [id - 1]);
+    assert!(!found(&index, "tok0000", words::BODY).is_empty());
+
+    index.flush();
+    let reopened = Index::open(&file).unwrap();
+    assert_eq!(reopened.word_count(), index.word_count());
+    assert_eq!(found(&reopened, "tok000000", words::BODY), [1]);
+    assert_eq!(found(&reopened, &last_word, words::BODY), [id - 1]);
+
+    let mut compacted = reopened;
+    compacted.remove(1);
+    compacted.compact();
+    let final_open = Index::open(&file).unwrap();
+    assert!(found(&final_open, "tok000000", words::BODY).is_empty());
+    assert_eq!(found(&final_open, &last_word, words::BODY), [id - 1]);
+}
+
+#[test]
+fn initial_build_packs_into_flat_slab() {
+    let mut index = Index::new(None);
+    for i in 0..5u64 {
+        let m = message(i + 1, "Initial", "Ada", &format!("alpha beta word{i}"));
+        index.insert(Doc::of(&m, &m.body.text), None);
+    }
+    assert!(index.slab.is_empty());
+    assert!(!index.overflow.is_empty());
+    index.finish_build();
+    assert!(index.extra.is_empty());
+    assert!(index.overflow.is_empty());
+    assert_eq!(index.overflow_bytes, 0);
+    assert!(!index.slab.is_empty());
+    assert_eq!(found(&index, "alpha", words::BODY), [1, 2, 3, 4, 5]);
+    assert_eq!(found(&index, "word4", words::BODY), [5]);
+}
+
+#[test]
+fn small_background_catchup_does_not_repack_existing_slab() {
+    let tmp = Temp::new("small-catchup");
+    let file = tmp.file();
+    let mut index = Index::new(Some(file.clone()));
+    for i in 0..20u64 {
+        let m = message(i + 1, "Base", "Ada", &format!("common baseword{i}"));
+        index.insert(Doc::of(&m, &m.body.text), None);
+    }
+    index.flush();
+    // Reopen so existing postings reside in `slab` and `order`.
+    let mut reopened = Index::open(&file).unwrap();
+    let base_slab_len = reopened.slab.len();
+    assert!(base_slab_len > 0 && reopened.overflow.is_empty() && reopened.overflow_bytes == 0);
+
+    // Append a small delta touching an existing word ("common") and adding one new word.
+    let extra_msg = message(100, "Delta", "Ada", "common newcomer");
+    reopened.insert(Doc::of(&extra_msg, &extra_msg.body.text), None);
+    let expected_overflow_bytes: usize = reopened.overflow.values().map(|p| p.bytes.len()).sum();
+    assert_eq!(reopened.overflow_bytes, expected_overflow_bytes);
+    assert!(!reopened.should_pack_postings());
+
+    // `finish_build` leaves the small delta searchable in place without copying `slab`.
+    reopened.finish_build();
+    assert_eq!(reopened.slab.len(), base_slab_len);
+    assert!(!reopened.overflow.is_empty());
+    assert!(!reopened.extra.is_empty());
+    assert_eq!(found(&reopened, "common", words::BODY).len(), 21);
+    assert_eq!(found(&reopened, "newcomer", words::BODY), [100]);
+    assert_eq!(found(&reopened, "baseword0", words::BODY), [1]);
+}
+
+#[test]
+fn allocation_failure_during_replace_invalidates_old_slot_and_retries() {
+    let mut index = Index::new(None);
+    let old = message(1, "Old subject", "Ada", "alpha");
+    assert!(index.try_insert(Doc::of(&old, &old.body.text), None));
+    assert_eq!(found(&index, "old", words::ALL), [1]);
+
+    // Simulate OOM while replacing an already-indexed message: old slot must be invalidated
+    // so searches fall back to text, and the new message must not be recorded as indexed.
+    index.fail_word_alloc = true;
+    let updated = message(1, "New subject", "Ada", "brandnewtoken");
+    assert!(!index.try_insert(Doc::of(&updated, &updated.body.text), None));
+    assert!(index.slot_of(1).is_none());
+    assert!(found(&index, "old", words::ALL).is_empty());
+    assert!(found(&index, "brandnewtoken", words::ALL).is_empty());
+
+    // Once memory recovers, retrying indexes the replacement cleanly.
+    index.fail_word_alloc = false;
+    assert!(index.try_insert(Doc::of(&updated, &updated.body.text), None));
+    assert!(index.slot_of(1).is_some());
+    assert_eq!(found(&index, "brandnewtoken", words::ALL), [1]);
 }

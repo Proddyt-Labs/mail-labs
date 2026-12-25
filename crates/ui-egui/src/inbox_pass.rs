@@ -58,7 +58,7 @@ pub(crate) struct InboxCheck {
     last: i64,
     /// Checks that gave way to a run: only their answer's sign-in is still waited for.
     /// (With the mailbox opening each was started under: one for another mailbox is let go of.)
-    gave_way: Vec<(Id, u64, Receiver<GraphResult>)>,
+    gave_way: Vec<(Id, u64, Option<crate::job_sign_in::StartedFor>, Receiver<GraphResult>)>,
     /// Accounts whose last check went wrong and said so: said once, until one gets through.
     failing: HashSet<Id>,
 }
@@ -94,7 +94,7 @@ impl MailApp {
     pub(crate) fn inbox_check_tick(&mut self) -> Option<Id> {
         self.take_in_given_way();
         let now = self.session.now();
-        if !self.auto_sync || self.session.prefs.sync_minutes == 0 || self.services.graph.is_none() {
+        if !self.session.driver.auto_sync() || self.session.prefs.sync_minutes == 0 || self.services.graph.is_none() {
             self.inbox_check.queue.clear();
             return None;
         }
@@ -102,7 +102,10 @@ impl MailApp {
         if self.inbox_check.under_way() {
             return None;
         }
-        let round = self.job_busy().blocks(Start::InboxCheck);
+        // (Read once for the whole tick: right only while the loop below starts at most one pass,
+        // since a pass it started would make this `busy` stale.)
+        let busy = self.job_busy();
+        let round = busy.blocks_every(Start::InboxCheck);
         // (A clock put back starts the minute again.)
         if round || self.inbox_check.last == 0 || now < self.inbox_check.last {
             self.inbox_check.queue.clear();
@@ -124,8 +127,10 @@ impl MailApp {
                 .collect();
         }
         while let Some(account) = self.inbox_check.queue.pop_front() {
-            // (The calendar's job is at work for it: its check is left out of this tick.)
-            if !self.calendar_job_for(account) && self.start_inbox_pass(account, true, true).is_some() {
+            // (The calendar's job is at work for it, or it is signing in (or the account a shared
+            // mailbox is read through is): its check is left out of this tick, and the others go on.)
+            let signer = self.session.mailbox.owner_of(account).map_or(account, |owner| owner.id);
+            if !self.calendar_job_for(account) && !busy.blocks(Start::InboxCheck, signer) && self.start_inbox_pass(account, true, true).is_some() {
                 return Some(account);
             }
         }
@@ -138,14 +143,16 @@ impl MailApp {
     /// run then goes with it), else when the answer comes.
     pub(crate) fn give_up_inbox_check(&mut self) {
         self.inbox_check.queue.clear();
-        if self.inbox_check.running.take().is_none() {
-            return;
-        }
+        let Some(account) = self.inbox_check.running.take() else { return };
+        // (Its last piece never comes: the check ends here, a download of its own.)
+        self.session.end_run_unfinished(account);
         if let Some(cancel) = self.inbox_check.cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         if let Some((account, _, _, opening, job)) = self.graph_rx.take() {
-            self.inbox_check.gave_way.push((account, opening, job));
+            // (With the sign-in it was started with: its answer's tokens are kept only for that.)
+            let started = self.take_job_sign_in(crate::jobs::JobKind::Graph, account);
+            self.inbox_check.gave_way.push((account, opening, started, job));
             self.take_in_given_way();
         }
         self.graph_pieces = None;
@@ -157,7 +164,7 @@ impl MailApp {
     /// A round of `accounts` is about to begin: those with an Inbox pass line up for it, in the
     /// round's order.
     pub(crate) fn queue_inbox_passes(&mut self, accounts: &[Id], quiet: bool) {
-        self.inbox_queue = accounts
+        self.session.driver.round.inbox_queue = accounts
             .iter()
             .copied()
             .filter(|account| mailcraft_engine::cmd::graph_mail::graph_inbox_request(&self.session, *account).is_some())
@@ -168,7 +175,7 @@ impl MailApp {
     /// Start the next Inbox pass in line; an account that can't have one now (it would have to
     /// sign in, or Microsoft won't open it) goes without. What was started, if anything.
     pub(crate) fn start_next_inbox_pass(&mut self) -> Option<Value> {
-        while let Some((account, quiet)) = self.inbox_queue.pop_front() {
+        while let Some((account, quiet)) = self.session.driver.round.inbox_queue.pop_front() {
             if let Some(started) = self.start_inbox_pass(account, quiet, false) {
                 return Some(started);
             }
@@ -192,6 +199,9 @@ impl MailApp {
         if mailbox.is_shared() && quiet && self.shared_refused.contains_key(&account) {
             return None;
         }
+        if self.server_searching.renewing_account() == Some(owner.id) {
+            return None;
+        }
         let oauth = owner.oauth.clone()?;
         let kept = self.tokens.get(&owner.id).or(self.graph_tokens.get(&owner.id)).map(|t| t.refresh.clone()).filter(|r| !r.is_empty());
         let refresh = kept.or_else(|| self.remembered("refresh", owner.id)).unwrap_or_default();
@@ -202,18 +212,18 @@ impl MailApp {
         // A check every minute goes with the token it had a minute ago while that is still good,
         // as the calendar's job does: one request, not two.
         let access = if check {
-            self.graph_tokens.get(&account).filter(|t| t.fresh(mailcraft_time::now() + 60)).map(|t| t.access.clone()).unwrap_or_default()
+            self.graph_tokens.get(&account).filter(|t| t.fresh_for(mailcraft_time::now(), 60)).map(|t| t.access.clone()).unwrap_or_default()
         } else {
-            String::new()
+            String::new().into()
         };
         let cancel = if check { Arc::new(AtomicBool::new(false)) } else { self.services.sync_cancel.clone() };
         let (pieces, taken) = std::sync::mpsc::sync_channel(8);
         let ask = GraphRequest {
             account: mailbox,
             oauth: self.effective_oauth(oauth),
-            refresh,
+            refresh: refresh.to_string(),
             // (A round's is renewed for the job, as the run's own is.)
-            access,
+            access: access.to_string(),
             outbox: Vec::new(),
             directory: false,
             calendar: None,
@@ -225,6 +235,10 @@ impl MailApp {
             mail: Some(mail),
             mail_pieces: Some(pieces),
             cancel: cancel.clone(),
+            // A renewed sign-in that isn't the account's own (a shared mailbox's: its owner's)
+            // stops the run before anything is read.
+            signer: Some(owner.clone()),
+            contacts: None,
         };
         let graph = self.services.graph.as_ref()?;
         if !check {
@@ -240,12 +254,14 @@ impl MailApp {
             // Quiet: no row of Send/Receive Progress, no word in the status line.
             (self.inbox_check.running, self.inbox_check.cancel) = (Some(account), Some(cancel));
             self.graph_rx = Some((account, true, false, opening, job));
+            self.note_job_sign_in(crate::jobs::JobKind::Graph, account);
             return Some(json!({"started": true, "account": account, "graph": true, "inbox": true, "check": true}));
         }
         // (No run of its own to call off for something made here: the round's runs do that.)
         self.sync_run = None;
         self.session.sync_progress.phase(account, mailcraft_model::sync::SyncPhase::Inbox);
         self.graph_rx = Some((account, quiet, false, opening, job));
+        self.note_job_sign_in(crate::jobs::JobKind::Graph, account);
         self.session.sync_status = tl!("Sending and receiving…").to_string();
         Some(json!({"started": true, "account": account, "graph": true, "inbox": true}))
     }
@@ -253,14 +269,16 @@ impl MailApp {
     /// The answers of checks that gave way, as they come: their sign-in is kept, nothing else.
     fn take_in_given_way(&mut self) {
         let mut waiting = Vec::new();
-        for (account, opening, job) in std::mem::take(&mut self.inbox_check.gave_way) {
+        for (account, opening, started, job) in std::mem::take(&mut self.inbox_check.gave_way) {
             if opening != self.session.openings() {
                 log::info!("inbox check: its answer is for a mailbox that is no longer open; let go of");
                 continue;
             }
             match job.try_recv() {
-                Ok(result) => self.keep_inbox_tokens(account, &result),
-                Err(TryRecvError::Empty) => waiting.push((account, opening, job)),
+                // (Only for the sign-in it was started with, GHSA-m8gv-9w82-whgj.)
+                Ok(result) if self.sign_in_still(started.as_ref(), account) => self.keep_inbox_tokens(account, &result),
+                Ok(_) => log::info!("inbox check, account {account}: the sign-in changed while it ran; its tokens are let go of"),
+                Err(TryRecvError::Empty) => waiting.push((account, opening, started, job)),
                 Err(TryRecvError::Disconnected) => {}
             }
         }
@@ -294,6 +312,8 @@ impl MailApp {
     /// let the account wait for the rest of its run. Whatever went wrong is the run's to meet
     /// again, and to ask about.
     pub(crate) fn finish_inbox_pass(&mut self, account: Id, result: GraphResult) {
+        // (Its last piece let go of what the account had, unless the job ended without it.)
+        self.session.end_run_unfinished(account);
         let check = self.inbox_check.running.take() == Some(account);
         self.inbox_check.cancel = None;
         self.keep_inbox_tokens(account, &result);
@@ -315,7 +335,7 @@ impl MailApp {
             return;
         }
         // Stop ends the round: nothing is left in line.
-        if self.services.sync_cancel.load(Ordering::Relaxed) && self.sync_queue.is_empty() {
+        if self.services.sync_cancel.load(Ordering::Relaxed) && self.session.driver.round.queue.is_empty() {
             let now = self.session.now();
             self.session.sync_progress.count_full_if_due(&self.session.mailbox, account, now);
             self.session.sync_progress.end(account, true);

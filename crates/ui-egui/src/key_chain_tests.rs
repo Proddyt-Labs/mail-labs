@@ -445,6 +445,43 @@ fn a_held_enter_types_new_lines_in_a_message() {
     assert_eq!(h.state().session.compose.as_ref().map(|c| c.body.plain()).unwrap_or_default(), "Hi\n\n\n\nthere");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn option_s_types_polish_text_in_the_macos_composer_without_sending() {
+    use egui::{Event, Modifiers, os::OperatingSystem};
+
+    for pop_out in [false, true] {
+        let mut h = window("view.mail");
+        h.ctx.set_os(OperatingSystem::Mac);
+        run(&mut h, "mail.new", json!({"to": "ada@example.org", "subject": "Polish shortcut"}));
+        if pop_out {
+            run(&mut h, "compose.popOut", json!({}));
+            assert_eq!(windows(&h).len(), 1);
+        }
+        run(&mut h, "compose.set", json!({"body": ""}));
+        h.state_mut().want_body_focus();
+        h.run_steps(3);
+        assert!(crate::compose::editor::has_focus(&h.ctx), "pop-out {pop_out}");
+
+        h.input_mut().events.push(Event::Key { key: Key::S, physical_key: Some(Key::S), pressed: true, repeat: false, modifiers: Modifiers::ALT });
+        h.run_steps(3);
+        assert!(h.state().session.compose.is_some(), "Option+S leaves the draft open, pop-out {pop_out}");
+        testing::text(&mut h, "ś");
+        assert_eq!(h.state().session.compose.as_ref().unwrap().body.plain(), "ś");
+
+        h.input_mut().events.push(Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::MAC_CMD,
+        });
+        h.run_steps(3);
+        assert!(h.state().session.compose.is_none(), "Send still works on pop-out {pop_out}");
+        assert!(h.state().session.mailbox.messages.values().any(|m| m.subject == "Polish shortcut" && !m.draft));
+    }
+}
+
 /// A held Enter in New Contact's name saves one contact and closes the dialog, and its repeats
 /// open nothing after it.
 #[test]
@@ -691,8 +728,17 @@ fn escape_and_enter_are_read_through_the_gate_only() {
         ("search_suggest.rs", "if self.selected.is_some() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {"),
         // The search box has the keyboard: a held Enter is one press in it.
         ("chrome.rs", "ui.input_mut(|i| crate::keys::drop_repeats(i, &[egui::Key::Enter, egui::Key::Tab]));"),
-        // The body of a message being written has the keyboard: Enter is a new line.
-        ("compose/editor.rs", r#"Key::Enter if !m.command && !m.alt => ask("compose.type", json!({"text": "\n"})),"#),
+        // The body of a message being written has the keyboard: Enter is a new line, and
+        // Shift+Enter is a line break inside the paragraph.
+        (
+            "compose/editor.rs",
+            // (Its `compose.type` is on the next line: the arm is too long for one.)
+            r#"Key::Enter if m.shift && !m.command && !m.alt => {"#,
+        ),
+        (
+            "compose/editor.rs",
+            r#"Key::Enter if !m.command && !m.alt => ask("compose.type", json!({"text": "\n", "autoLink": true, "autoCapitalize": true})),"#,
+        ),
         // The search box of the Move menu, a list that is open: Escape clears it, Enter moves.
         ("ribbon.rs", "i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),"),
         ("ribbon.rs", "searching && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),"),
@@ -700,7 +746,7 @@ fn escape_and_enter_are_read_through_the_gate_only() {
         // (egui would close the drop-down on it too).
         ("text_menu.rs", "if crate::keys::list_escape(ctx) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {"),
         // Ctrl+Enter.
-        ("windows.rs", "if take_key(i, Modifiers::COMMAND, Key::Enter) | take_key(i, Modifiers::ALT, Key::S) {"),
+        ("windows.rs", "if take_key(i, Modifiers::COMMAND, Key::Enter) | (!typed && take_key(i, Modifiers::ALT, Key::S)) {"),
         // The names of the keys in the shortcuts, and the key loop, which leaves Escape alone to
         // what the gate hands it to.
         ("keys.rs", r#"Key::Enter => "Enter","#),

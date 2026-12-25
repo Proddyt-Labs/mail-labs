@@ -13,6 +13,8 @@
 //! A search word matches the start of a word ([`starts_in`]): `meet` finds `Meeting`. Several
 //! search words must be found one after another (a phrase).
 
+use std::ops::Range;
+
 use crate::Message;
 
 /// Characters of a word that count; the rest of a longer word is passed over.
@@ -143,26 +145,44 @@ fn push_folded(c: char, out: &mut String) -> usize {
 }
 
 /// Call `f` with each word of `text`, folded ([`fold`]), in order, until it returns `true`;
-/// returns whether it did. Nothing is allocated but one word's room.
+/// returns whether it did. Nothing is allocated but one word's room. A character that shows
+/// nothing (a soft hyphen, a zero-width space: `mailcraft_names::is_format`) is passed over, as
+/// the word it stands in is shown whole.
 pub fn each(text: &str, mut f: impl FnMut(&str) -> bool) -> bool {
+    each_at(text, |word, _| f(word))
+}
+
+/// [`each`], with where each word stands in `text`: from its first letter to its last, in bytes,
+/// the marks and invisible characters inside it included, and the letters past [`MAX_WORD`] too
+/// (they don't count, but they are shown).
+pub fn each_at(text: &str, mut f: impl FnMut(&str, Range<usize>) -> bool) -> bool {
     let mut word = String::new();
     let mut chars = 0usize;
-    for c in text.chars() {
-        if is_mark(c) {
+    let (mut start, mut end) = (0usize, 0usize);
+    for (i, c) in text.char_indices() {
+        let next = i.saturating_add(c.len_utf8());
+        if is_mark(c) || mailcraft_names::is_format(c) {
+            if !word.is_empty() {
+                end = next;
+            }
             continue;
         }
         if stands_alone(c) {
-            if !word.is_empty() && f(&word) {
+            if !word.is_empty() && f(&word, start..end) {
                 return true;
             }
             word.clear();
             chars = 0;
             push_folded(c, &mut word);
-            if f(&word) {
+            if f(&word, i..next) {
                 return true;
             }
             word.clear();
         } else if c.is_alphanumeric() {
+            if word.is_empty() {
+                start = i;
+            }
+            end = next;
             if chars < MAX_WORD {
                 let at = word.len();
                 let added = push_folded(c, &mut word);
@@ -176,14 +196,57 @@ pub fn each(text: &str, mut f: impl FnMut(&str) -> bool) -> bool {
                 }
             }
         } else if !word.is_empty() {
-            if f(&word) {
+            if f(&word, start..end) {
                 return true;
             }
             word.clear();
             chars = 0;
         }
     }
-    !word.is_empty() && f(&word)
+    !word.is_empty() && f(&word, start..end)
+}
+
+/// Most places [`found_in`] gives for one text: a long message full of a common word is tinted
+/// that far, and no further.
+pub const MAX_FOUND: usize = 1_000;
+
+/// Where in `text` the search words `wanted` are, as [`starts_in`] finds them: each run of words
+/// they start, one after another, from its first word's first letter to its last word's last, in
+/// bytes, in order and never overlapping; at most [`MAX_FOUND`]. None for no words.
+pub fn found_in(text: &str, wanted: &[String]) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    // (It runs for what is on screen at every frame: one word allocates nothing, and a run of
+    // them reuses the room of the words it has done with.)
+    match wanted {
+        [] => return found,
+        [one] => {
+            each_at(text, |w, at| {
+                if w.starts_with(one.as_str()) {
+                    found.push(at);
+                }
+                found.len() >= MAX_FOUND
+            });
+            return found;
+        }
+        _ => {}
+    }
+    // The last few words seen, to check a run of them against the search words.
+    let mut last: std::collections::VecDeque<(String, Range<usize>)> = std::collections::VecDeque::with_capacity(wanted.len());
+    each_at(text, |w, at| {
+        let (mut word, _) = if last.len() == wanted.len() { last.pop_front() } else { None }.unwrap_or_default();
+        word.clear();
+        word.push_str(w);
+        last.push_back((word, at));
+        if last.len() == wanted.len() && last.iter().zip(wanted).all(|((w, _), x)| w.starts_with(x.as_str())) {
+            let from = last.front().map_or(0, |(_, r)| r.start);
+            let to = last.back().map_or(0, |(_, r)| r.end);
+            found.push(from..to);
+            // (A run ends where the next may begin: no word is in two.)
+            last.clear();
+        }
+        found.len() >= MAX_FOUND
+    });
+    found
 }
 
 /// The words of `text`, folded, in order.

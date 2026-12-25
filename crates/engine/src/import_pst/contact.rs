@@ -219,7 +219,7 @@ impl Reader<'_> {
 /// A postal address from its parts (street, city, state, postal code, country), when it has any.
 fn postal(label: &str, parts: [Option<String>; 5]) -> Option<PostalAddress> {
     let [street, city, region, postal_code, country] = parts.map(Option::unwrap_or_default);
-    let a = PostalAddress { label: label.to_string(), street, city, region, postal_code, country };
+    let a = PostalAddress { label: label.to_string(), street, city, region, postal_code, country, ..Default::default() };
     (!a.is_empty()).then_some(a)
 }
 
@@ -323,8 +323,8 @@ pub fn build<R: Read + Seek>(pst: &mut Pst<R>, m: &mailcraft_pst::Message, named
     c.birthday = r.lid_time(BIRTHDAY_LOCAL).or_else(|| r.p.time(0x3A42)).and_then(day);
 
     if let Some(id) = named.keywords {
-        for name in r.text.list(r.p, id).iter().filter_map(|s| mailcraft_model::clean_name(s)) {
-            if c.categories.len() < MAX_VALUES && !c.categories.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
+        for name in r.text.list(r.p, id).iter().filter_map(|s| mailcraft_model::remote::category_name(s)) {
+            if c.categories.len() < MAX_VALUES && !c.categories.iter().any(|o| mailcraft_model::sync::same_category(o, &name)) {
                 c.categories.push(name);
             }
         }

@@ -131,10 +131,7 @@ fn a_reply_carries_nothing_that_runs_tracks_or_was_hidden() {
     for gone in ["<script", "<style", "<iframe", "<form", "<input", "onload", "onclick", "javascript:", "pixel.gif", "evil.example", "hidden"] {
         assert!(!lower.contains(gone), "{gone}: {}", q.html);
     }
-    for kept in [
-        "<p style=\"color:#336\">Kept <a>link</a> <a href=\"https://shop.example/\">shop</a></p>",
-        "<img src=\"cid:logo@news.example\" alt=\"logo\">",
-    ] {
+    for kept in ["<p style=\"color:#336\">Kept <a>link</a> <a href=\"https://shop.example/\">shop</a></p>", "<img src=\"cid:logo@news.example\">"] {
         assert!(q.html.contains(kept), "{kept}: {}", q.html);
     }
     // Only the picture the quote still shows goes with the reply, not the hidden one.
@@ -177,8 +174,10 @@ fn a_forward_carries_every_attachment_and_the_original() {
     let id = newsletter(&mut s);
     run(&mut s, "mail.forward", json!({"id": id}));
     let c = compose(&s).clone();
-    assert!(c.quote.as_ref().is_some_and(|q| q.pictures.is_empty() && q.html.contains(BODY)));
-    assert_eq!(c.attachments.len(), 2);
+    let quote = c.quote.as_ref().unwrap();
+    assert!(quote.html.contains(BODY));
+    assert_eq!(quote.pictures.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["logo.png"]);
+    assert_eq!(c.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["menu.pdf"]);
     run(&mut s, "compose.set", json!({"to": "maya@lumen.example"}));
     let sent = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
     assert_eq!(s.mailbox.message(sent).unwrap().attachments.len(), 2);
@@ -255,7 +254,8 @@ fn originals_of_any_shape_are_carried_without_panicking() {
         "<a href=\"javascript:",
     ] {
         let id = newsletter(&mut s);
-        s.mailbox.message_mut(id).unwrap().body.html = Some(html.into());
+        // (Without a text part to show instead: HTML that reads to nothing is quoted as it is.)
+        s.mailbox.message_mut(id).unwrap().body = mailcraft_model::Body { text: String::new(), html: Some(html.into()) };
         run(&mut s, "mail.reply", json!({"id": id}));
         let q = compose(&s).quote.clone().unwrap();
         assert!(q.html.starts_with(QUOTE_MARK), "{html:?}");
@@ -309,6 +309,17 @@ fn a_draft_quoted_in_any_shipped_language_reopens_with_its_quote() {
         (Lang::Italian, "-----Messaggio originale-----", "Da: "),
         (Lang::Dutch, "-----Oorspronkelijk bericht-----", "Van: "),
         (Lang::Romanian, "-----Mesaj original-----", "De la: "),
+        (Lang::Polish, "-----Oryginalna wiadomość-----", "Od: "),
+        (Lang::Slovenian, "-----Izvirno sporočilo-----", "Od: "),
+        (Lang::Czech, "-----Původní zpráva-----", "Od: "),
+        (Lang::Hungarian, "-----Eredeti üzenet-----", "Feladó: "),
+        (Lang::ChineseSimplified, "-----原始邮件-----", "来自： "),
+        (Lang::Georgian, "-----თავდაპირველი წერილი-----", "ვისგან: "),
+        (Lang::Japanese, "-----元のメッセージ-----", "差出人: "),
+        (Lang::Hebrew, "-----הודעה מקורית-----", "מאת: "),
+        (Lang::PortugueseBrazil, "-----Mensagem original-----", "De: "),
+        (Lang::PortuguesePortugal, "-----Mensagem original-----", "De: "),
+        (Lang::Turkish, "-----Özgün İleti-----", "Kimden: "),
     ];
     for (lang, marker, from) in markers {
         let mut s = session();
@@ -324,4 +335,48 @@ fn a_draft_quoted_in_any_shipped_language_reopens_with_its_quote() {
         run(&mut s, "mail.editDraft", json!({"id": d}));
         assert_eq!(compose(&s).quote.clone().unwrap().text, was.text, "{lang:?}");
     }
+}
+
+/// A quote keeps whether its original is an Encrypted message: its pictures are decrypted, and
+/// opening one is asked about first, also once the original is deleted (#288). Any other
+/// original's quote says it isn't.
+#[test]
+fn a_quote_keeps_whether_its_original_was_encrypted() {
+    let mut s = session();
+    let plain = newsletter(&mut s);
+    run(&mut s, "mail.reply", json!({"id": plain}));
+    assert!(!compose(&s).quote.as_ref().unwrap().encrypted);
+    run(&mut s, "compose.close", json!({"discard": true}));
+    let sealed = newsletter(&mut s);
+    s.mailbox.message_mut(sealed).unwrap().attachments.push(Attachment::new("encrypted.asc", "application/pgp-encrypted", b"Version: 1".to_vec()));
+    run(&mut s, "mail.reply", json!({"id": sealed}));
+    assert!(compose(&s).quote.as_ref().unwrap().encrypted);
+}
+
+/// A draft keeps what its quote's original was: one of an Encrypted original, saved and opened
+/// again once that original is gone, still counts as Encrypted, and so does one whose original
+/// isn't known; one of a plain original still here doesn't (#288).
+#[test]
+fn a_reopened_draft_keeps_whether_its_quoted_original_was_encrypted() {
+    let mut s = session();
+    let reopened = |s: &mut Session, id: Id, gone: bool| {
+        run(s, "mail.reply", json!({"id": id}));
+        let d = run(s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+        run(s, "compose.close", json!({}));
+        if gone {
+            s.mailbox.remove_message(id).unwrap();
+        }
+        run(s, "mail.editDraft", json!({"id": d}));
+        let encrypted = compose(s).quote.as_ref().unwrap().encrypted;
+        run(s, "compose.close", json!({}));
+        encrypted
+    };
+    let plain = newsletter(&mut s);
+    assert!(!reopened(&mut s, plain, false));
+    let sealed = newsletter(&mut s);
+    s.mailbox.message_mut(sealed).unwrap().attachments.push(Attachment::new("encrypted.asc", "application/pgp-encrypted", b"Version: 1".to_vec()));
+    assert!(reopened(&mut s, sealed, true));
+    // A plain original gone too: nothing says what it was.
+    let plain = newsletter(&mut s);
+    assert!(reopened(&mut s, plain, true));
 }

@@ -121,3 +121,40 @@ fn another_row_of_the_same_item_is_scrolled_to() {
     w.run_steps(5);
     assert_eq!(w.state().1, [true, false, true, false, true]);
 }
+
+/// The heading the first row of `id` is under.
+fn heading_of(list: &PeopleList, id: Id) -> String {
+    let mut heading = String::new();
+    for r in &list.rows {
+        if let Some(g) = r.heading {
+            heading = group_label(g, &list.names);
+        }
+        if r.id == id {
+            break;
+        }
+    }
+    heading
+}
+
+/// Arranged by first name (#1702), each contact is under the first letter of its name as shown;
+/// arranged by name, under its last name's.
+#[test]
+fn by_first_name_the_headings_are_the_first_names_letters() {
+    let mut w = testing::window("view.people");
+    let ctx = w.state().ctx.clone().unwrap();
+    let ids: Vec<Id> = list_layout(w.state(), &ctx).rows.iter().map(|r| r.id).collect();
+    for id in &ids {
+        w.state_mut().session.mailbox.contact_mut(*id).unwrap().favorite = false;
+    }
+    for (id, (first, last)) in ids.iter().zip([("Aisha", "Rahman"), ("Ben", "Ahmad")]) {
+        let c = w.state_mut().session.mailbox.contact_mut(*id).unwrap();
+        (c.first, c.last, c.display_name) = (first.into(), last.into(), String::new());
+    }
+    w.state_mut().execute("people.arrange", json!({"by": "firstName"})).unwrap();
+    let list = list_layout(w.state(), &ctx);
+    assert_eq!((heading_of(&list, ids[0]), heading_of(&list, ids[1])), ("A".to_string(), "B".to_string()));
+    w.state_mut().execute("people.arrange", json!({"by": "name"})).unwrap();
+    let list = list_layout(w.state(), &ctx);
+    assert_eq!((heading_of(&list, ids[0]), heading_of(&list, ids[1])), ("R".to_string(), "A".to_string()));
+    w.run_steps(3);
+}

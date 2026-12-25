@@ -11,12 +11,14 @@ use crate::lines::{ContentLine, Lines};
 use crate::text::{base64_bytes, component, multi, quoted_printable, single, split, unescape};
 
 /// Most cards read from one text.
-const MAX_CARDS: usize = 100_000;
+pub(crate) const MAX_CARDS: usize = 100_000;
 /// Most e-mail addresses, phone numbers, postal addresses or web sites kept per card.
 const MAX_ITEMS: usize = 100;
 const MAX_CATEGORIES: usize = 500;
 /// Most group labels (`item1.X-ABLabel`) kept per card.
 const MAX_LABELS: usize = 400;
+/// Most characters of such a label kept: every entry of its group gets a copy.
+const MAX_LABEL: usize = 1_000;
 /// Deepest nesting of cards followed (a 2.1 `AGENT` holds a card of its own).
 const MAX_DEPTH: usize = 8;
 /// Most bytes of keys (`KEY`) kept from one text, all its cards together.
@@ -43,7 +45,21 @@ pub fn parse(text: &str) -> Vec<Contact> {
 }
 
 /// [`parse`], keeping at most `key_room` bytes of keys.
-pub(crate) fn parse_keeping(text: &str, mut key_room: usize) -> Vec<Contact> {
+pub(crate) fn parse_keeping(text: &str, key_room: usize) -> Vec<Contact> {
+    parse_telling(text, key_room, |_, _| {})
+}
+
+/// For each physical line of `text`, whether [`parse`] reads it in a vCard 2.1 card, where a fold
+/// keeps its white space; nothing for the lines after the cards it reads ([`MAX_CARDS`]).
+pub(crate) fn v21_lines(text: &str) -> Vec<bool> {
+    let mut v21 = Vec::new();
+    parse_telling(text, 0, |lines, card| v21.extend(std::iter::repeat_n(card, lines)));
+    v21
+}
+
+/// [`parse_keeping`], telling `seen` how many physical lines each logical line it reads takes and
+/// whether it reads that line in a vCard 2.1 card.
+fn parse_telling(text: &str, mut key_room: usize, mut seen: impl FnMut(usize, bool)) -> Vec<Contact> {
     let mut lines = Lines::new(text);
     // The cards that are open, outermost first, and the finished ones with the order they began in.
     let mut open: Vec<Card> = Vec::new();
@@ -51,7 +67,9 @@ pub(crate) fn parse_keeping(text: &str, mut key_room: usize) -> Vec<Contact> {
     let mut begun = 0usize;
     while done.len() < MAX_CARDS {
         let v21 = open.last().is_some_and(|card| card.v21);
+        let before = lines.read();
         let Some(raw) = lines.next_line(v21) else { break };
+        seen(lines.read().saturating_sub(before), v21);
         let Some(line) = ContentLine::parse(&raw) else { continue };
         let is_card = line.value.trim().eq_ignore_ascii_case("VCARD");
         match (line.name.as_str(), open.last_mut()) {
@@ -146,7 +164,8 @@ impl Card {
                 let parts = split(&value, ';', 8);
                 let part = |i: usize| parts.get(i).map(|p| component(p, ", ", v21)).unwrap_or_default();
                 // Post office box, extended address, street: the lines above the city.
-                let street = [part(0), part(1), part(2)].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
+                let lines = parts.get(2).map(|p| crate::text::street(p, ", ", v21)).unwrap_or_default();
+                let street = [part(0), part(1), lines].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
                 let address = PostalAddress {
                     label: place_label(&line.types()).into(),
                     street,
@@ -154,6 +173,7 @@ impl Card {
                     region: part(4),
                     postal_code: part(5),
                     country: part(6),
+                    ..Default::default()
                 };
                 if !address.is_empty() {
                     self.addresses.push((line.group.clone(), address));
@@ -199,6 +219,7 @@ impl Card {
                 let label = one(line);
                 // The built-in labels of the program that invented this are wrapped: `_$!<Work>!$_`.
                 let label = label.strip_prefix("_$!<").and_then(|l| l.strip_suffix(">!$_")).map(str::to_lowercase).unwrap_or(label);
+                let label = label.chars().take(MAX_LABEL).collect();
                 self.labels.entry(line.group.clone()).or_insert(label);
             }
             _ => {}
@@ -222,7 +243,7 @@ impl Card {
 }
 
 /// The value with its `ENCODING` (quoted-printable or base64) and `CHARSET` undone; still escaped.
-fn decoded(line: &ContentLine) -> String {
+pub(crate) fn decoded(line: &ContentLine) -> String {
     let bytes = match line.param("ENCODING").unwrap_or("").to_ascii_uppercase().as_str() {
         "QUOTED-PRINTABLE" | "Q" => quoted_printable(&line.value),
         "BASE64" | "B" => base64_bytes(&line.value),
@@ -268,7 +289,7 @@ fn phone_label(types: &[String]) -> &'static str {
 }
 
 /// `1985-04-12`, `19850412`, or either with a time after it; `None` without a year (`--0412`).
-fn birthday(value: &str) -> Option<Date> {
+pub(crate) fn birthday(value: &str) -> Option<Date> {
     Date::parse_iso(value.trim().split(['T', 't', ' ']).next()?)
 }
 
@@ -337,7 +358,8 @@ END:VCARD\r\n";
                     city: "Köln".into(),
                     region: "NW".into(),
                     postal_code: "50667".into(),
-                    country: "Deutschland".into()
+                    country: "Deutschland".into(),
+                    ..Default::default()
                 }],
                 websites: vec!["http://example.org/~jm".into()],
                 birthday: Some(d(1972, 3, 14)),
@@ -404,7 +426,8 @@ END:VCARD\r\n";
                     city: "Riverton".into(),
                     region: "CA".into(),
                     postal_code: "94000".into(),
-                    country: "USA".into()
+                    country: "USA".into(),
+                    ..Default::default()
                 }],
                 websites: vec!["https://example.org/~nadia".into()],
                 birthday: Some(d(1985, 4, 12)),
@@ -460,7 +483,8 @@ END:VCARD\r\n";
                     city: "Minato".into(),
                     region: "Tokyo".into(),
                     postal_code: "105-0000".into(),
-                    country: "Japan".into()
+                    country: "Japan".into(),
+                    ..Default::default()
                 }],
                 websites: vec!["https://example.org/mei".into(), "https://design.example.org/team/mei".into()],
                 birthday: Some(d(1991, 7, 4)),

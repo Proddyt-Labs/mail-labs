@@ -17,6 +17,7 @@
 
 mod address;
 mod charset;
+mod encrypting;
 mod header;
 mod mailto;
 mod mbox;
@@ -25,6 +26,7 @@ mod message;
 mod parse;
 mod protected;
 mod signed;
+mod signing;
 mod transfer;
 mod words;
 mod write;
@@ -34,15 +36,25 @@ mod fields_tests;
 #[cfg(test)]
 mod hidden_text_tests;
 #[cfg(test)]
+mod iso_2022_jp_tests;
+#[cfg(test)]
 mod private_headers_tests;
 #[cfg(test)]
 mod protected_tests;
+#[cfg(test)]
+mod reaction_tests;
 #[cfg(test)]
 mod read_receipt_tests;
 #[cfg(test)]
 mod signed_tests;
 #[cfg(test)]
+mod signing_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tnef_tests;
+#[cfg(test)]
+mod write_tests;
 
 pub use mailto::{Mailto, is_mailto, parse_mailto};
 
@@ -71,6 +83,16 @@ pub const AUTH_AS: &str = "X-MS-Exchange-Organization-AuthAs";
 pub const DIRECTIONALITY: &str = "X-MS-Exchange-Organization-MessageDirectionality";
 /// Most [`AUTH_AS`] fields, and most [`DIRECTIONALITY`] fields, kept from one message.
 pub const MAX_AUTH_AS: usize = 16;
+
+/// Lines a receiving server writes among its own `Authentication-Results` (iCloud's
+/// `X-DMARC-Policy`, its `Received-SPF`…): a run of results goes on past them (#2706). The same
+/// list as `mailcraft_model::headers::RESULTS_ASIDE`.
+pub const RESULTS_ASIDE: &[&str] = &["X-ARC-Info", "X-DMARC-Policy", "X-DMARC-Info", "Received-SPF", "BIMI-Location", "X-BIMI-Indicator-Hash"];
+
+/// Whether a line with this name is one of [`RESULTS_ASIDE`].
+pub fn is_results_aside(name: &str) -> bool {
+    RESULTS_ASIDE.iter().any(|aside| aside.eq_ignore_ascii_case(name))
+}
 
 /// `message` as [`write()`] writes it, for a copy put on a mail server, with [`PLACE_HEADER`]
 /// carrying `marker` first (none when it is empty): for a
@@ -101,16 +123,24 @@ pub fn write_placed(message: &Message, opts: &WriteOptions, marker: &str) -> Vec
 
 /// Whether the header block `header` has [`PLACE_HEADER`] carrying `marker`.
 pub fn carries_place(header: &[u8], marker: &str) -> bool {
-    !marker.is_empty() && header::split(header, true).0.0.iter().any(|f| f.name.eq_ignore_ascii_case(PLACE_HEADER) && f.value == marker)
+    carries_field(header, PLACE_HEADER, marker)
 }
-pub use mbox::{MboxMessages, mbox_messages, parse_mbox, write_mbox};
+
+/// Whether the header block `header` has a field `name` (any case) whose value is `value`,
+/// spaces around it aside. An empty `value` is never carried.
+pub fn carries_field(header: &[u8], name: &str, value: &str) -> bool {
+    !value.is_empty() && header::split(header, true).0.0.iter().any(|f| f.name.eq_ignore_ascii_case(name) && f.value.trim() == value)
+}
+pub use encrypting::{NOT_ENCRYPTED, entity_to_encrypt, is_encrypted, multipart_encrypted, smime_enveloped};
+pub use mbox::{MboxMessages, count_mbox, mbox_messages, parse_mbox, write_mbox};
 pub use media::media_type_for;
 pub use message::{Address, Attachment, Body, FlagStatus, Importance, Message, Timestamp};
-pub use parse::{MAX_CATEGORIES, MAX_RECIPIENTS, parse};
+pub use parse::{MAX_CATEGORIES, MAX_READ_HEADER, MAX_RECIPIENTS, parse};
 pub use protected::{MAX_ARMOUR_SCAN, MAX_ORIGINAL, Protection, crlf, has_binary, is_protected, parse_fetched, protection};
-pub use signed::{SignedKind, SignedParts, signed_parts};
+pub use signed::{Sender, SignedKind, SignedParts, SignedText, sender, signed_parts, signed_text};
+pub use signing::{LayoutError, NOT_SIGNED, SignatureKind, multipart_signed, signed_kind};
 pub use words::{decode_words, encode_words};
-pub use write::{write, writes_original, written_message_id};
+pub use write::{signable, write, writes_original, written_message_id};
 
 /// How [`write()`] and [`write_mbox`] write a message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

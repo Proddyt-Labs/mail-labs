@@ -15,9 +15,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Longest reply taken from a server or sent to one, in bytes of its HTML. Exchange's own limit
-/// is about this; a reply longer than that is cut.
-pub const MAX_REPLY_HTML: usize = 128 * 1024;
+/// Longest reply taken from a server or sent to one, in bytes of its HTML: the 128 000 bytes the
+/// schema of Exchange's automatic replies advises ([MS-OXWOOF]), past which a server refuses one.
+/// A longer reply read from a server is cut for showing; one the owner wrote is refused with the
+/// reason, never cut (a cut can split a tag or a character reference).
+pub const MAX_REPLY_HTML: usize = 128_000;
 /// Longest reply the owner may type, in characters of plain text (written as HTML it grows).
 pub const MAX_REPLY_TEXT: usize = 16 * 1024;
 /// Longest time and name of a time zone taken.
@@ -165,6 +167,35 @@ impl AutoReplies {
         };
         read.tidy();
         read
+    }
+}
+
+/// What the host of an Exchange server account (EWS, #2110) reads and changes one account's
+/// automatic replies with: where its server is and whose mailbox it is, as for every request of
+/// the account, and the change to make first. The password is not here: whoever holds the
+/// connection gives it, and it goes only to `url`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EwsAutoRepliesRequest {
+    pub account: crate::Id,
+    /// The mailbox's address (the `Mailbox` of the requests).
+    pub email: String,
+    /// The account's Exchange Web Services endpoint.
+    pub url: String,
+    /// The name it signs in with; empty for its address.
+    pub username: String,
+    /// The fingerprint of the certificate the owner chose to trust; empty for none.
+    pub trusted: String,
+    /// What to change first, in Graph's names (only what changes); `None` only reads them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<AutoReplies>,
+}
+
+impl std::fmt::Debug for EwsAutoRepliesRequest {
+    /// The account and whether it changes anything: the server's address and the mailbox's are
+    /// never written to a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EwsAutoRepliesRequest").field("account", &self.account).field("change", &self.change.is_some()).finish_non_exhaustive()
     }
 }
 

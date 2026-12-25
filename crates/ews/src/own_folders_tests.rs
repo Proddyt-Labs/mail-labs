@@ -165,7 +165,8 @@ fn a_change_of_one_of_the_servers_own_is_refused_without_asking_and_the_list_is_
     }
     assert!(matches!(&result.changes[3].outcome, ChangeOutcome::Done { .. }), "the owner's folder is renamed");
     let state = standin.state();
-    assert_eq!(state.writes, ["UpdateFolder"], "only the owner's folder was asked about");
+    // (Twice: the second names it with its change key, which Exchange wants.)
+    assert_eq!(state.writes, ["UpdateFolder", "UpdateFolder"], "only the owner's folder was asked about");
     assert!(state.deletes.is_empty());
     assert!(state.folders.iter().any(|f| f.id == history && f.name == "Conversation History"));
     drop(state);
@@ -233,4 +234,28 @@ fn a_change_of_the_servers_outbox_is_refused_without_asking() {
     assert!(matches!(&result.changes[0].outcome, ChangeOutcome::Refused { why } if why.contains("server's own")));
     assert!(standin.state().writes.is_empty());
     assert!(marked(&result).contains(&outbox));
+}
+
+/// A folder deleted while Deleted Items has one of its name goes there numbered: renamed first,
+/// with the change key Exchange wants, and then moved. (Refused the rename, it couldn't be moved
+/// either, and came back.)
+#[test]
+fn a_folder_is_renamed_with_its_change_key_and_goes_beside_its_namesake() {
+    let standin = StandIn::new();
+    let (mine, deleted) = {
+        let mut s = standin.state();
+        s.add_own_folder("", "Suppliers", "deleteditems");
+        (s.add_own_folder("", "Suppliers", "inbox"), s.folder_id("deleteditems").unwrap())
+    };
+    let changes = vec![
+        FolderChange::Rename { folder: 7, id: mine.clone(), name: "Suppliers (2)".into() },
+        FolderChange::Move { folder: 7, id: mine.clone(), parent: deleted },
+    ];
+    let result = run(&standin, &EwsMailRequest { changes, ..request() });
+    assert_eq!(result.changes.len(), 2);
+    for change in &result.changes {
+        assert!(matches!(change.outcome, ChangeOutcome::Done { .. }), "{:?}", change.outcome);
+    }
+    let codes: Vec<String> = standin.state().requests.iter().filter(|r| r.operation == "UpdateFolder").map(|r| r.code.clone()).collect();
+    assert_eq!(codes, ["ErrorChangeKeyRequiredForWriteOperations", "NoError"]);
 }

@@ -23,7 +23,7 @@
 use std::sync::{Arc, Mutex};
 
 use egui::{Align2, Color32, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
-use mailcraft_model::{Id, Message, ShowAs};
+use mailcraft_model::{Id, MeetingMail, Message, ShowAs};
 use mailcraft_time::{Date, DateTime};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,8 +35,6 @@ use crate::{MailApp, icons};
 
 /// How many messages' meetings are kept from one frame to the next.
 const KEPT: usize = 24;
-/// How much of a calendar part is looked at to tell what kind of meeting mail a message is.
-const GLANCE: usize = 16 * 1024;
 /// How often the calendar is asked for on behalf of one message without the owner asking, and
 /// how long between two askings (milliseconds).
 const TRIES: u32 = 4;
@@ -274,9 +272,9 @@ pub(super) fn info(app: &mut MailApp, ctx: &egui::Context, m: &Message) -> Optio
         }
     }
     // (Asked with the store let go of: the command is the engine's, and may take its time.)
-    let began = std::time::Instant::now();
+    let began = mailcraft_time::Stopwatch::start();
     let info = engine_says(app, m.id).map(Arc::new);
-    let slow = began.elapsed() > SLOW;
+    let slow = began.so_far() > SLOW;
     let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
     store.infos.retain(|kept| kept.message != m.id);
     if store.infos.len() >= KEPT
@@ -288,50 +286,24 @@ pub(super) fn info(app: &mut MailApp, ctx: &egui::Context, m: &Message) -> Optio
     info
 }
 
-/// What a calendar part says it is, from its first lines: the icon of a request, a cancellation
-/// or an answer. A glance, not a reading: the engine reads the part when the message is opened.
-fn glance(data: &[u8]) -> Option<&'static str> {
-    /// What follows `name` on a line that starts with it, in letters of either case.
-    fn value_of<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-        let line = line.trim_ascii();
-        line.get(..name.len()).filter(|start| start.eq_ignore_ascii_case(name)).and_then(|_| line.get(name.len()..)).map(<[u8]>::trim_ascii)
-    }
-    let head = data.get(..data.len().min(GLANCE))?;
-    let method = head.split(|byte| *byte == b'\n').take(400).find_map(|line| value_of(line, b"METHOD:"))?;
-    let is = |word: &[u8]| method.eq_ignore_ascii_case(word);
-    if is(b"REQUEST") || is(b"COUNTER") {
-        return Some("meetingRequest");
-    }
-    if is(b"CANCEL") {
-        return Some("meetingCancelled");
-    }
-    if !is(b"REPLY") {
-        return None;
-    }
-    // What the one who answers said.
-    const SAID: &[u8] = b"PARTSTAT=";
-    let said = head.windows(SAID.len()).position(|window| window.eq_ignore_ascii_case(SAID)).and_then(|at| head.get(at + SAID.len()..));
-    let said = said.map(|rest| rest.split(|byte| !byte.is_ascii_alphabetic() && *byte != b'-').next().unwrap_or(&[]));
-    let answer = |word: &[u8]| said.is_some_and(|said| said.eq_ignore_ascii_case(word));
-    Some(if answer(b"ACCEPTED") {
-        "meetingAccepted"
-    } else if answer(b"DECLINED") {
-        "meetingDeclined"
-    } else if answer(b"TENTATIVE") {
-        "meetingTentative"
-    } else {
-        "meetingRequest"
-    })
+/// What the message list marks a message with: the icon of the meeting mail it is (a request, a
+/// cancellation, an answer), and whether it has files besides the calendar part that makes it so
+/// (the engine's rule, which arranging by attachments goes by too).
+pub(crate) fn list_marks(m: &Message) -> (Option<&'static str>, bool) {
+    let meeting = m.attachments.iter().find(|part| is_calendar(part)).and_then(mailcraft_engine::columns::meeting_mail).map(|kind| match kind {
+        MeetingMail::Request => "meetingRequest",
+        MeetingMail::Cancelled => "meetingCancelled",
+        MeetingMail::Accepted => "meetingAccepted",
+        MeetingMail::Declined => "meetingDeclined",
+        MeetingMail::Tentative => "meetingTentative",
+    });
+    (meeting, mailcraft_engine::columns::has_files(m))
 }
 
-/// What the message list marks a message with: the icon of the meeting mail it is (a request, a
-/// cancellation, an answer), and whether it has files besides the calendar part that makes it so.
-pub(crate) fn list_marks(m: &Message) -> (Option<&'static str>, bool) {
-    let Some((index, part)) = m.attachments.iter().enumerate().find(|(_, part)| is_calendar(part)) else { return (None, m.has_attachments()) };
-    match glance(&part.data) {
-        Some(mark) => (Some(mark), m.listed_attachments().any(|(other, _)| other != index)),
-        None => (None, m.has_attachments()),
-    }
+/// [`list_marks`] of the message `m` of the list. One whose server stores every message encrypted goes
+/// by what it opened to, and has no marks until it is open (#1520).
+pub(crate) fn row_marks(session: &mailcraft_engine::Session, m: &Message) -> (Option<&'static str>, bool) {
+    session.row_view(m).map_or_else(|| list_marks(m), |opened| list_marks(&opened))
 }
 
 /// Whether an attachment of a message is the calendar part its bar stands for: that one is not
@@ -360,7 +332,7 @@ fn look_for(app: &mut MailApp, ctx: &egui::Context, message: Id, info: &Info, as
     let now = crate::now_ms();
     let store = Store::of(ctx);
     if !asked_for {
-        if !app.auto_sync {
+        if !app.session.driver.auto_sync() {
             return Ok(());
         }
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -402,7 +374,7 @@ pub(crate) fn ui_command(app: &mut MailApp, id: &str, p: &Value) -> Option<Resul
         return None;
     }
     let message = match p.get("message") {
-        None | Some(Value::Null) => app.session.sel.focus(),
+        None | Some(Value::Null) => app.session.reading(),
         Some(id) => id.as_u64(),
     };
     let Some(message) = message else { return Some(Err(tl!("Select a message first").to_string())) };
@@ -463,6 +435,10 @@ pub(crate) fn question(app: &mut MailApp, id: &str, params: &Value) -> Option<Op
         note: Some(("comment", String::new(), tl!("A note to go with it (optional)").to_string())),
         cancel: None,
         tick: None,
+        focus_action: false,
+        calendar: None,
+        cut: None,
+        listing: None,
     }))
 }
 
@@ -686,7 +662,14 @@ fn headlines(app: &MailApp, info: &Info) -> Vec<(&'static str, String, bool)> {
                 lines.push(("info", tl!("This message didn't come from the address of the meeting's organizer.").to_string(), false));
             }
             if !info.removable {
-                lines.push(("calendar", tl!("It is not on your calendar.").to_string(), false));
+                // (What a calendar server's calendar shows, #209, is on the calendar, and only read here.)
+                let mailbox = &app.session.mailbox;
+                let calendar = info.event.and_then(|id| mailbox.event(id)).and_then(|event| mailbox.calendar(event.calendar));
+                lines.push(if calendar.is_some_and(|c| mailcraft_engine::cmd::remote::from_dav(mailbox, c)) {
+                    ("private", tl!("This meeting is in a calendar that can't be changed from here.").to_string(), false)
+                } else {
+                    ("calendar", tl!("It is not on your calendar.").to_string(), false)
+                });
             }
         }
         "reply" => {
@@ -750,9 +733,9 @@ fn answers(app: &mut MailApp, ui: &mut Ui, t: &Tokens, message: Id, info: &Info,
                     ui.close();
                 }
             };
-            item(ui, "Write a Note with the Response…", info.can_send, json!({}));
-            item(ui, "Send the Response Now", info.can_send, json!({"send": true}));
-            item(ui, "Don't Send a Response", true, json!({"send": false}));
+            item(ui, tl_later!("Write a Note with the Response…"), info.can_send, json!({}));
+            item(ui, tl_later!("Send the Response Now"), info.can_send, json!({"send": true}));
+            item(ui, tl_later!("Don't Send a Response"), true, json!({"send": false}));
         });
         if let Some(with) = chosen {
             let mut params = json!({"message": message, "response": code});

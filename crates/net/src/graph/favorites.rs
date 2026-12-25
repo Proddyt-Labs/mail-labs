@@ -200,7 +200,7 @@ fn folder_of(body: &Value) -> Option<Found> {
 }
 
 /// What a header of an answer inside a batch says, whatever the case of its name.
-fn header<'v>(answer: &'v Value, name: &str) -> Option<&'v str> {
+pub(super) fn header<'v>(answer: &'v Value, name: &str) -> Option<&'v str> {
     let headers = answer.get("headers")?.as_object()?;
     headers.iter().take(64).find(|(have, _)| have.eq_ignore_ascii_case(name)).and_then(|(_, value)| value.as_str())
 }
@@ -243,7 +243,11 @@ impl Graph<'_> {
                 400 if code == "ErrorInvalidIdMalformed" => Slot::Answered(Found::Gone),
                 401 => return Err(NetError::Proto(ProtoError::Auth("Microsoft Graph didn't take the sign-in".into()))),
                 403 => {
-                    let code = code_of(said.to_string().as_bytes(), &[&self.token(), &body]);
+                    let reply_body = said.to_string();
+                    let token = self.token();
+                    let sent = &[token.as_str(), body.as_str()];
+                    super::log_refusal(Doing::Favorites, status, reply_body.as_bytes(), sent);
+                    let code = code_of(reply_body.as_bytes(), sent);
                     return Err(NetError::Forbidden(format!("this account may not read its folders through Microsoft Graph{code}")));
                 }
                 400 => return Err(NetError::Proto(ProtoError::Rejected("Microsoft Graph answered with status 400".into()))),
@@ -311,10 +315,6 @@ fn favorites_at(base: &str, token: &str, pause: &dyn Fn(Duration)) -> Result<Fav
         400 | 404 | 405 | 410 | 501 => {
             log::info!("favorites: the mailbox has no list on its server (status {})", reply.status);
             return missing();
-        }
-        403 => {
-            let code = code_of(&reply.body, &[token]);
-            return Err(NetError::Forbidden(format!("this account may not read its Favorites through Microsoft Graph{code}")));
         }
         _ => return Err(graph.refusal(Doing::Favorites, &reply, "")),
     }

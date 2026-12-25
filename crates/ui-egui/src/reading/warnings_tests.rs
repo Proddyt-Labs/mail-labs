@@ -18,6 +18,9 @@ const NOW: i64 = 1_791_993_600;
 
 type Window = egui_kittest::Harness<'static, MailApp>;
 
+/// A sender's address of 73 characters, its domain at the end (#2842).
+const LONG: &str = "pay.example.billing-department.account-security.verification@evil.example";
+
 fn mail(name: &str, email: &str, subject: &str, results: Option<&str>, html: Option<&str>) -> Message {
     Message {
         from: Address::new(name, email),
@@ -55,6 +58,8 @@ fn window() -> Window {
         ),
         mail("Lin Zhao", "lin.zhao@harborworks.example", "Plain", None, None),
         mail("Maya Okafor", "maya@lumen.example", "Colleague", None, None),
+        // A name that is another address, over an address longer than a name is shown (#2842).
+        mail("billing@pay.example", LONG, "Long", None, None),
     ];
     let new = new.into_iter().enumerate().map(|(i, m)| Message { uid: i as u32 + 1, ..m }).collect();
     let result = SyncResult {
@@ -75,7 +80,7 @@ fn window() -> Window {
     s.run("folder.select", &json!({"id": inbox})).unwrap();
     let mut app = MailApp::new(s, Services::default());
     app.autosave = false;
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     let mut harness =
         egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(
             |ui, app: &mut MailApp| {
@@ -207,12 +212,16 @@ fn a_new_kind_of_warning_shows_the_dismissed_banner_again() {
 #[test]
 fn only_a_failed_check_or_a_hidden_address_marks_the_row() {
     let mut harness = window();
-    harness.run_steps(2);
-    let state = harness.state();
-    for (subject, marked) in [("Failed", true), ("Hidden", true), ("Lookalike", false), ("Link", false), ("Plain", false), ("Colleague", false)] {
-        let id = id(&harness, subject);
-        assert!(state.hit.rect("message", id).is_some(), "{subject} is not on screen");
-        assert_eq!(state.hit.rect("messageWarning", id).is_some(), marked, "{subject}");
+    // The same in the list laid out in columns (#344).
+    for columns in [false, true] {
+        harness.state_mut().execute("view.columns", json!({"enabled": columns})).unwrap();
+        harness.run_steps(2);
+        let state = harness.state();
+        for (subject, marked) in [("Failed", true), ("Hidden", true), ("Lookalike", false), ("Link", false), ("Plain", false), ("Colleague", false)] {
+            let id = id(&harness, subject);
+            assert!(state.hit.rect("message", id).is_some(), "{subject} is not on screen");
+            assert_eq!(state.hit.rect("messageWarning", id).is_some(), marked, "{subject}, columns {columns}");
+        }
     }
 }
 
@@ -221,4 +230,58 @@ fn what_the_banner_shows_never_turns_round() {
     // A right-to-left override would show `lumen.example` for `lumen.elpmaxe`.
     assert_eq!(super::warnings::short("lumen.\u{202e}elpmaxe"), "lumen.elpmaxe");
     assert_eq!(super::warnings::short("\u{2067}Maya\u{2069} \u{200f}Okafor\u{061c}"), "Maya Okafor");
+}
+
+#[test]
+fn the_banner_shows_a_long_address_whole_with_its_domain() {
+    // The real address was cut at 60 characters, and its domain went with the cut (#2842).
+    let mut harness = window();
+    let long = open(&mut harness, "Long");
+    assert!(harness.state().hit.rect("senderWarnings", long).is_some());
+    assert!(says(&harness, "The name hides another address."));
+    assert!(says(&harness, &format!("but the message came from {LONG}.")));
+}
+
+#[test]
+fn an_address_keeps_its_end_and_a_name_its_start() {
+    use super::warnings::{short, short_address, whole};
+    assert_eq!(whole(LONG), LONG);
+    assert_eq!(whole("verification@evil.\u{202e}elpmaxe"), "verification@evil.elpmaxe");
+    // Past the longest address there can be, the start goes and the domain stays.
+    let made_up = format!("{}@evil.example", "a".repeat(300));
+    let shown = whole(&made_up);
+    assert_eq!(shown.chars().count(), 254);
+    assert!(shown.starts_with('…') && shown.ends_with("aaa@evil.example"));
+    // Where a line shares its row with buttons (a signature's), an address is cut at 60 but
+    // keeps its domain.
+    let cut = short_address(LONG);
+    assert_eq!(cut.chars().count(), 60);
+    assert!(cut.starts_with('…') && cut.ends_with("verification@evil.example"));
+    assert_eq!(short_address("lin@harborworks.example"), "lin@harborworks.example");
+    // A name is still cut at 60, keeping its start.
+    let name = "B".repeat(80);
+    assert_eq!(short(&name), format!("{}…", "B".repeat(59)));
+}
+
+/// The picture for the pull request, in both themes, when `MAILCRAFT_SHOTS_DIR` names a folder:
+/// the banner over the message from a long address (#2842).
+#[test]
+fn shots() {
+    let Ok(dir) = std::env::var("MAILCRAFT_SHOTS_DIR") else { return };
+    let dir = std::path::Path::new(&dir);
+    let mut harness = window();
+    let long = open(&mut harness, "Long");
+    for theme in ["light", "dark"] {
+        harness.state_mut().execute("ui.theme", json!({"value": theme})).unwrap();
+        harness.run_steps(4);
+        let banner = harness.state().hit.rect("senderWarnings", long).unwrap().expand(8.0);
+        let ppp = harness.ctx.pixels_per_point();
+        let full = harness.render().unwrap();
+        let (x, y) = ((banner.min.x * ppp).max(0.0) as u32, (banner.min.y * ppp).max(0.0) as u32);
+        let (w, h) = ((banner.width() * ppp) as u32, (banner.height() * ppp) as u32);
+        image::imageops::crop_imm(&full, x, y, w.min(full.width() - x), h.min(full.height() - y))
+            .to_image()
+            .save(dir.join(format!("sender-warning-{theme}.png")))
+            .unwrap();
+    }
 }

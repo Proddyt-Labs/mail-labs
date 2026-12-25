@@ -16,7 +16,7 @@
 //! A message can be on screen in more than one place (the reading pane, a window of its own),
 //! each as wide as it likes: every [`Place`] has its own layout, and they share the parsed body.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -69,6 +69,8 @@ pub struct Doc {
     pub responsive: bool,
     /// The window is dark and the message brings its own design for dark windows.
     pub sender_dark: bool,
+    /// What is shown is the message's text part: it has no HTML, or its HTML came to nothing here.
+    pub from_text: bool,
 }
 
 impl Doc {
@@ -92,21 +94,15 @@ impl Doc {
         let lists: Arc<[String]> = message.body.html.as_deref().map(mailcraft_html::media_lists).unwrap_or_default().into();
         let responsive = !lists.is_empty();
         let parsed = message.body.html.as_deref().map(|html| mailcraft_html::parse_in(html, &env));
-        let (blocks, sender_dark) = match parsed {
-            // HTML that came to nothing (only scripts, only pictures that can't be shown) falls back to the text.
-            Some(read) if mailcraft_html::has_text(&read.blocks) || shows_a_picture(&read.blocks, message) || message.body.text.trim().is_empty() => {
-                (read.blocks, read.dark_design)
-            }
-            Some(read) if can_download => {
-                let doc = Doc { lists: lists.clone(), responsive, sender_dark: read.dark_design, ..Doc::from_blocks(read.blocks) };
-                if !doc.remote.is_empty() {
-                    return doc;
-                }
-                (mailcraft_html::text_blocks(&message.body.text), false)
-            }
-            _ => (mailcraft_html::text_blocks(&message.body.text), false),
+        // HTML that came to nothing (only scripts, only pictures that can't be shown) falls back to
+        // the text: decided as for everyone who reads the message (`mailcraft_html::shows_html`).
+        let shows =
+            |blocks: &[Block]| mailcraft_html::shows_html(blocks, &message.body.text, can_download, |src| images::attachment(message, src).is_some());
+        let (blocks, sender_dark, from_text) = match parsed {
+            Some(read) if shows(&read.blocks) => (read.blocks, read.dark_design, false),
+            _ => (mailcraft_html::text_blocks(&message.body.text), false, true),
         };
-        Doc { lists, responsive, sender_dark, ..Doc::from_blocks(blocks) }
+        Doc { lists, responsive, sender_dark, from_text, ..Doc::from_blocks(blocks) }
     }
 
     /// The blocks as a body, with what is known of their pictures on the web.
@@ -122,9 +118,8 @@ impl Doc {
             // A picture that says it is two pixels or less is there to be counted, not seen (the
             // parser drops those; this is the second look). Nor is anything asked for that is
             // not on the web.
-            let tiny = |v: &Option<u16>| v.is_some_and(|v| v <= 2);
             let src = src.trim();
-            if tiny(width) || tiny(height) || !images::is_remote(src) || !seen.insert(src) {
+            if !mailcraft_html::is_offered(src, *width, *height) || !seen.insert(src) {
                 continue;
             }
             if doc.remote.len() < super::remote::MAX_PER_MESSAGE {
@@ -138,15 +133,6 @@ impl Doc {
         doc.cuts = cuts.into();
         doc
     }
-}
-
-/// Whether one of the pictures is written into the message or attached to it.
-fn shows_a_picture(blocks: &[Block], message: &Message) -> bool {
-    mailcraft_html::images(blocks).iter().any(|b| match &b.kind {
-        BlockKind::Image { data: Some(_), .. } => true,
-        BlockKind::Image { src, .. } => super::images::attachment(message, src).is_some(),
-        _ => false,
-    })
 }
 
 /// A very long paragraph of the message as several blocks, so that it is laid out a part per
@@ -175,8 +161,10 @@ fn in_pieces(blocks: Vec<Block>) -> (Vec<Block>, Vec<Option<Glue>>) {
                 spans,
                 quote: block.quote,
                 align: block.align,
+                rtl: block.rtl,
                 space: if n == 0 { block.space } else { 0 },
                 beside: n == 0 && block.beside,
+                in_item: block.in_item,
                 gap: if n == 0 { block.gap } else { 0 },
                 line_height: block.line_height,
                 inset: block.inset,
@@ -226,6 +214,15 @@ struct Key {
     /// `dark` (the page's) stays as it was. In the light theme the page is the window's own, and
     /// turning the switch lays nothing out again.
     light: bool,
+    /// High contrast, which the colours of the text are worked out for and which leaves out the
+    /// pictures behind boxes ([`super::backdrop::tint`]): turning it on or off lays out again.
+    high_contrast: bool,
+    /// The colour of a link that names none ([`super::colors`]): it follows the accent, so
+    /// choosing another accent lays out again.
+    link: egui::Color32,
+    /// Whether kanji are drawn in their Japanese shapes ([`crate::theme::japanese_preferred`],
+    /// #1870): the faces change but not their generation, so turning it on or off lays out again.
+    japanese: bool,
     /// The display scale and the height of a line of text, as bits: the fonts or the zoom changed.
     scale: u32,
     line: u32,
@@ -234,9 +231,12 @@ struct Key {
     /// How many of the message's pictures from the web had come when it was made; `None` while
     /// they are not shown at all.
     remote: Option<usize>,
-    /// The message fonts egui had ([`super::fonts::generation`]): a font the message asked for
+    /// The message fonts egui had ([`crate::fonts::generation`]): a font the message asked for
     /// came, or turned out not to be had.
     fonts: u64,
+    /// How many SVG drawings had been read when it was made: they are read on a thread of
+    /// their own, and a drawing that is not read has no size to lay out.
+    drawings: u64,
 }
 
 struct Entry {
@@ -281,9 +281,29 @@ fn same_body(a: &Message, b: &Message) -> bool {
         && a.attachments.iter().zip(&b.attachments).all(|(x, y)| x.content_id == y.content_id && Arc::ptr_eq(&x.data, &y.data))
 }
 
+/// How many layouts the cache holds, for tests.
+#[cfg(test)]
+pub(crate) fn entries_for_tests(ctx: &egui::Context) -> usize {
+    let store = Store::of(ctx);
+    store.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
+}
+
+/// What the cache kept of the messages `gone` says are gone is let go of.
+pub(crate) fn forget(ctx: &egui::Context, gone: impl Fn(&Message) -> bool) {
+    let store = Store::of(ctx);
+    let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+    store.entries.retain(|e| !gone(&e.message));
+}
+
 impl Store {
     fn of(ctx: &egui::Context) -> Arc<Mutex<Store>> {
         ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Store>>>(egui::Id::unique("mailcraft-reading-bodies")).clone())
+    }
+
+    /// Let go of every body laid out, and the messages they were laid out from (the window is out
+    /// of sight, [`crate::out_of_sight`]): each is laid out again when it is next shown.
+    pub fn let_go(ctx: &egui::Context) {
+        Store::of(ctx).lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
     }
 
     /// The entry for `message` shown at `place`, parsing its body when it is not known yet
@@ -438,6 +458,48 @@ pub fn doc_shown(ctx: &egui::Context, message: &Arc<Message>, place: Place, can_
     }
 }
 
+/// Where the words of a search are in each text of a layout, by its place in `laid.items`, in
+/// characters ([`crate::search_marks::Found::in_texts`]).
+type FoundMarks = HashMap<usize, Vec<std::ops::Range<usize>>>;
+
+/// Where the words `found` names are in each text of `laid`, the layout of `message` made for
+/// `key`: found in its texts read in order, joined as they are copied, so a phrase a paragraph's
+/// end splits is found too. Worked out again only when another message, layout or search is in
+/// view, or the layout grows.
+fn found_in_texts(ctx: &egui::Context, message: &Arc<Message>, key: Option<Key>, laid: &Laid, found: &crate::search_marks::Found) -> Arc<FoundMarks> {
+    // (The message by its address as well as its id: an edited message is a new one.)
+    type Kept = ((usize, u64, Option<Key>, usize), crate::search_marks::Found, Arc<FoundMarks>);
+    let key = (Arc::as_ptr(message) as usize, message.id, key, laid.items.len());
+    let slot = egui::Id::unique("reading_found_in_texts");
+    if let Some((kept, kept_found, marks)) = ctx.data(|d| d.get_temp::<Kept>(slot))
+        && kept == key
+        && kept_found == *found
+    {
+        return marks;
+    }
+    let texts = laid.segs.iter().filter_map(|&i| match laid.items.get(i as usize).map(|item| &item.kind) {
+        Some(ItemKind::Text(text)) => {
+            let mut between = String::new();
+            text.join.write(&mut between);
+            // Searched as written: a number turned round to be drawn is found as it reads (#2909).
+            Some((i as usize, between, text.written.as_ref().map_or(text.job.text.as_str(), |written| written.text())))
+        }
+        _ => None,
+    });
+    let mut marks = found.in_texts(texts);
+    // ...and marked where it is drawn.
+    for (&i, ranges) in marks.iter_mut() {
+        if let Some(ItemKind::Text(text)) = laid.items.get(i).map(|item| &item.kind)
+            && let Some(written) = &text.written
+        {
+            *ranges = written.shown(ranges);
+        }
+    }
+    let marks = Arc::new(marks);
+    ctx.data_mut(|d| d.insert_temp::<Kept>(slot, (key, found.clone(), marks.clone())));
+    marks
+}
+
 /// Paint the body of `message` in the width there is. Links open in the browser and its text can
 /// be selected and copied ([`select`]); nothing else in a message is interactive and nothing in
 /// it runs. Pictures from the web are shown when `access` says the owner asked for them, as far
@@ -445,7 +507,8 @@ pub fn doc_shown(ctx: &egui::Context, message: &Arc<Message>, place: Place, can_
 pub fn show(app: &mut MailApp, ui: &mut Ui, message: &Arc<Message>, place: Place, access: Access) {
     let ctx = ui.ctx().clone();
     let light = on_light_page(app, place);
-    let t = if light { Tokens::light() } else { Tokens::get(&ctx) };
+    // The light half of the palette in force: High Contrast's when it is on.
+    let t = if light { Tokens::light_of(&ctx) } else { Tokens::get(&ctx) };
     // In steps of a few points, so that dragging the pane's edge does not lay a long message out
     // again for every pixel.
     let width = ((ui.available_width().min(super::MAX_TEXT_WIDTH) / WIDTH_STEP).floor() * WIDTH_STEP).max(1.0);
@@ -459,7 +522,7 @@ pub fn show(app: &mut MailApp, ui: &mut Ui, message: &Arc<Message>, place: Place
     // The width the body is laid out at, to the pixel, tests the message's `@media`: it is the
     // room this `ui` has (the body's margins are already outside it), in the steps above.
     let env = Env::for_pane(width, t.dark);
-    let can_download = super::remote::available(app);
+    let can_download = super::remote::available(app, message);
     let Some(made) = store.entry(message, place, images::frame(&ctx), can_download, env).map(|entry| entry.fit(message, can_download, env)) else {
         return;
     };
@@ -470,6 +533,17 @@ pub fn show(app: &mut MailApp, ui: &mut Ui, message: &Arc<Message>, place: Place
     #[cfg(not(test))]
     let _ = made;
     let Some(entry) = store.entry(message, place, images::frame(&ctx), can_download, env) else { return };
+    // A reply or forward asked for here quotes it as it is read here: at this width and in this
+    // theme, its HTML or its text part, as shown. (Its text part is a choice only beside HTML: one
+    // drawn before its body came is not quoted as text once the HTML is there.)
+    let here = match place {
+        Place::Pane => Some(mailcraft_engine::ReadIn::Pane),
+        Place::Window(n) => Some(mailcraft_engine::ReadIn::Window(n)),
+        Place::Quote | Place::Preview => None,
+    };
+    if let Some(here) = here {
+        app.session.read_at(message.id, here, env, entry.doc.from_text && message.body.html.is_some());
+    }
     if entry.doc.blocks.is_empty() {
         ui.label(egui::RichText::new(tl!("This message has no text.")).color(t.text_dim));
         if let Some(state) = app.text_selection.state(place) {
@@ -487,18 +561,22 @@ pub fn show(app: &mut MailApp, ui: &mut Ui, message: &Arc<Message>, place: Place
         zoom: zoom.to_bits(),
         dark: t.dark,
         light: light && Tokens::get(&ctx).dark,
+        high_contrast: t.high_contrast,
+        link: t.accent_text,
+        japanese: crate::theme::japanese_preferred(&ctx),
         scale: ctx.pixels_per_point().to_bits(),
         line: ctx.fonts_mut(|f| f.row_height(&regular(super::layout::BASE_SIZE))).to_bits(),
         remote: showing.then(|| entry.doc.remote.iter().filter(|url| matches!(pictures.remote_peek(url), Some(Remote::Ready(_)))).count()),
         fonts: {
             // What the fonts' threads brought is taken in first (#600).
-            super::fonts::tick(&ctx);
-            super::fonts::generation(&ctx)
+            crate::fonts::tick(&ctx);
+            crate::fonts::generation(&ctx)
         },
+        drawings: pictures.reads(),
     };
     if entry.key == Some(key) {
         entry.next = None;
-    } else if entry.laid.done && entry.key.is_some_and(|old| Key { remote: key.remote, fonts: key.fonts, ..old } == key) {
+    } else if entry.laid.done && entry.key.is_some_and(|old| Key { remote: key.remote, fonts: key.fonts, drawings: key.drawings, ..old } == key) {
         // Only the pictures or the message's fonts changed: what is shown stays until the new
         // layout is whole.
         if entry.next.as_ref().is_none_or(|(next, _)| *next != key) {
@@ -541,10 +619,17 @@ pub fn show(app: &mut MailApp, ui: &mut Ui, message: &Arc<Message>, place: Place
         (entry.key, entry.laid) = (Some(key), next);
     }
     drop(pictures);
+    let can_open_with = app.services.open_file_with.is_some();
+    // The words of the search in view, tinted in the message being read from its list (#2086).
+    let found = (place == Place::Pane).then(|| crate::search_marks::Found::in_view(app, &ctx, mailcraft_model::words::BODY)).flatten();
     let mut state = app.text_selection.state(place);
+    if let Some(state) = state.as_deref_mut() {
+        state.set_can_open_with(can_open_with);
+    }
     // A copy that waited for the layout to be whole is due now.
     let due = state.as_deref_mut().and_then(|state| state.bind(&entry.doc, entry.laid.done));
-    let (origin, asked) = paint(ui, &entry.laid, &t, access, state, &flagged);
+    let found = found.map(|found| found_in_texts(&ctx, &entry.message, entry.key, &entry.laid, &found));
+    let (origin, asked) = paint(ui, &entry.laid, &t, access, state, &flagged, found.as_deref());
     #[cfg(test)]
     {
         entry.origin = origin;
@@ -562,9 +647,10 @@ pub fn show(app: &mut MailApp, ui: &mut Ui, message: &Arc<Message>, place: Place
     }
 }
 
-/// Ctrl (⌘ on a Mac) with the wheel over the message being read zooms its text a step at a time
-/// (`view.zoom`): a wheel that turns smoothly makes a step of every tenth it turns.
-fn wheel_zoom(app: &mut MailApp, ui: &Ui) {
+/// Ctrl (⌘ on a Mac) with the wheel over the message being read, or the one being written
+/// (#2484), zooms its text a step at a time (`view.zoom`): a wheel that turns smoothly makes a
+/// step of every tenth it turns.
+pub(crate) fn wheel_zoom(app: &mut MailApp, ui: &Ui) {
     let delta = ui.input(|i| i.zoom_delta());
     if delta == 1.0 || !delta.is_finite() || delta <= 0.0 || !ui.rect_contains_pointer(ui.clip_rect()) {
         return;
@@ -587,10 +673,13 @@ fn wheel_zoom(app: &mut MailApp, ui: &Ui) {
 }
 
 /// Whether a message's body is shown on a light page in the light theme's colours, whatever the
-/// window's theme: the owner asked for it, and it is a message being read (not the original
-/// under a reply being written, nor File › Signatures' sample).
+/// window's theme: the owner asked for it for the messages being read, or for what is being
+/// written (#2172), which the original under a reply and File › Signatures' sample are part of.
 pub fn on_light_page(app: &MailApp, place: Place) -> bool {
-    app.ui.light_messages && matches!(place, Place::Pane | Place::Window(_))
+    match place {
+        Place::Pane | Place::Window(_) => app.ui.light_messages,
+        Place::Quote | Place::Preview => app.ui.light_compose,
+    }
 }
 
 /// What the body scrolls on: the light theme's page when [`on_light_page`] (the edges of the
@@ -672,7 +761,8 @@ struct Hover {
 /// its links, and through its text when it selects (`state` is the selection of the place the
 /// layout is shown in). Where its top left is, and what its menu was asked to do.
 /// `flagged` are the addresses of the links that go somewhere other than their text says: each
-/// wears a frame, and its tip says so.
+/// wears a frame, and its tip says so. `found` has [`Tokens::find_highlight`] behind the
+/// characters it names in each text: the words of the search in view (#2086).
 pub fn paint(
     ui: &mut Ui,
     laid: &Laid,
@@ -680,6 +770,7 @@ pub fn paint(
     access: Access,
     mut state: Option<&mut select::PlaceState>,
     flagged: &[String],
+    found: Option<&FoundMarks>,
 ) -> (egui::Pos2, Option<Action>) {
     let (area, _) = ui.allocate_exact_size(vec2(laid.size.x.max(1.0), laid.size.y.max(1.0)), Sense::hover());
     let origin = area.min.to_vec2();
@@ -691,15 +782,22 @@ pub fn paint(
     if let Some(state) = state.as_deref_mut() {
         select::body(ui, &response, laid, area.min, state);
     }
-    let selected = state.as_deref().and_then(|state| state.body_range(laid));
+    let mut selected = state.as_deref().and_then(|state| state.body_range(laid));
     let dragging = state.as_deref().is_some_and(|state| state.dragging_body());
+    // The picture the pointer is over, for a right click on it.
+    let mut picture_seg = None;
+    let mut picture_hit = None;
     let marks = selected.map(|_| select::Marks::new(ui, t));
     let painter = ui.painter().clone();
-    let pointer = response.hover_pos();
+    // Where a click on the body was, if one ended in this frame (a slow one is a drag to egui).
+    let click = crate::clicks::came_up(&ctx).filter(|_| response.clicked() || response.drag_stopped_by(egui::PointerButton::Primary));
+    let pointer = click.or(response.hover_pos());
     let mut hover = None;
     let mut on_picture = false;
     let mut pictures = None;
-    for item in &laid.items {
+    // What is left of the copies of pictures behind boxes this frame may paint.
+    let mut copies_left = super::backdrop::MAX_FRAME_TILES;
+    for (index, item) in laid.items.iter().enumerate() {
         let rect = item.rect.translate(origin);
         if !clip.intersects(rect) {
             continue;
@@ -739,6 +837,16 @@ pub fn paint(
                         }
                     }
                 }
+                if let Some(halo) = text.halo {
+                    // A thin edge round each letter over a picture (`TextItem::halo`).
+                    for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7)] {
+                        painter.galley_with_override_text_color(at + vec2(dx, dy), Arc::clone(&galley), halo);
+                    }
+                }
+                // After the halo: its eight copies would each carry the tint and darken it.
+                if let Some(ranges) = found.and_then(|found| found.get(&index)) {
+                    crate::search_marks::tint_galley(&mut galley, ranges, t.find_highlight);
+                }
                 painter.galley(at, Arc::clone(&galley), t.text);
                 paint_link_underlines(&painter, at, &galley, &text.links);
             }
@@ -753,14 +861,30 @@ pub fn paint(
                         painter.rect_stroke(rect, 2.0, Stroke::new(1.0, picture.paper.line(t)), egui::StrokeKind::Inside);
                         ctx.request_repaint();
                     }
-                    Picture::Failed => stand_in(&painter, rect, &picture.alt, picture.paper, t, false),
+                    Picture::Failed => stand_in(&painter, rect, mailcraft_html::stand_in_label(&picture.alt).unwrap_or(""), picture.paper, t, false),
                 }
                 if let (Some(marks), Some(_)) = (&marks, part(1)) {
                     painter.rect_filled(rect, 0.0, marks.veil);
                 }
                 on_picture |= over.is_some();
+                if over.is_some() {
+                    picture_seg = Some(item.seg as usize);
+                    picture_hit = Some(picture);
+                }
                 if over.is_some() && (picture.link.is_some() || !picture.alt.is_empty()) {
                     hover = Some(Hover { link: picture.link.clone(), note: (!picture.alt.is_empty()).then(|| picture.alt.clone()) });
+                }
+            }
+            ItemKind::Backdrop(behind) => {
+                let store = pictures.get_or_insert_with(|| Pictures::of(&ctx));
+                let state = store.lock().unwrap_or_else(|e| e.into_inner()).texture(&ctx, &behind.data, behind.tile);
+                match state {
+                    Picture::Ready(texture) => {
+                        let painted = super::backdrop::paint(&painter, rect, clip, behind, texture.id(), copies_left.max(16));
+                        copies_left = copies_left.saturating_sub(painted);
+                    }
+                    Picture::Pending => ctx.request_repaint(),
+                    Picture::Failed => {}
                 }
             }
             ItemKind::Placeholder(placeholder) => {
@@ -795,14 +919,39 @@ pub fn paint(
             ctx.set_cursor_icon(egui::CursorIcon::Text);
         }
     }
+    // One click follows a link. A drag that began on it selected instead; so do the second and
+    // third click of a row, and a click with Shift moves the end of what is selected.
+    let followed = link.clone().filter(|_| click.is_some() && !ui.input(|i| i.modifiers.shift));
     // The menu: Copy and Select All, and for the link it was asked for on, its address.
     let mut asked = None;
     if let Some(state) = state {
+        if followed.is_some() {
+            state.unselect(ui.input(|i| i.pointer.primary_down()));
+        }
         if response.secondary_clicked() {
             state.set_menu_link(link.clone());
+            state.set_menu_picture(picture_hit);
+            // A right click on a picture that is not in what is selected selects that picture, so
+            // that Copy takes it alone (what is selected, picture or not, is copied as it is).
+            if let Some(seg) = picture_seg
+                && !selected.is_some_and(|(lo, hi)| select::part(lo, hi, seg, 1).is_some())
+            {
+                state.select_picture(seg);
+                selected = state.body_range(laid);
+            }
         }
-        let on_link = state.menu_link();
-        response.context_menu(|ui| asked = select::menu(ui, selected.is_some(), true, on_link.as_ref()));
+        let (on_link, on_picture) = (state.menu_link(), state.menu_picture());
+        let can_open_with = state.can_open_with();
+        response.context_menu(|ui| asked = select::menu(ui, selected.is_some(), true, on_link.as_ref(), on_picture.as_ref(), can_open_with));
+        // A double-click on a picture opens it with the computer's program for pictures, as one
+        // on an attachment does (#288). A picture that is a link is followed by one click instead.
+        if asked.is_none()
+            && link.is_none()
+            && response.double_clicked()
+            && let Some(pick) = picture_hit.and_then(|picture| state.pick(picture))
+        {
+            asked = Some(Action::OpenPicture(pick, false));
+        }
     }
     // While a drag selects, nothing pops up under it; nor over a menu, which opens right where
     // the pointer is.
@@ -822,12 +971,7 @@ pub fn paint(
             }
         });
     }
-    // One click follows a link. A drag that began on it selected instead; so do the second and
-    // third click of a row, and a click with Shift moves the end of what is selected.
-    let followed = response.clicked() && !response.double_clicked() && !response.triple_clicked() && !ui.input(|i| i.modifiers.shift);
-    if let Some(url) = link
-        && followed
-    {
+    if let Some(url) = followed {
         ctx.open_url(egui::OpenUrl::new_tab(url.to_string()));
     }
     (area.min, asked)
@@ -851,7 +995,7 @@ fn clipped(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
 /// (`https://bank.example@evil.example/` goes to evil.example); then the address, with its host
 /// written the same way. Anything else (`mailto:`, `tel:`, an address that doesn't read) is the
 /// address as it is. Each line at most [`TIP_ADDRESS`] characters.
-pub(super) fn link_tip(href: &str) -> String {
+pub(crate) fn link_tip(href: &str) -> String {
     let as_is = || clipped(href, TIP_ADDRESS).into_owned();
     let Some(link) = mailcraft_link::WebLink::parse(href.trim()) else { return as_is() };
     let goes = crate::i18n::fmt(tl!("Goes to {host}"), &[("host", clipped(link.host(), TIP_ADDRESS).as_ref())]);
@@ -930,6 +1074,7 @@ pub(super) fn paint_link_underlines(painter: &egui::Painter, at: egui::Pos2, gal
             let from = link.range.start.saturating_sub(row_start);
             let to = link.range.end.min(row_end).saturating_sub(row_start);
             if visible
+                && link.underlined
                 && let Some(glyphs) = row.glyphs.get(from..to)
                 && let (Some(first), Some(last)) = (glyphs.first(), glyphs.last())
             {
@@ -970,8 +1115,14 @@ fn bullet(painter: &egui::Painter, rect: Rect, depth: u8, color: Color32) {
 /// What stands where a picture is not shown: a quiet frame with a small picture mark and the
 /// picture's description, when it has one. For one that was asked for and could not be had
 /// (`failed`) the mark is struck through, in the colour of a warning.
+/// Whether a stand-in at `rect` writes its words: wrapped, when it is taller than a chip; else
+/// beside its mark, when there is room for them.
+pub(super) fn says_words(rect: Rect) -> bool {
+    rect.height() > super::layout::CHIP_HEIGHT + 0.5 || (rect.width() > 40.0 && rect.height() >= 20.0)
+}
+
 fn stand_in(painter: &egui::Painter, rect: Rect, label: &str, paper: Paper, t: &Tokens, failed: bool) {
-    let ink = Paper { fill: paper.shade(t), own: paper.own }.text(t, true);
+    let ink = Paper { fill: paper.shade(t), own: paper.own, asked: None, picture: false }.text(t, true);
     let line = paper.line(t);
     painter.rect(rect, 4.0, paper.shade(t), Stroke::new(1.0, line), egui::StrokeKind::Inside);
     // The mark: a frame, a hill and a sun, drawn here (no artwork is taken from anywhere).
@@ -989,7 +1140,18 @@ fn stand_in(painter: &egui::Painter, rect: Rect, label: &str, paper: Paper, t: &
             painter.line_segment([from, to], Stroke::new(1.6, t.orange));
         }
     }
-    if !label.is_empty() && rect.width() > 40.0 && rect.height() >= 20.0 {
+    if label.is_empty() {
+        return;
+    }
+    if !says_words(rect) {
+        return;
+    }
+    if rect.height() > super::layout::CHIP_HEIGHT + 0.5 {
+        // Wrapped, as it was laid out (`picture_tile`).
+        let (left, top, wrap) = super::layout::stand_in_words(rect.width());
+        let galley = painter.layout(label.to_string(), regular(super::layout::CHIP_FONT), ink, wrap);
+        painter.with_clip_rect(rect).galley(pos2(rect.min.x + left, rect.min.y + top), galley, ink);
+    } else {
         paint_clipped(painter, pos2(rect.min.x + 23.0, rect.min.y + 12.0), rect.width() - 28.0, label, regular(11.5), ink);
     }
 }

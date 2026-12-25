@@ -351,3 +351,82 @@ fn a_crowded_folder_does_not_hide_the_next() {
     let dirs = vec![crowded.0.clone(), next.0.clone()];
     assert_eq!(SystemFont::none().with_fallbacks_from(&dirs, &[&["wanted.ttf"]]).fallback_count(), 1);
 }
+
+/// #1870: with the interface in Japanese, the Japanese face goes in front of the system's fallback
+/// faces in every family (the first of which may be a Chinese face), after everything else; out of
+/// Japanese it is taken out again, and the fonts are as they were. Faces given after the first
+/// frame (a message's fonts) stay.
+#[test]
+fn the_japanese_face_goes_in_front_of_the_fallbacks_only_in_japanese() {
+    let dir = FontsDir::new("japanese-order");
+    dir.put("chinese.ttc", &collection(A_FONT));
+    let system = SystemFont::none().with_fallbacks_from(&dir.dirs(), &[&["chinese.ttc"]]);
+    let mut fonts = font_definitions_with(&system);
+    fonts.font_data.insert("AMessage".into(), std::sync::Arc::new(egui::FontData::from_static(A_FONT)));
+    fonts.families.insert(FontFamily::Name("font-a-message".into()), vec!["AMessage".into(), "SystemFallback0".into()]);
+    let before = fonts.clone();
+    let face = std::sync::Arc::new(egui::FontData::from_static(A_FONT));
+    assert!(super::prefer_japanese(&mut fonts, Some(&face), true));
+    assert!(fonts.font_data.contains_key(super::JAPANESE_FACE));
+    for (family, faces) in &fonts.families {
+        let japanese = faces.iter().position(|n| n == super::JAPANESE_FACE).expect("the Japanese face");
+        let chinese = faces.iter().position(|n| n == "SystemFallback0").expect("the fallback");
+        assert_eq!(japanese + 1, chinese, "{family:?}");
+        assert_eq!(faces.iter().filter(|n| *n == super::JAPANESE_FACE).count(), 1, "{family:?}");
+    }
+    // Asked again, nothing changes and it is not put in twice.
+    assert!(!super::prefer_japanese(&mut fonts, Some(&face), true));
+    assert!(fonts.families.values().all(|faces| faces.iter().filter(|n| *n == super::JAPANESE_FACE).count() == 1));
+    draws(fonts.clone());
+    // Out of Japanese, the fonts are as they were, the face gone too.
+    assert!(super::prefer_japanese(&mut fonts, Some(&face), false));
+    assert_eq!(fonts.families, before.families);
+    assert!(!fonts.font_data.contains_key(super::JAPANESE_FACE));
+    assert_eq!(fonts.font_data.keys().collect::<Vec<_>>(), before.font_data.keys().collect::<Vec<_>>());
+    assert!(!super::prefer_japanese(&mut fonts, None, false), "nothing to take out");
+    // Where the system has no Japanese face, nothing changes.
+    assert!(!super::prefer_japanese(&mut fonts, None, true));
+    assert_eq!(fonts.families, before.families);
+}
+
+/// #1870: the Japanese face is found by any of its names, however cased; on macOS the system's
+/// folder names Hiragino with its voiced marks apart (NFD), and a copy may have them joined.
+#[test]
+fn the_japanese_face_is_found_by_its_file_name() {
+    for (i, name) in super::JAPANESE_FACES.iter().enumerate() {
+        let dir = FontsDir::new(&format!("japanese-face-{i}"));
+        dir.put(&format!("deeper/{}", name.to_uppercase()), &collection(A_FONT));
+        assert!(super::japanese_face_from(&dir.dirs()).is_some(), "{name}");
+    }
+    let empty = FontsDir::new("japanese-face-none");
+    empty.put("chinese.ttc", &collection(A_FONT));
+    assert!(super::japanese_face_from(&empty.dirs()).is_none());
+}
+
+/// #1870: the language changed while the window is open puts the Japanese face in and takes it out
+/// of the fonts egui draws with, keeping a face given after the first frame (a message's); before
+/// egui's first pass, when it has no fonts to look at, asking does nothing and doesn't panic.
+#[test]
+fn the_language_changed_while_open_puts_the_japanese_face_in_and_out() {
+    let ctx = egui::Context::default();
+    super::set_japanese_preferred(&ctx, true);
+    let pass = |ctx: &egui::Context| ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
+    super::install_fonts_preferring(&ctx, false);
+    pass(&ctx);
+    assert!(!super::japanese_preferred(&ctx));
+    let mut fonts = ctx.fonts(|f| f.definitions().clone());
+    fonts.font_data.insert("AMessage".into(), std::sync::Arc::new(egui::FontData::from_static(A_FONT)));
+    fonts.families.insert(FontFamily::Name("font-a-message".into()), vec!["AMessage".into()]);
+    ctx.set_fonts(fonts);
+    pass(&ctx);
+    let has_message = |ctx: &egui::Context| ctx.fonts(|f| f.definitions().families.contains_key(&FontFamily::Name("font-a-message".into())));
+    let expected = super::japanese_face().is_some();
+    super::set_japanese_preferred(&ctx, true);
+    pass(&ctx);
+    assert_eq!(super::japanese_preferred(&ctx), expected, "in Japanese, where this system has a Japanese face");
+    assert!(has_message(&ctx));
+    super::set_japanese_preferred(&ctx, false);
+    pass(&ctx);
+    assert!(!super::japanese_preferred(&ctx));
+    assert!(has_message(&ctx));
+}

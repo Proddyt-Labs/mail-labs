@@ -52,6 +52,7 @@ fn sample_contacts() -> Vec<Contact> {
                 region: "CA".into(),
                 postal_code: "94000".into(),
                 country: "USA".into(),
+                ..Default::default()
             },
             PostalAddress { label: "home".into(), street: "7; Rue de l'Étang".into(), city: "Saint-Rémy".into(), ..Default::default() },
             PostalAddress { label: "Cabin".into(), country: "Norway".into(), ..Default::default() },
@@ -155,7 +156,7 @@ fn address() -> impl Strategy<Value = PostalAddress> {
         |(label, mut parts, filled, text)| {
             parts[filled] = text;
             let [street, city, region, postal_code, country] = parts;
-            PostalAddress { label, street, city, region, postal_code, country }
+            PostalAddress { label, street, city, region, postal_code, country, ..Default::default() }
         },
     )
 }

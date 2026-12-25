@@ -24,7 +24,7 @@ type Window = egui_kittest::Harness<'static, MailApp>;
 fn window() -> Window {
     let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
     app.autosave = false;
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     let mut harness = egui_kittest::Harness::builder()
         .with_accessibility_check(false)
         .allow_missing_glyphs()
@@ -287,4 +287,143 @@ fn the_folders_are_listed_as_home_move_lists_them() {
     let mut expected = Vec::new();
     walk(mb, account, None, 0, &mut expected);
     assert_eq!(dialog.listed(), expected);
+}
+
+/// Every mailbox the owner has is offered: the mailbox in view's folders first, then
+/// another account's under its name, and a folder of that account can be chosen.
+#[test]
+fn every_mailboxs_folders_are_offered() {
+    let mut harness = window();
+    let (id, _, _) = selected(&mut harness);
+    let (first_local, other_roots, archive) = {
+        let app = harness.state_mut();
+        let local = app.session.mailbox.message(id).unwrap().account;
+        let other = app.execute("account.add", json!({"email": "owner@example.org", "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
+        let first_local = app.session.mailbox.children(local, None).first().map(|f| f.id);
+        let other_roots: Vec<Id> = app.session.mailbox.children(other, None).iter().map(|f| f.id).collect();
+        let archive = app.session.mailbox.folder_of_kind(other, FolderKind::Archive).unwrap();
+        (first_local, other_roots, archive)
+    };
+    let dialog = crate::move_items::MoveItems::open(harness.state(), false).unwrap();
+    let listed: Vec<Id> = dialog.listed().into_iter().map(|(folder, _, _)| folder).collect();
+    assert_eq!(listed.first().copied(), first_local, "the mailbox in view's folders come first");
+    for folder in &other_roots {
+        assert!(listed.contains(folder), "another mailbox's folder is listed");
+    }
+    press(&mut harness, egui::Key::V);
+    choose(&mut harness, archive);
+    assert_eq!(harness.state().session.mailbox.message(id).unwrap().folder, archive);
+}
+
+/// A search finds another mailbox's folders by its account's name too.
+#[test]
+fn a_search_finds_another_mailboxs_folders() {
+    let mut harness = window();
+    selected(&mut harness);
+    {
+        let app = harness.state_mut();
+        app.execute("account.add", json!({"email": "owner@example.org", "kind": "microsoft"})).unwrap();
+    }
+    press(&mut harness, egui::Key::V);
+    harness.event(egui::Event::Text("owner@example.org".into()));
+    harness.run_steps(3);
+    let Some(Dialog::MoveItems(d)) = harness.state().dialog.as_ref() else { panic!("Move Items is open") };
+    let marked = d.marked().expect("a folder of that mailbox is marked");
+    let mb = &harness.state().session.mailbox;
+    let marked_in = mb.folder(marked).map(|f| f.account);
+    let other = mb.accounts.iter().find(|a| a.email == "owner@example.org").map(|a| a.id);
+    assert_eq!(marked_in, other, "a folder of the mailbox named is marked");
+}
+
+/// Move Items shows the folders as a tree (#2370): Left closes the folder marked and Right opens
+/// it again, and a search keeps the folders above each match, so that it is seen where it is.
+#[test]
+fn the_folders_are_a_tree_with_keys_and_a_search_that_keeps_the_parents() {
+    let mut harness = window();
+    let (id, _, _) = selected(&mut harness);
+    let (clients, agard, invoices) = {
+        let app = harness.state_mut();
+        let account = app.session.mailbox.message(id).unwrap().account;
+        let mb = &mut app.session.mailbox;
+        let clients = mb.add_folder(account, None, "Clients").unwrap();
+        let agard = mb.add_folder(account, Some(clients), "Ågård Bygg").unwrap();
+        let invoices = mb.add_folder(account, Some(agard), "Invoices 2026").unwrap();
+        (clients, agard, invoices)
+    };
+    press(&mut harness, egui::Key::V);
+    let shown = |h: &mut Window| {
+        let Some(Dialog::MoveItems(d)) = h.state_mut().dialog.as_mut() else { panic!("Move Items is open") };
+        d.shown()
+    };
+    // As Outlook opens it: only the way to the folder in view is open, the rest closed.
+    let seen = shown(&mut harness);
+    assert!(seen.contains(&clients) && !seen.contains(&agard) && !seen.contains(&invoices), "only the way to the folder in view is open: {seen:?}");
+    let Some(Dialog::MoveItems(d)) = harness.state_mut().dialog.as_mut() else { panic!("Move Items is open") };
+    d.mark(clients);
+    harness.run_steps(2);
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run_steps(3);
+    assert!(shown(&mut harness).contains(&agard), "Right opens the folder marked");
+    harness.key_press(egui::Key::ArrowLeft);
+    harness.run_steps(3);
+    let seen = shown(&mut harness);
+    assert!(seen.contains(&clients) && !seen.contains(&agard), "Left closes it again: {seen:?}");
+    harness.event(egui::Event::Text("invoices 2026".into()));
+    harness.run_steps(3);
+    assert_eq!(shown(&mut harness), vec![clients, agard, invoices], "the match and the folders above it");
+    let Some(Dialog::MoveItems(d)) = harness.state().dialog.as_ref() else { panic!("Move Items is open") };
+    assert_eq!(d.marked(), Some(invoices));
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(4);
+    assert_eq!((dialog(&harness), harness.state().session.mailbox.message(id).unwrap().folder), (None, invoices));
+}
+
+/// Move Items opens as Outlook's does: the folders above the folder in view are open, so it is in
+/// view, though it can't be chosen for a move.
+#[test]
+fn the_folder_in_view_is_shown_with_the_folders_above_it_open() {
+    let mut harness = window();
+    let (id, _, _) = selected(&mut harness);
+    let (clients, agard, invoices) = {
+        let app = harness.state_mut();
+        let account = app.session.mailbox.message(id).unwrap().account;
+        let mb = &mut app.session.mailbox;
+        let clients = mb.add_folder(account, None, "Clients").unwrap();
+        let agard = mb.add_folder(account, Some(clients), "Ågård Bygg").unwrap();
+        let invoices = mb.add_folder(account, Some(agard), "Invoices 2026").unwrap();
+        (clients, agard, invoices)
+    };
+    harness.state_mut().execute("mail.move", json!({"folder": invoices})).unwrap();
+    harness.state_mut().execute("folder.select", json!({"id": invoices})).unwrap();
+    harness.state_mut().execute("mail.select", json!({"id": id})).unwrap();
+    harness.run_steps(3);
+    press(&mut harness, egui::Key::V);
+    let Some(Dialog::MoveItems(d)) = harness.state_mut().dialog.as_mut() else { panic!("Move Items is open") };
+    let seen = d.shown();
+    assert!(seen.contains(&clients) && seen.contains(&agard) && seen.contains(&invoices), "the way to the folder in view is open: {seen:?}");
+    assert_eq!(d.marked(), None, "the folder in view is shown, not marked for a move");
+}
+
+/// While a search is still looking through thousands of folders, OK runs nothing: the folder
+/// marked before it may be one it hides. Once it has looked everywhere, its match is what OK takes.
+#[test]
+fn ok_waits_for_the_search_to_look_everywhere() {
+    let mut harness = window();
+    let (id, _, archive) = selected(&mut harness);
+    let app = harness.state_mut();
+    let account = app.session.mailbox.message(id).unwrap().account;
+    let parent = app.session.mailbox.add_folder(account, None, "Bulk").unwrap();
+    let mut last = 0;
+    for i in 0..5_100 {
+        last = app.session.mailbox.add_folder(account, Some(parent), &format!("Bulk {i:04}")).unwrap();
+    }
+    let mut d = crate::move_items::MoveItems::open(harness.state(), false).unwrap();
+    d.tree().set_open(parent, true);
+    d.mark(archive);
+    assert_eq!(d.command().map(|(c, p)| (c, p["folder"].as_u64())), Some(("mail.move", Some(archive))));
+    d.tree().search("bulk 5099");
+    assert!(d.tree().scan(), "the search isn't done after a frame");
+    assert_eq!(d.command(), None, "nothing to run while the search is looking");
+    while d.tree().scan() {}
+    assert_eq!(d.command().map(|(c, p)| (c, p["folder"].as_u64())), Some(("mail.move", Some(last))));
 }

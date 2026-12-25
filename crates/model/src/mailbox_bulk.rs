@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{MailIdentity, Mailbox, ONLY_SERVER_FOLDERS, Pending, Queued, awaits_its_copy, invalid, kept_for_put_back, not_found};
+use super::{MailIdentity, Mailbox, ONLY_SERVER_FOLDERS, Pending, Queued, Waits, awaits_its_copy, invalid, kept_for_put_back, not_found};
 use crate::{FolderKind, Id, Message, ModelError};
 
 // How many times `Mailbox::move_each` was called on this thread: for the tests of what moves
@@ -22,6 +22,8 @@ use crate::{FolderKind, Id, Message, ModelError};
 #[cfg(test)]
 thread_local! {
     pub(crate) static MOVE_EACH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // How many times a message's waiting move was searched for through all of them.
+    pub(crate) static WAITING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What a removal of many messages looks up once rather than for each message.
@@ -41,14 +43,19 @@ pub(super) struct Removal {
 
 impl Removal {
     pub(super) fn start(mb: &Mailbox) -> Removal {
-        let mut moves = HashMap::new();
-        for (at, p) in mb.pending.iter().enumerate() {
-            if let Pending::Move { message, .. } = p {
-                moves.entry(*message).or_insert(at);
-            }
-        }
-        Removal { moves, deletes: None, unplaced: HashSet::new(), gone: HashSet::new() }
+        Removal { moves: first_moves(mb), deletes: None, unplaced: HashSet::new(), gone: HashSet::new() }
     }
+}
+
+/// Where the first move waiting for each message lies in [`Mailbox::pending`].
+fn first_moves(mb: &Mailbox) -> HashMap<Id, usize> {
+    let mut moves = HashMap::new();
+    for (at, p) in mb.pending.iter().enumerate() {
+        if let Pending::Move { message, .. } = p {
+            moves.entry(*message).or_insert(at);
+        }
+    }
+    moves
 }
 
 /// `ids` without a message named twice, in their order.
@@ -101,30 +108,94 @@ impl Mailbox {
     /// Move each message of `moves` to its own folder ([`Mailbox::move_message`]), unless it is there
     /// already: answers the ones moved, each with the account it was in. What waits for a message
     /// (a move its server is to make, a copy to be put on a server) is looked for only for the
-    /// messages something waited for before the first of them was moved: moving one adds nothing
-    /// for another, so a big move takes time in proportion to its size rather than to its square.
+    /// messages something waited for before the first of them was moved, and a move waiting is
+    /// found where it lay then (looked for again only when one called off before has shifted
+    /// it): moving one adds nothing for another, so a big move takes time in proportion to its
+    /// size rather than to its square. (Not when the moves call off many waiting moves, as an
+    /// undo of a big move does: each call-off shifts the ones after it, and each of those is then
+    /// looked for by a scan, so that case still grows with the square.)
     pub fn move_each(&mut self, moves: &[(Id, Id)]) -> Result<Vec<(Id, Id)>, ModelError> {
         #[cfg(test)]
         MOVE_EACH_CALLS.with(|c| c.set(c.get() + 1));
-        let pending = self.pending.iter().filter_map(|p| match p {
-            Pending::Move { message, .. } => Some(*message),
-            Pending::Delete { .. } => None,
-        });
-        let queued = self.queued.iter().filter_map(|q| match q {
-            Queued::PlaceMessage { message, .. } => Some(*message),
-            _ => None,
-        });
-        let waited: HashSet<Id> = pending.chain(queued).collect();
+        let first = first_moves(self);
+        let queued: HashSet<Id> = self
+            .queued
+            .iter()
+            .filter_map(|q| match q {
+                Queued::PlaceMessage { message, .. } => Some(*message),
+                _ => None,
+            })
+            .collect();
         let mut moved = Vec::new();
         for (id, folder) in moves {
             let Some(account) = self.message(*id).filter(|m| m.folder != *folder).map(|m| m.account) else { continue };
             if self.folder(*folder).is_some() && self.stays_out_of(*id, *folder) {
                 return Err(invalid(ONLY_SERVER_FOLDERS));
             }
-            self.move_anyway(*id, *folder, !waited.contains(id))?;
+            let waits = match first.get(id) {
+                Some(at) => Waits::MoveAt(*at),
+                None if queued.contains(id) => Waits::Unknown,
+                // (A copy of what was sent given up on may be there still, #2657 review.)
+                None if self.message(*id).is_some_and(|m| self.sent_copy_given_up(m)) => Waits::Unknown,
+                None => Waits::Nothing,
+            };
+            self.move_anyway(*id, *folder, waits)?;
             moved.push((*id, account));
         }
         Ok(moved)
+    }
+
+    /// The account and Message-ID of `id` when it is a message kept here as sent whose server's
+    /// copy is still to be listed (#2211, #2952): that copy is to be deleted when it is, should the
+    /// message leave its account. Not one in the Outbox, unless it went and was put back there
+    /// ([`Message::sent_kept`], CodeRabbit on #2964).
+    pub(super) fn copy_to_come(&self, id: Id) -> Option<(Id, String)> {
+        self.message(id)
+            .filter(|m| m.sent_clear && m.server.is_none() && !m.message_id.is_empty())
+            .filter(|m| m.sent_kept || self.folder(m.folder).is_none_or(|f| f.kind != FolderKind::Outbox))
+            .map(|m| (m.account, m.message_id.clone()))
+    }
+
+    /// Note that the server's copy of `(account, message_id)` is to be deleted when it is listed
+    /// ([`Mailbox::sent_copies_unwanted`]), once, the oldest let go of past the cap.
+    pub(super) fn sent_copy_unwanted(&mut self, (account, message_id): (Id, String)) {
+        if self.sent_copies_unwanted.iter().any(|(a, id, _)| *a == account && *id == message_id) {
+            return;
+        }
+        let over = self.sent_copies_unwanted.len().saturating_add(1).saturating_sub(super::MAX_SENT_COPIES_UNWANTED);
+        self.sent_copies_unwanted.drain(..over);
+        // (Stamped when a listing first looks for it: `take_sent_copy_unwanted`. The message's date
+        // is when it was first offered, which may be long before it went, was deleted or moved.)
+        self.sent_copies_unwanted.push((account, message_id, 0));
+    }
+
+    /// `id` was moved here from the account `came_from`: the server's copy still to be listed of a
+    /// message kept as sent goes with that. Out of its account, `left` says whose copy is to be
+    /// deleted when it is listed. Back into the account it was sent from before then, that copy is
+    /// wanted again: it may be the only one the server has (#2964 review). An Exchange server
+    /// account's message waits for it as before; one put on its server again from here
+    /// ([`Mailbox::puts_on_server`]) doesn't, as it would be two there, and the copy comes down
+    /// beside it.
+    pub(super) fn sent_copy_follows(&mut self, id: Id, came_from: Option<Id>, left: Option<(Id, String)>) {
+        if let Some(entry) = left {
+            if let Ok(m) = self.message_mut(id) {
+                m.sent_moved_from = Some(entry.0);
+            }
+            self.sent_copy_unwanted(entry);
+        }
+        // (Only the message that left: another copy here of one deleted for good doesn't bring it back.)
+        let back = self.message(id).filter(|m| m.sent_moved_from == Some(m.account));
+        let Some((account, message_id)) = back.map(|m| (m.account, m.message_id.clone())) else { return };
+        if came_from == Some(account) {
+            return;
+        }
+        let Some(at) = self.sent_copies_unwanted.iter().position(|(a, id, _)| *a == account && *id == message_id) else { return };
+        self.sent_copies_unwanted.remove(at);
+        if !self.puts_on_server(account)
+            && let Ok(m) = self.message_mut(id)
+        {
+            m.sent_clear = m.server.is_none();
+        }
     }
 
     /// Remove `id` for good as part of the removal `r` ([`Mailbox::remove_message`]); what is
@@ -132,9 +203,22 @@ impl Mailbox {
     pub(super) fn remove_one(&mut self, id: Id, r: &mut Removal) -> Result<Arc<Message>, ModelError> {
         let (was_in, account, uid, message_id, seen, awaiting) = {
             let m = self.message(id).ok_or(not_found("message", id))?;
-            (m.folder, m.account, m.uid, m.message_id.clone(), (!m.message_id.is_empty()).then(|| MailIdentity::of(m)), awaits_its_copy(m, m.synced))
+            (
+                m.folder,
+                m.account,
+                m.uid,
+                m.message_id.clone(),
+                (!m.message_id.is_empty()).then(|| MailIdentity::of(m)),
+                // (One given up on goes from the mailbox for sent mail: `sent_copy_gone_after`.)
+                awaits_its_copy(m, m.synced),
+            )
         };
         self.queue_graph_delete_in(id, true, r);
+        // A message kept here as sent whose server's copy is still to be listed (#2211): that copy
+        // is deleted when it is, not brought back. (Not one still in the Outbox: nothing says it went.)
+        if let Some(entry) = self.copy_to_come(id) {
+            self.sent_copy_unwanted(entry);
+        }
         // (Where the removal found it; should it not be there, it is looked for.)
         let waiting = match r.moves.get(&id) {
             Some(&at) if matches!(self.pending.get(at), Some(Pending::Move { message, .. }) if *message == id) => Some(at),
@@ -150,8 +234,11 @@ impl Mailbox {
             }
             None => {
                 let from = self.folder(was_in).filter(|f| f.account == account && !f.remote.is_empty()).map(|f| f.remote.clone());
-                // (Or one whose copy hasn't come down yet: deleted there once it is matched.)
-                if let Some(from) = from.filter(|_| uid != 0 || (awaiting && seen.is_some())) {
+                // (Or one whose copy hasn't come down yet: deleted there once it is matched. Also
+                // one whose copy of what was sent waits to go up, should it be there, #2657.)
+                if let Some(gone_after) = self.sent_copy_gone_after(id) {
+                    self.pending.push(gone_after);
+                } else if let Some(from) = from.filter(|_| uid != 0 || (awaiting && seen.is_some())) {
                     self.pending.push(Pending::Delete { account, from, uid, message_id, seen });
                 }
             }

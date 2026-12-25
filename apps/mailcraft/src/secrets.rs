@@ -45,7 +45,7 @@ mod os {
     use std::sync::{Arc, Mutex};
 
     use keyring_core::{CredentialStore, Entry, Error};
-    use mailcraft_host::{SecretError, SecretStore, StoreTrouble};
+    use mailcraft_host::{SecretError, SecretStore, StoreState, StoreTrouble};
 
     use super::{MAX_PIECES, pieces};
 
@@ -71,6 +71,64 @@ mod os {
         Ok(store)
     }
 
+    /// What can be seen of the store now, asked without a prompt.
+    type State = Box<dyn Fn() -> StoreState + Send + Sync>;
+
+    /// What can be seen of the Secret Service: a service may leave what is locked out of a search
+    /// (KeePassXC answers with success and no items), so finding nothing has to be told apart (#3186).
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn secret_service_state() -> StoreState {
+        use zbus::blocking::{Proxy, connection, proxy};
+        use zbus::zvariant::OwnedObjectPath;
+        /// Longest all of it may take, connecting included.
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+        const BUS_NAME: &str = "org.freedesktop.secrets";
+        let ask = || -> zbus::Result<StoreState> {
+            let bus = connection::Builder::session()?.method_timeout(WAIT).build()?;
+            let at = |path: OwnedObjectPath, interface: &'static str| -> zbus::Result<Proxy<'_>> {
+                proxy::Builder::new(&bus)
+                    .destination(BUS_NAME)?
+                    .path(path)?
+                    .interface(interface)?
+                    .cache_properties(zbus::proxy::CacheProperties::No)
+                    .build()
+            };
+            let root = OwnedObjectPath::try_from("/org/freedesktop/secrets")?;
+            let collections: Vec<OwnedObjectPath> = at(root, "org.freedesktop.Secret.Service")?.get_property("Collections")?;
+            let paths = collections.iter().map(|path| path.as_str().to_string()).collect();
+            Ok(seen(paths, |path| {
+                let locked = || at(OwnedObjectPath::try_from(path)?, "org.freedesktop.Secret.Collection")?.get_property("Locked");
+                locked().unwrap_or(true)
+            }))
+        };
+        within(WAIT, move || ask().unwrap_or(StoreState::Unreachable))
+    }
+
+    /// What `ask` says, on a thread of its own; a store that doesn't answer in `wait` is not reached.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+    pub(super) fn within(wait: std::time::Duration, ask: impl FnOnce() -> StoreState + Send + 'static) -> StoreState {
+        let (send, answer) = std::sync::mpsc::channel();
+        // (Without a thread the sender is dropped, and nothing is waited for.)
+        let _ = std::thread::Builder::new().name("secret-state".into()).spawn(move || send.send(ask()));
+        answer.recv_timeout(wait).unwrap_or(StoreState::Unreachable)
+    }
+
+    /// What can be seen of these collections, by whether each is locked. None is shut: KeePassXC
+    /// with its database closed.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+    pub(super) fn seen(mut collections: Vec<String>, locked: impl Fn(&str) -> bool) -> StoreState {
+        // (GNOME Keyring's own for the session is in memory, always open, and nothing of ours is
+        // in it. Known by its path alone: another service's collection of that name is left out
+        // too, and its being locked isn't seen.)
+        collections.retain(|path| !path.ends_with("/collection/session"));
+        let shut = collections.iter().filter(|path| locked(path)).count();
+        match shut {
+            _ if shut == collections.len() => StoreState::Shut,
+            0 => StoreState::Open,
+            _ => StoreState::PartlyShut,
+        }
+    }
+
     /// Whether an error says the store itself can't be used, and how, rather than that nothing is
     /// kept under a key or that one entry is unreadable. Decided from the error's kind alone,
     /// never from its text.
@@ -84,6 +142,30 @@ mod os {
         }
     }
 
+    /// What a lookup that found more than one entry holds, when they all hold the same.
+    ///
+    /// KDE's Secret Service (ksecretd) can answer a search with one item twice, under the same
+    /// path; the store then calls it ambiguous, and a sign-in that is kept would read as none: the
+    /// account left out of every Send/Receive without a word. Entries that agree are one secret;
+    /// ones that don't are none, as before, and the log says so (never what they hold). One the
+    /// store couldn't read for its own sake (locked, or not reached) is that store's trouble, and
+    /// is handed back, to be told as any other (#2622 review).
+    pub(super) fn agreed(found: &[Entry]) -> Result<Option<String>, StoreTrouble> {
+        let held: Vec<_> = found.iter().map(Entry::get_password).collect();
+        if let Some(t) = held.iter().find_map(|got| got.as_ref().err().and_then(trouble)) {
+            return Err(t);
+        }
+        let mut held = held.into_iter();
+        let Some(Ok(first)) = held.next() else { return Ok(None) };
+        if held.all(|other| other.is_ok_and(|other| other == first)) {
+            log::debug!("credential store: one entry found {} times; they agree", found.len());
+            Ok(Some(first))
+        } else {
+            log::warn!("credential store: one entry found {} times, and they don't agree: not used", found.len());
+            Ok(None)
+        }
+    }
+
     pub struct OsStore {
         /// Why the store couldn't be used the last time, until the window takes it.
         trouble: Mutex<Option<StoreTrouble>>,
@@ -91,23 +173,41 @@ mod os {
         /// couldn't be reached (a Secret Service started, or started again, after the window).
         store: Mutex<Option<Arc<CredentialStore>>>,
         connect: Connect,
+        state: State,
     }
 
     impl Default for OsStore {
         fn default() -> Self {
-            Self::with(Box::new(connect))
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let state: State = Box::new(secret_service_state);
+            // (Windows and macOS say so themselves, with an error.)
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            let state: State = Box::new(|| StoreState::Open);
+            Self::with_state(Box::new(connect), state)
         }
     }
 
     impl OsStore {
-        /// A store that opens what `connect` gives: the system's, or in tests a mock.
+        /// A store that opens what `connect` gives, a mock that is never shut.
+        #[cfg(test)]
         pub(super) fn with(connect: Connect) -> Self {
-            Self { trouble: Mutex::new(None), store: Mutex::new(None), connect }
+            Self::with_state(connect, Box::new(|| StoreState::Open))
+        }
+
+        /// A store that opens what `connect` gives, and of which `state` says what can be seen.
+        pub(super) fn with_state(connect: Connect, state: State) -> Self {
+            Self { trouble: Mutex::new(None), store: Mutex::new(None), connect, state }
         }
 
         /// Remember why the store couldn't be used, when that is what `e` says.
         pub(super) fn note(&self, e: &Error) {
-            let Some(t) = trouble(e) else { return };
+            if let Some(t) = trouble(e) {
+                self.note_trouble(t);
+            }
+        }
+
+        /// Remember that the store couldn't be used, and why.
+        fn note_trouble(&self, t: StoreTrouble) {
             if let Ok(mut kept) = self.trouble.lock() {
                 *kept = Some(t);
             }
@@ -133,26 +233,127 @@ mod os {
             self.store()?.build(SERVICE, &format!("{key}#{part}"), None)
         }
 
-        fn entry(&self, key: &str, part: &str) -> Option<Entry> {
-            self.build(key, part).map_err(|e| self.note(&e)).ok()
+        /// What the store gave, nothing when it has nothing usable, or its trouble (noted).
+        fn told<T>(&self, got: keyring_core::Result<T>) -> Result<Option<T>, StoreTrouble> {
+            got.map(Some).or_else(|e| {
+                self.note(&e);
+                trouble(&e).map_or(Ok(None), Err)
+            })
         }
 
-        fn read(&self, key: &str, part: &str) -> Option<String> {
-            self.entry(key, part)?.get_password().map_err(|e| self.note(&e)).ok()
+        fn entry(&self, key: &str, part: &str) -> Result<Option<Entry>, StoreTrouble> {
+            self.told(self.build(key, part))
         }
 
-        fn count(&self, key: &str) -> Option<usize> {
-            self.read(key, "n")?.parse::<usize>().ok().filter(|n| (1..=MAX_PIECES).contains(n))
+        fn piece(&self, key: &str, part: &str) -> Result<Option<String>, StoreTrouble> {
+            let Some(entry) = self.entry(key, part)? else { return Ok(None) };
+            match entry.get_password() {
+                Err(Error::Ambiguous(found)) => agreed(&found).inspect_err(|t| self.note_trouble(*t)),
+                got => self.told(got),
+            }
+        }
+
+        /// Whether anything is kept under `<key>#<part>` at all, readable or not: entries found
+        /// more than once that don't agree, or one that can't be decoded, are still there to be
+        /// swept away (#2622 review). One the store can't be asked about is its trouble.
+        fn present(&self, key: &str, part: &str) -> Result<bool, StoreTrouble> {
+            let Some(entry) = self.entry(key, part)? else { return Ok(false) };
+            match entry.get_password() {
+                Err(Error::Ambiguous(_)) => Ok(true),
+                Err(Error::NoEntry) => Ok(false),
+                // (Nothing given and no trouble: there, but not to be decoded.)
+                got => self.told(got).map(|_| true),
+            }
+        }
+
+        /// Keep `secret` under `<key>#<part>`; where the store finds the entry more than once,
+        /// in each of them.
+        fn write(&self, key: &str, part: &str, secret: &str) -> keyring_core::Result<()> {
+            match self.build(key, part)?.set_password(secret) {
+                Err(Error::Ambiguous(found)) => found.iter().try_for_each(|e| e.set_password(secret)),
+                done => done,
+            }
+        }
+
+        fn count(&self, key: &str) -> Result<Option<usize>, StoreTrouble> {
+            Ok(self.piece(key, "n")?.and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=MAX_PIECES).contains(n)))
+        }
+
+        /// The secret under `key`, put together; nothing when a piece isn't there or can't be read.
+        fn whole(&self, key: &str) -> Result<Option<String>, StoreTrouble> {
+            let Some(count) = self.count(key)? else { return Ok(None) };
+            let mut secret = String::new();
+            for i in 0..count {
+                let Some(piece) = self.piece(key, &i.to_string())? else { return Ok(None) };
+                secret.push_str(&piece);
+            }
+            Ok(Some(secret))
+        }
+
+        /// Delete all that is kept under `key`: whether anything was, or nothing when some of it
+        /// couldn't be. The first time the store can't be used is the last it is asked: every
+        /// question could prompt again (#3186).
+        fn sweep(&self, key: &str) -> Result<Option<bool>, StoreTrouble> {
+            // A failed older write may have stored #0, #1... without ever committing #n.
+            // A damaged or stale #n can also underestimate the parts. Probe #0 or the
+            // first uncounted piece, then sweep the bounded number of parts only if needed.
+            // An ordinary missing entry costs one extra lookup, not sixteen round-trips.
+            let pieces = match self.count(key)? {
+                Some(n) if n < MAX_PIECES && self.present(key, &n.to_string())? => MAX_PIECES,
+                Some(n) => n,
+                None if self.present(key, "0")? || self.present(key, "n")? => MAX_PIECES,
+                None => 0,
+            };
+            let (mut gone, mut found) = (true, false);
+            for part in (0..pieces).map(|i| i.to_string()).chain(["n".to_string()]) {
+                let Some(e) = self.entry(key, &part)? else { continue };
+                // Nothing kept under the key is what deleting wants anyway; an entry the
+                // store finds more than once goes in each place it is found.
+                match e.delete_credential() {
+                    Err(Error::Ambiguous(items)) => {
+                        found = true;
+                        // (One item listed twice is gone after the first: the second's
+                        // complaint says nothing about the store. So a complaint counts only
+                        // while something is still kept under the name: then a sign-in the
+                        // owner let go of is still readable, and they are told, #2622 review.)
+                        let done: Vec<_> = items.iter().map(Entry::delete_credential).collect();
+                        if done.iter().any(Result::is_err) && self.present(key, &part)? {
+                            if let Some(t) = done.iter().find_map(|d| d.as_ref().err().and_then(trouble)) {
+                                self.note_trouble(t);
+                                return Err(t);
+                            }
+                            log::warn!("credential store: an entry found {} times couldn't all be deleted", items.len());
+                            gone = false;
+                        }
+                    }
+                    Err(Error::NoEntry) => {}
+                    // (An error that isn't the store's trouble still leaves the entry there.)
+                    done => {
+                        found = true;
+                        gone &= self.told(done)?.is_some();
+                    }
+                }
+            }
+            Ok(gone.then_some(found))
         }
     }
 
     impl SecretStore for OsStore {
         fn get(&self, key: &str) -> Option<String> {
-            let mut secret = String::new();
-            for i in 0..self.count(key)? {
-                secret.push_str(&self.read(key, &i.to_string())?);
-            }
-            Some(secret)
+            self.whole(key).ok().flatten()
+        }
+
+        /// (An entry that is there and can't be read, such as one found twice that doesn't agree, is
+        /// no "nothing there": whoever would then make a new one must not take its place.)
+        fn read(&self, key: &str) -> Result<Option<String>, SecretError> {
+            // (The first trouble is the last question, and is noted.)
+            let read = || -> Result<_, StoreTrouble> {
+                match self.whole(key)? {
+                    None if self.present(key, "n")? || self.present(key, "0")? => Ok(Err(SecretError::Refused)),
+                    got => Ok(Ok(got)),
+                }
+            };
+            read().unwrap_or(Err(SecretError::Refused))
         }
 
         fn set(&self, key: &str, secret: &str) -> Result<(), mailcraft_host::SecretError> {
@@ -168,14 +369,14 @@ mod os {
             let pieces = pieces(secret).ok_or(SecretError::TooLong)?;
             self.delete(key);
             for (i, piece) in pieces.iter().enumerate() {
-                if let Err(e) = self.build(key, &i.to_string()).and_then(|entry| entry.set_password(piece)) {
+                if let Err(e) = self.write(key, &i.to_string(), piece) {
                     // The count marker is deliberately written last. Clean up even an
                     // incomplete write so an account removal cannot leave token fragments.
                     self.delete(key);
                     return Err(refused(e));
                 }
             }
-            if let Err(e) = self.build(key, "n").and_then(|entry| entry.set_password(&pieces.len().to_string())) {
+            if let Err(e) = self.write(key, "n", &pieces.len().to_string()) {
                 self.delete(key);
                 return Err(refused(e));
             }
@@ -183,24 +384,20 @@ mod os {
         }
 
         fn delete(&self, key: &str) {
-            // A failed older write may have stored #0, #1... without ever committing #n.
-            // A damaged or stale #n can also underestimate the parts. Probe #0 or the
-            // first uncounted piece, then sweep the bounded number of parts only if needed.
-            // An ordinary missing entry costs one extra lookup, not sixteen round-trips.
-            let pieces = match self.count(key) {
-                Some(n) if n < MAX_PIECES && self.read(key, &n.to_string()).is_some() => MAX_PIECES,
-                Some(n) => n,
-                None if self.read(key, "0").is_some() => MAX_PIECES,
-                None => 0,
-            };
-            for part in (0..pieces).map(|i| i.to_string()).chain(["n".to_string()]) {
-                if let Some(e) = self.entry(key, &part) {
-                    // Nothing kept under the key is what deleting wants anyway.
-                    if let Err(err) = e.delete_credential() {
-                        self.note(&err);
-                    }
-                }
-            }
+            // (What went wrong is noted.)
+            let _ = self.sweep(key);
+        }
+
+        fn remove(&self, key: &str) -> Result<(), SecretError> {
+            self.remove_found(key).map(|_| ())
+        }
+
+        fn remove_found(&self, key: &str) -> Result<bool, SecretError> {
+            self.sweep(key).ok().flatten().ok_or(SecretError::Refused)
+        }
+
+        fn state(&self) -> StoreState {
+            (self.state)()
         }
 
         fn take_trouble(&self) -> Option<StoreTrouble> {
@@ -212,6 +409,11 @@ mod os {
 #[cfg(test)]
 #[path = "secrets_security_tests.rs"]
 mod security_tests;
+
+#[cfg(test)]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+#[path = "secrets_ambiguous_tests.rs"]
+mod ambiguous_tests;
 
 #[cfg(test)]
 mod tests {

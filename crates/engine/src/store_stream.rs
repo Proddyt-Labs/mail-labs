@@ -174,6 +174,10 @@ fn kept_cap(len: u64) -> u64 {
 /// is already there is this content (nothing else is ever written under its name): only its
 /// time is renewed.
 fn write_blob(dir: &Path, r: &Ref, bytes: &[u8]) -> std::io::Result<()> {
+    // (A one-file mailbox is a plain one, and so is its folder.)
+    if super::seal::of_dir(dir)?.is_some() {
+        return Err(std::io::Error::other("an encrypted mailbox's folder is in its place"));
+    }
     let (_, file) = blob_path(dir, &r.hash).ok_or_else(|| std::io::Error::other("no name"))?;
     let there = |file: &Path| fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_file() && m.len() == r.len);
     if there(&file) && fs::OpenOptions::new().write(true).open(&file).and_then(|f| f.set_modified(SystemTime::now())).is_ok() {
@@ -314,6 +318,7 @@ impl Build {
         // (A log of records names no more attachments of a message than this.)
         for a in m.attachments.iter_mut().take(MAX_PARTS) {
             if a.data.len() > INLINE_MAX {
+                crate::store::note_kept_meeting(a);
                 let data = std::mem::take(&mut a.data);
                 gone = gone.saturating_add((data.len() as u64).div_ceil(3).saturating_mul(4));
                 let bytes = Arc::try_unwrap(data).unwrap_or_else(|shared| shared.to_vec());
@@ -326,6 +331,13 @@ impl Build {
             gone = gone.saturating_add((data.len() as u64).div_ceil(3).saturating_mul(4));
             let bytes = Arc::try_unwrap(data).unwrap_or_else(|shared| shared.to_vec());
             o.kept = Some(self.queue(bytes)?);
+        }
+        // The header lines nothing reads by name (HS), as an attachment.
+        if m.header_block.data.len() > INLINE_MAX {
+            let data = std::mem::take(&mut m.header_block.data);
+            gone = gone.saturating_add(data.len() as u64);
+            let bytes = Arc::try_unwrap(data).unwrap_or_else(|shared| shared.to_vec());
+            m.header_block.kept = Some(self.queue(bytes)?);
         }
         kept.text_hash = mailcraft_model::text_hash(&m.body.text);
         m.kept = (!kept.is_empty()).then(|| Box::new(kept));
@@ -373,7 +385,8 @@ impl<'de> Visitor<'de> for Collection<'_> {
             let start = build.gate.taken.get();
             match kind {
                 Kind::Messages => {
-                    let m: Message = map.next_value_seed(load_limit::Counted::default())?;
+                    let mut m: Message = map.next_value_seed(load_limit::Counted::default())?;
+                    m.split_headers();
                     match build.move_out(m) {
                         Ok((m, gone)) => {
                             build.keep::<A::Error>(build.taken_since(start).saturating_sub(gone))?;
@@ -560,6 +573,7 @@ pub(super) fn open(st: &mut State, file: &Path, len: u64, progress: &OpenProgres
         mailbox,
         split: true,
         unavailable: 0,
+        again: 0,
         loaded: 0,
         deferred: filled.deferred,
         unfinished: 0,

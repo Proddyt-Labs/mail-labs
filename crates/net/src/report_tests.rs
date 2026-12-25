@@ -98,7 +98,8 @@ fn an_answer_that_never_comes_is_not_waited_for() {
 
 #[test]
 fn a_relay_that_isnt_there_is_unreachable() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Held, so no other test or program can take the port and answer there.
+    let (port, _held) = crate::fake::refusing_port();
     assert_eq!(send_to(&format!("http://127.0.0.1:{port}/api/report"), &report()), Err(NotSent::Unreachable));
 }
 

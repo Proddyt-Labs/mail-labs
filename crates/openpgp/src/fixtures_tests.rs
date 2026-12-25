@@ -71,11 +71,14 @@ pub(crate) struct Make {
     pub(crate) alias: bool,
     /// An RSA encryption subkey of 2048 bits besides.
     pub(crate) rsa_encryption: bool,
+    /// When the key and its subkeys were made, in seconds since 1970; none: now. Two keys made now
+    /// can be a second apart, so a signature is dated by the key that makes it ([`made`]).
+    pub(crate) created: Option<u32>,
 }
 
 impl Default for Make {
     fn default() -> Make {
-        Make { seed: 1, subkey: false, v6: false, rsa: None, alias: false, rsa_encryption: false }
+        Make { seed: 1, subkey: false, v6: false, rsa: None, alias: false, rsa_encryption: false, created: None }
     }
 }
 
@@ -88,20 +91,21 @@ pub(crate) fn secret(user_id: &str, make: Make) -> SignedSecretKey {
         (None, true) => KeyType::Ed25519,
         (None, false) => KeyType::Ed25519Legacy,
     };
+    let created = make.created.map_or_else(Timestamp::now, Timestamp::from_secs);
     let mut params = SecretKeyParamsBuilder::default();
-    params.version(version).key_type(key_type.clone()).can_certify(true).can_sign(!make.subkey).primary_user_id(user_id.into());
+    params.created_at(created).version(version).key_type(key_type.clone()).can_certify(true).can_sign(!make.subkey).primary_user_id(user_id.into());
     if make.alias {
         params.user_ids(vec!["Alias <alias@example.org>".into()]);
     }
     let mut subkeys = Vec::new();
     if make.subkey {
         let mut sub = SubkeyParamsBuilder::default();
-        sub.version(version).key_type(key_type).can_sign(true).can_encrypt(EncryptionCaps::None);
+        sub.created_at(created).version(version).key_type(key_type).can_sign(true).can_encrypt(EncryptionCaps::None);
         subkeys.push(sub.build().unwrap());
     }
     if make.rsa_encryption {
         let mut sub = SubkeyParamsBuilder::default();
-        sub.version(version).key_type(KeyType::Rsa(2048)).can_sign(false).can_encrypt(EncryptionCaps::All);
+        sub.created_at(created).version(version).key_type(KeyType::Rsa(2048)).can_sign(false).can_encrypt(EncryptionCaps::All);
         subkeys.push(sub.build().unwrap());
     }
     if !subkeys.is_empty() {
@@ -221,4 +225,13 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// `secret`'s public key with a new self-signature on its User ID number `user`, made at `at`.
+pub(crate) fn recertified(secret: &SignedSecretKey, key: &mut SignedPublicKey, user: usize, at: u32, extra: Vec<SubpacketData>) {
+    let id = key.details.users[user].id.clone();
+    let sig = config(&secret.primary_key, SignatureType::CertPositive, at, extra)
+        .sign_certification(&secret.primary_key, &key.primary_key, &Password::empty(), pgp::types::Tag::UserId, &id)
+        .unwrap();
+    key.details.users[user].signatures.push(sig);
 }

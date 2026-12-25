@@ -102,6 +102,35 @@ fn hostile_inputs_do_not_panic() {
 
 type Window = egui_kittest::Harness<'static, MailApp>;
 
+#[test]
+fn recent_attachments_open_in_compact_classic_columns_and_overflow() {
+    use egui_kittest::kittest::Queryable as _;
+
+    for stage in [Some(Stage::Small), Some(Stage::Icons), None] {
+        let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
+        app.run("mail.new", json!({})).unwrap();
+        app.services.recent_attachments = Some(Box::new(|_| std::sync::mpsc::channel().1));
+        let group = super::g("Include", vec![super::Item::big("attach", "Attach File", "ui.attach", json!({}))]);
+        let mut group = group;
+        group.items[0].menu = Some(super::Menu::RecentAttachments);
+        let mut h = egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().build_ui_state(
+            move |ui, app: &mut MailApp| match stage {
+                Some(stage) => super::classic_cells(app, ui, &group, &[&group.items[0]], stage),
+                None => super::group_entries(ui, app, &group),
+            },
+            app,
+        );
+        h.run_steps(5);
+        let center = if stage.is_some() {
+            h.state().hit.rect("ribbon", hit_id("ui.attach")).unwrap().center()
+        } else {
+            h.query_by_label("Attach File").unwrap().rect().center()
+        };
+        crate::people_view::testing::click(&mut h, center, egui::PointerButton::Primary, 1);
+        assert!(h.query_by_label("Browse…").is_some(), "{stage:?}");
+    }
+}
+
 fn window(size_percent: u32) -> Window {
     let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
     app.autosave = false;
@@ -130,7 +159,7 @@ fn every_tab() -> Vec<(String, Vec<(&'static str, Value)>)> {
             out.push((format!("{module} › {tab}"), vec![(module, json!({})), ("ui.tab", json!({"tab": tab}))]));
         }
     }
-    for tab in ["Message", "Insert", "Format Text", "Review"] {
+    for tab in ["Message", "Insert", "Options", "Format Text", "Review"] {
         out.push((
             tab.to_string(),
             vec![("view.mail", json!({})), ("mail.first", json!({})), ("mail.reply", json!({})), ("ui.tab", json!({"tab": tab}))],
@@ -281,4 +310,29 @@ fn search_commands_never_covers_a_tab() {
         }
     }
     assert!(named && icon, "Search commands was not seen both with its name ({named}) and as the magnifier alone ({icon})");
+}
+
+/// Align Left, Center and Align Right stand in a column of their own in the classic Basic Text
+/// group and the Format Text tab's Paragraph group (#580), at each stage that keeps the group's
+/// buttons.
+#[test]
+fn the_alignment_buttons_are_one_column_of_basic_text_and_of_paragraph() {
+    let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
+    app.autosave = false;
+    app.execute("mail.new", json!({})).unwrap();
+    for (tab, group, stage) in [("Message", "Basic Text"), ("Format Text", "Paragraph")]
+        .into_iter()
+        .flat_map(|(t, g)| [Stage::Full, Stage::Small, Stage::Icons].map(|s| (t, g, s)))
+    {
+        let tab = super::describe_tab(&app, tab);
+        let group = tab.groups.iter().find(|g| g.title == group).unwrap();
+        let columns: Vec<Vec<&str>> = super::fit::cells(&super::fit::shown(group), stage)
+            .into_iter()
+            .filter_map(|c| match c {
+                super::fit::Cell::Column(items) => Some(items.iter().map(|i| i.icon).collect()),
+                super::fit::Cell::Big(_) => None,
+            })
+            .collect();
+        assert!(columns.iter().any(|c| c == &["alignLeft", "alignCenter", "alignRight"]), "{}, {stage:?}: {columns:?}", group.title);
+    }
 }
