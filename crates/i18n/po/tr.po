@@ -6623,6 +6623,12 @@ msgid "Edit task"
 msgstr "Görevi düzenle"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Edit the original message in replies and forwards as part of my text"
+msgstr "Yanıtlarda ve iletmelerde özgün iletiyi metnimin bir parçası olarak düzenle"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "Edit this rule"
@@ -10074,6 +10080,12 @@ msgstr "Penceresini kapattığınızda posta ve anımsatıcılar için MailCraft
 #, fuzzy
 msgid "Keep Rule on Server"
 msgstr "Kuralı Sunucuda Tut"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Keep Style"
+msgstr "Stili Koru"
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -15524,6 +15536,18 @@ msgstr "İmzanın HTML kodunu yapıştırın veya yazın"
 msgid "Paste takes no parameters: it puts what was copied or cut where a time is picked"
 msgstr "Yapıştır parametre almaz: kopyalanan veya kesilen öğeyi seçili zamana yerleştirir"
 
+#. command label
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "Pasted Look"
+msgstr "Yapıştırılanın Görünümü"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Pasted text has a look of its own."
+msgstr "Yapıştırılan metnin kendine ait bir görünümü var."
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -16711,6 +16735,12 @@ msgstr "Paylaşılan Posta Kutusunu Kaldır"
 #, fuzzy
 msgid "Remove Sign-ins"
 msgstr "Oturum Açma Bilgilerini Kaldır"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Remove Style"
+msgstr "Stili Kaldır"
 
 #. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
@@ -27806,6 +27836,12 @@ msgid "a picture is at most {mb} MB"
 msgstr "bir resim en fazla {mb} MB olabilir"
 
 #. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "a picture of the original would be left out"
+msgstr "özgün iletinin bir resmi dışarıda kalırdı"
+
+#. what a command says
 #: crates/engine/src/cmd/react.rs
 #, fuzzy
 msgid "a reaction can't be sent to a draft or to mail you wrote"
@@ -29442,6 +29478,12 @@ msgstr "geri alınacak bir şey yok"
 msgid "nothing to undo in the message"
 msgstr "iletide geri alınacak bir şey yok"
 
+#. why a command can't run
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "nothing was pasted with a look of its own"
+msgstr "kendine ait görünümü olan hiçbir şey yapıştırılmadı"
+
 #. interface
 #: crates/ui-egui/src/reminders.rs
 #, fuzzy
@@ -30807,8 +30849,8 @@ msgstr "iletide böyle bir resim yok"
 msgid "the message has too many recipients"
 msgstr "iletide çok fazla alıcı var"
 
-#. why a command can't run
-#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs
+#. what a command says, why a command can't run
+#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
 msgid "the message is plain text; switch it to HTML first"
 msgstr "ileti düz metin biçiminde; önce HTML biçimine geçirin"
@@ -30824,6 +30866,12 @@ msgstr "ileti Şifreli değil"
 #, fuzzy
 msgid "the message waits to be downloaded again from its server; an attachment can be removed once it has come"
 msgstr "ileti sunucusundan yeniden indirilmeyi bekliyor; ek, ileti geldikten sonra kaldırılabilir"
+
+#. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "the message was already edited"
+msgstr "ileti zaten düzenlendi"
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs

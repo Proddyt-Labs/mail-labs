@@ -1208,6 +1208,10 @@ fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
     if ui.checkbox(&mut quote, tl!("Include the original message when replying")).changed() {
         set(app, json!({"quoteOnReply": quote}));
     }
+    let mut edit_original = prefs.edit_original;
+    if ui.checkbox(&mut edit_original, tl!("Edit the original message in replies and forwards as part of my text")).changed() {
+        set(app, json!({"editOriginal": edit_original}));
+    }
     let mut lists = prefs.auto_lists;
     if ui
         .checkbox(&mut lists, tl!("Automatic bulleted and numbered lists"))

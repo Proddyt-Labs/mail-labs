@@ -29,6 +29,7 @@ use mailcraft_model::remote::{
     CalendarsDownload, ContactsDownload, EventChangeKind, EventOp, EventOutcome, EventResult, EventsDownload, EventsUploaded, RemoteCalendar,
     RemoteContact, RemoteEvent, RemoteEventKind,
 };
+use mailcraft_model::sync::EwsFolderState;
 
 use crate::client::Client;
 use crate::directory::{self, Answer};
@@ -56,6 +57,14 @@ const MAX_CONTACT_BATCHES: usize = mailcraft_model::remote::MAX_CONTACTS.div_cei
 /// budget is spent, what is left is not read and no folder's list is taken as whole.
 const MAX_CONTACTS_RUN: usize = 10_000;
 const MAX_CONTACT_BYTES_RUN: usize = 32 * 1024 * 1024;
+
+/// What a folder's changes came to ([`Run::changes_since`]): the state gone through to, whether
+/// anything had changed, and whether that is where the folder is at now.
+struct Since {
+    state: String,
+    changed: bool,
+    reached: bool,
+}
 
 /// What a run still has room for, spent as contacts come in.
 #[derive(Clone, Copy)]
@@ -306,6 +315,53 @@ impl<E: HttpExchange> Run<'_, E> {
         Ok(())
     }
 
+    /// Whether anything in `folder` changed since `state` (empty: from its start, when what it
+    /// says of changes means nothing), and the state it is at now: every page of its changes is
+    /// gone through, by their ids alone (#2594). An error when that can't be told.
+    async fn changes_since(&mut self, folder: &str, state: &str) -> Result<Since, Asked> {
+        let (mut state, mut changed) = (state.to_owned(), false);
+        for _ in 0..MAX_PAGES {
+            let op = directory::ChangesSince::new(folder, &state);
+            let page = self.ask(&op.element(), &|reply| op.answer(reply)).await?;
+            changed |= page.changes > 0;
+            if page.state.len() > mailcraft_model::sync::MAX_EWS_STATE {
+                break;
+            }
+            state = page.state;
+            if page.last {
+                return Ok(Since { state, changed, reached: true });
+            }
+        }
+        // (More pages than are gone through at once, or a state too long to keep: where it is at
+        // isn't known, only how far it was gone through.)
+        Ok(Since { state, changed, reached: false })
+    }
+
+    /// Where the calendar or contacts folder `folder`, which its download names `name`, is at on
+    /// the server, and whether anything in it changed: since `kept`, where it was read up to, when
+    /// it is given. Without that it is read whatever changed, and only where it is at is wanted:
+    /// asked from its place in `places`, where a run was told it was before, not by going through
+    /// everything in it from the start each time (#3027 review). Where it is now goes into `now`
+    /// for the next run. `None` when the server can't say.
+    async fn where_at(
+        &mut self,
+        folder: &str,
+        name: &str,
+        kept: Option<&str>,
+        places: &[EwsFolderState],
+        now: &mut Vec<EwsFolderState>,
+    ) -> Result<Option<(String, bool)>, Asked> {
+        let place = places.iter().find(|place| place.folder == name).map_or("", |place| place.state.as_str());
+        let (state, found) = match self.changes_since(folder, kept.unwrap_or(place)).await {
+            Ok(since) => (since.state.clone(), since.reached.then_some((since.state, since.changed))),
+            Err(Asked::Stop(stop)) => return Err(Asked::Stop(stop)),
+            // (One it no longer knows, say: it isn't asked from there again.)
+            Err(_) => (String::new(), None),
+        };
+        now.push(EwsFolderState { folder: name.to_owned(), state });
+        Ok(found)
+    }
+
     /// The folders of one class: the default one (`well_known`) first, then every other folder of
     /// `class` below the top of the mailbox, and whether that list is whole. One in Deleted Items
     /// (a calendar the owner deleted elsewhere goes there, and stays until it is emptied) is not
@@ -455,11 +511,46 @@ impl<E: HttpExchange> Run<'_, E> {
                 list.complete = false;
                 continue;
             }
+            // Where the calendar is at on the server, asked before it is read, so that a change made
+            // while it is read is found by the next run; and when nothing changed since the last
+            // run read it, for a stretch that still stands for this one, it isn't read again
+            // (#2594). A server that can't say reads it whole, as before, with nothing kept.
+            let kept = request.calendar_states.iter().find(|kept| kept.calendar == remote_id && !kept.state.is_empty());
+            let since = kept.map(|kept| kept.state.as_str());
+            let synced = match self.where_at(folder.id.as_str(), &remote_id, since, &request.calendar_places, &mut out.calendar_places).await {
+                Ok(synced) => synced,
+                Err(stop) => {
+                    out.calendars = Some(list);
+                    return Err(stop);
+                }
+            };
+            if let (Some(kept), Some((state, false))) = (kept, &synced)
+                && kept.covers(from, to)
+            {
+                out.events.push(EventsDownload {
+                    account: request.account,
+                    email: request.email.clone(),
+                    calendar: remote_id.clone(),
+                    from,
+                    to,
+                    complete: true,
+                    unchanged: true,
+                    ..Default::default()
+                });
+                // (Read for the stretch it was read for: a day on, it is read again. With where it
+                // was asked from, which it stands on, #3027 review.)
+                out.calendar_states.push(mailcraft_model::sync::EwsCalendarState { state: state.clone(), ..kept.clone() });
+                out.calendars_unchanged_since.push(kept.clone());
+                continue;
+            }
             let known: &[String] = request.series.iter().find(|ask| ask.calendar == remote_id).map(|ask| ask.series.as_slice()).unwrap_or_default();
             match self.read_events(folder, &remote_id, from, to, mailbox.is_some(), known, &mut room).await {
                 Ok(mut download) => {
                     download.account = request.account;
                     download.email = request.email.clone();
+                    if let Some((state, _)) = synced.filter(|_| download.complete) {
+                        out.calendar_states.push(mailcraft_model::sync::EwsCalendarState { calendar: remote_id.clone(), state, from, to });
+                    }
                     out.events.push(download);
                 }
                 Err(Asked::Stop(stop)) => {
@@ -523,6 +614,31 @@ impl<E: HttpExchange> Run<'_, E> {
                 });
                 continue;
             }
+            // As a calendar is (#2594): where the folder is at, asked before it is read; and when
+            // nothing in it changed since it was last read, a list that changes nothing here (the
+            // folder's name and rights are still taken from it). It stays at the position it was
+            // asked from, though the server gives a new one with every answer: that is kept in
+            // the mailbox, which would be another, to be saved, after each run that found nothing
+            // (#3027 review).
+            let kept = request.contact_states.iter().find(|kept| kept.folder == book.id && !kept.state.is_empty());
+            let since = kept.map(|kept| kept.state.as_str());
+            let synced = self.where_at(folder.id.as_str(), &book.id, since, &request.contact_places, &mut out.contact_places).await?;
+            if let (Some(kept), Some((_, false))) = (kept, &synced) {
+                // (With the position it was asked from: taken in only while the folder is still
+                // there, #3027 review.)
+                out.contacts_unchanged_since.push(kept.clone());
+                out.contacts.push(ContactsDownload {
+                    account: request.account,
+                    email: request.email.clone(),
+                    complete: false,
+                    contacts: Vec::new(),
+                    folder: Some(book),
+                    delta: kept.state.clone(),
+                    read_at: request.read_at,
+                    ..Default::default()
+                });
+                continue;
+            }
             match self.read_book(folder, mailbox, &mut room).await {
                 Ok((contacts, complete)) => out.contacts.push(ContactsDownload {
                     account: request.account,
@@ -531,6 +647,8 @@ impl<E: HttpExchange> Run<'_, E> {
                     contacts,
                     folder: Some(book),
                     read_at: request.read_at,
+                    // (Kept only with a whole list: one cut short is read again next time.)
+                    delta: synced.filter(|_| whole_books && complete).map(|(state, _)| state).unwrap_or_default(),
                     ..Default::default()
                 }),
                 Err(Asked::Stop(stop)) => return Err(Asked::Stop(stop)),
@@ -1489,6 +1607,10 @@ mod rules_tests;
 #[cfg(test)]
 #[path = "contact_notes_tests.rs"]
 mod contact_notes_tests;
+
+#[cfg(test)]
+#[path = "directory_changes_tests.rs"]
+mod changes_tests;
 
 #[cfg(test)]
 #[path = "contact_address_tests.rs"]

@@ -1017,6 +1017,10 @@ pub struct Compose {
     /// is closed. Never read from a file: only [`Session::run`] sets it.
     #[serde(skip)]
     pub owner_changed: bool,
+    /// An agent or a script started this message (#1584). Save Draft keeps that on the draft, so
+    /// opening it later still leaves the original. Never read from a file.
+    #[serde(skip)]
+    pub agent_started: bool,
     /// It is in Drafts only because it was saved in the background (`compose.saveDraft` with
     /// `background`) and wasn't a draft when it was opened (#286): closing it with `discard`
     /// (Don't Save) takes that copy out of Drafts again. A draft opened from Drafts never is.
@@ -1197,6 +1201,8 @@ pub struct Prefs {
     pub default_reminder: Option<u32>,
     /// Put the original message under a reply.
     pub quote_on_reply: bool,
+    /// Put a reply's or forward's HTML original straight into the body as editable text.
+    pub edit_original: bool,
     /// Typing `* `, `- `, `1. ` or `1) ` at the start of a paragraph of an HTML message starts a
     /// list (#973; `compose.type` with `autoList`, which only the keyboard sends).
     pub auto_lists: bool,
@@ -1327,6 +1333,7 @@ impl Default for Prefs {
             read_delay: 0,
             default_reminder: Some(15),
             quote_on_reply: true,
+            edit_original: false,
             auto_lists: true,
             auto_capitalize: true,
             preview_lines: 1,
@@ -1654,6 +1661,15 @@ pub struct Session {
     /// Who the owner sent mail to, as of the revision, opening and message count it was counted
     /// at (`cmd::compose::suggest`, #1803). In memory only.
     pub(crate) send_counts: std::sync::Mutex<Option<((u64, u64, usize), std::sync::Arc<crate::cmd::compose::SendCounts>)>>,
+    /// Where each Exchange server account's calendars were read up to, by the version of the
+    /// mailbox they were read into (its opening, and the undo or redo that put it in place:
+    /// [`Session::openings`], [`Session::restored`]) and the account's address
+    /// (`cmd::ews_directory`, #2594): a calendar the server says nothing changed in since isn't
+    /// read again. In memory only.
+    pub(crate) ews_calendar_states: HashMap<Id, ((u64, u64), String, Vec<mailcraft_model::sync::EwsCalendarState>)>,
+    /// Where each Exchange server was when last asked about an account's calendars and contacts
+    /// folders (`cmd::ews_directory`, #2594). In memory only.
+    pub(crate) ews_places: HashMap<Id, crate::cmd::ews_directory::Places>,
     /// What the walks that count the changes waiting to go to each account's server found, chunk by
     /// chunk of the messages (`cmd::graph_up::message_changes`, #2594). In memory only.
     pub(crate) walk_memo: crate::cmd::graph_up::WalkMemo,
@@ -1758,6 +1774,10 @@ pub struct Session {
     /// Set while a command an agent asked for runs (with what the owner allowed it): what the
     /// command did is checked against that ([`crate::agent`]), and undone when it oversteps.
     pub agent: Option<Vec<crate::agent::Class>>,
+    /// A script is running commands (the CLI). A compose opened then is marked as started by an
+    /// agent or a script, so opening the draft later leaves the original (#1584). Never saved.
+    /// Not an agent: the CLI still runs as the owner, without an agent's allow list.
+    pub scripted: bool,
     /// The appointments, contacts and tasks the owner is changing in the window and hasn't saved,
     /// set by the window while an agent's command runs: a command that takes one away is undone,
     /// as the owner wasn't asked about it (#494). Never saved.
@@ -2154,6 +2174,8 @@ impl Session {
             dav_wanted: std::sync::Mutex::default(),
             told_held: std::sync::Mutex::default(),
             send_counts: std::sync::Mutex::default(),
+            ews_calendar_states: HashMap::new(),
+            ews_places: HashMap::new(),
             walk_memo: Default::default(),
             compose: None,
             composing: Vec::new(),
@@ -2189,6 +2211,7 @@ impl Session {
             jmap_read: Default::default(),
             jmap_calendars_read: Default::default(),
             agent: None,
+            scripted: false,
             owner_changing: Vec::new(),
             only_shown: None,
             saving: Saving::Asked,

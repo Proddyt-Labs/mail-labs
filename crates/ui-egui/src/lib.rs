@@ -2362,6 +2362,17 @@ pub struct MailApp {
     pub(crate) advanced_search_held: Option<advanced_search::Panel>,
     /// Whether the title bar had room for the search box when it was last drawn.
     pub(crate) search_box_shown: bool,
+    /// Compose ids already offered to Edit original on open, so a refusal is not tried every frame.
+    pub(crate) quote_auto_edited: std::collections::HashSet<u64>,
+    /// Compose ids the owner opened (Reply, Forward, a draft): only those fold the original in
+    /// when Edit the original is on. An agent or a script leaves the original as it is.
+    pub(crate) quote_owner_opened: std::collections::HashSet<u64>,
+    /// Compose ids an agent or a script started: opening one later still leaves the original,
+    /// so a later `compose.set` of the body cannot wipe it.
+    pub(crate) quote_agent_started: std::collections::HashSet<u64>,
+    /// Draft ids an agent or a script started: closing and opening one later still leaves the
+    /// original, even though the compose id is new.
+    pub(crate) quote_agent_drafts: std::collections::HashSet<Id>,
     /// The message being written whose body takes the keyboard back at its next frame (after a
     /// ribbon button or a dialog changed its text), by its id (#286).
     pub(crate) body_focus_wanted: Option<u64>,
@@ -2633,6 +2644,15 @@ pub struct MailApp {
     ews_run_trouble: bool,
     /// Whether the Exchange server run under way told the owner of something (#1834 review).
     ews_run_said: bool,
+    /// The Exchange run under way only goes up, or reads the Inbox and the folder on screen because
+    /// its server said there is new mail: called off to go up first, it starts again as the same
+    /// kind of run, not a whole one (#2594).
+    ews_run_marks: (bool, bool),
+    /// The round's marks the Exchange run under way took when it was handed over (only goes up,
+    /// light), whether or not it went by them: a run of every folder while a change to the calendar
+    /// or the contacts waits to go up takes them too, and they go back as they were if it never
+    /// goes (#3027 review).
+    ews_run_took: (bool, bool),
     /// Whether the Exchange server run under way reads every folder, and so the folder on screen
     /// next ([`ews_folder_look`]); a light run, an Inbox pass or a run that only goes up does not.
     ews_run_follows: bool,
@@ -2930,6 +2950,10 @@ impl MailApp {
             advanced_search: None,
             advanced_search_held: None,
             search_box_shown: false,
+            quote_auto_edited: Default::default(),
+            quote_owner_opened: Default::default(),
+            quote_agent_started: Default::default(),
+            quote_agent_drafts: Default::default(),
             body_focus_wanted: None,
             recipient_focus_wanted: None,
             signature_focus_wanted: false,
@@ -3037,6 +3061,8 @@ impl MailApp {
             ews_run_trouble: false,
             ews_run_said: false,
             ews_run_follows: false,
+            ews_run_marks: (false, false),
+            ews_run_took: (false, false),
             ews_run_stopped: false,
             sync_password: None,
             sync_password_kept: false,
@@ -3787,6 +3813,11 @@ impl MailApp {
         let signature = self.session.signature_edit.as_ref().map(|e| e.signature.name.clone());
         let signature_change = signature_files::before_command(self, id, &params);
         signature_files::prepare(self);
+        // Closing saves first, then takes the compose away: mark an agent's message now so that
+        // save keeps the draft as one an agent started (#1584).
+        if mailcraft_engine::cmd::compose::leaves(id) {
+            self.mark_agent_composes_before_close(id, &params);
+        }
         let r = self.session.run(id, &params);
         if r.is_ok() {
             signature_files::after_command(self, id, &params, signature_change);
@@ -3814,6 +3845,12 @@ impl MailApp {
                 if id == "file.new" || self.session.mailbox_place() != was_open {
                     self.forget_refused_documents();
                 }
+                // Draft ids belong to the mailbox they were saved in. Two mailboxes with no
+                // path both have none, so this cannot wait on the path (#1584).
+                self.quote_auto_edited.clear();
+                self.quote_owner_opened.clear();
+                self.quote_agent_started.clear();
+                self.quote_agent_drafts.clear();
             }
         }
         self.drop_secrets_if_replaced();
@@ -3985,7 +4022,58 @@ impl MailApp {
             self.ui.tab = if composing { "Home".into() } else { "Message".into() };
             self.ui.backstage = false;
         }
+        // Keep the draft ids of messages an agent or a script started, so closing and opening
+        // the draft later still leaves the original (#1584).
+        if r.is_ok() {
+            let drafts: Vec<Id> =
+                self.quote_agent_started.iter().filter_map(|&compose| self.session.composing_by_id(compose).and_then(|c| c.draft)).collect();
+            self.quote_agent_drafts.extend(drafts);
+        }
+        // Only a reply or forward the owner opened folds the original in on open (#1584).
+        // One an agent or a script started stays unfolded even if the owner later opens it.
+        if r.is_ok()
+            && matches!(id, "mail.reply" | "mail.replyAll" | "mail.replyAndDelete" | "mail.forward" | "mail.editDraft")
+            && let Ok(answer) = &r
+            && let Some(compose) = answer.get("compose").and_then(Value::as_u64)
+        {
+            self.quote_owner_opened.retain(|&kept| self.session.composing_by_id(kept).is_some());
+            self.quote_agent_started.retain(|&kept| self.session.composing_by_id(kept).is_some());
+            let agent_draft = answer
+                .get("draft")
+                .and_then(Value::as_u64)
+                .is_some_and(|d| self.quote_agent_drafts.contains(&d) || self.session.mailbox.message(d).is_some_and(|m| m.agent_started));
+            if self.driven || self.session.agent.is_some() || agent_draft {
+                self.mark_agent_compose(compose);
+            } else if !self.quote_agent_started.contains(&compose) {
+                self.quote_owner_opened.insert(compose);
+            }
+        }
         r
+    }
+
+    /// Remember that `compose` was started by an agent or a script, on the message being written
+    /// and, once it is saved, on the draft (#1584).
+    fn mark_agent_compose(&mut self, compose: u64) {
+        self.quote_agent_started.insert(compose);
+        if let Some(c) = self.session.composing_by_id_mut(compose) {
+            c.agent_started = true;
+        }
+        if let Some(draft) = self.session.composing_by_id(compose).and_then(|c| c.draft) {
+            self.quote_agent_drafts.insert(draft);
+        }
+    }
+
+    /// Before a command that closes messages being written: those an agent started keep that
+    /// mark, so Save Draft on the way out writes it on the draft (#1584).
+    fn mark_agent_composes_before_close(&mut self, id: &str, params: &Value) {
+        let closing: Vec<u64> = mailcraft_engine::cmd::compose::closed_by(&self.session, id, params)
+            .iter()
+            .filter(|c| c.agent_started || self.quote_agent_started.contains(&c.id))
+            .map(|c| c.id)
+            .collect();
+        for compose in closing {
+            self.mark_agent_compose(compose);
+        }
     }
 
     /// Open a message from outside the message list (a task, a contact's recent mail): in Mail, in

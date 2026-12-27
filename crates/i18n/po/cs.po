@@ -6627,6 +6627,12 @@ msgid "Edit task"
 msgstr "Upravit úkol"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Edit the original message in replies and forwards as part of my text"
+msgstr "Upravovat původní zprávu v odpovědích a přeposláních jako součást mého textu"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "Edit this rule"
@@ -10092,6 +10098,12 @@ msgstr "Nechat MailCraft po zavření okna běžet kvůli poště a připomenut�
 #, fuzzy
 msgid "Keep Rule on Server"
 msgstr "Uchovávat pravidlo na serveru"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Keep Style"
+msgstr "Ponechat styl"
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -15546,6 +15558,18 @@ msgstr "Vložte nebo napište HTML podpisu"
 msgid "Paste takes no parameters: it puts what was copied or cut where a time is picked"
 msgstr "Vložit nepřijímá žádné parametry: umístí zkopírované nebo vyjmuté tam, kde je zvolen čas"
 
+#. command label
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "Pasted Look"
+msgstr "Vzhled vloženého textu"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Pasted text has a look of its own."
+msgstr "Vložený text má vlastní vzhled."
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -16734,6 +16758,12 @@ msgstr "Odebrat sdílenou poštovní schránku"
 #, fuzzy
 msgid "Remove Sign-ins"
 msgstr "Odebrat přihlášení"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Remove Style"
+msgstr "Odebrat styl"
 
 #. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
@@ -27866,6 +27896,12 @@ msgid "a picture is at most {mb} MB"
 msgstr "obrázek smí mít nejvýše {mb} MB"
 
 #. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "a picture of the original would be left out"
+msgstr "obrázek původní zprávy by byl vynechán"
+
+#. what a command says
 #: crates/engine/src/cmd/react.rs
 #, fuzzy
 msgid "a reaction can't be sent to a draft or to mail you wrote"
@@ -29509,6 +29545,12 @@ msgstr "není co vrátit"
 msgid "nothing to undo in the message"
 msgstr "ve zprávě není co vrátit"
 
+#. why a command can't run
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "nothing was pasted with a look of its own"
+msgstr "nic s vlastním vzhledem nebylo vloženo"
+
 #. interface
 #: crates/ui-egui/src/reminders.rs
 #, fuzzy
@@ -30875,8 +30917,8 @@ msgstr "zpráva takový obrázek neobsahuje"
 msgid "the message has too many recipients"
 msgstr "zpráva má příliš mnoho příjemců"
 
-#. why a command can't run
-#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs
+#. what a command says, why a command can't run
+#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
 msgid "the message is plain text; switch it to HTML first"
 msgstr "zpráva je prostý text; nejprve ji přepněte na HTML"
@@ -30892,6 +30934,12 @@ msgstr "zpráva není zašifrována"
 #, fuzzy
 msgid "the message waits to be downloaded again from its server; an attachment can be removed once it has come"
 msgstr "zpráva čeká na opětovné stažení ze svého serveru; přílohu lze odebrat, až dorazí"
+
+#. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "the message was already edited"
+msgstr "zpráva už byla upravena"
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs

@@ -62,6 +62,56 @@ impl std::fmt::Debug for ItemsPage {
     }
 }
 
+/// `SyncFolderItems` for a calendar or contacts folder, asking only how many of its items changed
+/// since a state, by their ids ([MS-OXWSSYNC]): what a run reads of those folders is read by
+/// `FindItem` and `GetItem`, and this says whether there is anything to read again (#2594).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChangesSince {
+    folder: String,
+    state: String,
+}
+
+/// One page of [`ChangesSince`]: the state to go on from, whether it reaches the last change, and
+/// how many changes of any kind it holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// The state to go on from.
+    pub state: String,
+    /// The page reaches the last change the server has (`IncludesLastItemInRange`).
+    pub last: bool,
+    /// How many changes the page holds.
+    pub changes: usize,
+}
+
+impl ChangesSince {
+    /// The changes of `folder` (its server id) since `state` (empty: from its start).
+    pub fn new(folder: &str, state: &str) -> Self {
+        Self { folder: folder.to_owned(), state: state.to_owned() }
+    }
+
+    /// The operation: the items' ids alone, as many changes as a page may hold.
+    pub fn element(&self) -> Element {
+        let shape = Element::new("m:ItemShape").child(Element::new("t:BaseShape").text("IdOnly"));
+        let folder = Element::new("m:SyncFolderId").child(Element::new("t:FolderId").attr("Id", &self.folder));
+        let mut operation = Element::new("m:SyncFolderItems").child(shape).child(folder);
+        if !self.state.is_empty() {
+            operation = operation.child(Element::new("m:SyncState").text(&self.state));
+        }
+        operation.child(Element::new("m:MaxChangesReturned").text(&MAX_PAGE.to_string())).child(Element::new("m:SyncScope").text("NormalItems"))
+    }
+
+    /// The server's answer: a state it no longer knows is [`Error::Server`], as any refusal.
+    pub fn answer(&self, reply: &Reply) -> Result<Changed, Error> {
+        let messages = reply.messages("SyncFolderItems")?;
+        let [message] = messages.as_slice() else { return Err(Error::Unexpected) };
+        let node = message.ok()?;
+        let state = node.child_in(MESSAGES, "SyncState").map(|n| n.text.trim().to_owned()).filter(|s| !s.is_empty()).ok_or(Error::Unexpected)?;
+        let last = node.child_in(MESSAGES, "IncludesLastItemInRange").is_none_or(|n| n.text.trim() != "false");
+        let changes = node.child_in(MESSAGES, "Changes").map_or(0, |changes| changes.children.iter().filter(|c| *c.namespace == *TYPES).count());
+        Ok(Changed { state, last, changes })
+    }
+}
+
 /// The request `FindItem` for a folder, with all of an item's properties.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FindItems {

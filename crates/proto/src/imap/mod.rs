@@ -31,7 +31,7 @@ use std::io::{Read, Write};
 use parse::{Piece, Status, StatusLine, Value};
 pub use utf7::{decode_utf7, encode_utf7};
 
-use crate::line::Wire;
+use crate::line::{Line, Skip, Wire};
 use crate::{FAILURE_ANSWER, MAX_LINE, MAX_LITERAL, ProtoError, Secrets, for_trace, oauthbearer, tidy, xoauth2};
 use mailcraft_i18n::{Arg, Text, said};
 
@@ -135,9 +135,11 @@ pub struct Imap<S> {
     text_cap: usize,
     /// Literal bytes still allowed in the current batched body fetch.
     body_batch_left: Option<usize>,
-    /// Untagged lines too long to take are read past instead of ending the session, for the
-    /// current command alone (a Gmail search, #911); `skipped` says one was.
-    skip_long: bool,
+    /// Untagged lines matching this predicate that are too long to take are read past instead of
+    /// ending the session, for the current command alone (a Gmail search, #911, and SELECT/EXAMINE
+    /// flag lists, whose `* FLAGS` or `* OK [PERMANENTFLAGS …]` line can exceed 64 KB on mailboxes
+    /// with many custom keywords); `skipped` says one was.
+    skip_long: Option<fn(&[u8]) -> Skip>,
     skipped: bool,
     /// The tag of the IDLE command the server is waiting in, if it is ([`Imap::idle_begin`]).
     idle_tag: Option<String>,
@@ -584,6 +586,30 @@ fn is_set(set: &str) -> bool {
     !set.is_empty() && set.len() <= MAX_QUOTED && set.bytes().all(|b| b.is_ascii_digit() || matches!(b, b':' | b',' | b'*'))
 }
 
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn is_untagged(line: &[u8]) -> Skip {
+    let Some(rest) = line.strip_prefix(b"* ") else { return Skip::Never };
+    let word_end = rest.iter().position(|b| *b == b' ').unwrap_or(rest.len());
+    if Status::parse(&String::from_utf8_lossy(rest.get(..word_end).unwrap_or(&[]))).is_some() { Skip::Status } else { Skip::Data }
+}
+
+/// Flag-list lines in a SELECT/EXAMINE response whose contents MailCraft does not use: only these
+/// may be skipped when longer than [`MAX_LINE`](crate::MAX_LINE), so `UIDVALIDITY`, `UIDNEXT`, and
+/// `EXISTS` are never silently dropped.
+fn is_select_flags(line: &[u8]) -> Skip {
+    let Some(rest) = line.strip_prefix(b"* ") else { return Skip::Never };
+    if starts_with_ignore_ascii_case(rest, b"FLAGS ") || starts_with_ignore_ascii_case(rest, b"FLAGS(") {
+        Skip::Data
+    } else if starts_with_ignore_ascii_case(rest, b"OK [PERMANENTFLAGS ") || starts_with_ignore_ascii_case(rest, b"OK [PERMANENTFLAGS(") {
+        Skip::Status
+    } else {
+        Skip::Never
+    }
+}
+
 /// A flag or keyword: `\Seen`, `$Forwarded`.
 fn is_flag(flag: &str) -> bool {
     let word = flag.strip_prefix('\\').unwrap_or(flag);
@@ -804,7 +830,7 @@ impl<S: Read + Write> Imap<S> {
             response_cap: MAX_RESPONSES,
             text_cap: MAX_COMMAND_TEXT,
             body_batch_left: None,
-            skip_long: false,
+            skip_long: None,
             skipped: false,
             idle_tag: None,
             go_ahead: Vec::new(),
@@ -1098,10 +1124,20 @@ impl<S: Read + Write> Imap<S> {
     }
 
     /// EXAMINE (read-only) or SELECT.
+    ///
+    /// Over-long `* FLAGS` and `* OK [PERMANENTFLAGS …]` lines — which can exceed
+    /// [`MAX_LINE`](crate::MAX_LINE) on mailboxes with many custom keywords — are read past
+    /// (within the command's byte cap) so the mailbox can still be opened without ever skipping
+    /// `UIDVALIDITY`, `UIDNEXT`, or `EXISTS`.
     pub fn select(&mut self, raw_name: &str, read_only: bool) -> Result<Selected, ProtoError> {
         self.selected = Selected::default();
         let command = Command::new(if read_only { "EXAMINE" } else { "SELECT" }).string(raw_name.as_bytes());
-        self.run(command, &mut ignore)?;
+        self.skip_long = Some(is_select_flags);
+        self.skipped = false;
+        let answer = self.run(command, &mut ignore);
+        self.skip_long = None;
+        self.skipped = false;
+        answer?;
         Ok(self.selected.clone())
     }
 
@@ -1403,7 +1439,8 @@ impl<S: Read + Write> Imap<S> {
         let mut found = BTreeSet::new();
         // Messages marked as deleted aren't shown, so they aren't asked about either.
         let command = Command::new("UID SEARCH UID").arg(set).arg("UNDELETED X-GM-RAW").string(query.as_bytes());
-        (self.skip_long, self.skipped) = (true, false);
+        self.skip_long = Some(is_untagged);
+        self.skipped = false;
         let answer = self.run(command, &mut |values| {
             if values.first().and_then(Value::atom).is_some_and(|word| word.eq_ignore_ascii_case("SEARCH")) {
                 let uids = values.iter().skip(1).filter_map(Value::number).filter(|uid| *uid != 0);
@@ -1416,7 +1453,7 @@ impl<S: Read + Write> Imap<S> {
             }
         });
         let skipped = std::mem::take(&mut self.skipped);
-        self.skip_long = false;
+        self.skip_long = None;
         answer?;
         // An answer too long to read is no answer: the session goes on without it.
         if skipped {
@@ -1630,24 +1667,30 @@ impl<S: Read + Write> Imap<S> {
     }
 
     /// A line of the server's text, counted against what one command may take.
-    fn read_text(&mut self) -> Result<Vec<u8>, ProtoError> {
+    fn read_text(&mut self, allow_skip: bool) -> Result<Vec<u8>, ProtoError> {
         loop {
-            let line = if self.skip_long { self.wire.read_line_or_skip()? } else { Some(self.wire.read_line()?) };
-            let Some(line) = line else {
-                self.skipped = true;
-                self.text_seen = self.text_seen.saturating_add(crate::MAX_LINE);
-                if self.text_seen > self.text_cap {
-                    return Err(ProtoError::Protocol(said!("the server sent too much in answer to one command")));
-                }
-                continue;
+            let line = match self.skip_long {
+                Some(can_skip) if allow_skip => self.wire.read_line_or_skip(can_skip)?,
+                _ => Line::Complete(self.wire.read_line()?),
             };
-            self.text_seen = self.text_seen.saturating_add(line.len()).saturating_add(2);
-            return Ok(line);
+            match line {
+                Line::Complete(line) => {
+                    self.text_seen = self.text_seen.saturating_add(line.len()).saturating_add(2);
+                    return Ok(line);
+                }
+                Line::Skipped(dropped) => {
+                    self.skipped = true;
+                    self.text_seen = self.text_seen.saturating_add(dropped);
+                    if self.text_seen > self.text_cap {
+                        return Err(ProtoError::Protocol(said!("the server sent too much in answer to one command")));
+                    }
+                }
+            }
         }
     }
 
     fn read_response(&mut self) -> Result<Response, ProtoError> {
-        let line = self.read_text()?;
+        let line = self.read_text(true)?;
         if log::log_enabled!(log::Level::Trace) {
             log::trace!("S: {}", for_trace(&self.secrets.hide(&String::from_utf8_lossy(&line))));
         }
@@ -1699,7 +1742,7 @@ impl<S: Read + Write> Imap<S> {
             log::trace!("S: ({size} bytes)");
             pieces.push(Piece::Text(text));
             pieces.push(Piece::Literal(literal));
-            text = self.read_text()?;
+            text = self.read_text(false)?;
             text_bytes = text_bytes.saturating_add(text.len());
             if text_bytes > MAX_TEXT {
                 return Err(ProtoError::Protocol(said!("the server's response is too long")));

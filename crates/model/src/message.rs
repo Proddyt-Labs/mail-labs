@@ -397,6 +397,10 @@ pub struct Message {
     /// Sending rebuilds the message in its chosen format; this flag never becomes a MIME header.
     #[serde(skip_serializing_if = "is_false")]
     pub draft_plain: bool,
+    /// A draft an agent or a script started (#1584). Opening it later leaves the original as it
+    /// was carried, even after a restart. Never a MIME header, and never set from mail that comes in.
+    #[serde(skip_serializing_if = "is_false")]
+    pub agent_started: bool,
     pub pinned: bool,
     /// Its snooze (#949): when it comes back and where it came from; once it has come back, the
     /// mark it wears until opened. `None` for a message never snoozed.

@@ -590,9 +590,9 @@ fn img_parts(attrs: &str) -> Option<(String, ImgRef)> {
             }
         }
         match name.as_str() {
-            "src" => src = Some(value),
+            "src" if src.is_none() => src = Some(mailcraft_html::unescape(&value)),
             "width" => img.width = value.trim().parse().ok(),
-            "alt" => img.alt = value.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"),
+            "alt" => img.alt = mailcraft_html::unescape(&value),
             _ => {}
         }
     }

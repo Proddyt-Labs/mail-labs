@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 
 use crate::contact_sync::{
-    ContactChange, ContactChangeKind, ContactField, ContactFolder, ContactResult, FolderOwner, MAX_CONTACT_CHANGES, MAX_CONTACT_FOLDERS, wait_after,
+    ContactChange, ContactChangeKind, ContactField, ContactFolder, ContactResult, EWS_CONTACT_READER, EWS_CONTACTS_STAND, FolderOwner,
+    MAX_CONTACT_CHANGES, MAX_CONTACT_FOLDERS, wait_after,
 };
 use crate::{Account, Contact, Id, Labeled, Mailbox, Origin};
 
@@ -849,4 +850,24 @@ fn a_kept_entry_is_held_out_by_two_when_the_server_lets_two_places_go_at_once() 
     keep_graph_overflow(&mut fresh, &old);
     let held = hold_graph_overflow(&fresh, &old, sent);
     assert_eq!(numbers(&held), ["+1 555 0101", "+1 555 0102", "+1 555 0103"], "the mobile number doesn't go back");
+}
+
+/// What read an Exchange server's folder, and when, is kept in the mailbox file (#3027 review): a
+/// file from before it opens, and its folder doesn't stand as read; and a file with more in a
+/// folder than this version knows, as this one is to an older version, opens too.
+#[test]
+fn a_folder_from_an_older_or_a_newer_file_opens() {
+    let old: ContactFolder = serde_json::from_str(r#"{"id": 7, "account": 3, "name": "Contacts", "delta": "S1"}"#).unwrap();
+    assert_eq!((old.delta.as_str(), old.read_as, old.read_at), ("S1", 0, 0));
+    assert!(!old.read_stands(0) && !old.read_stands(1_000));
+    let read = ContactFolder { read_as: EWS_CONTACT_READER, read_at: 1_000, ..old.clone() }.tidied().unwrap();
+    assert!(read.read_stands(1_000) && read.read_stands(1_000 + EWS_CONTACTS_STAND - 1));
+    assert!(!read.read_stands(1_000 + EWS_CONTACTS_STAND) && !read.read_stands(999));
+    let text = serde_json::to_string(&read).unwrap();
+    assert!(text.contains(r#""readAs":1,"readAt":1000"#), "{text}");
+    assert_eq!(serde_json::from_str::<ContactFolder>(&text).unwrap(), read);
+    let newer = text.replacen('{', r#"{"kept by a later version": {"a": [1]}, "#, 1);
+    assert_eq!(serde_json::from_str::<ContactFolder>(&newer).unwrap(), read);
+    // A folder that has neither (of every other kind of account) is written as before.
+    assert!(!serde_json::to_string(&old).unwrap().contains("read"));
 }

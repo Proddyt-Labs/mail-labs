@@ -683,6 +683,19 @@ fn pictures_of_a_draft_come_back_in_their_places() {
 }
 
 #[test]
+fn a_cid_src_is_read_with_its_character_references_decoded() {
+    let html = "<img src=\"cid:a&amp;b\" alt=\"A &amp; B\">";
+    let mut seen = None;
+    let _ = from_quote_with_pictures(html, &mut |img| {
+        seen = Some(img.clone());
+        None
+    });
+    let img = seen.expect("the cid picture");
+    assert_eq!(img.cid, "a&b");
+    assert_eq!(img.alt, "A & B");
+}
+
+#[test]
 fn only_pictures_claimed_and_never_a_stray_object_character() {
     let html = format!(
         "<div>a{}b<img src=\"https://x.example/p.png\">c<IMG SRC='CID:q@x' width=5>d<imgx src=\"cid:q@x\"></div>",

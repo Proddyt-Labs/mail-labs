@@ -441,6 +441,17 @@ impl Style {
         self
     }
 
+    /// Whether the text has a look of its own (bold, italic, underline, a colour, a highlight, a
+    /// font or a size). A link is where the text leads, not a look.
+    pub fn has_look(&self) -> bool {
+        self.bold || self.italic || self.underline || self.color.is_some() || self.highlight.is_some() || self.font.is_some() || self.size.is_some()
+    }
+
+    /// The same text written plainly, as the rest of the message is: only the link stays.
+    pub fn without_look(self) -> Style {
+        Style { link: self.link, ..Style::default() }
+    }
+
     /// No formatting at all.
     pub fn is_plain(&self) -> bool {
         *self == Style::default()
@@ -565,6 +576,25 @@ pub struct CellText {
 }
 
 impl PastedTable {
+    /// Whether a cell has a background or text with a look of its own ([`Style::has_look`]).
+    pub fn has_look(&self) -> bool {
+        self.rows.iter().flatten().any(|cell| cell.background.is_some() || cell.lines.iter().flatten().any(|piece| piece.style.has_look()))
+    }
+
+    /// The table with no cell background and every cell's text written plainly
+    /// ([`Style::without_look`]): links keep their addresses, and the grid stays. (A background goes with the text colour, or pale text on a dark cell would leave dark
+    /// text on it.)
+    pub fn without_look(&self) -> Self {
+        let mut table = self.clone();
+        for cell in table.rows.iter_mut().flatten() {
+            cell.background = None;
+            for piece in cell.lines.iter_mut().flatten() {
+                piece.style = std::mem::take(&mut piece.style).without_look();
+            }
+        }
+        table
+    }
+
     /// What this table costs against [`MAX_CHARS`] when rich text keeps it: its grid and the
     /// bytes of its cells.
     pub fn size(&self) -> usize {
@@ -1020,6 +1050,22 @@ impl Paragraph {
         let b = self.split_at(to);
         for run in self.runs.iter_mut().take(b).skip(a) {
             f(&mut run.style);
+        }
+        self.normalize();
+    }
+
+    /// The tables between two offsets, their cells' text written plainly.
+    fn plain_tables(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let a = self.split_at(from);
+        let b = self.split_at(to);
+        for run in self.runs.iter_mut().take(b).skip(a) {
+            let plain = run.table.as_ref().filter(|t| t.has_look()).map(|t| std::sync::Arc::new(t.without_look()));
+            if plain.is_some() {
+                run.table = plain;
+            }
         }
         self.normalize();
     }
@@ -1651,6 +1697,26 @@ impl RichText {
             p.normalize();
         }
         self.paragraphs.drain(pa + 1..=pb.min(self.paragraphs.len().saturating_sub(1)));
+        Ok(())
+    }
+
+    /// Whether some text here has a look of its own ([`Style::has_look`]: bold, italic, underline,
+    /// a colour, a highlight, a font or a size), or a table a cell background. A link alone is not one.
+    pub fn has_look(&self) -> bool {
+        self.paragraphs.iter().flat_map(|p| &p.runs).any(|run| match &run.table {
+            Some(table) => table.has_look(),
+            None => run.picture.is_none() && run.style.has_look(),
+        })
+    }
+
+    /// Take the look off the cells of every table `[from, to)` touches ([`PastedTable::without_look`]):
+    /// no background, the text written plainly; links, the cells, their lines and the grid stay.
+    pub fn plain_tables(&mut self, from: usize, to: usize) -> Result<(), ModelError> {
+        for (i, a, b) in self.pieces(from, to)? {
+            if let Some(p) = self.paragraphs.get_mut(i) {
+                p.plain_tables(a, b);
+            }
+        }
         Ok(())
     }
 

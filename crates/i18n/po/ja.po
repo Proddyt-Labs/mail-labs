@@ -6612,6 +6612,12 @@ msgid "Edit task"
 msgstr "タスクの編集"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Edit the original message in replies and forwards as part of my text"
+msgstr "返信と転送で元のメッセージを自分の本文の一部として編集する"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "Edit this rule"
@@ -10049,6 +10055,12 @@ msgstr "ウィンドウを閉じても、メールとアラームのために Ma
 #, fuzzy
 msgid "Keep Rule on Server"
 msgstr "ルールをサーバーに保持"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Keep Style"
+msgstr "スタイルを保持"
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -15495,6 +15507,18 @@ msgstr "署名の HTML を貼り付けるか入力"
 msgid "Paste takes no parameters: it puts what was copied or cut where a time is picked"
 msgstr "貼り付けにパラメーターは不要です: コピーまたは切り取ったものを、日時を選んだ場所に置きます"
 
+#. command label
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "Pasted Look"
+msgstr "貼り付けた書式"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Pasted text has a look of its own."
+msgstr "貼り付けたテキストには独自の書式があります。"
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -16681,6 +16705,12 @@ msgstr "共有メールボックスの削除"
 #, fuzzy
 msgid "Remove Sign-ins"
 msgstr "サインインを削除"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Remove Style"
+msgstr "スタイルを削除"
 
 #. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
@@ -27737,6 +27767,12 @@ msgid "a picture is at most {mb} MB"
 msgstr "画像は最大 {mb} MB までです"
 
 #. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "a picture of the original would be left out"
+msgstr "元のメッセージの画像が除外されます"
+
+#. what a command says
 #: crates/engine/src/cmd/react.rs
 #, fuzzy
 msgid "a reaction can't be sent to a draft or to mail you wrote"
@@ -29367,6 +29403,12 @@ msgstr "元に戻す操作はありません"
 msgid "nothing to undo in the message"
 msgstr "メッセージ内に元に戻す操作はありません"
 
+#. why a command can't run
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "nothing was pasted with a look of its own"
+msgstr "独自の書式を持つものは貼り付けられていません"
+
 #. interface
 #: crates/ui-egui/src/reminders.rs
 #, fuzzy
@@ -30731,8 +30773,8 @@ msgstr "メッセージにそのような画像はありません"
 msgid "the message has too many recipients"
 msgstr "メッセージの受信者が多すぎます"
 
-#. why a command can't run
-#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs
+#. what a command says, why a command can't run
+#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
 msgid "the message is plain text; switch it to HTML first"
 msgstr "メッセージはテキスト形式です。先に HTML 形式に切り替えてください"
@@ -30748,6 +30790,12 @@ msgstr "メッセージは暗号化されていません"
 #, fuzzy
 msgid "the message waits to be downloaded again from its server; an attachment can be removed once it has come"
 msgstr "メッセージはサーバーからの再ダウンロードを待っています。届いた後で添付ファイルを削除できます"
+
+#. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "the message was already edited"
+msgstr "メッセージはすでに編集されています"
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs

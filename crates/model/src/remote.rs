@@ -464,6 +464,11 @@ pub struct EventsDownload {
     /// shown as such ([`crate::Rights::FreeBusy`]).
     #[serde(skip_serializing_if = "is_false")]
     pub free_busy: bool,
+    /// The server said nothing in the calendar changed since it was last read whole (#2594): the
+    /// stretch counts as read, and nothing here is changed or removed for it. `events` and `gone`
+    /// are empty.
+    #[serde(skip_serializing_if = "is_false")]
+    pub unchanged: bool,
 }
 
 impl EventsDownload {

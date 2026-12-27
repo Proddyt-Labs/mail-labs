@@ -6620,6 +6620,12 @@ msgid "Edit task"
 msgstr "დავალების რედაქტირება"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Edit the original message in replies and forwards as part of my text"
+msgstr "პასუხებსა და გადაგზავნებში საწყისი წერილის ჩემი ტექსტის ნაწილად რედაქტირება"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "Edit this rule"
@@ -10071,6 +10077,12 @@ msgstr "ფანჯრის დახურვისას MailCraft ფოს
 #, fuzzy
 msgid "Keep Rule on Server"
 msgstr "წესის სერვერზე შენახვა"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Keep Style"
+msgstr "სტილის შენარჩუნება"
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -15521,6 +15533,18 @@ msgstr "ჩასვით ან დაწერეთ ხელმოწერ
 msgid "Paste takes no parameters: it puts what was copied or cut where a time is picked"
 msgstr "ჩასმა პარამეტრებს არ იღებს: დაკოპირებულს ან ამოჭრილს სვამს იქ, სადაც დროა არჩეული"
 
+#. command label
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "Pasted Look"
+msgstr "ჩასმული ტექსტის სახე"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Pasted text has a look of its own."
+msgstr "ჩასმულ ტექსტს საკუთარი სახე აქვს."
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -16708,6 +16732,12 @@ msgstr "საერთო საფოსტო ყუთის წაშლა
 #, fuzzy
 msgid "Remove Sign-ins"
 msgstr "შესვლების წაშლა"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Remove Style"
+msgstr "სტილის მოცილება"
 
 #. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
@@ -27804,6 +27834,12 @@ msgid "a picture is at most {mb} MB"
 msgstr "სურათი მაქსიმუმ {mb} მბ შეიძლება იყოს"
 
 #. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "a picture of the original would be left out"
+msgstr "თავდაპირველი შეტყობინების სურათი გამოტოვებული იქნებოდა"
+
+#. what a command says
 #: crates/engine/src/cmd/react.rs
 #, fuzzy
 msgid "a reaction can't be sent to a draft or to mail you wrote"
@@ -29441,6 +29477,12 @@ msgstr "დასაბრუნებელი არაფერია"
 msgid "nothing to undo in the message"
 msgstr "წერილში დასაბრუნებელი არაფერია"
 
+#. why a command can't run
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "nothing was pasted with a look of its own"
+msgstr "საკუთარი სახის მქონე არაფერი ჩასმულა"
+
 #. interface
 #: crates/ui-egui/src/reminders.rs
 #, fuzzy
@@ -30806,8 +30848,8 @@ msgstr "წერილში ასეთი სურათი არ არ�
 msgid "the message has too many recipients"
 msgstr "წერილს ზედმეტად ბევრი მიმღები ჰყავს"
 
-#. why a command can't run
-#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs
+#. what a command says, why a command can't run
+#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
 msgid "the message is plain text; switch it to HTML first"
 msgstr "წერილი უბრალო ტექსტია; ჯერ HTML-ზე გადართეთ"
@@ -30823,6 +30865,12 @@ msgstr "წერილი დაშიფრული არ არის"
 #, fuzzy
 msgid "the message waits to be downloaded again from its server; an attachment can be removed once it has come"
 msgstr "წერილი ელოდება სერვერიდან ხელახლა ჩამოტვირთვას; დანართის წაშლა შესაძლებელი იქნება მისი მოსვლის შემდეგ"
+
+#. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "the message was already edited"
+msgstr "შეტყობინება უკვე დარედაქტირებულია"
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs

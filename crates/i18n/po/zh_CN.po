@@ -6610,6 +6610,12 @@ msgid "Edit task"
 msgstr "编辑任务"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Edit the original message in replies and forwards as part of my text"
+msgstr "在回复和转发中将原始邮件作为我的正文的一部分编辑"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "Edit this rule"
@@ -10045,6 +10051,12 @@ msgstr "关闭窗口后，MailCraft 会继续运行以收取邮件和提醒。�
 #, fuzzy
 msgid "Keep Rule on Server"
 msgstr "在服务器上保留规则"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Keep Style"
+msgstr "保留样式"
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -15489,6 +15501,18 @@ msgstr "粘贴或编写签名的 HTML"
 msgid "Paste takes no parameters: it puts what was copied or cut where a time is picked"
 msgstr "粘贴不接受参数：它将复制或剪切的内容放到选定的时间"
 
+#. command label
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "Pasted Look"
+msgstr "粘贴的样式"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Pasted text has a look of its own."
+msgstr "粘贴的文本带有自己的样式。"
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -16673,6 +16697,12 @@ msgstr "移除共享邮箱"
 #, fuzzy
 msgid "Remove Sign-ins"
 msgstr "移除登录信息"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Remove Style"
+msgstr "移除样式"
 
 #. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
@@ -27731,6 +27761,12 @@ msgid "a picture is at most {mb} MB"
 msgstr "图片最大为 {mb} MB"
 
 #. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "a picture of the original would be left out"
+msgstr "原始邮件中的一张图片会被略去"
+
+#. what a command says
 #: crates/engine/src/cmd/react.rs
 #, fuzzy
 msgid "a reaction can't be sent to a draft or to mail you wrote"
@@ -29362,6 +29398,12 @@ msgstr "没有可撤销的操作"
 msgid "nothing to undo in the message"
 msgstr "邮件中没有可撤销的操作"
 
+#. why a command can't run
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "nothing was pasted with a look of its own"
+msgstr "没有粘贴带有自身样式的内容"
+
 #. interface
 #: crates/ui-egui/src/reminders.rs
 #, fuzzy
@@ -30726,8 +30768,8 @@ msgstr "邮件中没有这张图片"
 msgid "the message has too many recipients"
 msgstr "该邮件的收件人太多"
 
-#. why a command can't run
-#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs
+#. what a command says, why a command can't run
+#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
 msgid "the message is plain text; switch it to HTML first"
 msgstr "此邮件为纯文本格式；请先切换为 HTML"
@@ -30743,6 +30785,12 @@ msgstr "邮件未加密"
 #, fuzzy
 msgid "the message waits to be downloaded again from its server; an attachment can be removed once it has come"
 msgstr "邮件正在等待从其服务器重新下载；下载完成后才能删除附件"
+
+#. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "the message was already edited"
+msgstr "邮件已被编辑"
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs

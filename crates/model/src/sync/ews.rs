@@ -117,6 +117,38 @@ pub struct EwsFolderState {
     pub state: String,
 }
 
+/// Where one calendar of an Exchange server account was read up to (#2594): the server's sync
+/// state of its items once it was read, and the stretch it was read for. While the server says
+/// nothing in it changed since, and the stretch asked for lies within it and starts less than a
+/// day later, it isn't read again.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EwsCalendarState {
+    /// The calendar, as its download names it (empty: the account's main one).
+    pub calendar: String,
+    /// The sync state: opaque.
+    pub state: String,
+    /// The stretch it was read for (Unix seconds, UTC).
+    pub from: i64,
+    pub to: i64,
+}
+
+impl std::fmt::Debug for EwsCalendarState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EwsCalendarState").field("from", &self.from).field("to", &self.to).finish()
+    }
+}
+
+impl EwsCalendarState {
+    /// Whether a calendar read for this stretch may stand for a read of `from..to` now: that
+    /// stretch lies within this one (a day further on was never read, #3027 review), and starts
+    /// less than a day after it (the stretch a Send/Receive reads moves a day at a time).
+    pub fn covers(&self, from: i64, to: i64) -> bool {
+        const DAY: i64 = 86_400;
+        from >= self.from && from.saturating_sub(self.from) < DAY && to <= self.to
+    }
+}
+
 /// Where an Exchange server run reads its calendar and address books ([`EwsMailRequest::directory`]).
 ///
 /// The calendar is read for a stretch of time; the contacts are read whole. What was changed here
@@ -173,6 +205,23 @@ pub struct EwsDirectoryRequest {
     /// to a new contact is found again.
     #[serde(skip_serializing_if = "is_zero")]
     pub read_at: i64,
+    /// Where each calendar was read up to by the last run that read it (#2594): one the server
+    /// says nothing changed in since isn't read again ([`EwsCalendarState::covers`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calendar_states: Vec<EwsCalendarState>,
+    /// Where each contacts folder was read up to (its [`crate::contact_sync::ContactFolder::delta`],
+    /// the folder named as its download names it: empty for the main one): one the server says
+    /// nothing changed in since isn't read again (#2594).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub contact_states: Vec<EwsFolderState>,
+    /// Where the server was when it was last asked about each calendar and each contacts folder
+    /// (named as `calendar_states` and `contact_states` name them): one that isn't in those is
+    /// read whatever changed in it, and where it is at now is asked from here, not by going
+    /// through everything in it from the start. Nothing is said of what was read (#3027 review).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calendar_places: Vec<EwsFolderState>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub contact_places: Vec<EwsFolderState>,
 }
 
 fn is_zero(value: &i64) -> bool {
@@ -227,6 +276,27 @@ pub struct EwsDirectoryResult {
     /// How the run signed in, `basic` or `ntlm`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub signed_in_with: String,
+    /// Where each calendar it read, or found unchanged, is read up to now (#2594).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calendar_states: Vec<EwsCalendarState>,
+    /// Where each calendar found unchanged was asked from (its [`EwsDirectoryRequest::calendar_states`]
+    /// entry, as it was asked with): what the server said of it is taken in only while that is still
+    /// where the calendar is read up to here (#3027 review).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calendars_unchanged_since: Vec<EwsCalendarState>,
+    /// Where each contacts folder found unchanged was asked from (its
+    /// [`EwsDirectoryRequest::contact_states`], the folder named as its download names it): what
+    /// the server said of it is taken in only while the folder is still at that position
+    /// (#3027 review).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub contacts_unchanged_since: Vec<EwsFolderState>,
+    /// Where the server is now with each calendar and contacts folder asked about, for the next
+    /// request ([`EwsDirectoryRequest::calendar_places`], [`EwsDirectoryRequest::contact_places`]);
+    /// an empty state for one it wouldn't answer for from where it was asked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calendar_places: Vec<EwsFolderState>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub contact_places: Vec<EwsFolderState>,
 }
 
 impl EwsDirectoryResult {
@@ -263,6 +333,25 @@ impl EwsDirectoryResult {
         }
         if folders.values().any(|n| *n > crate::contact_sync::MAX_CONTACT_FOLDERS) {
             return Err(TOO_MANY);
+        }
+        for states in [&self.calendar_states, &self.calendars_unchanged_since] {
+            if states.len() > crate::remote::MAX_REMOTE_CALENDARS
+                || states.iter().any(|c| c.calendar.len() > MAX_EWS_ID || c.state.is_empty() || !state_ok(&c.state))
+            {
+                return Err(TOO_MANY);
+            }
+        }
+        if self.contacts_unchanged_since.len() > crate::contact_sync::MAX_CONTACT_FOLDERS
+            || self.contacts_unchanged_since.iter().any(|c| c.folder.len() > MAX_EWS_ID || c.state.is_empty() || !state_ok(&c.state))
+        {
+            return Err(TOO_MANY);
+        }
+        for (places, most) in
+            [(&self.calendar_places, crate::remote::MAX_REMOTE_CALENDARS), (&self.contact_places, crate::contact_sync::MAX_CONTACT_FOLDERS)]
+        {
+            if places.len() > most || places.iter().any(|c| c.folder.len() > MAX_EWS_ID || !state_ok(&c.state)) {
+                return Err(TOO_MANY);
+            }
         }
         // (One run reads one owner's books, and no more of them than a folder listing may hold.)
         if self.contact_listed.len() > 1 || self.contact_listed.iter().any(|p| p.books.len() > crate::contact_sync::MAX_CONTACT_FOLDERS) {

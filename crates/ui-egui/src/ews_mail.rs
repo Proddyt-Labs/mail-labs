@@ -324,10 +324,37 @@ impl MailApp {
             self.archive_failed.remove(&account);
         }
         let inbox_pass = p.get("inboxPass").and_then(Value::as_bool).unwrap_or(false);
-        let light = p.get("light").and_then(Value::as_bool).unwrap_or(false);
-        let params = json!({"account": account, "background": quiet, "inboxPass": inbox_pass, "light": light});
-        let request = self.session.run("sync.ewsRequest", &params).map_err(|e| e.to_string())?;
+        // (A light look at the folder on screen, `crate::ews_folder_look`.)
+        let look = p.get("light").and_then(Value::as_bool).unwrap_or(false);
+        // A run nobody asked for that was started only to tell the server what changed here reads
+        // nothing, and one its server's news of new mail started reads the Inbox and the folder on
+        // screen ([`mailcraft_engine::sync_driver::RoundDriver::light_next`]): not every folder, the
+        // calendar and the contacts again for each message moved or arriving (#2594). (Each mark
+        // is taken once the run has started, so that it is not left for a run the owner asks
+        // for, nor lost with a run that doesn't start. With both, the news wins: a run called off
+        // to go up first keeps its mark, and news that came meanwhile is read. And while a change
+        // to the calendar or the contacts waits to go up, which only a run of every folder takes,
+        // neither: the run reads every folder, as before, #3027 review.)
+        let marked = |marks: &std::collections::HashSet<Id>| quiet && !inbox_pass && marks.contains(&account);
+        let (light_marked, push_marked) = (marked(&self.session.driver.round.light_next), marked(&self.session.driver.round.push_only_next));
+        let changes_due = (light_marked || push_marked) && mailcraft_engine::cmd::ews_directory::directory_changes_due(&self.session, account);
+        let light_next = light_marked && !changes_due;
+        let push_only = push_marked && !look && !light_next && !changes_due;
+        let light = look || light_next;
+        let params = json!({"account": account, "background": quiet, "inboxPass": inbox_pass, "light": light, "pushOnly": push_only});
+        let request = match self.session.run("sync.ewsRequest", &params) {
+            Ok(request) => request,
+            // (Its folders aren't the server's yet: a run that lists them, which is a whole one.)
+            Err(_) if push_only => {
+                let params = json!({"account": account, "background": quiet, "inboxPass": inbox_pass, "light": light});
+                self.session.run("sync.ewsRequest", &params).map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let mut request: EwsMailRequest = serde_json::from_value(request).map_err(|e| e.to_string())?;
+        // (Whether it only goes up is the request's to say: one refused for folders not yet listed
+        // was asked again as a whole run, which reads every folder, #3027 review.)
+        let push_only = request.push_only;
         // A certificate a file trusts counts once the owner has confirmed the file (AU3-02).
         if self.unconfirmed {
             request.trusted.clear();
@@ -345,21 +372,53 @@ impl MailApp {
         // What it sends is marked so, on disk, before it leaves (AU3-26).
         let job = EwsJob { request, secret: secret.into(), cancel: self.services.sync_cancel.clone(), on_screen: self.ews_on_screen.clone() };
         let pieces = self.hand_ews(account, job)?;
+        // (The run has started, or waits for the mailbox to be saved first: its marks are taken,
+        // and go back if that save fails, [`MailApp::ews_marks_back`], #3027 review.)
+        self.session.driver.round.light_next.remove(&account);
+        self.session.driver.round.push_only_next.remove(&account);
         (self.sync_refused, self.sync_password, self.ews_run_trouble, self.ews_run_stopped) = (false, sent, false, false);
         self.sync_password_kept = false;
         self.ews_run_said = false;
         self.ews_run_follows = follows;
+        self.ews_run_marks = (push_only, light_next);
+        self.ews_run_took = (push_marked, light_marked);
         // (Something made here while the run is under way calls it off to go up first, as a Microsoft account's does.)
         self.sync_run = Some((account, Some(self.waiting_to_go(account)), false, quiet));
         self.sync_rx = Some(MailRun::Ews { account, opening: self.session.openings(), pieces });
         // (A light look at the folder on screen is quiet: no row of Progress, no word in the status line.)
-        if light && quiet {
+        if look && quiet {
             return Ok(json!({"started": true, "account": account, "ews": true, "light": true}));
         }
         // (Send/Receive Progress: under way from now, the server's folders first.)
         self.session.sync_progress.phase(account, if inbox_pass { SyncPhase::Inbox } else { SyncPhase::Folders });
         self.session.sync_status = tl!("Sending and receiving…").to_string();
         Ok(json!({"started": true, "account": account, "ews": true}))
+    }
+
+    /// The round's marks the run of `whose` took go back for its next run: one called off to go up
+    /// first, or one that waited for the mailbox to be saved and never went (#3027 review). All it
+    /// took, not only those it went by: one that read every folder because a change to the
+    /// calendar or the contacts waited to go up leaves them as they were too. (Read, not taken:
+    /// the answer that stands in for a run that never went is still the marked run's, and read no
+    /// folder, so what File > Info says of them stays as it was. The next run sets its own,
+    /// [`MailApp::start_ews_mail`].)
+    fn put_run_marks_back(&mut self, whose: Id) {
+        let (push_only, light) = self.ews_run_took;
+        if push_only {
+            self.session.driver.round.push_only_next.insert(whose);
+        }
+        if light {
+            self.session.driver.round.light_next.insert(whose);
+        }
+    }
+
+    /// The run of `account` that waited for the mailbox to be saved ([`crate::sending`]) doesn't
+    /// go: the save failed. When it is the account's Send/Receive (not a run beside it), the
+    /// marks it took go back, as for a run that couldn't start (#3027 review).
+    pub(crate) fn ews_marks_back(&mut self, account: Id) {
+        if matches!(self.sync_rx, Some(MailRun::Ews { account: whose, .. }) if whose == account) {
+            self.put_run_marks_back(account);
+        }
     }
 
     /// What the engine said of a piece of a run of `account` that it took in: at the end of a run
@@ -479,7 +538,11 @@ impl MailApp {
                     self.folder_look_taken(saw);
                     self.ews_calendar_run_read(stretch, &said);
                     crate::alerts::downloaded(self, &said);
-                    self.note_ews_answer(account, &said, last);
+                    // (A run that only went up, or read the Inbox and the folder on screen, read
+                    // too little to say which folders can't be read: what File > Info says of
+                    // them stays as the last whole run left it, #3027 review.)
+                    let limited = self.ews_run_marks.0 || self.ews_run_marks.1;
+                    self.note_ews_answer(account, &said, last && !limited);
                     // (A read is judged as the engine judges it: a change the server refused is
                     // said, but doesn't make the read a failed one, #1834 review. These are the
                     // first run's own: a run beside it keeps its own, `crate::ews_push_lane`.)
@@ -521,6 +584,7 @@ impl MailApp {
             // Called off for something else (a shared mailbox's first read): it goes on after.
             if let Some((whose, _, true, quiet)) = self.sync_run.take() {
                 self.session.driver.round.queue.push_front((whose, quiet));
+                self.put_run_marks_back(whose);
             }
             if std::mem::take(&mut self.sync_refused) {
                 self.ews_password_refused(account);

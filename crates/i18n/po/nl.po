@@ -6425,6 +6425,12 @@ msgid "Edit task"
 msgstr "Taak bewerken"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Edit the original message in replies and forwards as part of my text"
+msgstr "Oorspronkelijk bericht in antwoorden en doorgestuurde berichten bewerken als onderdeel van mijn tekst"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "Edit this rule"
@@ -9762,6 +9768,12 @@ msgstr "Laat MailCraft doorlopen voor e-mail en herinneringen wanneer u het vens
 #: crates/engine/src/cmd/rules.rs
 msgid "Keep Rule on Server"
 msgstr "Regel op de server bewaren"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Keep Style"
+msgstr "Stijl behouden"
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -15097,6 +15109,18 @@ msgstr "Plak of schrijf de HTML van de handtekening"
 msgid "Paste takes no parameters: it puts what was copied or cut where a time is picked"
 msgstr "Plakken neemt geen parameters: het zet wat gekopieerd of geknipt is op de gekozen tijd"
 
+#. command label
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "Pasted Look"
+msgstr "Opmaak van geplakte tekst"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Pasted text has a look of its own."
+msgstr "Geplakte tekst heeft een eigen opmaak."
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -16242,6 +16266,12 @@ msgstr "Gedeeld postvak verwijderen"
 #, fuzzy
 msgid "Remove Sign-ins"
 msgstr "Aanmeldingen verwijderen"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Remove Style"
+msgstr "Stijl verwijderen"
 
 #. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
@@ -27152,6 +27182,12 @@ msgid "a picture is at most {mb} MB"
 msgstr "een afbeelding is maximaal {mb} MB"
 
 #. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "a picture of the original would be left out"
+msgstr "een afbeelding van het oorspronkelijke bericht zou worden weggelaten"
+
+#. what a command says
 #: crates/engine/src/cmd/react.rs
 #, fuzzy
 msgid "a reaction can't be sent to a draft or to mail you wrote"
@@ -28787,6 +28823,12 @@ msgstr "niets om ongedaan te maken"
 msgid "nothing to undo in the message"
 msgstr "niets om ongedaan te maken in het bericht"
 
+#. why a command can't run
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "nothing was pasted with a look of its own"
+msgstr "er is niets met een eigen opmaak geplakt"
+
 #. interface
 #: crates/ui-egui/src/reminders.rs
 #, fuzzy
@@ -30148,8 +30190,8 @@ msgstr "het bericht heeft zo’n afbeelding niet"
 msgid "the message has too many recipients"
 msgstr "het bericht heeft te veel geadresseerden"
 
-#. why a command can't run
-#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs
+#. what a command says, why a command can't run
+#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
 msgid "the message is plain text; switch it to HTML first"
 msgstr "het bericht is platte tekst; zet het eerst om naar HTML"
@@ -30165,6 +30207,12 @@ msgstr "het bericht is niet versleuteld"
 #, fuzzy
 msgid "the message waits to be downloaded again from its server; an attachment can be removed once it has come"
 msgstr "het bericht wacht om opnieuw van zijn server te worden gedownload; een bijlage kan worden verwijderd zodra het is binnengekomen"
+
+#. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "the message was already edited"
+msgstr "het bericht is al bewerkt"
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs

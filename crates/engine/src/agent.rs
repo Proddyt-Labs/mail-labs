@@ -285,6 +285,7 @@ const SAFE: &[&str] = &[
     "edit.copy",
     "edit.cut",
     "edit.paste",
+    "edit.pastedLook",
     "edit.find",
     "edit.replace",
     "edit.formatPainter",

@@ -183,9 +183,19 @@ impl MailApp {
         // New mail: the account's run is queued, once.
         for id in arrived {
             // A run already waiting for this account must fetch, not only send what changed here.
-            self.session.driver.round.push_only_next.remove(&id);
+            let was_push_only = self.session.driver.round.push_only_next.remove(&id);
+            // An Exchange server account's reads the Inbox and the folder on screen, as a light
+            // look does: not every folder, the calendar and the contacts again, for each message
+            // that arrives (#2594). A whole run already waiting stays whole.
+            let exchange = self.session.mailbox.account(id).is_some_and(|a| a.kind == AccountKind::Exchange);
             if self.session.driver.round.is_queued(id) || !self.can_sync_quietly(id) {
+                if exchange && was_push_only {
+                    self.session.driver.round.light_next.insert(id);
+                }
                 continue;
+            }
+            if exchange {
+                self.session.driver.round.light_next.insert(id);
             }
             // A round that is under way keeps its rows: the account waits its turn in the queue.
             let begin = !self.session.sync_progress.running();

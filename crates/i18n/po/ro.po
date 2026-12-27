@@ -6627,6 +6627,12 @@ msgid "Edit task"
 msgstr "Editează sarcina"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Edit the original message in replies and forwards as part of my text"
+msgstr "Editați mesajul original în răspunsuri și redirecționări ca parte a textului meu"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "Edit this rule"
@@ -10090,6 +10096,12 @@ msgstr "Păstrați MailCraft în rulare pentru e-mailuri și mementouri când î
 #, fuzzy
 msgid "Keep Rule on Server"
 msgstr "Păstrare regulă pe server"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Keep Style"
+msgstr "Păstrează stilul"
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -15544,6 +15556,18 @@ msgstr "Lipiți sau scrieți codul HTML al semnăturii"
 msgid "Paste takes no parameters: it puts what was copied or cut where a time is picked"
 msgstr "Lipirea nu primește parametri: pune ce s-a copiat sau decupat acolo unde este aleasă o oră"
 
+#. command label
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "Pasted Look"
+msgstr "Aspectul textului lipit"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Pasted text has a look of its own."
+msgstr "Textul lipit are un aspect propriu."
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -16732,6 +16756,12 @@ msgstr "Eliminare cutie poștală partajată"
 #, fuzzy
 msgid "Remove Sign-ins"
 msgstr "Elimină conectările"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Remove Style"
+msgstr "Elimină stilul"
 
 #. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
@@ -27862,6 +27892,12 @@ msgid "a picture is at most {mb} MB"
 msgstr "o imagine are cel mult {mb} MB"
 
 #. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "a picture of the original would be left out"
+msgstr "o imagine din mesajul original ar fi omisă"
+
+#. what a command says
 #: crates/engine/src/cmd/react.rs
 #, fuzzy
 msgid "a reaction can't be sent to a draft or to mail you wrote"
@@ -29504,6 +29540,12 @@ msgstr "nimic de anulat"
 msgid "nothing to undo in the message"
 msgstr "nimic de anulat în mesaj"
 
+#. why a command can't run
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "nothing was pasted with a look of its own"
+msgstr "nu s-a lipit nimic cu un aspect propriu"
+
 #. interface
 #: crates/ui-egui/src/reminders.rs
 #, fuzzy
@@ -30869,8 +30911,8 @@ msgstr "mesajul nu conține o astfel de imagine"
 msgid "the message has too many recipients"
 msgstr "mesajul are prea mulți destinatari"
 
-#. why a command can't run
-#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs
+#. what a command says, why a command can't run
+#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
 msgid "the message is plain text; switch it to HTML first"
 msgstr "mesajul este text simplu; treceți-l întâi la HTML"
@@ -30886,6 +30928,12 @@ msgstr "mesajul nu este criptat"
 #, fuzzy
 msgid "the message waits to be downloaded again from its server; an attachment can be removed once it has come"
 msgstr "mesajul așteaptă să fie descărcat din nou de pe serverul său; un atașament poate fi eliminat după ce sosește"
+
+#. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "the message was already edited"
+msgstr "mesajul a fost deja editat"
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs

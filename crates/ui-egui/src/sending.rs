@@ -170,7 +170,11 @@ impl MailApp {
             match waiting {
                 Waiting::Imap(_, tx) => drop(tx.send(SyncResult { account, errors, partial: false, ..Default::default() })),
                 Waiting::Graph(_, tx) => drop(tx.send(GraphResult { account, errors, ..Default::default() })),
-                Waiting::Ews(_, tx) => drop(tx.send(EwsMailResult { account, errors, partial: false, ..Default::default() })),
+                Waiting::Ews(_, tx) => {
+                    // (The round's marks it took go back: it never started, #3027 review.)
+                    self.ews_marks_back(account);
+                    drop(tx.send(EwsMailResult { account, errors, partial: false, ..Default::default() }));
+                }
                 Waiting::Jmap(_, tx) => drop(tx.send(JmapMailResult { account, errors, partial: false, ..Default::default() })),
             }
             return;

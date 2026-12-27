@@ -67,8 +67,9 @@ fn queued_pushes_make_a_round_and_only_tell_the_server() {
     assert!(r.skip(7));
     assert!(!r.skip(7));
     assert!(!r.push_only_next.contains(&7));
+    r.light_next.insert(8);
     r.clear_lines();
-    assert!(r.push_only_next.is_empty(), "the next round reads the mail");
+    assert!(r.push_only_next.is_empty() && r.light_next.is_empty(), "the next round reads the mail");
     // One left out before its run began leaves its mark: a round of its own brings the mail too.
     r.push_only_next.insert(8);
     r.begin_round(&[8], true);
@@ -76,6 +77,24 @@ fn queued_pushes_make_a_round_and_only_tell_the_server() {
     r.push_only_next.insert(8);
     r.begin_auto_round(&[8], 1.0);
     assert!(r.push_only_next.is_empty());
+}
+
+/// A round reads each of its accounts whole: a mark left by a run that didn't start (made to only
+/// go up, or to read the Inbox and the folder on screen) is not the round's (#3027 review).
+#[test]
+fn a_round_reads_its_accounts_whole_whatever_a_run_that_didnt_start_left() {
+    for by_itself in [true, false] {
+        let mut r = RoundDriver::default();
+        r.light_next.extend([1, 3]);
+        r.push_only_next.extend([2, 3]);
+        if by_itself {
+            r.begin_auto_round(&[1, 2], 9.0)
+        } else {
+            r.begin_round(&[1, 2], true)
+        }
+        assert_eq!((r.light_next.len(), r.push_only_next.len()), (1, 1));
+        assert!(r.light_next.contains(&3) && r.push_only_next.contains(&3), "one the round leaves out keeps its own");
+    }
 }
 
 #[test]

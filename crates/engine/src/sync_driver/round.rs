@@ -49,6 +49,9 @@ pub struct RoundDriver {
     pub push_checked: f64,
     /// Accounts whose next run that nobody asked for only tells the server what changed here.
     pub push_only_next: HashSet<Id>,
+    /// Exchange server accounts whose next run that nobody asked for reads only the Inbox and the
+    /// folder on screen: their server said there is new mail (#2594).
+    pub light_next: HashSet<Id>,
     /// Per account: how much was still waiting after its last run, and when that was.
     pub push_seen: HashMap<Id, (usize, f64)>,
 }
@@ -65,6 +68,7 @@ impl RoundDriver {
         self.queue.retain(|(a, _)| !gone.contains(a));
         self.inbox_queue.retain(|(a, _)| !gone.contains(a));
         self.push_only_next.retain(|a| !gone.contains(a));
+        self.light_next.retain(|a| !gone.contains(a));
         self.push_seen.retain(|a, _| !gone.contains(a));
     }
 
@@ -73,6 +77,7 @@ impl RoundDriver {
         self.queue.clear();
         self.inbox_queue.clear();
         self.push_only_next.clear();
+        self.light_next.clear();
     }
 
     /// Whether `account` waits its turn in the round.
@@ -152,17 +157,21 @@ impl RoundDriver {
         auto_sync && minutes != 0.0 && (self.last_auto == 0.0 || now - self.last_auto >= minutes * 60_000.0)
     }
 
-    /// A round of `accounts`, in this order, begins at `now`, nobody having asked for it.
+    /// A round of `accounts`, in this order, begins at `now`, nobody having asked for it. It reads
+    /// each of them whole ([`RoundDriver::begin_round`]).
     pub fn begin_auto_round(&mut self, accounts: &[Id], now: f64) {
         self.last_auto = now;
-        // (A run that was left out before it began took no mark away: this round brings the mail.)
-        self.push_only_next.clear();
-        self.queue = accounts.iter().map(|a| (*a, true)).collect();
+        self.begin_round(accounts, true);
     }
 
-    /// A round the owner asked for: `accounts` in this order, `quiet` as the caller says.
+    /// A round the owner asked for: `accounts` in this order, `quiet` as the caller says. It reads
+    /// each of them whole: a mark that a run of theirs that didn't start left, to only go up or to
+    /// read the Inbox and the folder on screen, goes (#3027 review).
     pub fn begin_round(&mut self, accounts: &[Id], quiet: bool) {
-        self.push_only_next.clear();
+        for account in accounts {
+            self.push_only_next.remove(account);
+            self.light_next.remove(account);
+        }
         self.queue = accounts.iter().map(|a| (*a, quiet)).collect();
     }
 
@@ -189,6 +198,7 @@ impl RoundDriver {
         let was = self.is_queued(account);
         self.queue.retain(|(a, _)| *a != account);
         self.push_only_next.remove(&account);
+        self.light_next.remove(&account);
         was
     }
 }

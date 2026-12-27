@@ -1632,6 +1632,7 @@ fn reopened(s: &Session, m: &Message) -> Result<Compose, CmdError> {
         send_at: m.send_at,
         in_reply_to: m.in_reply_to.clone(),
         references: m.references.clone(),
+        agent_started: m.agent_started,
         ..Default::default()
     })
 }
@@ -2691,6 +2692,8 @@ fn save_draft(s: &mut Session, _: &Value) -> CmdResult {
     let old = c.draft.and_then(|d| s.loaded_message(d).ok().map(|m| Message::clone(&m)).or_else(|| s.mailbox.message(d).cloned()));
     let mut m = build_as(s, &c, false, old.as_ref().map(|o| o.message_id.as_str()).filter(|id| !id.is_empty()))?;
     m.draft = true;
+    // An agent or a script started it: opening the draft later still leaves the original (#1584).
+    m.agent_started = c.agent_started || old.as_ref().is_some_and(|o| o.agent_started);
     // A draft is editable state, not the outgoing plain-text representation. Keep its pictures
     // and positions without changing the format chosen by the owner. Send always uses build_as
     // with the original Compose, so draft-only pictures never leak into a plain-text send.

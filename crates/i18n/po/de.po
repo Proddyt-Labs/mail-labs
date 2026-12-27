@@ -6333,6 +6333,12 @@ msgid "Edit task"
 msgstr "Aufgabe bearbeiten"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Edit the original message in replies and forwards as part of my text"
+msgstr "Ursprüngliche Nachricht in Antworten und Weiterleitungen als Teil meines Textes bearbeiten"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "Edit this rule"
@@ -9567,6 +9573,12 @@ msgstr "MailCraft für E-Mails und Erinnerungen weiterlaufen lassen, wenn Sie da
 #, fuzzy
 msgid "Keep Rule on Server"
 msgstr "Regel auf dem Server speichern"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Keep Style"
+msgstr "Stil beibehalten"
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -14756,6 +14768,18 @@ msgstr "Füge den HTML-Code der Signatur ein oder schreibe ihn"
 msgid "Paste takes no parameters: it puts what was copied or cut where a time is picked"
 msgstr "Einfügen nimmt keine Parameter an: Es fügt das Kopierte oder Ausgeschnittene dort ein, wo eine Zeit gewählt ist"
 
+#. command label
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "Pasted Look"
+msgstr "Aussehen des Eingefügten"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Pasted text has a look of its own."
+msgstr "Der eingefügte Text hat ein eigenes Aussehen."
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -15869,6 +15893,12 @@ msgstr "Freigegebenes Postfach entfernen"
 #, fuzzy
 msgid "Remove Sign-ins"
 msgstr "Anmeldungen entfernen"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Remove Style"
+msgstr "Stil entfernen"
 
 #. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
@@ -26480,6 +26510,12 @@ msgid "a picture is at most {mb} MB"
 msgstr "Ein Bild ist höchstens {mb} MB groß"
 
 #. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "a picture of the original would be left out"
+msgstr "ein Bild der ursprünglichen Nachricht würde ausgelassen"
+
+#. what a command says
 #: crates/engine/src/cmd/react.rs
 #, fuzzy
 msgid "a reaction can't be sent to a draft or to mail you wrote"
@@ -28054,6 +28090,12 @@ msgstr "nichts rückgängig zu machen"
 msgid "nothing to undo in the message"
 msgstr "in der Nachricht ist nichts rückgängig zu machen"
 
+#. why a command can't run
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "nothing was pasted with a look of its own"
+msgstr "es wurde nichts mit eigenem Aussehen eingefügt"
+
 #. interface
 #: crates/ui-egui/src/reminders.rs
 #, fuzzy
@@ -29373,8 +29415,8 @@ msgstr "Die Nachricht enthält kein solches Bild"
 msgid "the message has too many recipients"
 msgstr "Die Nachricht hat zu viele Empfänger"
 
-#. why a command can't run
-#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs
+#. what a command says, why a command can't run
+#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
 msgid "the message is plain text; switch it to HTML first"
 msgstr "die Nachricht ist Nur-Text; stellen Sie sie zuerst auf HTML um"
@@ -29390,6 +29432,12 @@ msgstr "die Nachricht ist nicht verschlüsselt"
 #, fuzzy
 msgid "the message waits to be downloaded again from its server; an attachment can be removed once it has come"
 msgstr "die Nachricht wartet darauf, erneut von ihrem Server heruntergeladen zu werden; eine Anlage kann entfernt werden, sobald sie angekommen ist"
+
+#. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "the message was already edited"
+msgstr "die Nachricht wurde bereits bearbeitet"
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs

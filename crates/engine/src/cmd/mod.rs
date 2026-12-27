@@ -196,6 +196,8 @@ mod opened_file_tests;
 mod outgoing_own_sign_in_tests;
 #[cfg(test)]
 mod parts_cut_tests;
+#[cfg(test)]
+mod pasted_look_tests;
 mod pasted_pictures;
 #[cfg(test)]
 mod pasted_pictures_tests;

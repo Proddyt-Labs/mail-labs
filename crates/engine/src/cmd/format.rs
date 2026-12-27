@@ -102,6 +102,10 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure()
             .params(r#"{"html"?: string, "text"?: string} — over the selection; supported HTML formatting includes bold, italic, underline, font, size, colours, links, lists and a paragraph's indent and alignment. The HTML composer keeps bounded tables as selectable objects. One cell copied alone in a spreadsheet goes in as text. Tables flatten to text in plain-text messages and signatures. A plain-text message takes `text` when it comes to something, and the HTML's text otherwise. HTML that comes to no text gives way to `text`, and nothing to paste changes nothing. Web and email addresses in pasted text, or in unlinked pasted HTML, become links in HTML messages and signatures"#)
             .when_writing(needs_doc),
+        CommandSpec::new("edit.pastedLook", "Pasted Look", "Message › Clipboard", pasted_look)
+            .pure()
+            .params(r#"{"keep": bool} — what the last paste put in had a look of its own (bold, italic, underline, a colour, highlight, font or size, or a table cell's background), and nothing was edited since. `keep: false` takes that look off that text alone, as one undo step: it is written as the rest of the message is (bold, italic, underline, highlights and cell backgrounds go; colour, font and size are the message's own), and a link keeps its address, a list its bullets and a table its cells; `keep: true` leaves it and drops the offer. Answers the selection, as the edits do"#)
+            .when_writing(has_pasted_look),
         CommandSpec::new("compose.formatHtml", "HTML", "Format Text › Format", format_html).pure().when_writing(needs_compose),
         CommandSpec::new("compose.formatPlain", "Plain Text", "Format Text › Format", format_plain).pure().when_writing(needs_compose),
     ]
@@ -533,6 +537,28 @@ fn align(s: &mut Session, v: &Value) -> CmdResult {
 
 fn clear(s: &mut Session, v: &Value) -> CmdResult {
     edit(s, v, |b| b.clear_formatting())?;
+    Ok(state(s))
+}
+
+/// Enabled while the last paste put text with a look of its own into an HTML message, and nothing
+/// was edited since.
+fn has_pasted_look(s: &Session) -> Option<&'static str> {
+    match s.doc() {
+        Some((body, false)) if body.pasted_look().is_some() => None,
+        _ => Some("nothing was pasted with a look of its own"),
+    }
+}
+
+fn pasted_look(s: &mut Session, v: &Value) -> CmdResult {
+    let keep = p::bool(v, "keep").ok_or_else(|| bad("`keep` (true or false) is required"))?;
+    if let Some(why) = has_pasted_look(s) {
+        return Err(fail(why));
+    }
+    if keep {
+        doc_mut(s)?.body.keep_pasted_look();
+    } else {
+        edit(s, &json!({}), |b| b.drop_pasted_look())?;
+    }
     Ok(state(s))
 }
 

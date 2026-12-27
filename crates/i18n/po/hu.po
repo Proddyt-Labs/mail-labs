@@ -6611,6 +6611,12 @@ msgid "Edit task"
 msgstr "Feladat szerkesztése"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Edit the original message in replies and forwards as part of my text"
+msgstr "Az eredeti üzenet szerkesztése a válaszokban és a továbbításokban a saját szövegem részeként"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "Edit this rule"
@@ -10052,6 +10058,12 @@ msgstr "A MailCraft fut a levelek és emlékeztetők, amikor bezárja az ablakot
 #, fuzzy
 msgid "Keep Rule on Server"
 msgstr "Tartsd meg a szabályt a kiszolgálón"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Keep Style"
+msgstr "Stílus megtartása"
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -15498,6 +15510,18 @@ msgstr "Illessze be vagy írja be az aláírás HTML-kódját"
 msgid "Paste takes no parameters: it puts what was copied or cut where a time is picked"
 msgstr "A Beillesztés nem fogad paramétert: oda teszi a másoltat vagy kivágottat, ahol időpont van kiválasztva"
 
+#. command label
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "Pasted Look"
+msgstr "Beillesztett szöveg megjelenése"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Pasted text has a look of its own."
+msgstr "A beillesztett szövegnek saját megjelenése van."
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -16681,6 +16705,12 @@ msgstr "Megosztott postafiók eltávolítása"
 #, fuzzy
 msgid "Remove Sign-ins"
 msgstr "Bejelentkezések eltávolítása"
+
+#. interface
+#: crates/ui-egui/src/compose.rs
+#, fuzzy
+msgid "Remove Style"
+msgstr "Stílus eltávolítása"
 
 #. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
@@ -27764,6 +27794,12 @@ msgid "a picture is at most {mb} MB"
 msgstr "egy kép legfeljebb {mb} MB lehet"
 
 #. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "a picture of the original would be left out"
+msgstr "az eredeti üzenet egy képe kimaradna"
+
+#. what a command says
 #: crates/engine/src/cmd/react.rs
 #, fuzzy
 msgid "a reaction can't be sent to a draft or to mail you wrote"
@@ -29401,6 +29437,12 @@ msgstr "Nincs mit visszacsinálni."
 msgid "nothing to undo in the message"
 msgstr "nincs visszavonható művelet az üzenetben"
 
+#. why a command can't run
+#: crates/engine/src/cmd/format.rs
+#, fuzzy
+msgid "nothing was pasted with a look of its own"
+msgstr "semmi sem lett beillesztve saját megjelenéssel"
+
 #. interface
 #: crates/ui-egui/src/reminders.rs
 #, fuzzy
@@ -30766,8 +30808,8 @@ msgstr "az üzenetben nincs ilyen kép"
 msgid "the message has too many recipients"
 msgstr "Az üzenetnek túl sok címzettje van."
 
-#. why a command can't run
-#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs
+#. what a command says, why a command can't run
+#: crates/engine/src/cmd/format.rs crates/engine/src/cmd/picture.rs crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
 msgid "the message is plain text; switch it to HTML first"
 msgstr "az üzenet egyszerű szöveg. Előbb váltson HTML-formátumra."
@@ -30783,6 +30825,12 @@ msgstr "a levél nincs titkosítva"
 #, fuzzy
 msgid "the message waits to be downloaded again from its server; an attachment can be removed once it has come"
 msgstr "az üzenet arra vár, hogy újra letöltődjön a kiszolgálójáról; a melléklet eltávolítható, amint megérkezett"
+
+#. what a command says
+#: crates/engine/src/cmd/quote_edit.rs
+#, fuzzy
+msgid "the message was already edited"
+msgstr "az üzenet már szerkesztve van"
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs

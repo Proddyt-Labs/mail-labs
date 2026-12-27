@@ -221,6 +221,21 @@ fn a_mailbox_taking_the_place_of_the_open_one_stops_every_watch() {
     assert!(stop.load(Ordering::Relaxed) && !app.idle.watching(account));
 }
 
+#[test]
+fn more_mail_turns_an_exchange_accounts_waiting_push_only_run_into_a_light_one() {
+    let (mut app, _imap, ews, host) = exchange_window();
+    app.passwords.insert(ews, "hunter2".into());
+    app.idle_tick();
+    app.session.driver.round.queue.push_back((ews, true));
+    app.session.driver.round.push_only_next.insert(ews);
+    let tx = host.lock().unwrap().say[0].0.clone();
+    tx.send(IdleNote::Arrived).unwrap();
+    app.idle_tick();
+    assert_eq!(app.session.driver.round.queue.len(), 1);
+    assert!(!app.session.driver.round.push_only_next.contains(&ews));
+    assert!(app.session.driver.round.light_next.contains(&ews), "it reads the Inbox, not every folder");
+}
+
 /// The window of [`window`] with an Exchange server account as well (its server's notifications).
 fn exchange_window() -> (MailApp, Id, Id, Arc<Mutex<Host>>) {
     let (mut app, imap, host) = window();
@@ -275,6 +290,9 @@ fn news_from_an_exchange_server_queues_the_accounts_run_and_a_changed_server_or_
     tx.send(IdleNote::Arrived).unwrap();
     app.idle_tick();
     assert_eq!(app.session.driver.round.queue.iter().copied().collect::<Vec<_>>(), vec![(ews, true)]);
+    // A light run (the Inbox and the folder on screen): new mail doesn't read every folder, the
+    // calendar and the contacts again (#2594).
+    assert!(app.session.driver.round.light_next.contains(&ews));
     // A changed password alone is a new watch, so is a changed server, and so is a changed certificate.
     app.passwords.insert(ews, "other".into());
     app.idle_tick();
