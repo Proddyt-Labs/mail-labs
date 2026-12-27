@@ -59,7 +59,7 @@ pub(crate) fn install(services: &mut Services, ctx: &egui::Context, hook: Option
 /// One watch, until it ends: what it hears goes to the window, and wakes it.
 async fn listen(job: JmapJob, hook: Option<Rc<Hook>>, ctx: egui::Context, tx: Sender<IdleNote>) {
     let JmapJob { request, secret, cancel } = job;
-    let host = Browser { email: request.email.clone(), session: request.session.clone(), typed: secret, hook, cancel: cancel.clone() };
+    let host = Browser { email: request.email.clone(), session: request.session.clone(), typed: secret.to_string(), hook, cancel: cancel.clone() };
     let mut note = |note: IdleNote| {
         let _ = tx.send(note);
         ctx.request_repaint();

@@ -163,7 +163,9 @@ fn a_remembered_address_is_found_again_in_the_store_after_a_restart() {
     assert!(again.subscription_needs_address(id), "until the store has been read");
     // The background read of the store (what `secret_read` brings) is stood in for.
     let name = again.session.mailbox.calendar(id).unwrap().subscription.as_ref().unwrap().secret_name(id);
-    again.secret_cache.insert(name, store.get(&again.session.mailbox.calendar(id).unwrap().subscription.as_ref().unwrap().secret_name(id)).unwrap());
+    again
+        .secret_cache
+        .insert(name, store.get(&again.session.mailbox.calendar(id).unwrap().subscription.as_ref().unwrap().secret_name(id)).unwrap().into());
     assert!(!again.subscription_needs_address(id));
     looks(&mut again);
     assert_eq!(asked.lock().unwrap().as_slice(), [(id, ADDRESS.to_string(), String::new())]);
@@ -317,7 +319,7 @@ fn turning_remembering_off_keeps_the_addresses_already_read_for_the_session() {
     let (mut again, asked_again, _) = window(Some(&store), true);
     again.session = Session::at(mailbox, NOW + 7_200, 0);
     let name = again.session.mailbox.calendar(id).unwrap().subscription.as_ref().unwrap().secret_name(id);
-    again.secret_cache.insert(name.clone(), ADDRESS.to_string());
+    again.secret_cache.insert(name.clone(), ADDRESS.into());
     again.ui.remembered_keys.push(name.clone());
     assert!(!again.subscription_needs_address(id));
     again.execute("ui.rememberSignIn", json!({"value": false})).unwrap();

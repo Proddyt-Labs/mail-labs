@@ -1,0 +1,71 @@
+# The Windows programs as a release builds them (unsigned), held against the security baseline
+# (docs/casa-requirements.md): Control Flow Guard, and no library taken from the program's own
+# folder, tried with planted ones (packaging/ci/planted-dll.ps1). When what decides it changes, and
+# weekly on main (a new version of a dependency may load a library by a new name).
+name: Windows hardening
+
+on:
+  schedule:
+    - cron: '41 4 * * 4'
+  pull_request:
+    paths:
+      - 'packaging/windows/**'
+      - 'packaging/ci/planted-dll.ps1'
+      - 'apps/mailcraft/build.rs'
+      - 'apps/mailcraft-cli/build.rs'
+      - '.github/workflows/windows-hardening.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-hardening-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  planted:
+    name: Planted libraries (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, target: x86_64-pc-windows-msvc }
+          - { arch: x86, target: i686-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no releases; pinned by hash) # zizmor: ignore[ref-version-mismatch]
+        with:
+          toolchain: 1.98.1
+          targets: ${{ matrix.target }}
+      - name: Build as a release does
+        shell: pwsh
+        run: ./packaging/windows/package.ps1 -Arch ${{ matrix.arch }} -BuildOnly
+      # (The last release's program, to tell what this build broke from what the runner can't do.)
+      - name: Try planted libraries
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $released = Join-Path $env:RUNNER_TEMP 'released'
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern '*-windows-${{ matrix.arch }}-portable.zip' --dir $released
+          if ($LASTEXITCODE) { throw 'the last release could not be downloaded' }
+          Expand-Archive "$released/*.zip" "$released/files"
+          $program = Get-ChildItem "$released/files" -Recurse -Filter mailcraft.exe | Select-Object -First 1
+          ./packaging/ci/planted-dll.ps1 -Bin target/${{ matrix.target }}/release -Released $program.DirectoryName
+      - name: Control Flow Guard and the import flag
+        if: always()
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+          foreach ($p in 'mailcraft.exe', 'mailcraft-cli.exe') {
+            $out = & $dumpbin.FullName /headers /loadconfig "target/${{ matrix.target }}/release/$p" | Out-String
+            if ($out -notmatch 'Control Flow Guard') { throw "${p}: no Control Flow Guard" }
+            if ($out -notmatch '(?m)^\s+0*800 Dependent Load Flag') { throw "${p}: imports aren't limited to System32" }
+            $n = [regex]::Match($out, '([0-9A-F]+) Guard CF function count').Groups[1].Value
+            Write-Output "ok ${p}: Control Flow Guard, $([Convert]::ToInt32("0$n", 16)) functions in its table"
+          }

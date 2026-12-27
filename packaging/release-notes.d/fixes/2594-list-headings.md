@@ -1,1 +1,0 @@
-- In a large folder, the message list is built a little faster when shown in groups by date ([#2594](https://github.com/UCSLabs/mailcraft/issues/2594)).

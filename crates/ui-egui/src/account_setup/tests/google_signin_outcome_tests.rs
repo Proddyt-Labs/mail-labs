@@ -19,8 +19,8 @@ fn google_app() -> MailApp {
 fn signed_google(email: &str, suffix: &str) -> SignedIn {
     SignedIn {
         email: email.into(),
-        access: format!("fake-access-{suffix}"),
-        refresh: format!("fake-refresh-{suffix}"),
+        access: format!("fake-access-{suffix}").into(),
+        refresh: format!("fake-refresh-{suffix}").into(),
         ..signed_in("Example Tester")
     }
 }

@@ -354,6 +354,10 @@ fn ui_close_window_says_save_or_discard_for_a_message_being_written() {
     let w = window_of(&h, compose);
     script(&mut h, "ui.closeWindow", json!({"window": w, "discard": true}));
     assert_eq!((drafts(&h, "Thrown away"), h.state().windows.len()), (0, 0));
+    // Several at once are each counted, though a window goes with its message before the next closes.
+    new_window(&mut h);
+    new_window(&mut h);
+    assert_eq!(script(&mut h, "ui.closeWindow", json!({"all": true, "discard": true})), json!({"closed": 2, "open": 0}));
 }
 
 #[test]
@@ -776,6 +780,26 @@ fn at_the_bound_an_agents_message_is_refused_and_the_owners_reading_pane_stays_t
         assert_eq!(pane(&h), Some(mine), "{command}");
     }
     assert!(text_of(&h, mine).starts_with("Mine, not saved"));
+}
+
+#[test]
+fn messages_sent_while_no_frame_is_drawn_leave_room_for_the_next() {
+    // Hidden or behind other programs, the window draws nothing between an agent's commands.
+    let mut h = window(app());
+    let message = h.state().session.mailbox.messages.values().find(|m| !m.draft).map(|m| m.id).unwrap();
+    let mut say = |command: &str, params: Value| {
+        let said = agent(h.state_mut(), command, params, Class::ALL.to_vec()).expect("answered at once");
+        assert_eq!(said["ok"], true, "{command}: {said}");
+        said["result"].clone()
+    };
+    for _ in 0..2 {
+        let written: Vec<Value> = (0..MAX_WINDOWS).map(|_| say("mail.reply", json!({"id": message}))["compose"].clone()).collect();
+        for compose in written {
+            say("compose.send", json!({"compose": compose}));
+        }
+    }
+    say("ui.openWindow", json!({"message": message}));
+    assert_eq!(h.state().windows.len(), 1);
 }
 
 #[test]

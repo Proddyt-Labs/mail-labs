@@ -110,8 +110,15 @@ impl MailApp {
         };
         let started = match (failed.is_none(), ask, &self.services.free_busy) {
             (true, Ok(ask), Some(host)) => {
-                let request = FreeBusyRequest { account: account.clone(), oauth: self.effective_oauth(oauth), refresh, access, ask };
+                let request = FreeBusyRequest {
+                    account: account.clone(),
+                    oauth: self.effective_oauth(oauth),
+                    refresh: refresh.to_string(),
+                    access: access.to_string(),
+                    ask,
+                };
                 self.free_busy.rx = Some((key.clone(), self.session.openings(), host(request)));
+                self.note_job_sign_in(crate::jobs::JobKind::FreeBusy, key.account);
                 self.free_busy.asked = self.free_busy.asked.saturating_add(1);
                 true
             }
@@ -133,7 +140,7 @@ impl MailApp {
             self.free_busy.forget();
             return;
         }
-        let result = match rx.try_recv() {
+        let mut result = match rx.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => FreeBusyResult {
@@ -145,6 +152,12 @@ impl MailApp {
         let key = key.clone();
         self.free_busy.rx = None;
         let account = key.account;
+        // Only for the sign-in the job was started with (GHSA-m8gv-9w82-whgj): what it renewed isn't
+        // kept, and a token refused was the old sign-in's, not one the account has now.
+        if !self.job_sign_in_held(crate::jobs::JobKind::FreeBusy, account) {
+            result.tokens = None;
+            result.token_refused = false;
+        }
         if result.token_refused {
             self.graph_tokens.remove(&account);
         }

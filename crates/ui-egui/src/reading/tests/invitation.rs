@@ -489,6 +489,20 @@ fn on_a_server_the_request_and_the_calendars_item_are_one_meeting() {
 
 #[test]
 fn a_meeting_the_server_has_not_brought_yet_is_asked_for_and_offers_nothing_meanwhile() {
+    // #2807: Look Again must also find "uid-december" inside the GlobalObjectId Graph returned.
+    let exchange = concat!(
+        "040000008200E00074C5B7101A82E008",
+        "0000000000000000000000000000000000000000",
+        "19000000",
+        "7643616C2D55696401000000",
+        "7569642D646563656D62657200"
+    );
+    for uid in ["uid-december", exchange] {
+        look_again(uid);
+    }
+}
+
+fn look_again(server_uid: &str) {
     // In December: far from the days the calendar keeps current by itself.
     let december = Meeting { uid: "uid-december".into(), start: "DTSTART:20261210T140000Z", end: "DTEND:20261210T150000Z", ..Default::default() };
     let (mut app, server, account) = microsoft(Vec::new());
@@ -509,10 +523,10 @@ fn a_meeting_the_server_has_not_brought_yet_is_asked_for_and_offers_nothing_mean
     assert!(round[0].ops.is_empty() && !round[0].directory);
     // It is there now. The owner asks: it comes down, and the answers are offered.
     let thursday = 1_796_911_200;
-    server.lock().unwrap().events.push(invited("g-2", "uid-december", thursday));
+    server.lock().unwrap().events.push(invited("g-2", server_uid, thursday));
     press(&mut harness, "invitationFind", request);
     harness.run_steps(8);
-    assert!(events(harness.state(), "Design review").iter().any(|e| e.uid == "uid-december"));
+    assert!(events(harness.state(), "Design review").iter().any(|e| e.uid == server_uid));
     assert!(ANSWERS.iter().all(|kind| hit(&harness, kind, request).is_some()));
     assert!(!says(&harness, "isn't on your calendar here yet"));
     assert!(server.lock().unwrap().mail.is_empty());
@@ -694,7 +708,9 @@ fn the_calendar_button_shows_the_day_and_the_option_files_the_request_away() {
     let (app, account, ids) =
         mail_app(vec![Meeting::default().mail(), Meeting { uid: "uid-other".into(), title: "Budget", ..Default::default() }.mail()]);
     let (first, second) = (ids[0], ids[1]);
-    let mut harness = window(app, (1280.0, 420.0));
+    // (Wide: the bar keeps "Calendar…" in view with a system font of any width. The panes keep a gap
+    // at each side now, so the reading pane is narrower than it was, and 1280 was at the edge of it.)
+    let mut harness = window(app, (1500.0, 420.0));
     select(&mut harness, first);
     // Unless the owner turns it on, an answered request stays where it is.
     assert!(!harness.state().session.prefs.delete_answered_requests);

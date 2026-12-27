@@ -1,1 +1,0 @@
-| 2026-12-19 | #2594: the folder and account counts are carried through the chunks of the mailbox that changed since they were counted, when mail was taken in outside a command (a run, the background fetch), rather than counted over every message again: 45 ms to 0.08 ms after one message changed in 212,000 |

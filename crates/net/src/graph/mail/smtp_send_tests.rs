@@ -82,6 +82,7 @@ fn a_personal_accounts_outbox_goes_over_smtp_and_never_through_graph() {
     let done = only(&all);
     assert_eq!(done.outcome, SendOutcome::Sent, "{:?}", all.errors);
     assert!(done.draft_left.is_empty());
+    assert!(done.filed_as.is_empty(), "the server named no Message-ID");
     let state = server.state();
     assert!(state.sent.is_empty(), "nothing sent through Graph");
     assert!(!state.mailbox.messages.contains_key(&draft), "the server's draft is gone");
@@ -383,4 +384,32 @@ fn a_draft_lookup_that_cant_be_read_leaves_the_message_waiting() {
             assert!(errors.iter().any(|e| e.contains("its draft on the server couldn't be found")), "{answer}: {errors:?}");
         }
     }
+}
+
+/// #2952 review: the Message-ID Outlook.com's server gave the message, which its copy in Sent
+/// Items has, comes back with what became of it.
+#[test]
+fn the_message_id_outlook_com_gave_comes_back_with_the_send() {
+    let server = StandIn::start().unwrap();
+    let smtp = Fake::smtp(SmtpWorld {
+        queued_as: "<AM0PR01MB1234ABCD@AM0PR01MB1234.eurprd01.prod.outlook.example> [Hostname=AM0PR01MB1234.eurprd01.prod.outlook.example]".into(),
+        ..world()
+    });
+    let all = run(&server, Some(&route(&smtp)), vec![up(message(5), "")]);
+    let done = only(&all);
+    assert_eq!(done.outcome, SendOutcome::Sent, "{:?}", all.errors);
+    assert_eq!(done.filed_as, "AM0PR01MB1234ABCD@AM0PR01MB1234.eurprd01.prod.outlook.example");
+}
+
+/// #2964 review: a message nobody is left to be sent (its Bcc recipients all had theirs) isn't
+/// given the Message-ID of the one that went before it on the same connection.
+#[test]
+fn a_message_with_nobody_left_to_send_to_does_not_take_the_message_id_of_the_one_before() {
+    let server = StandIn::start().unwrap();
+    let smtp = Fake::smtp(SmtpWorld { queued_as: "<first@outlook.example>".into(), ..world() });
+    let nobody_left = Message { to: Vec::new(), blind_sent: vec!["bea@example.net".into()], ..message(6) };
+    let all = run(&server, Some(&route(&smtp)), vec![up(message(5), ""), up(nobody_left, "")]);
+    let filed: Vec<_> = all.sent.iter().map(|d| (d.message, d.outcome.clone(), d.filed_as.as_str())).collect();
+    assert_eq!(filed, [(5, SendOutcome::Sent, "first@outlook.example"), (6, SendOutcome::Sent, "")], "{:?}", all.errors);
+    assert_eq!(smtp.world().delivered.len(), 1, "nothing was sent for the second");
 }

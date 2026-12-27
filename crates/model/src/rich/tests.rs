@@ -1087,7 +1087,7 @@ fn courier_new_is_the_one_fixed_width_font_of_the_six() {
 #[test]
 fn a_fixed_width_family_comes_back_as_courier_new() {
     let courier = courier_new();
-    for font in Font::built_fonts() {
+    for font in Built::ALL.iter().copied().map(Built::font) {
         assert_eq!(Font::from_css(&font.css()), Some(font.clone()), "{font:?}");
     }
     for first in ["Courier New", "\"Courier New\"", "monospace", "ui-monospace"] {

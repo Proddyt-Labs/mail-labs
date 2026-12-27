@@ -217,6 +217,10 @@ impl MailApp {
         }
         self.unconfirmed = true;
         self.hold_services();
+        // What its file says the servers said is nobody's word: they are asked first (#2804).
+        for a in &mut self.session.mailbox.accounts {
+            a.sign_in_waits.clear();
+        }
     }
 
     fn hold_services(&mut self) {
@@ -299,7 +303,7 @@ impl MailApp {
 
     /// Whether the open mailbox is the owner's own (held back only because two accounts have one
     /// address), not one opened from a file.
-    fn opened_own_mailbox(&self) -> bool {
+    pub(crate) fn opened_own_mailbox(&self) -> bool {
         // (The one the window started with, or the file that is.)
         self.session.openings() == 0
             || self.session.path.as_ref().is_some_and(|path| self.own_mailbox.as_deref() == Some(kept_path(&path.to_string_lossy()).as_str()))

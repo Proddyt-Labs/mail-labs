@@ -1,0 +1,1 @@
+- Inserting a damaged or hostile GIF, one whose frame claims to be far larger than the picture, no longer closes MailCraft for want of memory ([#3396](https://github.com/GITHUB_REPOSITORY/pull/3396)).

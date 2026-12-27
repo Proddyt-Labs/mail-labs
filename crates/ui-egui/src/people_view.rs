@@ -40,13 +40,14 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
     let layout = list_layout(app, ui.ctx());
     keyboard(app, ui, &layout);
     keep_picked(app);
-    let frame = egui::Frame::NONE.fill(t.surface).stroke(Stroke::new(1.0, t.border));
-    let max = (ui.available_width() - 320.0).max(260.0);
-    egui::Panel::left("people_list").default_size(320.0f32.min(max)).size_range(240.0..=max).resizable(true).frame(frame).show(ui, |ui| {
-        crate::nav::module_foot(app, ui);
+    crate::nav::restore_side_width(app, ui);
+    let side = crate::nav::side_panel(app).show_separator_line(t.pane_rule).frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
+        crate::nav::left_sheet(app, ui, &t, t.surface);
         list(app, ui, &layout);
     });
-    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.surface)).show(ui, |ui| card(app, ui, layout.total));
+    crate::nav::keep_side_width(app, ui, side.response.rect);
+    let shown = egui::CentralPanel::default().frame(crate::nav::right_frame(&t, true)).show(ui, |ui| card(app, ui, layout.total));
+    crate::nav::sheet_right(ui.painter(), shown.response.rect, &t, true);
 }
 
 /// The contacts picked together are those still there and in the list, and only while the
@@ -1137,7 +1138,7 @@ fn card_recent(app: &mut MailApp, ui: &mut Ui, c: &Contact) {
             t.text_dim,
             t.accent,
         );
-        let date = crate::dates::list_label(m.date, app.session.now(), app.session.offset_at(m.date), app.session.prefs.twelve_hour);
+        let date = crate::dates::mail_label(&app.session, m.account, m.date);
         let date_w = p.text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, &date, regular(11.0), t.text_dim).width();
         let folder = app.session.mailbox.folder(m.folder).map(|f| one_line(crate::nav::folder_name(f), 60)).unwrap_or_default();
         let folder_w = text_width(ui, &folder, regular(11.0)).min(140.0);

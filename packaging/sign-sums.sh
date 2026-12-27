@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Sign a release's SHA256SUMS.txt with MailCraft's own release key: writes SHA256SUMS.txt.sig
 # beside it (an ed25519 signature in base64, docs/releasing.md). A copy of MailCraft installs an
 # update only when this signature verifies by one of the public keys it carries.

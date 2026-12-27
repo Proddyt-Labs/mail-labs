@@ -218,7 +218,14 @@ fn a_reply_sent_after_the_run_sent_the_outbox_calls_the_read_off_and_goes_first(
     assert_eq!(app.waiting_to_go(account), 1);
     assert_eq!(app.execute("ui.sync", json!({"account": account})).unwrap()["started"], true);
     assert_eq!(jobs.lock().unwrap()[0].request.sends.iter().map(|up| up.message).collect::<Vec<_>>(), [first]);
-    let sent = vec![SendDone { message: first, outcome: SendOutcome::Sent, draft: None, draft_left: String::new(), blind_sent: Vec::new() }];
+    let sent = vec![SendDone {
+        message: first,
+        outcome: SendOutcome::Sent,
+        draft: None,
+        draft_left: String::new(),
+        blind_sent: Vec::new(),
+        filed_as: String::new(),
+    }];
     jobs.lock().unwrap()[0].tx.send(EwsMailResult { sent, ..piece(account) }).unwrap();
     app.poll_sync();
     assert!(app.syncing());

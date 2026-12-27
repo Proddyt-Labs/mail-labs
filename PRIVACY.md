@@ -19,6 +19,20 @@ send ([Problem reports](#problem-reports)).
   to, as with any mail program. Those files are protected as your other files are, by your
   operating system's user account (and its disk encryption, where you have that on). Mail travels
   between your computer and your provider only over encrypted connections.
+- **Encrypting the mailbox** is your choice (File › Info › Encryption, off unless you turn it on). Mail,
+  attachments, calendars and contacts are then encrypted on this computer, with a key kept in the
+  credential store and as a recovery key you write down. If both are lost, nobody can open the
+  mailbox, us included. Files MailCraft made beside the mailbox before that, older copies of it and
+  reports of imports, are deleted, after you are shown them. What can't be deleted, or may belong to
+  another mailbox in the same folder, stays readable, and File › Info lists it for as long as it is there.
+  If the computer stops in the middle, what is left of the unencrypted files stays readable too, until
+  you remove it in File › Info: MailCraft doesn't delete it by itself, because it can't be sure that it
+  isn't the only copy of some mail.
+  If you stop encrypting, the key stays in the credential store until you remove MailCraft's data, and
+  after that too if encrypted copies of the mailbox, or encrypted files beside one you keep, are still
+  there; the removal then names it. If only a link to an encrypted mailbox was in MailCraft's folder, the
+  mailbox and its key both stay. Settings, downloaded pictures, attachments you opened and what you export
+  aren't covered by it.
 - **Passwords and sign-in tokens** are kept in memory while the program runs. When you let the
   program remember a sign-in, the password or the refresh token goes to your operating system's
   credential store (Windows Credential Manager, the macOS keychain, or on Linux and FreeBSD the
@@ -27,7 +41,20 @@ send ([Problem reports](#problem-reports)).
   stays locked, nothing is remembered: you sign in each time the program starts, and the program
   says why. MailCraft notes the names (never the contents) of the entries it puts there in its
   settings, so that Remove MailCraft's data, and turning remembering off, can remove every one,
-  also those of mailboxes you opened earlier, and list any that could not be removed.
+  also those of mailboxes you opened earlier, and list any that could not be removed. When the
+  names themselves can't be read (their key is gone), removing the data says so.
+- **What your settings say about people**: the senders whose pictures you always download, the
+  mailbox files you opened lately, your recent searches, the words you added to the dictionary,
+  the names of the entries above. In the desktop app this part of the settings file is encrypted,
+  with a key kept in the credential store. If the store hasn't got that key any more, the encrypted
+  part is kept for when it has, and MailCraft tells you. Without a credential store, or while you
+  leave it locked, it is kept as plain text, in a file only you can read; that it is so is said only in
+  MailCraft's log. It is encrypted at the first start that finds the store open.
+- **Removing a Microsoft account**: your sign-in is deleted from this computer, but Microsoft has no
+  way for a program to take back its own token there. MailCraft offers Microsoft's page for removing
+  its access, and for a work or school account Sign out everywhere…, which asks Microsoft to end
+  every sign-in of yours, in every program and browser. Microsoft lets only an administrator of your
+  organisation allow that, once for everybody in it; until one has, it is refused.
 - **Accounts you link to GNOME on Linux**: for an account you link from GNOME Online Accounts,
   MailCraft asks GNOME for that account's mail passwords when it connects, keeps them only in
   memory, never stores them, and never asks GNOME for any sign-in token. The Flatpak build is
@@ -93,7 +120,8 @@ send ([Problem reports](#problem-reports)).
 
 ## What the program connects to, and when
 
-MailCraft connects only to these, over encrypted connections:
+MailCraft connects only to these, over encrypted connections but for what a row says goes over plain
+`http`:
 
 | What | When | What is sent |
 |---|---|---|
@@ -108,7 +136,7 @@ MailCraft connects only to these, over encrypted connections:
 | A public DNS-over-HTTPS resolver (Cloudflare, then Google) | When you press Connect while adding an account at a domain the program does not know: once for the domain's mail exchangers and twice for where its Exchange automatic setup is (the `_autodiscover._tcp` record and `autodiscover.<domain>`), and, when the exchangers name no provider the program knows, up to four times more for the DNS records that say where the domain's mail servers are (its `_imaps`, `_imap`, `_submissions` and `_submission` SRV records); and while an Exchange server account is set up | The domain of your address (the part after the @), never the mailbox name |
 | Your address's own domain, over HTTPS (`autoconfig.<domain>`, then `<domain>` at `/.well-known/autoconfig/…`) | Only when you press Connect while adding an account at a domain the program does not know and neither its mail exchangers nor its DNS records say where both its mail servers are; nothing is sent to the mail servers found until you have seen them and pressed Connect again | A request for the settings the domain publishes for mail programs, with the domain in the address and nothing else: not the mailbox name, no cookie, no sign-in |
 | Mozilla's ISP database (`autoconfig.thunderbird.net`) | Only after that, when neither the domain's DNS records nor what it publishes say where both its mail servers are | The domain of your address, and then, when its mail exchangers are in another domain (a hosting company's), that domain; never the mailbox name |
-| The web address of a picture in a message | Only when you ask for a message's pictures, for a sender or domain you chose to always download from, or for a sender in your contacts (not one an agent added, until you edit that contact) once you turn on File › Options › Download pictures in mail from people in my contacts (off unless you turn it on), and for these only mail that your own mail server, not the sender, says really came from the sender's domain; or for all mail, when you turn on File › Options › Download pictures in mail automatically | The address alone: no cookies, no referrer, no sign-in |
+| The web address of a picture in a message | Only when you ask for a message's pictures, for a sender or domain you chose to always download from, or for a sender in your contacts (not one an agent added, until you edit that contact) once you turn on File › Options › Download pictures in mail from people in my contacts (off unless you turn it on), and for these only mail that your own mail server, not the sender, says really came from the sender's domain; or for all mail, when you turn on File › Options › Download pictures in mail automatically | The address alone: no cookies, no referrer, no sign-in. An `http` address is asked for over `https`; only when no encrypted connection to that server can be made, and you then choose Download without encryption… for that message, over plain `http`, which others on the way can see and change |
 | The server of a JMAP account that stores every message encrypted and offers to fetch pictures, for a picture in a message of that account, instead of the picture's own address | When you ask for that message's pictures, as above | The picture's web address, and the account's password or access token as in the JMAP row above. That server fetches the picture, so the sender's server doesn't see your internet address; it can still tell that the message was opened. If it can't fetch one, the picture isn't downloaded at all. A message you move or copy out of the account is no longer asked for there. MailCraft knows that a server does this from the last Send/Receive that reached it: until the first one that says so, the pictures you ask for in that account are downloaded directly, as in the row for a picture's own address, and the sender's server sees your internet address |
 | The web address of a GIF you paste from Windows' emoji panel (Win + .): on Windows only, when the clipboard holds that picture's still frame as a bitmap beside HTML that is one picture at an `https://` address ending in `.gif`, in the desktop app | Only when you paste it (Ctrl+V or Paste) into a message being written (not a signature); never by itself, never on another system, and never in the browser build. The still frame is pasted at once and the GIF replaces it when it has come, so the window never waits; it is let go of after five seconds | The address alone, over HTTPS, to a public host only (never this computer or a private network, checked again for every redirect, five at most, each to HTTPS only: a redirect to a plain `http://` address is not followed): no cookies, no referrer, no sign-in. What comes back is kept only if it is a GIF of at most 5 MB; otherwise, or when the host does not answer, the still frame stays. Its server learns from which address the GIF was asked for, as with a picture of a message |
 | The address a mailing list gives for one-click unsubscribing (`List-Unsubscribe`, RFC 8058), in the desktop app | Only when you click Unsubscribe above a message from a list, or choose Unsubscribe from Their Lists for several messages, and say yes to the question; never by itself, and only for mail that your own mail server says really came from its sender's domain, with that sender's signature (DKIM) covering the unsubscribe headers, outside Junk E-mail and with no warning about its sender. A list that unsubscribes by mail gets a message from your account through your Outbox, after the same question; one that unsubscribes on a web page has it opened in your browser. Those two ways rest on your server's word for the sender's domain, not on a signature over the unsubscribe header, so the question shows where each request by mail goes and its subject (for one message, its text too), or the page's host, before anything goes; for several messages, only the requests by mail it listed are sent, and each web page is left to be opened from its own message | One request, over HTTPS, to a public address, with no redirect followed: the address the list gave (which may name you to the list, as its link would) and `List-Unsubscribe=One-Click`, nothing else: no cookies, no referrer, no sign-in |
@@ -118,6 +146,7 @@ MailCraft connects only to these, over encrypted connections:
 | Find in File › Info › Calendars and Contacts, in the desktop app | Only when you press Find (never when MailCraft is started with `MAILCRAFT_DAV=0`) | With no address typed: the domain of the account's address (nothing else of it) to a DNS-over-HTTPS resolver, for its `_caldavs._tcp` and `_carddavs._tcp` SRV and TXT records (for a provider MailCraft knows, its own calendar address instead). Then requests without your user name or password (`PROPFIND`, `OPTIONS`) to `https://<domain>/.well-known/caldav` and `/.well-known/carddav`, to your mail server, and to the hosts the SRV records name; with an address typed, to that address only. Over HTTPS only. Your user name and password go only in answer to a server's own request for them (`Basic`, or Apple's own `X-MobileMe-AuthToken` from iCloud's calendar and contacts servers), and only to an address you typed, a host your domain's SRV record names, your mail server, the known provider's own calendar and contacts server for the account, or a host you agreed to when MailCraft asked, naming it (any other host in your domain, or one a redirect leads to outside it, is asked about first, and a no sends nothing there); the password is the servers' own when you gave them one, else your mail password, and never an Exchange server account's mail password. A password you gave a server of its own goes without asking only to that server's own address; any other host, your mail server included, is asked about first. A refused password ends the search at once. Nothing is sent to Microsoft's or Google's servers this way. What was found is kept only when you press Save, and only on a server you typed, agreed to, or already had; anything found elsewhere is left out and the window says so |
 | Gravatar (`gravatar.com`), then favicon.im, then Google's favicon service (`www.google.com/s2/favicons`), for sender images | Off unless you turn on File › Options › Show sender images: then while a sender's mail is in the part of the message list on screen, or one of your contacts is in the part of People on screen (there your contacts alone, with no mail needed, so what follows about mail doesn't apply), only for the people you know (your contacts, and whoever you have written to) and the mail whose pictures you download, never for mail in Junk E-mail, and a sender's picture only for mail your mail server says really came from them (its `dmarc=pass`, or, when it gives no DMARC verdict, its `dkim=pass` for their domain's signature; on Microsoft 365, only the verdict Exchange Online writes as it takes the mail in from the internet, and also its word that the mail came from inside your own organisation and your own domain; never for mail MailCraft itself put on a server, moving or copying it there from this computer or another account, which leaves what any server said of it behind); each in turn until one has a picture, and nothing more once you turn it off (a request already on its way finishes, and what it brings is not kept) | Gravatar: a hash (SHA-256) of the sender's address. favicon.im and Google: the domain of the sender's website (`nutrient.io` for mail from `mail.nutrient.io`), never a mail provider's such as `gmail.com` or a hosting platform's such as `onmicrosoft.com`; Google's service passes the request on to its `gstatic.com`, which is told the same domain. Nothing about you: no cookies, no referrer, no sign-in. It does tell those services whose pictures you look at |
 | The certificate authority that issued a server's certificate, on Windows and macOS | When a server MailCraft connects to leaves out the intermediate certificate its own was issued by: the system fetches it from the address the certificate names, as it does for other programs (and may ask whether the certificate was revoked) | Nothing of yours: the authority learns only which of its certificates a server on the way uses |
+| Google Trust Services (`c.pki.goog`) and Let's Encrypt (`c.lencr.org`), on Android | When a server MailCraft connects to has a certificate from one of them: Android fetches the authority's list of revoked certificates, over plain `http`, the only way it is published. The list is signed, so a changed one is refused | Nothing of yours: the authority, and anybody on the way, sees that this list was asked for, which many servers share |
 | GitHub's API (`api.github.com`), to see whether a new version is out | Off unless you turn it on (the program asks once, and the switch in File › About changes it): then at most once a day; and whenever you press Check for Updates in File › About | One request for the newest release of MailCraft's repository (`GET /repos/UCSLabs/mailcraft/releases/latest`), and a second for the same under its old name (`GET /repos/UCS-Care-Group/mailcraft/releases/latest`) only while GitHub has no repository under the new one, each with nothing about you, your accounts, your mail or this computer in it, not even the version you run |
 | GitHub's release downloads (`github.com`, and `objects.githubusercontent.com` or `release-assets.githubusercontent.com`, where GitHub sends those), to download a new version | Only for a copy installed from the Windows `.msi`, the macOS app or a Linux AppImage, while the daily check is on and File › About › Install updates automatically is on (as it is unless you, or your organisation, turn it off); when a check finds a newer release | Requests for three files of that release: its list of checksums, the signature over it, and the package for your kind of computer. Nothing about you, your accounts, your mail or the version you run. The package is kept in the program's own folder, installed only when MailCraft's release signature says it is the project's own (when you press Restart to update, or when you quit), and deleted otherwise. Installing it connects to nothing |
 | The project's report relay (`mailcraft.work/api/report`), in the desktop app | Only when you press Send report (or Try again) in Help › Report a Problem; never by itself, never again by itself, and never for a script or an agent | One request, over HTTPS, with what the window showed you: the title, what you wrote, MailCraft's version and your platform, the GitHub username if you gave one, and the diagnostics if you left them ticked. No account, address, mailbox name, computer name or identifier, no cookie, no sign-in. The relay sees your IP address, as any web server does ([Problem reports](#problem-reports)) |
@@ -173,9 +202,14 @@ computer, for you, and for nothing else:
   mailbox's calendar is read before you tick it in the calendar's folder list; the address you type goes only
   to your own Microsoft servers; either is read with your own sign-in, a calendar opened by address is kept on
   this computer only, and what you may see of it is up to its owner and your organisation;
+- reading the calendar of a Microsoft 365 group (`Group.Read.All`), only once you open one by its address:
+  Microsoft has no permission for a group's calendar alone, and this one would let a program read more of your
+  organisation's groups. MailCraft reads the calendar of the group you opened with it, and changes nothing;
+- signing a work or school account out everywhere (`User.RevokeSessions.All`), only if you choose that when you
+  remove the account: it ends every sign-in of that account, in every program and on every device;
 - keeping you signed in (a refresh token, stored as described above).
 
-All of these but the Favorites are on the page of a sign-in, so that you are asked once. When
+All of these but the Favorites, a group's calendar and signing out everywhere are on the page of a sign-in, so that you are asked once. When
 Microsoft's page won't have them all, it is asked again: a personal account is never asked for the
 shared mailboxes and calendars (it has none); a page that won't have some of the permissions is asked
 again without the shared mailboxes' and calendars', then without the to-dos' and the settings' too; an
@@ -184,6 +218,7 @@ asked again for a bit less, only (for an administrator's approval) once more for
 so that signing in for mail never waits on the rest.
 The Favorites' two (`MailboxConfigItem.Read`, `Mail.ReadBasic`) are asked for by themselves, only
 when you ask for them, because an organisation may need an administrator to approve them.
+So are `Group.Read.All` and `User.RevokeSessions.All`, for the same reason; mail never waits for either.
 
 An account that signed in before MailCraft asked for all of this on one page is asked by the
 program, when it first needs one it doesn't have, in one question ("Keep in Step with Outlook", or
@@ -281,7 +316,7 @@ MailCraft account and no MailCraft server that sees your mail: nothing goes thro
 the project, and notifications are raised on the phone itself. Parts of the phone apps that are
 not in a release yet are marked "when the app is released".
 
-- **Signing in.** You sign in on Microsoft's page, in a browser tab the system opens (Custom Tabs
+- **Signing in.** To a Microsoft account you sign in on Microsoft's page, in a browser tab the system opens (Custom Tabs
   on Android; on iPhone, when that app is released, the system's own sign-in session); the app never shows you a page
   of its own for your password and never sees it. The page sends you back through a link on a
   scheme only MailCraft registers (`work.mailcraft.android` on Android), and the app checks that
@@ -290,7 +325,25 @@ not in a release yet are marked "when the app is released".
   the phone's page doesn't ask to change your To Do lists or your mailbox settings: the phone apps
   don't keep your tasks, rules, automatic replies or categories in step. The phone
   apps do not use your phone's own calendar or contacts and ask for no permission to them.
-- **Secrets.** A sign-in token is sealed with a key held in the Android Keystore (on iPhone,
+- **An account with a password.** For any other mail account (IMAP) you type your address, and the
+  password on the app's own page. When you press Continue on the address, the app looks up where
+  the mail servers are, as the desktop app does when you press Connect: for a provider it knows
+  nothing is asked, and otherwise only the part of your address after the @ goes out, to the
+  places the table above names (a public DNS-over-HTTPS resolver, the domain itself, then Mozilla's
+  ISP database), never the rest of your address. You see the servers, and can change them, before
+  the password goes anywhere. The password goes only to those two servers, your incoming and your
+  outgoing one, over an encrypted connection to a server whose certificate your phone trusts; if
+  either refuses it, or you cancel before both have taken it, it is sent no further and nothing is
+  kept. After that Send/Receive signs in with it. A password a server says is wrong is deleted from the phone, and
+  the app asks you for it again. When a server turns the sign-in away for another reason (it is
+  busy, say), or gives none, the password is kept, the app says what the server answered, and it waits
+  longer each time, up to four hours, before it tries again by itself. If the password may be the
+  reason, the app also offers to take it again. What the server answered and when is kept with
+  your mail on the phone, without the password, until a sign-in works. Removing the account deletes
+  both.
+  If you use a password manager on your phone, Android may offer to fill the password in from it or
+  to save it there; that is between you and the password manager.
+- **Secrets.** A sign-in token, or the password of a mail account, is sealed with a key held in the Android Keystore (on iPhone,
   when that app is released, the Keychain), which the system keeps outside the app's own files, and the
   sealed file sits in the app's own folder that is left out of backups. Nothing secret goes into
   the mailbox file, the settings, a log, a link or a command. Access tokens are never stored.
@@ -299,11 +352,11 @@ not in a release yet are marked "when the app is released".
   mailbox is fetched again from your provider when you set up a new phone. Uninstalling the app
   removes everything it kept.
 - **Connections.** Every connection that carries your mail, a sign-in or anything of yours is
-  encrypted (TLS). The one exception is as on the desktop: a picture you allowed whose address
-  in the message is plain `http` is fetched over plain `http`, and nothing of yours travels with
-  that request but the address. The Android app's network security config and manifest allow no
-  unencrypted traffic for the phone's own web stack (links open in the browser, which is the
-  system's), and the app trusts only the system's own certificate authorities. As built today,
+  encrypted (TLS). A picture you allowed whose address in the message is plain `http` is asked
+  for over `https`, and stays a placeholder when its server has none. The Android app's network
+  security config allows no unencrypted traffic for the phone's own web stack but two certificate
+  authorities' signed revocation lists (above; links open in the browser, which is the system's),
+  and the app trusts only the system's own certificate authorities. As built today,
   the permissions the Android app asks of the phone are to use the network and to see whether it
   is connected, how it is metered and whether Data Saver is on; to show notifications (on
   Android 13 and later asked once, after you have added an account, never at the first start);
@@ -316,9 +369,14 @@ not in a release yet are marked "when the app is released".
   The phone's proxy settings are ignored.
 - **Background checks, when the app is released.** Android runs a check about every 15 minutes
   (WorkManager) when there is a network, and iPhone, when that app is released, whenever the
-  system grants one (BGAppRefreshTask); the app also checks when you open it and when you pull the list down. A check
-  sends what waits in the Outbox and asks your own provider (Microsoft) for the headers of each
-  account's Inbox and for its calendar: the days around today, and about every quarter of an hour
+  system grants one (BGAppRefreshTask); the app also checks when you open it, when you pull the list down and, on Android, just after
+  you use a button on a notification or leave the app with a change your provider hasn't heard of (up to
+  three times then, while it still waits). While the app is open, a change you make has a check of
+  that account made within seconds; over IMAP that only tells the server of the change, unless it is a message to send. A check
+  sends what waits in the Outbox and asks your own provider for the headers of each
+  account's Inbox (of an account over IMAP, for the headers and the first 16 KB of each new
+  message in its folders, drafts included, which is the whole of a short one) and, for a Microsoft account, for its calendar: the days around today, and about
+  every quarter of an hour
   a month back and a year ahead with your contacts, your categories and your working hours, all
   read with the sign-in the account already has, and any change you made to the calendar on the
   phone goes up first. Your To Do lists and tasks are read and changed only after you allowed it
@@ -326,15 +384,15 @@ not in a release yet are marked "when the app is released".
   exists only on the phone is sent only after you said which account it goes to. While the app is
   open, the calendar and the tasks are also brought up to date every few minutes. The bodies of
   new mail within how long you keep mail offline come
-  only on a connection that is not metered (when the phone can't tell, it counts as metered). Pictures, sender images and other folders come only
-  when you open the app. The system decides when a check runs and may skip it: the app says
+  only on a connection that is not metered (when the phone can't tell, it counts as metered). Pictures, sender images and a Microsoft account's
+  other folders come only when you open the app. The system decides when a check runs and may skip it: the app says
   "Updated N min ago" and "Offline" instead of promising. The app asks for no battery exemption
   and runs no foreground service, and exact alarms are used for reminders only, never to check
   mail.
 - **Opening a message, its attachments and a search.** A message whose body isn't on the phone
-  yet is fetched whole from your own provider (Microsoft) when you open it, on any connection,
+  yet is fetched whole from your own provider when you open it, on any connection,
   attachments and all, and so is one whose attachment you open; the bodies the phone fetches by
-  itself, between checks, are those of recent mail up to the size you chose (1 MB unless you
+  itself, between checks, are those of recent mail, and of drafts, up to the size you chose (1 MB unless you
   change it), only on a connection that is not metered (when the phone can't tell, it counts as metered) and not while Data Saver is on. Search on
   the server, only when you ask for it, sends your provider the words of your search, and the
   headers of what it finds are kept on the phone until the app is next started. Nothing of this

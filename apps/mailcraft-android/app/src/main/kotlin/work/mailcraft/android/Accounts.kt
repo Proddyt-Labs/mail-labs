@@ -170,10 +170,32 @@ internal interface AccountsApi {
     fun approvalLink(email: String): String?
 
     fun cancel()
+
+    /** Where the mail servers of an address are; only its domain goes out, and only to look them up. */
+    suspend fun findServers(email: String): LookupResult
+
+    /** Adds an account with a password, once both its servers took it. */
+    suspend fun addMail(form: AddAccountState.Mail): MailResult
+
+    /** The password of an account typed again, kept once both its servers took it. */
+    suspend fun enterPassword(account: ULong, password: Typed): MailResult
+
+    /** How the last Send/Receive went, and which accounts wait for the owner; null when the core can't say. */
+    suspend fun syncState(): SyncState?
 }
 
 /** [AccountsApi] over the Rust core. What it hands the screens carries no token: the core keeps those. */
 internal class CoreAccounts(private val core: Core, private val handback: SignInHandback) : AccountsApi {
+    private val mail = CoreMailAccounts(core)
+
+    override suspend fun findServers(email: String): LookupResult = mail.find(email)
+
+    override suspend fun addMail(form: AddAccountState.Mail): MailResult = mail.add(form)
+
+    override suspend fun enterPassword(account: ULong, password: Typed): MailResult = mail.enterPassword(account, password)
+
+    override suspend fun syncState(): SyncState? = mail.syncState()
+
     override suspend fun signIn(email: String, keep: KeepChoice): SignInResult {
         // (If the system closes the app while the page is open, the next start knows this was under way.)
         // One at a time: a second is refused here and leaves the first's hand-back as it is.
@@ -259,6 +281,9 @@ internal sealed interface Notice {
 
     data object NoBrowser : Notice
 
+    /** The address was typed for another kind of account, and its mail is Microsoft's. */
+    data object UseMicrosoft : Notice
+
     class Failed(val reason: String) : Notice
 
     /** The notice in plain words; what a person can do next is in it. */
@@ -268,12 +293,34 @@ internal sealed interface Notice {
         Cancelled -> texts.t("The sign-in was cancelled.")
         OrganisationBlocks -> texts.t("Your organisation's rules (Conditional Access) don't allow MailCraft to sign you in on this phone. This is your organisation's policy, not a fault in MailCraft or in your phone. Ask the people who run your organisation's mail whether sign-in from this kind of app can be allowed.")
         NoBrowser -> texts.t("MailCraft couldn't open a browser for Microsoft's page. Install or enable a browser, then try again.")
+        UseMicrosoft -> texts.t("Microsoft has the mail of this address, so you sign in on Microsoft's page.")
         is Failed -> texts.t("The sign-in didn't go through.") + reason.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
     }
 }
 
 /** What the Add Account screen is showing. */
 internal sealed interface AddAccountState {
+    /** Back goes to the page before this one rather than out of Add Account. */
+    val hasPageBefore: Boolean get() = this is Mail || this is Form
+
+    /** The first page: which kind of account it is. */
+    data object Choice : AddAccountState
+
+    /**
+     * A mail account with a password: its address while [setup] is null, then its servers and its
+     * password. [busy] while the servers are looked for, or signed in to.
+     */
+    data class Mail(
+        val email: String = "",
+        val name: String = "",
+        val setup: SetupForm? = null,
+        val password: Typed = Typed(),
+        val showServers: Boolean = false,
+        val busy: Boolean = false,
+        val notice: String? = null,
+        val keep: KeepChoice = KeepChoice(),
+    ) : AddAccountState
+
     /** The form: the address typed (it is only a hint for Microsoft's page), and why the last try ended. */
     data class Form(val email: String = "", val notice: Notice? = null, val keep: KeepChoice = KeepChoice()) : AddAccountState
 
@@ -351,9 +398,17 @@ internal data class StatusKey(val account: ULong, val permission: PermissionKind
 
 /** Everything the account screens draw that isn't the list of accounts. */
 internal data class AccountsUi(
-    val add: AddAccountState = AddAccountState.Form(),
+    val add: AddAccountState = AddAccountState.Choice,
     val statuses: Map<StatusKey, PermissionStatus> = emptyMap(),
     val question: QuestionState? = null,
+    /** The accounts whose password the phone no longer has (their mail server refused it, say). */
+    val passwordsNeeded: Set<ULong> = emptySet(),
+    /** What the mail server of one of those said, when the phone still has the password: it may be good. */
+    val passwordSaid: Map<ULong, String> = emptyMap(),
+    /** What went wrong at the last Send/Receive, a line each, in the owner's language. */
+    val syncProblems: List<String> = emptyList(),
+    /** The password of an account being typed again. */
+    val password: PasswordForm? = null,
     /** The account the owner is asked to confirm removing. */
     val removing: AccountItem? = null,
     /** The last try at removing it failed: the account is still there. */
@@ -366,9 +421,35 @@ internal data class AccountsUi(
     val interrupted: String? = null,
 )
 
+/** What the screens of an account with a password ask of the app. */
+@Suppress("LongParameterList")
+internal class MailActions(
+    val onStart: () -> Unit = {},
+    val onName: (String) -> Unit = {},
+    val onEmail: (String) -> Unit = {},
+    val onPassword: (String) -> Unit = {},
+    val onSetup: ((SetupForm) -> SetupForm) -> Unit = {},
+    val onShowServers: () -> Unit = {},
+    /** Continue on the address, Sign in on the servers. */
+    val onNext: () -> Unit = {},
+    /** Calls the look-up or the check off; the page stays. */
+    val onStop: () -> Unit = {},
+    val onAskPassword: (AccountItem) -> Unit = {},
+    /** Send/Receive for the account with the password the phone has. */
+    val onTryAgain: (AccountItem) -> Unit = {},
+    val onNewPassword: (String) -> Unit = {},
+    val onPasswordNext: () -> Unit = {},
+    val onPasswordCancel: () -> Unit = {},
+)
+
 /** What the account screens ask of the app: one entry for each thing the owner can do there. */
 @Suppress("LongParameterList")
 internal class AccountActions(
+    val mail: MailActions = MailActions(),
+    /** Microsoft was chosen on Add Account's first page. */
+    val onMicrosoft: () -> Unit = {},
+    /** Back within Add Account, to the page before. */
+    val onAddBack: () -> Unit = {},
     val onEmail: (String) -> Unit = {},
     /** How far back, and how much space, the phone keeps of the new account's mail. */
     val onKeepSpan: (KeepSpan) -> Unit = {},

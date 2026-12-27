@@ -117,12 +117,12 @@ fn many_tiny_records_are_charged_while_they_are_replayed() {
     let bytes = fs::read(&path).unwrap();
     let len = bytes.len() as u64;
     let room = load_limit::Budget::new(usize::MAX, u64::MAX);
-    let replayed = index::replay_within(&bytes[..], len, index::MAX_RECORDS, Some(&room)).unwrap();
+    let replayed = index::replay_within(&bytes[..], len, index::MAX_RECORDS, Some(&room), &|_| Err(seal::LOCKED.into())).unwrap();
     let charged = u64::MAX - room.bytes_left();
     assert!(charged >= replayed.items.len() as u64 * index::RECORD_COST, "{charged}");
     // A budget of less is refused while the records are read, not after.
     let small = load_limit::Budget::new(usize::MAX, charged / 2);
-    let e = index::replay_within(&bytes[..], len, index::MAX_RECORDS, Some(&small)).err().unwrap();
+    let e = index::replay_within(&bytes[..], len, index::MAX_RECORDS, Some(&small), &|_| Err(seal::LOCKED.into())).err().unwrap();
     assert!(e.contains("memory to open"), "{e}");
     // And so is an open whose budget the records alone are more than.
     let e = with_limits(Limits { element_bytes: charged / 2, stream: false }, || open(&path)).err().unwrap();

@@ -378,6 +378,13 @@ impl Message {
         self.header(name).is_some()
     }
 
+    /// Whether a `Received` line stays on the message: a server that took it in, or passed it on,
+    /// wrote one (RFC 5322, 3.6.7). Of mail read before the topmost stayed
+    /// ([`Message::hops_kept`]) only Exchange Online's did, so `false` says nothing there.
+    pub fn keeps_a_hop(&self) -> bool {
+        self.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("Received"))
+    }
+
     /// Take every header line named `name` off the message (a name that stays on it). The block's
     /// lines keep their places among the rest: with the block kept outside memory, what was taken
     /// leaves an empty line ([`REMOVED`]) in its place, never written out.
@@ -407,6 +414,13 @@ impl Message {
         let mut all = if self.header_block.data.is_empty() { self.headers.clone() } else { merge(&self.headers, &self.header_block.lines()) };
         all.retain(|(name, _)| name != REMOVED);
         all
+    }
+
+    /// How many bytes the header lines kept with the message take, on it and in its block, `each` being
+    /// what a line takes beyond its text.
+    pub fn header_lines_size(&self, each: usize) -> u64 {
+        let here = self.headers.iter().map(|(name, value)| name.len().saturating_add(value.len()).saturating_add(each));
+        self.header_block.size().saturating_add(here.fold(0usize, usize::saturating_add) as u64)
     }
 
     /// Move the header lines that nothing reads by name from [`Message::headers`] into the

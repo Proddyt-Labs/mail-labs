@@ -21,10 +21,13 @@
 //!   that says "not now" (429, 503) is asked once more after a moment; nothing else is tried
 //!   twice.
 //!
-//! Unlike everything else in this crate, a picture may be asked for over plain `http://` from
-//! anywhere: nothing secret travels with the request. That is why the connections are made here
-//! and not by [`crate::transport`], which goes on refusing unencrypted connections to anything
-//! but this machine. The answer is read by [`crate::http`], within its limits.
+//! An `http://` address, the message's or one a redirect leads to, is asked for over `https`
+//! instead, and never otherwise by [`fetch`]. Unlike everything else in this crate a picture may
+//! still be had over plain `http://`, by [`fetch_unencrypted`] alone: the host calls that one only
+//! once `https` failed and the owner, told so, said yes to that message's pictures. Nothing secret
+//! travels with the request. That is why the connections are made here and not by
+//! [`crate::transport`], which goes on refusing unencrypted connections to anything but this
+//! machine. The answer is read by [`crate::http`], within its limits.
 //!
 //! The web is not as tidy as its standards, so a few things are taken as they come: an address
 //! with a space or an accented letter in it is written the way a browser writes it (`%20`); a
@@ -57,6 +60,9 @@ pub const MAX_REDIRECTS: usize = 5;
 pub const PATIENCE: Duration = Duration::from_secs(30);
 /// How long connecting to one address may take.
 const CONNECT: Duration = Duration::from_secs(8);
+/// The least time a server is given over `https` before it counts as having none, where a request in the
+/// open may follow. (Connecting and the handshake.)
+const FAIR: Duration = Duration::from_secs(10);
 /// How long an address is given to answer before the next one of the host is tried beside it.
 const HEAD_START: Duration = Duration::from_millis(300);
 /// How long one read or write may take.
@@ -112,6 +118,11 @@ pub enum PictureError {
     /// It came packed in a way that isn't unpacked here, or what was packed is damaged.
     #[error("the server sent it packed in a way that can't be read")]
     Packed,
+    /// Its address is an `http://` one and its server has no `https`: no encrypted connection to it
+    /// was made (refused, silent, or a certificate that is no good). Not one that has it and then
+    /// didn't give the picture.
+    #[error("its server couldn't be reached over an encrypted connection")]
+    NoHttps,
     #[error(transparent)]
     Net(#[from] NetError),
 }
@@ -131,15 +142,30 @@ fn status_text(status: u16) -> String {
 ///
 /// It blocks, for [`PATIENCE`] at most, so a host calls it on a background thread. The bytes are
 /// whatever the server sent, [`MAX_BYTES`] of them at most: hostile, and not necessarily a picture.
+/// An `http://` address is asked for over `https` alone, and so is one a redirect leads to
+/// ([`PictureError::NoHttps`] when nothing answers there).
 pub fn fetch(url: &str) -> Result<Vec<u8>, PictureError> {
-    fetch_with(url, &Reach::web(), &Limits::default())
+    fetch_with(url, &Reach::web(), &Limits::encrypted())
+}
+
+/// [`fetch`], but over plain `http` from a server that has no `https`: whoever is on the way sees
+/// which picture is asked for, and may change what comes. Only for a picture that [`fetch`] couldn't
+/// get, once the owner was told that and said yes. Each server on the way to it, the first and any a
+/// redirect leads to, is asked over `https` first: the yes is for those that don't answer there.
+pub fn fetch_unencrypted(url: &str) -> Result<Vec<u8>, PictureError> {
+    fetch_unencrypted_with(url, &Reach::web())
+}
+
+/// [`fetch_unencrypted`], with the reach said.
+fn fetch_unencrypted_with(url: &str, reach: &Reach<'_>) -> Result<Vec<u8>, PictureError> {
+    fetch_with(url, reach, &Limits::or_plain())
 }
 
 /// [`fetch`] that stops when `cancel` is signalled, from any thread: no connection is begun, no
 /// redirect followed, no retry made after it, and a read or write waiting ends within a moment
 /// ([`PictureError::Cancelled`]). What had arrived is dropped.
 pub fn fetch_cancellable(url: &str, cancel: &Cancel) -> Result<Vec<u8>, PictureError> {
-    fetch_with_cancel(url, &Reach::web(), &Limits::default(), cancel)
+    fetch_with_cancel(url, &Reach::web(), &Limits::encrypted(), cancel)
 }
 
 /// [`fetch_cancellable`] for a picture a person chose to take (one pasted from the clipboard):
@@ -185,11 +211,41 @@ pub(crate) struct Limits {
     /// Only `https://` addresses, the first and every one a redirect leads to: a picture a person
     /// chose to take ([`fetch_secure_cancellable`]), whose address must not travel unencrypted.
     pub(crate) https_only: bool,
+    /// An `http://` address, the first or one a redirect leads to, is asked for over `https`
+    /// ([`over_https`]): a message's pictures, but for the ones the owner said yes to otherwise.
+    pub(crate) upgrade: bool,
+    /// With `upgrade`: one whose server has no `https` is then asked for as it stands
+    /// ([`fetch_unencrypted`]).
+    pub(crate) or_plain: bool,
+    /// With `or_plain`: the least time a server is given over `https` ([`FAIR`]).
+    pub(crate) fair: Duration,
+}
+
+impl Limits {
+    /// What a message's pictures are fetched with: nothing goes unencrypted.
+    pub(crate) fn encrypted() -> Self {
+        Limits { upgrade: true, ..Limits::default() }
+    }
+
+    /// The same once the owner said yes to plain `http`, where a server has nothing else.
+    pub(crate) fn or_plain() -> Self {
+        Limits { or_plain: true, ..Limits::encrypted() }
+    }
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_bytes: MAX_BYTES, patience: PATIENCE, connect: CONNECT, head_start: HEAD_START, retry_wait: RETRY_WAIT, https_only: false }
+        Limits {
+            max_bytes: MAX_BYTES,
+            patience: PATIENCE,
+            connect: CONNECT,
+            head_start: HEAD_START,
+            retry_wait: RETRY_WAIT,
+            https_only: false,
+            upgrade: false,
+            or_plain: false,
+            fair: FAIR,
+        }
     }
 }
 
@@ -357,6 +413,19 @@ fn escaped(rest: &str) -> String {
         }
     }
     out
+}
+
+/// Make an `http://` address the `https://` one of the same place; whether it was one. A port it
+/// names is kept, unless it is `http`'s own (80).
+pub(crate) fn over_https(at: &mut Url) -> bool {
+    if at.secure {
+        return false;
+    }
+    at.secure = true;
+    if at.port == 80 {
+        at.port = 0;
+    }
+    true
 }
 
 /// Read `text` as the address of a picture: `http://` or `https://`, a host, a port perhaps, a
@@ -851,9 +920,11 @@ pub(crate) struct Sent<'a> {
     pub(crate) accept: &'a str,
     /// More header lines, each ending in CRLF: made by the caller from values it has checked.
     pub(crate) extra: &'a str,
+    /// The address was an `http://` one, asked for over `https` instead ([`over_https`]).
+    pub(crate) upgraded: bool,
 }
 
-const PICTURE: Sent<'static> = Sent { accept: ACCEPT, extra: "" };
+const PICTURE: Sent<'static> = Sent { accept: ACCEPT, extra: "", upgraded: false };
 
 /// One GET, on a connection of its own, to an address that was checked first; a POST of `form`
 /// (`application/x-www-form-urlencoded`) instead when there is one.
@@ -890,12 +961,16 @@ pub(crate) fn ask_with(
         (port, _) => port,
     };
     let addresses = addresses(&url.host, port, reach, deadline, cancel)?;
-    let tcp = connect(&addresses, &url.host, reach, limits, deadline, cancel)?;
+    let unencrypted = |e: PictureError| match e {
+        PictureError::Net(_) | PictureError::TimedOut if sent.upgraded => PictureError::NoHttps,
+        e => e,
+    };
+    let tcp = connect(&addresses, &url.host, reach, limits, deadline, cancel).map_err(unencrypted)?;
     if cancel.is_cancelled() {
         return Err(PictureError::Cancelled);
     }
     let line = Timed { tcp, deadline, cancel: cancel.clone() };
-    let mut line = if url.secure { secure(line, &url.host)? } else { Line::Plain(line) };
+    let mut line = if url.secure { secure(line, &url.host).map_err(unencrypted)? } else { Line::Plain(line) };
     // The address was checked when it was read: nothing in it can end a line early. And this is
     // all that is ever said: what to send, to whom, how, and that nothing more will be asked.
     let request = match form {
@@ -938,15 +1013,37 @@ fn fetch_with_cancel(url: &str, reach: &Reach<'_>, limits: &Limits, cancel: &Can
 }
 
 fn fetch_loop(url: &str, reach: &Reach<'_>, limits: &Limits, cancel: &Cancel) -> Result<Vec<u8>, PictureError> {
-    let deadline = Instant::now() + limits.patience;
+    let mut deadline = Instant::now() + limits.patience;
+    // (What servers without `https` cost in waiting is given back, to this at most.)
+    let latest = deadline + limits.patience;
     let mut at = address(url)?;
     scheme_allowed(limits, &at)?;
+    // The servers found to have no `https`, which aren't tried again.
+    let mut without: Vec<(String, u16)> = Vec::new();
+    let mut given = at.clone();
+    let mut upgraded = limits.upgrade && over_https(&mut at);
     let mut left = limits.max_bytes;
     let (mut redirects, mut asked_again) = (0, false);
-    // The address itself, then as many redirects as are followed, and one asking again: every
-    // turn but the last of these is one or the other, so the turns are counted.
+    // The address itself, then as many redirects as are followed, and one asking again; each of the
+    // addresses once more without `https`: the turns are counted.
     loop {
-        let answer = ask(&at, reach, limits, left, deadline, None, cancel)?;
+        let begun = Instant::now();
+        // A server that had only a rest of the time says nothing of its `https` by not answering.
+        let had = deadline.saturating_duration_since(begun);
+        let answer = match ask_with(&at, reach, limits, left, deadline, None, &Sent { upgraded, ..PICTURE }, cancel) {
+            Err(PictureError::NoHttps) if limits.or_plain && upgraded && had < limits.fair && begun.elapsed() + SLICE >= had => {
+                return Err(PictureError::TimedOut);
+            }
+            // (Once for each address: it is asked for as it stands from here on.)
+            Err(PictureError::NoHttps) if limits.or_plain && upgraded => {
+                deadline = (deadline + begun.elapsed()).min(latest);
+                without.push((given.host.clone(), given.port));
+                at = given.clone();
+                upgraded = false;
+                continue;
+            }
+            answer => answer?,
+        };
         match answer.status {
             // What came packed (nobody asked for that) is unpacked, to no more than may be taken.
             200 => {
@@ -964,6 +1061,9 @@ fn fetch_loop(url: &str, reach: &Reach<'_>, limits: &Limits, cancel: &Cancel) ->
                 at = follow(&at, &location)?;
                 // (Before anything is asked of it: a downgrade to `http://` is refused unsent.)
                 scheme_allowed(limits, &at)?;
+                given = at.clone();
+                let has_none = without.iter().any(|(host, port)| *host == at.host && *port == at.port);
+                upgraded = limits.upgrade && !has_none && over_https(&mut at);
                 left = left.saturating_sub(answer.body.len());
             }
             // "Not now": once more, after as long as it says or a moment, if there is the time.
@@ -1025,6 +1125,10 @@ mod unsubscribe_tests;
 #[cfg(test)]
 #[path = "cancel_tests.rs"]
 mod cancel_tests;
+
+#[cfg(test)]
+#[path = "upgrade_tests.rs"]
+mod upgrade_tests;
 
 #[cfg(test)]
 #[path = "secure_tests.rs"]

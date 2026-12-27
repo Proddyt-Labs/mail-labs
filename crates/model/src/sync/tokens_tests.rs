@@ -44,5 +44,5 @@ fn a_token_whose_start_isnt_known_keeps_the_old_rule() {
     // Nonsense (it ran out before it began) is no shorter margin either.
     assert!(!Tokens { issued_at: NOW + 10_000, ..living(300) }.fresh(NOW));
     // No access token is never fresh.
-    assert!(!Tokens { access: String::new(), ..living(3_600) }.fresh(NOW));
+    assert!(!Tokens { access: String::new().into(), ..living(3_600) }.fresh(NOW));
 }

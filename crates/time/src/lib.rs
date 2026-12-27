@@ -213,10 +213,6 @@ impl Date {
         Date { year, month, day: self.day.min(days_in_month(year, month)) }
     }
 
-    pub fn add_years(self, n: i32) -> Date {
-        self.add_months(n.saturating_mul(12))
-    }
-
     pub fn start_of_month(self) -> Date {
         Date { day: 1, ..self }
     }
@@ -621,7 +617,7 @@ mod tests {
         assert_eq!(d(2026, 1, 31).add_months(1), d(2026, 2, 28));
         assert_eq!(d(2024, 1, 31).add_months(1), d(2024, 2, 29));
         assert_eq!(d(2026, 1, 15).add_months(-2), d(2025, 11, 15));
-        assert_eq!(d(2024, 2, 29).add_years(1), d(2025, 2, 28));
+        assert_eq!(d(2024, 2, 29).add_months(12), d(2025, 2, 28));
         assert_eq!(d(2026, 2, 10).end_of_month(), d(2026, 2, 28));
     }
 

@@ -27,6 +27,13 @@ impl Store for Fake {
         self.items.borrow_mut().insert(key.into(), value.into());
         Ok(())
     }
+    fn remove(&self, key: &str) -> Result<(), String> {
+        self.items.borrow_mut().remove(key);
+        Ok(())
+    }
+    fn keys(&self) -> Result<Vec<String>, String> {
+        Ok(self.items.borrow().keys().cloned().collect())
+    }
 }
 
 impl Fake {
@@ -53,6 +60,12 @@ impl Store for Locked {
     }
     fn set(&self, _: &str, _: &str) -> Result<(), String> {
         Ok(())
+    }
+    fn remove(&self, _: &str) -> Result<(), String> {
+        Err("denied".into())
+    }
+    fn keys(&self) -> Result<Vec<String>, String> {
+        Err("denied".into())
     }
 }
 
@@ -151,6 +164,12 @@ fn a_storage_that_stops_being_readable_holds_the_mailbox() {
         }
         fn set(&self, key: &str, value: &str) -> Result<(), String> {
             self.0.set(key, value)
+        }
+        fn remove(&self, key: &str) -> Result<(), String> {
+            self.0.remove(key)
+        }
+        fn keys(&self) -> Result<Vec<String>, String> {
+            self.0.keys()
         }
     }
     let fake = Fake::with("start");
@@ -411,6 +430,12 @@ fn a_grant_that_cant_read_the_storage_holds_the_mailbox() {
         fn set(&self, key: &str, value: &str) -> Result<(), String> {
             self.0.set(key, value)
         }
+        fn remove(&self, key: &str) -> Result<(), String> {
+            self.0.remove(key)
+        }
+        fn keys(&self) -> Result<Vec<String>, String> {
+            self.0.keys()
+        }
     }
     let fake = Fake::with("start");
     let store = Flaky(&fake, Cell::new(false));
@@ -451,6 +476,12 @@ fn a_replace_that_cant_read_the_storage_holds_the_mailbox() {
         fn set(&self, key: &str, value: &str) -> Result<(), String> {
             self.0.set(key, value)
         }
+        fn remove(&self, key: &str) -> Result<(), String> {
+            self.0.remove(key)
+        }
+        fn keys(&self) -> Result<Vec<String>, String> {
+            self.0.keys()
+        }
     }
     let fake = Fake::with("stored");
     let store = Flaky(&fake, Cell::new(false));
@@ -463,4 +494,48 @@ fn a_replace_that_cant_read_the_storage_holds_the_mailbox() {
     store.1.set(false);
     assert_eq!(tab.replace(&store, "mine", Some(fingerprint("stored"))), Err(Unkept::Unreadable));
     assert_eq!(fake.writes.get(), 0);
+}
+
+/// Remove MailCraft's data (G3): nothing of it is left in the browser, whoever else keeps things at
+/// the same address keeps them, and no save brings any of it back, from this tab or another.
+#[test]
+fn removing_the_data_leaves_nothing_and_nothing_comes_back() {
+    let store = Fake::with("years of mail");
+    for (key, value) in [(super::keep::UI_KEY, "{}"), ("mailcraft.mailbox.v0", "older"), ("other-program", "theirs"), ("notmailcraft.x", "theirs")] {
+        store.set(key, value).unwrap();
+    }
+    let (mut tab, mut other) = (opened(&store), opened(&store));
+    let mut unread = Keeper::held();
+    assert_eq!(super::keep::wipe(&mut tab, &store), super::keep::Wiped { removed: 3, failed: Vec::new() });
+    let mut left = store.keys().unwrap();
+    left.sort();
+    assert_eq!(left, ["notmailcraft.x", "other-program"]);
+
+    // This tab: neither a save nor a replace, nor once it hears it has the lock.
+    tab.granted(&store);
+    assert_eq!(tab.save(&store, "again"), Err(Unkept::LookAround));
+    assert_eq!(tab.replace(&store, "again", None), Err(Unkept::LookAround));
+    // Another that was open: behind by the event, or by its own look if that never came.
+    other.heard(&store);
+    assert_eq!(other.save(&store, "again"), Err(Unkept::Behind));
+    // One whose stored mailbox couldn't be read is removed the same way.
+    assert_eq!(super::keep::wipe(&mut unread, &store).removed, 0);
+    assert_eq!(unread.replace(&store, "again", None), Err(Unkept::LookAround));
+    assert_eq!(store.mailbox(), None);
+}
+
+#[test]
+fn a_removal_the_browser_refuses_names_what_is_left() {
+    let mut tab = Keeper::held();
+    let wiped = super::keep::wipe(&mut tab, &Locked);
+    assert_eq!((wiped.removed, wiped.failed.len()), (0, 2));
+    assert_eq!(tab.save(&Locked, "x"), Err(Unkept::LookAround), "and still nothing is written");
+}
+
+#[test]
+fn another_tab_stops_keeping_settings_when_they_are_removed() {
+    use super::keep::{UI_KEY, settings_gone};
+    assert!(settings_gone(Some(UI_KEY), None) && settings_gone(None, None));
+    assert!(!settings_gone(Some(UI_KEY), Some("{}")), "changed there, not removed");
+    assert!(!settings_gone(Some(MAILBOX_KEY), None) && !settings_gone(Some("other-program"), None));
 }

@@ -1,1 +1,0 @@
-- The 32-bit Windows program no longer closes itself at the start: DirectX 12 refused what it was given there. On any Windows computer, when one graphics system refuses to draw the window MailCraft tries the other (not OpenGL with an AMD graphics card, whose driver can close the program), and when the window can't be drawn it says so instead of vanishing.

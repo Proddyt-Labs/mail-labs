@@ -238,12 +238,6 @@ impl<'de> Deserialize<'de> for Font {
 }
 
 impl Font {
-    /// The six families MailCraft has fallbacks for, as fonts: what a menu offers before it lists
-    /// what is installed on this computer.
-    pub fn built_fonts() -> Vec<Font> {
-        Built::ALL.iter().copied().map(Built::font).collect()
-    }
-
     /// From a menu's name, a command's (`"arial"`, `"Fira Code"`) or a whole list
     /// (`"Fira Code, monospace"`): the names kept whole, lower case, at most [`MAX_FONT_NAMES`]
     /// of them. A name that is one of the six of [`Built`] gives that one and its fallbacks.

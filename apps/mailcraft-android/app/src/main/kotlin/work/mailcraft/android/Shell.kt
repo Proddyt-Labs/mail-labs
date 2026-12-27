@@ -238,7 +238,11 @@ private fun AppFrame(
         actions.accounts.onLeaveAdd()
         nav = nav.leaveAddAccount()
     }
-    BackHandler(enabled = back != null) { if (nav.adding) leaveAdd() else back?.let { nav = it } }
+    // Back within Add Account goes a page back before it leaves.
+    val addBack = {
+        if (adding.hasPageBefore) actions.accounts.onAddBack() else leaveAdd()
+    }
+    BackHandler(enabled = back != null) { if (nav.adding) addBack() else back?.let { nav = it } }
     // An account is in: the screen closes.
     LaunchedEffect(adding) {
         if (adding is AddAccountState.Done) leaveAdd()
@@ -275,7 +279,13 @@ private fun AppFrame(
             )
         },
     ) {
-        WithAppNotices(texts, data.accountsUi, actions.accounts, onRestart = { nav = nav.openAddAccount() }) {
+        WithAppNotices(
+            texts,
+            data.accountsUi,
+            data.accounts,
+            actions.accounts,
+            onRestart = { nav = nav.openAddAccount() },
+        ) {
             ShellScreen(
                 texts = texts,
                 data = data,
@@ -283,7 +293,7 @@ private fun AppFrame(
                 calendar = calendar,
                 nav = nav,
                 onNav = { nav = it },
-                onLeaveAdd = leaveAdd,
+                onLeaveAdd = addBack,
                 onMenu = { scope.launch { drawer.open() } },
                 snackbar = snackbar,
             )
@@ -402,6 +412,7 @@ private fun AccountDialogs(texts: Texts, data: ShellData, actions: AccountAction
         val account = data.accounts.firstOrNull { it.id == question.ask.account }
         PermissionQuestionDialog(texts, question, account?.email.orEmpty(), actions)
     }
+    data.accountsUi.password?.let { PasswordDialog(texts, it, actions.mail) }
     data.accountsUi.removing?.let { RemoveAccountDialog(texts, it, actions, data.accountsUi.removeFailed) }
 }
 

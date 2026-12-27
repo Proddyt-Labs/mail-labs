@@ -300,6 +300,8 @@ fn a_duplicate_the_store_wont_read_is_told() {
     entry(&mock, &format!("{KEY}#0")).set_password("token").unwrap();
     assert_eq!(store.get(KEY), None);
     assert_eq!(store.take_trouble(), Some(mailcraft_host::StoreTrouble::Locked));
+    // Whoever would make a new one hears that it isn't known, not that there is none.
+    assert!(SecretStore::read(&store, KEY).is_err());
 }
 
 /// Pieces of a failed write (no count), found twice and holding different things, are still
@@ -325,7 +327,7 @@ fn a_duplicate_left_behind_is_told() {
     entry(&mock, &format!("{KEY}#n")).set_password("1").unwrap();
     entry(&mock, "zero-a").set_password("token").unwrap();
     entry(&mock, "zero-b").set_password("token").unwrap();
-    store.delete(KEY);
+    assert!(store.remove(KEY).is_err(), "said to be gone");
     assert!(entry(&mock, "zero-b").get_password().is_ok(), "the locked one stays");
     assert_eq!(store.take_trouble(), Some(mailcraft_host::StoreTrouble::Locked));
 }
@@ -339,7 +341,22 @@ fn one_item_listed_twice_is_deleted_without_a_false_alarm() {
     let (store, mock) = listed(&[(&zero, vec![twice.clone(), twice])]);
     entry(&mock, &format!("{KEY}#n")).set_password("1").unwrap();
     entry(&mock, "zero").set_password("token").unwrap();
-    store.delete(KEY);
+    assert_eq!(store.remove(KEY), Ok(()));
     assert!(matches!(entry(&mock, "zero").get_password(), Err(Error::NoEntry)));
     assert_eq!(store.take_trouble(), None);
+}
+
+/// An entry that is there but can't be told is not "nothing kept": whoever asks must not make a new
+/// one in its place (the settings' key, which what is sealed with it still needs).
+#[test]
+fn an_entry_that_cant_be_read_is_not_nothing() {
+    let zero = format!("{KEY}#0");
+    let (store, mock) = listed(&[(&zero, vec![kind("zero-a"), kind("zero-b")])]);
+    assert_eq!(SecretStore::read(&store, KEY), Ok(None), "nothing there yet");
+    entry(&mock, &format!("{KEY}#n")).set_password("1").unwrap();
+    entry(&mock, "zero-a").set_password("one").unwrap();
+    entry(&mock, "zero-b").set_password("other").unwrap();
+    assert!(SecretStore::read(&store, KEY).is_err());
+    entry(&mock, "zero-b").set_password("one").unwrap();
+    assert_eq!(SecretStore::read(&store, KEY), Ok(Some("one".into())));
 }

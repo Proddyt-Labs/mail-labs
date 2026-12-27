@@ -73,7 +73,7 @@ fn a_password_is_held_for_its_origin_and_never_named_like_the_mail_password() {
 fn a_home_that_goes_takes_only_its_origins_password() {
     let (mut a, id) = app();
     a.execute("account.davSet", json!({"id": id, "contactHomes": []})).unwrap();
-    assert_eq!(a.dav_passwords.get(&(id, A.to_string())).map(String::as_str), Some("one"));
+    assert_eq!(a.dav_passwords.get(&(id, A.to_string())).map(|s| s.as_str()), Some("one"));
     assert!(!a.dav_passwords.contains_key(&(id, B.to_string())));
 }
 
@@ -154,7 +154,7 @@ fn a_read_that_was_out_when_the_key_was_dropped_does_not_bring_it_back() {
     a.secret_read = Some((a.session.openings(), receive));
     a.poll_secret_read();
     assert!(!a.secret_cache.contains_key(&old), "a name the settings no longer give is let go");
-    assert_eq!(a.secret_cache.get(&new).map(String::as_str), Some("fresh"));
+    assert_eq!(a.secret_cache.get(&new).map(|s| s.as_str()), Some("fresh"));
 }
 
 /// Waits for the threads forgetting entries, and takes in what they found.
@@ -210,7 +210,7 @@ fn a_server_changed_back_forgets_the_other_servers_passwords_and_keeps_the_mail_
     assert!(a.execute("edit.undo", json!({})).is_err());
     a.execute("account.davSet", json!({"id": id, "username": ""})).unwrap();
     settle(&mut a);
-    assert_eq!(a.passwords.get(&id).map(String::as_str), Some("mail"), "no reason to ask for the mail password again");
+    assert_eq!(a.passwords.get(&id).map(|s| s.as_str()), Some("mail"), "no reason to ask for the mail password again");
     assert!(a.dav_passwords.is_empty() && store.get(&grace).is_none(), "the password for the server left is forgotten");
 }
 

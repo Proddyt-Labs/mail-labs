@@ -39,7 +39,6 @@
 //! A lock left by a run that crashed was let go of by the system; its `.instance` file names a
 //! port nobody answers on and is replaced by the next first start.
 
-use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -48,7 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mailcraft_engine::io::Format;
-use mailcraft_engine::mailbox_lock::{Taken, beside, lock};
+use mailcraft_engine::mailbox_lock::{Lock, Taken, beside, lock};
 use serde_json::{Value, json};
 
 use crate::control_server::{keys_match, random_key, write_key_file};
@@ -95,9 +94,9 @@ pub struct Guard {
 struct Held {
     /// The mailbox the window has open (its whole path), and its lock: held, not read, the lock
     /// goes when the file is closed. No lock where the file system has none.
-    open: Option<(PathBuf, Option<File>)>,
+    open: Option<(PathBuf, Option<Lock>)>,
     /// Locks taken for another mailbox ([`Claimer::claim`]) that the window hasn't opened yet.
-    claimed: Vec<(PathBuf, Option<File>)>,
+    claimed: Vec<(PathBuf, Option<Lock>)>,
     /// The `.instance` file later starts read, while there is one.
     info: Option<PathBuf>,
     /// What it says (the port and the key), where this window listens.
@@ -233,22 +232,12 @@ pub(crate) fn start_within(mailbox: &Path, args: &[String], reach: Duration) -> 
     if let Some(dir) = lock_path.parent() {
         let _ = mailcraft_engine::store::create_private_dir_all(dir);
     }
-    let lock = match OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) {
-        Ok(f) => f,
-        // Nowhere to keep a lock: there is nothing to guard with, so start as if alone.
-        Err(e) => {
-            log::warn!("no lock file {} ({e}): not guarding against a second window", lock_path.display());
-            return Start::First(unguarded(Some(mailbox)));
-        }
-    };
-    match lock.try_lock() {
-        Ok(()) => Start::First(first(mailbox, lock, info_path)),
-        Err(TryLockError::WouldBlock) => hand_over(&info_path, args, reach),
-        // A file system without locks: start as if alone, as before there was a guard.
-        Err(TryLockError::Error(e)) => {
-            log::warn!("{} can't be locked ({e}): not guarding against a second window", lock_path.display());
-            Start::First(unguarded(Some(mailbox)))
-        }
+    match lock(mailbox) {
+        Ok(Some(lock)) => Start::First(first(mailbox, lock, info_path)),
+        Err(Taken) => hand_over(&info_path, args, reach),
+        // Nowhere to keep a lock, or a file system without them: start as if alone, as before there
+        // was a guard.
+        Ok(None) => Start::First(unguarded(Some(mailbox))),
     }
 }
 
@@ -261,7 +250,7 @@ fn unguarded(mailbox: Option<&Path>) -> Guard {
 
 /// Listen for later starts. Without a port, a key or the file that tells them, the lock is still
 /// held: a later start can't reach this one and says so instead of opening the mailbox twice.
-fn first(mailbox: &Path, lock: File, info_path: PathBuf) -> Guard {
+fn first(mailbox: &Path, lock: Lock, info_path: PathBuf) -> Guard {
     let (tx, rx) = channel();
     let wake: Arc<Mutex<Option<egui::Context>>> = Default::default();
     let held = Held { open: Some((whole_path(mailbox), Some(lock))), ..Default::default() };

@@ -4,6 +4,7 @@ package work.mailcraft.android
 
 import androidx.work.BackoffPolicy
 import androidx.work.NetworkType
+import androidx.work.OutOfQuotaPolicy
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +41,8 @@ private class FakeTarget(
         saved++
         return saves
     }
+
+    override suspend fun changesWaiting(): Boolean = false
 }
 
 /** The system's periodic Send/Receive: one at a time, within its budget, and always saved. */
@@ -105,5 +108,32 @@ class BackgroundSyncTest {
         assertEquals(TimeUnit.MINUTES.toMillis(SYNC_EVERY_MINUTES), spec.intervalDuration)
         assertEquals(BackoffPolicy.EXPONENTIAL, spec.backoffPolicy)
         assertEquals(SyncWorker::class.java.name, spec.workerClassName)
+    }
+
+    @Test
+    fun whatTheOwnerDidGoesAsSoonAsThereIsANetworkWhateverTheBattery() {
+        val spec = sendRequest(sdk = 35).workSpec
+        assertFalse(spec.isPeriodic)
+        assertTrue(spec.expedited)
+        assertEquals(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST, spec.outOfQuotaPolicy)
+        assertEquals(NetworkType.CONNECTED, spec.constraints.requiredNetworkType)
+        assertFalse(spec.constraints.requiresBatteryNotLow())
+        assertEquals(0L, spec.initialDelay)
+        assertEquals(SendWorker::class.java.name, spec.workerClassName)
+        // Before Android 12 expedited work is a foreground service, which the app has none of.
+        assertFalse(sendRequest(sdk = 30).workSpec.expedited)
+    }
+
+    @Test
+    fun aRunThatTakesChangesIsTriedAgainWhileSomethingWaitsAndNotForEver() {
+        assertEquals(SendVerdict.Over, sendVerdict(RunOutcome.Done, waiting = false, tries = 1))
+        // Done while it ran, refused, or left to a run under way: looked at again.
+        assertEquals(SendVerdict.Again, sendVerdict(RunOutcome.Done, waiting = true, tries = 1))
+        assertEquals(SendVerdict.Again, sendVerdict(RunOutcome.Busy, waiting = true, tries = 1))
+        assertEquals(SendVerdict.Over, sendVerdict(RunOutcome.Busy, waiting = false, tries = 1))
+        assertEquals(SendVerdict.Again, sendVerdict(RunOutcome.Retry, waiting = true, tries = MOST_SEND_TRIES - 1))
+        // The periodic run has what is left.
+        assertEquals(SendVerdict.Over, sendVerdict(RunOutcome.Done, waiting = true, tries = MOST_SEND_TRIES))
+        assertEquals(SendVerdict.Failed, sendVerdict(RunOutcome.NoCore, waiting = false, tries = 1))
     }
 }

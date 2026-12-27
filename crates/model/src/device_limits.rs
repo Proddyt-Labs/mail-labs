@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DownloadInFull, KeepOffline};
+use crate::{DownloadInFull, KeepOffline, Message};
 
 /// What a phone keeps unless its owner says otherwise.
 pub const PHONE_KEEP: KeepOffline = KeepOffline::Month1;
@@ -33,6 +33,17 @@ pub const DEFAULT_MESSAGES: u64 = 50_000;
 /// What a message is counted as in memory, beyond its content, when a cap is worked out from a
 /// budget: its headers, preview, flags and the indexes that find it.
 pub const BYTES_PER_MESSAGE: u64 = 4 << 10;
+/// What a message's names and headers may come to before it counts as more than one message
+/// ([`weight`]): most mail stays well below it.
+pub const PLAIN_HEADERS: u64 = 8 << 10;
+/// How many messages a run may bring beyond the device's room: new mail always comes, and the
+/// oldest leaves once the run is over.
+pub const ROOM_FOR_NEW: u64 = 500;
+/// The least of them, on a device that is past its caps already.
+pub const LEAST_NEW: u64 = 100;
+/// The most text a message is brought with by a run on such a device: its start alone comes.
+pub const BYTES_BROUGHT: u64 = 16 << 10;
+
 /// The version of the phone's defaults: a mailbox whose limits say less was set up before them
 /// and is moved to them once.
 pub const PHONE_DEFAULTS: u32 = 1;
@@ -69,6 +80,33 @@ impl DeviceLimits {
             defaults: self.defaults,
         }
     }
+}
+
+/// What a run may bring to a device with limits ([`crate::sync::SyncRequest::device`], #2804).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DeviceRoom {
+    /// How many messages ([`weight`]) fit until a cap is reached: mail the device left out before
+    /// comes only within this.
+    pub free: u64,
+    /// How many may come in all, new mail included.
+    pub most: u64,
+}
+
+/// The bytes of the names and headers kept of `m`, which a sender decides the size of.
+pub fn header_bytes(m: &Message) -> u64 {
+    // (A `Vec`'s or `String`'s own words and its allocation, about.)
+    const EACH: usize = 48;
+    let names = std::iter::once(&m.from).chain(&m.to).chain(&m.cc).chain(&m.reply_to);
+    let names = names.map(|a| a.name.len() + a.email.len() + 2 * EACH).fold(0usize, usize::saturating_add);
+    (names.saturating_add(m.read_header.len()) as u64).saturating_add(m.header_lines_size(2 * EACH))
+}
+
+/// How many messages `m` counts as against [`DeviceLimits::messages`]: one, and more when its
+/// names and headers are long, so that a flood of mail to hundreds of recipients each can't take
+/// many times the memory the cap was worked out for (#2804).
+pub fn weight(m: &Message) -> u64 {
+    1 + header_bytes(m).saturating_sub(PLAIN_HEADERS) / BYTES_PER_MESSAGE
 }
 
 /// The cap of messages for a memory budget: the budget over [`BYTES_PER_MESSAGE`], within bounds.

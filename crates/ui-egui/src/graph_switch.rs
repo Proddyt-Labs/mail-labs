@@ -339,7 +339,7 @@ impl MailApp {
                 let whose = address(self, account);
                 let (path, copy) = mailcraft_engine::cmd::graph_switch::prepare_backup(&self.session, account)
                     .map_err(|e| fmt(tl!("{account} couldn't switch to Microsoft Graph: {why}"), &[("account", &whose), ("why", &e.to_string())]))?;
-                let rx = write(path.clone(), copy);
+                let rx = write(self.session.path.clone().unwrap_or_default(), path.clone(), copy);
                 self.graph_switch_copy = Some(Copying { account, answer: answer.to_string(), path, opening: self.session.openings(), rx });
                 if self.dialog.is_none() {
                     self.set_dialog(Some(Dialog::GraphSwitch { account }));

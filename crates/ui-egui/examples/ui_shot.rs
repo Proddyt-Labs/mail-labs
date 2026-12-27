@@ -666,7 +666,7 @@ fn stand_in(host: &Arc<Mutex<Host>>) -> Services {
             }
             rx
         })),
-        write_copy: Some(Box::new(move |_, _| {
+        write_copy: Some(Box::new(move |_, _, _| {
             let (tx, rx) = channel();
             if let Ok(mut host) = copying.lock() {
                 host.copies.push(tx);

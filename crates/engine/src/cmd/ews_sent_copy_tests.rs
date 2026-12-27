@@ -9,7 +9,7 @@ use mailcraft_model::sync::{EwsMailResult, EwsMessagePage, GraphMessage, SendDon
 use mailcraft_model::{Address, FolderKind, Id};
 use serde_json::json;
 
-use super::up_tests::{piece, setup, took};
+use super::up_tests::{outbox_left_out, piece, setup, took, with_listed_outbox};
 use super::{apply_ews_mail, ews_mail_request};
 use crate::Session;
 
@@ -488,4 +488,176 @@ fn a_far_future_stamp_from_a_file_is_waited_for_from_now() {
     s.mailbox.sent_copies_unwanted = vec![(account, "future@example.org".into(), i64::MAX)];
     listed(&mut s, account, "other@example.org", "S1");
     assert_eq!(s.mailbox.sent_copies_unwanted.iter().map(|(_, _, since)| *since).collect::<Vec<_>>(), [now]);
+}
+
+/// #2952 review: a kept message moved to a folder on this computer before the server's copy is
+/// listed: that copy is deleted there when it is, not brought down beside the message moved.
+#[test]
+fn a_sent_message_moved_to_another_account_before_its_copy_is_listed_does_not_come_back() {
+    let (mut s, account, original, _) = setup();
+    let id = reply(&mut s, account, original);
+    let message_id = s.mailbox.message(id).unwrap().message_id.clone();
+    went(&mut s, account, id);
+    let local = s.run("account.add", &json!({"email": "ada@example.net"})).unwrap()["id"].as_u64().unwrap();
+    let inbox = s.mailbox.folder_of_kind(local, FolderKind::Inbox).unwrap();
+    s.run("mail.move", &json!({"id": id, "folder": inbox})).unwrap();
+    assert_eq!(s.mailbox.sent_copies_unwanted.iter().map(|(a, m, _)| (*a, m.as_str())).collect::<Vec<_>>(), [(account, message_id.as_str())]);
+    listed(&mut s, account, &message_id, "S1");
+    let same: Vec<Id> = s.mailbox.messages.values().filter(|m| m.message_id == message_id).map(|m| m.id).collect();
+    assert_eq!(same, [id], "only the message moved");
+    // (Once the message is saved here, as any original moved out: #2964 review.)
+    let goes = |s: &Session| {
+        let out = mailcraft_model::sync::MessageChange::MovedOut { message: id, id: "S1".into() };
+        ews_mail_request(s, account, false).unwrap().messages.contains(&out)
+    };
+    assert!(!goes(&s) && !deletes(&s, account, "S1"));
+    s.note_saved();
+    assert!(goes(&s));
+}
+
+/// #2964 review: moved to this computer and back before its copy is listed, the message waits for
+/// that copy again: it is taken for it, and the server's only copy is not deleted.
+#[test]
+fn a_sent_message_moved_away_and_back_before_its_copy_is_listed_takes_it() {
+    let (mut s, account, original, _) = setup();
+    let id = reply(&mut s, account, original);
+    let message_id = s.mailbox.message(id).unwrap().message_id.clone();
+    went(&mut s, account, id);
+    let local = s.run("account.add", &json!({"email": "ada@example.net"})).unwrap()["id"].as_u64().unwrap();
+    let inbox = s.mailbox.folder_of_kind(local, FolderKind::Inbox).unwrap();
+    s.run("mail.move", &json!({"id": id, "folder": inbox})).unwrap();
+    let sent = s.mailbox.folder_of_kind(account, FolderKind::Sent).unwrap();
+    s.run("mail.move", &json!({"id": id, "folder": sent})).unwrap();
+    assert!(s.mailbox.sent_copies_unwanted.is_empty());
+    listed(&mut s, account, &message_id, "S1");
+    s.note_saved();
+    let same: Vec<Id> = s.mailbox.messages.values().filter(|m| m.message_id == message_id).map(|m| m.id).collect();
+    assert_eq!(same, [id], "one message, not two");
+    assert_eq!(s.mailbox.message(id).unwrap().server.as_ref().map(|server| server.id.as_str()), Some("S1"));
+    assert!(!deletes(&s, account, "S1"));
+}
+
+/// CodeRabbit on #2964: the copy listed while the message is on this computer, and the message then
+/// moved back: it is that server's message again, and its copy is not deleted.
+#[test]
+fn a_sent_message_moved_back_after_its_copy_is_listed_is_the_servers_again() {
+    let (mut s, account, original, _) = setup();
+    let id = reply(&mut s, account, original);
+    let message_id = s.mailbox.message(id).unwrap().message_id.clone();
+    went(&mut s, account, id);
+    let local = s.run("account.add", &json!({"email": "ada@example.net"})).unwrap()["id"].as_u64().unwrap();
+    let inbox = s.mailbox.folder_of_kind(local, FolderKind::Inbox).unwrap();
+    s.run("mail.move", &json!({"id": id, "folder": inbox})).unwrap();
+    listed(&mut s, account, &message_id, "S1");
+    let sent = s.mailbox.folder_of_kind(account, FolderKind::Sent).unwrap();
+    s.run("mail.move", &json!({"id": id, "folder": sent})).unwrap();
+    s.note_saved();
+    let m = s.mailbox.message(id).unwrap();
+    assert!(m.account == account && m.folder == sent && m.moving_out.is_none(), "{m:?}");
+    assert_eq!(m.server.as_ref().map(|server| server.id.as_str()), Some("S1"));
+    let asked = ews_mail_request(&s, account, false).unwrap().messages;
+    let goes = |c: &mailcraft_model::sync::MessageChange| !matches!(c, mailcraft_model::sync::MessageChange::Update { .. });
+    assert!(!asked.iter().any(goes), "nothing is deleted or moved there: {asked:?}");
+    listed(&mut s, account, &message_id, "S1");
+    assert_eq!(s.mailbox.messages.values().filter(|m| m.message_id == message_id).count(), 1);
+}
+
+/// CodeRabbit on #2964: put in Sent Items or filed elsewhere by its owner while it is being sent,
+/// or after: the first answer is taken in, the same one again moves nothing.
+#[test]
+fn where_the_owner_puts_a_message_does_not_say_whether_its_answer_was_taken_in() {
+    let (mut s, account, original, _) = setup();
+    let id = reply(&mut s, account, original);
+    s.mailbox.message_mut(id).unwrap().sending = true;
+    let sent = s.mailbox.folder_of_kind(account, FolderKind::Sent).unwrap();
+    s.run("mail.move", &json!({"id": id, "folder": sent})).unwrap();
+    went(&mut s, account, id);
+    assert!(s.mailbox.message(id).is_some_and(|m| m.sent_kept && m.sent_here), "the first answer is taken in");
+    let deleted = s.mailbox.folder_of_kind(account, FolderKind::Deleted).unwrap();
+    s.run("mail.move", &json!({"id": id, "folder": deleted})).unwrap();
+    went(&mut s, account, id);
+    assert_eq!(s.mailbox.message(id).unwrap().folder, deleted, "it stays where its owner put it");
+}
+
+/// CodeRabbit on #3307: put in the server's own Outbox, listed as a folder of its own, and kept on
+/// this computer when that folder is listed no more, then moved back: it was still its account that
+/// sent it, and the same answer again leaves it there.
+#[test]
+fn a_kept_message_put_on_this_computer_by_a_run_still_says_which_account_sent_it() {
+    let (mut s, account, original, _) = setup();
+    let id = reply(&mut s, account, original);
+    went(&mut s, account, id);
+    let theirs = with_listed_outbox(&mut s, account);
+    s.run("mail.move", &json!({"id": id, "folder": theirs})).unwrap();
+    took(&mut s, account, EwsMailResult { account, email: "ada@example.org".into(), ..outbox_left_out() });
+    assert!(s.mailbox.message(id).is_some_and(|m| m.account != account), "it is on this computer");
+    let inbox = s.mailbox.folder_of_kind(account, FolderKind::Inbox).unwrap();
+    s.run("mail.move", &json!({"id": id, "folder": inbox})).unwrap();
+    went(&mut s, account, id);
+    assert!(s.mailbox.message(id).is_some_and(|m| m.folder == inbox), "it stays where its owner put it");
+}
+
+/// CodeRabbit on #2964: a copy kept here of a message deleted for good is not that message: the
+/// server's copy is deleted, not handed to it.
+#[test]
+fn a_copy_kept_here_is_not_taken_for_the_message_deleted_for_good() {
+    let (mut s, account, original, _) = setup();
+    let id = reply(&mut s, account, original);
+    let message_id = s.mailbox.message(id).unwrap().message_id.clone();
+    went(&mut s, account, id);
+    let local = s.run("account.add", &json!({"email": "ada@example.net"})).unwrap()["id"].as_u64().unwrap();
+    let inbox = s.mailbox.folder_of_kind(local, FolderKind::Inbox).unwrap();
+    let kept = s.run("mail.copy", &json!({"ids": [id], "folder": inbox})).unwrap()["copies"][0].as_u64().unwrap();
+    s.run("mail.deletePermanently", &json!({"ids": [id]})).unwrap();
+    listed(&mut s, account, &message_id, "S1");
+    assert!(deletes(&s, account, "S1"));
+    assert!(s.mailbox.message(kept).is_some_and(|m| m.moving_out.is_none()));
+}
+
+/// The move back undone before the copy is listed: the message is on this computer again, and the
+/// copy goes as that of any message moved out, once it is saved here.
+#[test]
+fn a_move_back_undone_before_the_copy_is_listed_lets_the_copy_go_again() {
+    let (mut s, account, original, _) = setup();
+    let id = reply(&mut s, account, original);
+    let message_id = s.mailbox.message(id).unwrap().message_id.clone();
+    went(&mut s, account, id);
+    let local = s.run("account.add", &json!({"email": "ada@example.net"})).unwrap()["id"].as_u64().unwrap();
+    let inbox = s.mailbox.folder_of_kind(local, FolderKind::Inbox).unwrap();
+    s.run("mail.move", &json!({"id": id, "folder": inbox})).unwrap();
+    let sent = s.mailbox.folder_of_kind(account, FolderKind::Sent).unwrap();
+    s.run("mail.move", &json!({"id": id, "folder": sent})).unwrap();
+    assert!(s.undo());
+    listed(&mut s, account, &message_id, "S1");
+    let same: Vec<Id> = s.mailbox.messages.values().filter(|m| m.message_id == message_id).map(|m| m.id).collect();
+    assert_eq!(same, [id], "one message, not two");
+    let m = s.mailbox.message(id).unwrap();
+    assert!(m.account == local && m.moving_out.as_ref().is_some_and(|out| out.id == "S1"), "{m:?}");
+    assert!(!deletes(&s, account, "S1"), "not unchecked");
+}
+
+/// #2964 review: the answer that it went taken in again once its copy is listed: the message stays,
+/// and the copy isn't deleted on the server.
+#[test]
+fn an_answer_taken_in_twice_leaves_the_message_and_its_copy_alone() {
+    let (mut s, account, original, _) = setup();
+    let id = reply(&mut s, account, original);
+    let message_id = s.mailbox.message(id).unwrap().message_id.clone();
+    went(&mut s, account, id);
+    listed(&mut s, account, &message_id, "S1");
+    went(&mut s, account, id);
+    assert!(s.mailbox.message(id).is_some_and(|m| m.server.as_ref().is_some_and(|server| server.id == "S1")));
+    assert!(!deletes(&s, account, "S1"));
+}
+
+/// #2952 review: a message with no Message-ID is not kept: the server files its copy under an id
+/// of its own, which would never be taken for it.
+#[test]
+fn a_message_with_no_message_id_is_not_kept_beside_its_copy() {
+    let (mut s, account, original, _) = setup();
+    let id = reply_queued(&mut s, original);
+    s.mailbox.message_mut(id).unwrap().message_id.clear();
+    assert!(asked(&mut s, account).contains(&id));
+    went(&mut s, account, id);
+    assert!(s.mailbox.message(id).is_none(), "the server's copy comes down as the message sent");
 }

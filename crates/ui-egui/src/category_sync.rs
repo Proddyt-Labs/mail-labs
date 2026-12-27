@@ -242,9 +242,11 @@ impl MailApp {
         let Ok(upload) = categories_remote::category_upload(&self.session, account) else { return false };
         let given = fingerprint(&refresh);
         let job_address = owner.email.trim().to_lowercase();
-        let job = CategoriesJob { account: owner, oauth: self.effective_oauth(oauth), refresh, upload, cancel: Default::default() };
+        let job =
+            CategoriesJob { account: owner, oauth: self.effective_oauth(oauth), refresh: refresh.to_string(), upload, cancel: Default::default() };
         let Some(graph) = self.services.graph_categories.as_ref().filter(|_| !self.offline()) else { return false };
         self.category_sync.rx = Some((account, now, given, graph(job)));
+        self.note_job_sign_in(crate::jobs::JobKind::Categories, account);
         self.category_sync.opening = self.session.openings();
         self.category_sync.address = job_address;
         self.category_sync.checked.insert(account, now);
@@ -256,7 +258,7 @@ impl MailApp {
     pub fn poll_categories(&mut self) {
         let Some((account, started, given, rx)) = &self.category_sync.rx else { return };
         let (account, started, given) = (*account, *started, *given);
-        let result = match rx.try_recv() {
+        let mut result = match rx.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -283,6 +285,11 @@ impl MailApp {
             // (The account of the mailbox open now is still to be looked at.)
             self.category_sync.checked.remove(&account);
             return;
+        }
+        // Only for the sign-in the job was started with (GHSA-m8gv-9w82-whgj): else the tokens go
+        // before anything looks at them, so that no renewal is counted that wasn't kept.
+        if !self.job_sign_in_held(crate::jobs::JobKind::Categories, account) {
+            result.tokens = None;
         }
         let mut errors = result.errors;
         if let Some(tokens) = &result.tokens

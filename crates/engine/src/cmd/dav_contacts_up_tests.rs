@@ -2010,7 +2010,7 @@ fn a_move_whose_card_went_stays_on_this_computer_after_a_restart_too() {
 /// the contacts in `messages`, the events by name in `lost`.
 #[test]
 fn a_server_put_away_tells_of_contacts_and_events_that_waited() {
-    let mut d = desk("both");
+    let mut d = desk("put-away-both");
     d.read();
     d.make();
     let work = "https://dav.example.org/cal/ada/work/";

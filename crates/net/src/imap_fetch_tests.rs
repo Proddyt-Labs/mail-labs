@@ -56,7 +56,7 @@ fn key(remote: &str, uid_validity: u32, uid: u32) -> String {
 }
 
 fn fetch(imap: &FakeImap, ids: Vec<String>) -> mailcraft_model::sync::GraphFetchResult {
-    fetch_imap(&ImapFetchRequest { account: account(imap), ids, background: false }, PASSWORD, &AtomicBool::new(false))
+    fetch_imap(&ImapFetchRequest { account: account(imap), ids, background: false, ..Default::default() }, PASSWORD, &AtomicBool::new(false))
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn a_connection_lost_while_the_folders_are_listed_is_offline_and_a_refused_list_
 fn folder_list_errors_use_the_interface_language() {
     let imap = server();
     imap.world().refuse = vec!["LIST".into()];
-    let request = ImapFetchRequest { account: account(&imap), ids: vec![key("INBOX", 11, 4)], background: false };
+    let request = ImapFetchRequest { account: account(&imap), ids: vec![key("INBOX", 11, 4)], background: false, ..Default::default() };
     let result = fetch_imap_in(&request, PASSWORD, &AtomicBool::new(false), Lang::Pseudo);
     assert_eq!(result.errors.len(), 1);
     assert!(result.errors[0].contains(Lang::Pseudo.t("Couldn't read the list of folders")), "{:?}", result.errors);
@@ -179,11 +179,18 @@ fn a_server_that_is_not_there_is_offline_and_a_wrong_password_is_said_without_it
     let imap = server();
     let mut lost = account(&imap);
     lost.incoming = Some(Server { host: "127.0.0.1".into(), port: 1, security: Security::None });
-    let result = fetch_imap(&ImapFetchRequest { account: lost, ids: vec![key("INBOX", 11, 4)], background: true }, PASSWORD, &AtomicBool::new(false));
+    let result = fetch_imap(
+        &ImapFetchRequest { account: lost, ids: vec![key("INBOX", 11, 4)], background: true, ..Default::default() },
+        PASSWORD,
+        &AtomicBool::new(false),
+    );
     assert!(result.offline && result.fetched.is_empty());
     let wrong = "wrong-secret-77";
-    let result =
-        fetch_imap(&ImapFetchRequest { account: account(&imap), ids: vec![key("INBOX", 11, 4)], background: false }, wrong, &AtomicBool::new(false));
+    let result = fetch_imap(
+        &ImapFetchRequest { account: account(&imap), ids: vec![key("INBOX", 11, 4)], background: false, ..Default::default() },
+        wrong,
+        &AtomicBool::new(false),
+    );
     assert!(!result.offline && result.fetched.is_empty() && !result.errors.is_empty());
     assert!(result.errors.iter().all(|line| !line.contains(wrong)), "{:?}", result.errors);
 }
@@ -194,10 +201,33 @@ fn nothing_asked_for_opens_no_connection_and_cancel_stops_it() {
     let result = fetch(&imap, Vec::new());
     assert_eq!(result.fetched.len() + result.errors.len(), 0);
     let result = fetch_imap(
-        &ImapFetchRequest { account: account(&imap), ids: vec![key("INBOX", 11, 4)], background: false },
+        &ImapFetchRequest { account: account(&imap), ids: vec![key("INBOX", 11, 4)], background: false, ..Default::default() },
         PASSWORD,
         &AtomicBool::new(true),
     );
     assert!(result.fetched.is_empty());
     assert_eq!(imap.world().connections, 0);
+}
+
+#[test]
+fn a_device_that_can_hold_less_is_brought_no_more_than_it_asked_for() {
+    let imap = server();
+    let size = |uid: u32| imap.world().mailboxes[0].messages.iter().find(|m| m.uid == uid).map(|m| m.body.len() as u64).unwrap();
+    let uids = imap.world().mailboxes[0].uids();
+    let largest = *uids.iter().max_by_key(|uid| size(**uid)).unwrap();
+    let ids: Vec<String> = uids.iter().map(|uid| key("INBOX", 11, *uid)).collect();
+    let ask = |most_bytes, most_total| {
+        let request = ImapFetchRequest { account: account(&imap), ids: ids.clone(), background: true, most_bytes, most_total };
+        fetch_imap(&request, PASSWORD, &AtomicBool::new(false))
+    };
+    // Too large by one byte: refused before any of it is asked for.
+    let result = ask(size(largest) - 1, 0);
+    assert_eq!(
+        (result.too_large.as_slice(), result.failed.as_slice()),
+        ([key("INBOX", 11, largest)].as_slice(), [key("INBOX", 11, largest)].as_slice())
+    );
+    assert_eq!(result.fetched.len(), uids.len() - 1);
+    // What is past the whole of it waits: neither refused nor gone. (The first always comes.)
+    let result = ask(0, 1);
+    assert_eq!((result.fetched.len(), result.failed.len(), result.missing.len()), (1, 0, 0));
 }

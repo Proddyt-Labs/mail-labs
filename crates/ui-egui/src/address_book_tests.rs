@@ -239,7 +239,7 @@ fn a_password_typed_meanwhile_is_kept_when_the_one_before_is_turned_down() {
     assert!(app.address_book.as_ref().unwrap().searching());
     app.passwords.insert(account, "a newer invented password".into());
     app.poll_address_book(&ctx);
-    assert_eq!(app.passwords.get(&account).map(String::as_str), Some("a newer invented password"));
+    assert_eq!(app.passwords.get(&account).map(|s| s.as_str()), Some("a newer invented password"));
     assert!(!app.jmap_refused.contains(&account));
 }
 

@@ -107,12 +107,36 @@ fn a_wrong_password_is_an_auth_error_that_never_shows_it() {
     assert_eq!(smtp.auth("ada", "hunter2"), Err(ProtoError::Auth("535 bad *** / ***".into())));
 }
 
+/// #2804: whatever comes back once the password went out, it was shown.
+#[test]
+fn the_password_is_known_to_have_been_sent_and_what_follows_is_a_sign_in_turned_away() {
+    for (offers, sent) in [("PLAIN", true), ("LOGIN", true)] {
+        let mut s = Script::new(format!("250-x\r\n250 AUTH {offers}\r\n334 VXNlcm5hbWU6\r\n334 UGFzc3dvcmQ6\r\n"));
+        let mut smtp = Smtp::resume(&mut s);
+        smtp.hello("localhost").unwrap();
+        assert!(smtp.auth("ada", "hunter2").is_err());
+        assert_eq!(smtp.password_was_sent(), sent, "{offers}");
+        assert!(smtp.auth("ada", "nul\0").is_err() && !smtp.password_was_sent(), "the one after it never went out");
+    }
+    let mut s = Script::new("250-x\r\n250 AUTH LOGIN\r\n334 VXNlcm5hbWU6\r\n");
+    let mut smtp = Smtp::resume(&mut s);
+    smtp.hello("localhost").unwrap();
+    assert!(smtp.auth("ada", "hunter2").is_err() && !smtp.password_was_sent(), "cut off before it");
+
+    let cut = || ProtoError::Io(said!("the server closed the connection"));
+    assert!(matches!(cut().after_password(true), ProtoError::SignInBusy(_)));
+    assert!(matches!(ProtoError::Rejected("what".into()).after_password(true), ProtoError::NotSignedIn(_)));
+    assert!(matches!(ProtoError::Protocol(said!("junk")).after_password(true), ProtoError::NotSignedIn(_)));
+    assert!(matches!(ProtoError::Auth("no".into()).after_password(true), ProtoError::Auth(_)));
+    assert!(matches!(cut().after_password(false), ProtoError::Io(_)));
+}
+
 #[test]
 fn sign_in_needs_a_method_and_sendable_text() {
     let mut s = Script::new("250-x\r\n250 AUTH XOAUTH2\r\n");
     let mut smtp = Smtp::resume(&mut s);
     smtp.hello("localhost").unwrap();
-    assert!(matches!(smtp.auth("ada", "hunter2"), Err(ProtoError::Auth(_))));
+    assert!(matches!(smtp.auth("ada", "hunter2"), Err(ProtoError::SignInBusy(_))));
     assert!(matches!(smtp.auth("ada", "hun\0ter2"), Err(ProtoError::Auth(_))));
     // Neither attempt put anything on the wire.
     assert_eq!(s.sent(), "EHLO localhost\r\n");
@@ -242,7 +266,7 @@ fn an_unexpected_second_question_cancels_the_sign_in() {
     let mut s = Script::new("250-x\r\n250 AUTH PLAIN\r\n334 more?\r\n501 cancelled\r\n");
     let mut smtp = Smtp::resume(&mut s);
     smtp.hello("localhost").unwrap();
-    assert!(matches!(smtp.auth("ada", "hunter2"), Err(ProtoError::Auth(_))));
+    assert!(matches!(smtp.auth("ada", "hunter2"), Err(ProtoError::SignInBusy(_))));
     assert!(s.sent().ends_with("\r\n*\r\n"));
 }
 
@@ -262,7 +286,7 @@ fn only_a_permanent_refusal_of_sign_in_is_an_auth_error() {
         let mut smtp = Smtp::resume(&mut s);
         smtp.hello("localhost").unwrap();
         let err = smtp.auth("ada", "hunter2").unwrap_err();
-        assert!(matches!(err, ProtoError::Rejected(_)), "{offer} {replies:?}: {err:?}");
+        assert!(matches!(err, ProtoError::SignInBusy(_)), "{offer} {replies:?}: {err:?}");
         assert!(!format!("{err} {err:?}").contains("hunter2"));
     }
     // The same for an access token.
@@ -276,7 +300,31 @@ fn only_a_permanent_refusal_of_sign_in_is_an_auth_error() {
     smtp.hello("localhost").unwrap();
     assert!(matches!(smtp.auth_xoauth2("ada", "tok.en-123"), Err(ProtoError::Rejected(_))));
 
-    // A permanent refusal (5xx) is still a refused sign-in.
+    // Of the permanent ones only 535 is about the password (RFC 4954 §6): a good one is refused
+    // with the others too (#2804).
+    for refusal in
+        ["504 5.5.4 Unrecognized authentication type", "530 5.7.0 Must issue STARTTLS first", "534 5.7.9 Use the web", "550 5.7.1 Too many tries"]
+    {
+        for offer in ["AUTH PLAIN", "AUTH LOGIN"] {
+            let mut s = Script::new(format!("250-x\r\n250 {offer}\r\n{refusal}\r\n"));
+            let mut smtp = Smtp::resume(&mut s);
+            smtp.hello("localhost").unwrap();
+            let err = smtp.auth("ada", "hunter2").unwrap_err();
+            // (A mechanism it doesn't know and encryption it wants aren't the password; the others may be.)
+            let other_reason = refusal.starts_with("504") || refusal.starts_with("530");
+            assert_eq!(matches!(err, ProtoError::SignInBusy(_)), other_reason, "{offer} {refusal}");
+            assert_eq!(matches!(err, ProtoError::NotSignedIn(_)), !other_reason, "{offer} {refusal}");
+        }
+    }
+
+    // A 535 before the password went out isn't about it.
+    let mut s = Script::new("250-x\r\n250 AUTH LOGIN\r\n535 5.7.139 Switched off\r\n");
+    let mut smtp = Smtp::resume(&mut s);
+    smtp.hello("localhost").unwrap();
+    assert!(matches!(smtp.auth("ada", "hunter2"), Err(ProtoError::NotSignedIn(_))));
+    assert!(!smtp.password_was_sent());
+
+    // A refused password is still a refused sign-in.
     let mut s = Script::new("250-x\r\n250 AUTH PLAIN\r\n535 5.7.8 Authentication credentials invalid\r\n");
     let mut smtp = Smtp::resume(&mut s);
     smtp.hello("localhost").unwrap();
@@ -542,5 +590,73 @@ proptest! {
         // Taking the stuffing out gives the size that was announced.
         let unstuffed: usize = body.split_inclusive(|b| *b == b'\n').map(|l| l.len() - usize::from(l.starts_with(b"."))).sum();
         prop_assert_eq!(unstuffed, size);
+    }
+}
+
+/// A session that sends one message whose last reply is `reply`: the Message-ID it names.
+fn queued_as_after(reply: &str) -> Option<String> {
+    let mut s = Script::new(format!("220 ready\r\n{EHLO}250 OK\r\n250 OK\r\n354 go ahead\r\n{reply}\r\n"));
+    let mut smtp = Smtp::connect(&mut s).unwrap();
+    smtp.hello("[127.0.0.1]").unwrap();
+    smtp.send("ada@example.org", &["bob@example.org"], b"Subject: Hi\r\n\r\nHello.\r\n").unwrap();
+    smtp.queued_as().map(str::to_string)
+}
+
+/// #2952 review: Microsoft's servers say the Message-ID they gave the message as they take it.
+#[test]
+fn the_message_id_the_server_gave_is_read_from_its_reply() {
+    assert_eq!(
+        queued_as_after(
+            "250 2.0.0 OK <AM0PR01MB1234ABCD@AM0PR01MB1234.eurprd01.prod.outlook.example> [Hostname=AM0PR01MB1234.eurprd01.prod.outlook.example]"
+        )
+        .as_deref(),
+        Some("AM0PR01MB1234ABCD@AM0PR01MB1234.eurprd01.prod.outlook.example")
+    );
+    assert_eq!(queued_as_after("250-2.0.0 OK\r\n250 <one@host.example>").as_deref(), Some("one@host.example"));
+}
+
+/// A reply that names none, or something that isn't plainly a Message-ID, names none.
+#[test]
+fn a_reply_that_names_no_message_id_names_none() {
+    for reply in [
+        "250 queued as 1",
+        "250 2.0.0 OK",
+        "250 OK <>",
+        "250 OK <no-at-sign>",
+        "250 OK <@host.example>",
+        "250 OK <local@>",
+        "250 OK <a@b@c.example>",
+        "250 OK <a<b@c.example>",
+        "250 OK <a\u{7f}b@c.example>",
+        "250 OK <café@c.example>",
+        "250 OK a@b.example",
+    ] {
+        assert_eq!(queued_as_after(reply), None, "{reply}");
+    }
+    let long = format!("250 OK <{}@c.example>", "a".repeat(1_000));
+    assert_eq!(queued_as_after(&long), None);
+}
+
+/// What one send was told is never another's.
+#[test]
+fn the_message_id_is_the_last_sends_alone() {
+    let mut s = Script::new(format!(
+        "220 ready\r\n{EHLO}250 OK\r\n250 OK\r\n354 go ahead\r\n250 OK <one@host.example>\r\n250 OK\r\n550 5.1.1 no such user\r\n"
+    ));
+    let mut smtp = Smtp::connect(&mut s).unwrap();
+    smtp.hello("[127.0.0.1]").unwrap();
+    smtp.send("ada@example.org", &["bob@example.org"], b"Subject: Hi\r\n\r\nHello.\r\n").unwrap();
+    assert_eq!(smtp.queued_as(), Some("one@host.example"));
+    assert!(smtp.send("ada@example.org", &["nobody@example.org"], b"Subject: Hi\r\n\r\nHello.\r\n").is_err());
+    assert_eq!(smtp.queued_as(), None);
+}
+
+proptest! {
+    #[test]
+    fn any_reply_to_the_message_never_panics(line in "[ -~\u{80}-\u{10ffff}]{0,300}") {
+        let reply = format!("250 {}", line.replace(['\r', '\n'], " "));
+        if let Some(id) = queued_as_after(&reply) {
+            prop_assert!(id.len() <= 998 && id.contains('@') && id.bytes().all(|b| b.is_ascii_graphic()));
+        }
     }
 }

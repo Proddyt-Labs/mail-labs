@@ -1,0 +1,1 @@
+| 2026-12-27 | Android: a change (a message deleted, archived, flagged, moved) goes to the server at once, not at the next check: with the app open the change wakes its driver, and a notification's button, or leaving the app with something still to go, asks Android for a Send/Receive at once |

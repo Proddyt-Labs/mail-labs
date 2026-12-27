@@ -246,6 +246,27 @@ fn a_refused_move_puts_the_folder_back_in_its_old_place_after_its_new_siblings_w
     assert_eq!((f.parent, f.place, f.place_before_move), (None, place, None));
 }
 
+/// #3173: a drag puts the folder in a place under its new parent at once; the server's refusal
+/// still takes it back to the parent and the place it had.
+#[test]
+fn a_refused_drag_into_a_gap_of_another_level_puts_the_folder_back_in_its_old_place() {
+    let (mut s, account) = session();
+    let projects = s.mailbox.folder_by_server(account, "pr").unwrap();
+    let rss = s.mailbox.folder_by_server(account, "rs").unwrap();
+    let inbox = s.mailbox.folder_of_kind(account, FolderKind::Inbox).unwrap();
+    let sub = s.run("folder.new", &json!({"name": "Sub", "parent": inbox})).unwrap()["id"].as_u64().unwrap();
+    s.run("folder.reorder", &json!({"id": rss, "before": projects})).unwrap();
+    let place = s.mailbox.folder(projects).unwrap().place;
+    assert!(place.is_some());
+    for before in [json!(sub), json!(null)] {
+        s.run("folder.move", &json!({"id": projects, "parent": inbox, "before": before})).unwrap();
+        assert_eq!(s.mailbox.folder(projects).unwrap().parent, Some(inbox));
+        refuse_projects(&mut s, account);
+        let f = s.mailbox.folder(projects).unwrap();
+        assert_eq!((f.parent, f.place, f.place_before_move, f.move_waiting), (None, place, None, false));
+    }
+}
+
 /// The refusal of `pr`'s move, as the server would answer it.
 fn refuse_projects(s: &mut Session, account: Id) {
     let refused: Vec<FolderChangeDone> = graph_mail_request(s, account)

@@ -1,1 +1,0 @@
-| 2026-12-19 | patch | #984: the app no longer has a testers-only mode (`google_testers_only` removed): a new Gmail account starts on Google sign-in, and the sign-in and blocked-access help speak of a Workspace administrator, not test users |

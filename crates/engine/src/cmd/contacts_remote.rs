@@ -533,9 +533,15 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
     for c in mailbox.contacts.values().filter(|c| c.origin.account == account && !c.origin.id.is_empty() && c.folder == folder) {
         extra.extend(known.insert(c.origin.id.clone(), c.id));
     }
-    // Deleted here and not told yet: still listed there, and not brought back.
-    let deleting: HashSet<String> =
-        mailbox.contact_changes.iter().filter(|c| c.folder == folder && c.kind == ContactChangeKind::Delete).map(|c| c.remote.clone()).collect();
+    // Deleted here and not told yet: still listed there, and not brought back. (With the server's
+    // mark of the version that was deleted.)
+    let deleting: HashMap<String, String> = mailbox
+        .contact_changes
+        .iter()
+        .filter(|c| c.folder == folder && c.kind == ContactChangeKind::Delete)
+        .map(|c| (c.remote.clone(), c.base.as_deref().map(|base| base.origin.change_key.clone()).unwrap_or_default()))
+        .collect();
+    let mut newer_passed_over = false;
     let mut seen: HashSet<String> = HashSet::new();
     for remote in download.contacts.iter().take(MAX_CONTACTS) {
         let mut remote = remote.clone();
@@ -546,7 +552,8 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
             merged.skipped += 1;
             continue;
         }
-        if deleting.contains(&remote.id) {
+        if let Some(deleted) = deleting.get(&remote.id) {
+            newer_passed_over |= *deleted != remote.change_key;
             merged.unchanged += 1;
             continue;
         }
@@ -757,8 +764,11 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
     }
     let position = delta(&download.delta);
     // (A whole list with no position, a folder the server has nothing in, drops one it no longer
-    // has: the next read is whole again, not from a position it forgot.)
+    // has: the next read is whole again, not from a position it forgot. While a newer version of a
+    // contact deleted here was passed over, the position stays where it is: the server lists that
+    // version only from there, and it is wanted should the deletion be refused or taken back.)
     if whole
+        && !(newer_passed_over && !position.is_empty())
         && (!position.is_empty() || download.complete)
         && let Some(f) = mailbox.contact_folders.iter_mut().find(|f| f.id == folder)
         && f.delta != position

@@ -13,12 +13,12 @@
 //! ([`crate::pinned`]). It is never "ignore errors":
 //!
 //! - an expired, not-yet-valid or wrong-name certificate is refused whatever the fingerprint,
-//!   and is not offered for trust ([`CertificateProblem::Unacceptable`]);
+//!   and is not offered for trust ([`cert::CertificateProblem::Unacceptable`]);
 //! - a certificate the system doesn't trust and the account doesn't know is refused with what
-//!   setup shows the owner ([`CertificateProblem::NotTrusted`]: fingerprint, subject, issuer,
+//!   setup shows the owner ([`cert::CertificateProblem::NotTrusted`]: fingerprint, subject, issuer,
 //!   dates), before any request, so no password has gone;
 //! - a different certificate than the trusted one is refused and asks again
-//!   ([`CertificateProblem::Changed`]).
+//!   ([`cert::CertificateProblem::Changed`]).
 //!
 //! The call blocks; a host calls it on a background thread.
 //!
@@ -31,7 +31,7 @@
 use std::time::Duration;
 
 use crate::NetError;
-use crate::cert::{self, CertificateProblem};
+use crate::cert;
 use crate::http::{self, Request as HttpRequest, Url};
 
 /// How long a request has to connect and to be answered.
@@ -377,14 +377,6 @@ pub fn is_too_slow(error: &NetError) -> bool {
 
 /// What a person is shown about a certificate (re-exported for hosts).
 pub use crate::cert::CertificateInfo;
-
-/// The problem with the server's certificate behind `error`, when that is what it is.
-pub fn certificate_problem(error: &NetError) -> Option<&CertificateProblem> {
-    match error {
-        NetError::Certificate(problem) => Some(problem.as_ref()),
-        _ => None,
-    }
-}
 
 #[cfg(test)]
 #[path = "https_tests.rs"]

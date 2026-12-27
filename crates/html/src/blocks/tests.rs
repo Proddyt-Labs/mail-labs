@@ -973,6 +973,103 @@ fn stray_table_parts() {
 }
 
 #[test]
+fn inline_formatting_after_a_stray_cell_is_kept() {
+    assert_eq!(dump("<td>First</td><a href='https://example.org'><b>Second</b></a>"), ["p|First", "p|[B:Second→https://example.org]"]);
+    assert_eq!(dump("<td>First</td><b hidden>Hidden</b><b>Second</b>"), ["p|First", "p|[B:Second]"]);
+}
+
+#[test]
+fn an_inline_span_after_a_stray_cell_keeps_readable_text_visible() {
+    let html = "<td>First</td><b style='font-size:1px'><span style='font-size:16px'>One<i>Two</i>Three</span></b> tail";
+    let blocks = parse(html);
+    let after = blocks.last().expect("text after the cell");
+    assert_eq!(after.text(), "OneTwoThree tail");
+    assert!(after.spans.iter().any(|span| span.text == "Two" && span.bold && span.italic && span.size == Some(16)));
+    assert!(after.spans.last().is_some_and(|span| span.text.ends_with("tail") && !span.bold));
+}
+
+#[test]
+fn a_readable_block_after_a_stray_cell_keeps_its_text_visible() {
+    let html = "<td>First</td><span style='font-size:1px'><div style='font-size:16px'>One<i>Two</i>Three</div></span> tail";
+    let blocks = parse(html);
+    assert_eq!(blocks.iter().map(Block::text).collect::<Vec<_>>(), ["First", "OneTwoThree", "tail"]);
+    assert!(blocks.iter().flat_map(|block| &block.spans).any(|span| span.text == "Two" && span.italic && span.size == Some(16)));
+}
+
+#[test]
+fn a_readable_quote_after_a_stray_cell_keeps_its_text_and_depth() {
+    let html = "<td>First</td><div style='font-size:1px'><blockquote style='font-size:16px'>One<i>Two</i>Three</blockquote></div> tail";
+    let blocks = parse(html);
+    assert_eq!(blocks.iter().map(Block::text).collect::<Vec<_>>(), ["First", "OneTwoThree", "tail"]);
+    assert_eq!(blocks.iter().map(|block| block.quote).collect::<Vec<_>>(), [0, 1, 0]);
+    assert!(blocks[1].spans.iter().any(|span| span.text == "Two" && span.italic && span.size == Some(16)));
+}
+
+#[test]
+fn readable_preformatted_text_after_a_stray_cell_keeps_its_style() {
+    let html = "<td>First</td><blockquote style='font-size:1px'><pre style='font-size:16px'>One<i>Two</i>Three\n  Four</pre></blockquote> tail";
+    let blocks = parse(html);
+    assert_eq!(blocks.iter().map(Block::text).collect::<Vec<_>>(), ["First", "OneTwoThree\n  Four", "tail"]);
+    assert_eq!(blocks.iter().map(|block| block.quote).collect::<Vec<_>>(), [0, 1, 0]);
+    assert_eq!(blocks[1].kind, BlockKind::Preformatted);
+    assert_eq!(blocks[2].kind, BlockKind::Paragraph);
+    assert!(blocks[1].spans.iter().any(|span| span.text == "Two" && span.italic && span.size == Some(16)));
+}
+
+#[test]
+fn readable_headings_after_a_stray_cell_keep_their_style() {
+    for (outer, kind) in [("pre", BlockKind::Preformatted), ("blockquote", BlockKind::Heading(1))] {
+        let html = format!("<td>First</td><{outer} style='font-size:1px'><h1 style='font-size:16px'>One<i>Two</i>Three</h1></{outer}> tail");
+        let blocks = parse(&html);
+        assert_eq!(blocks.iter().map(Block::text).collect::<Vec<_>>(), ["First", "OneTwoThree", "tail"], "{outer}");
+        assert_eq!(blocks[1].kind, kind);
+        assert!(blocks[1].spans.iter().any(|span| span.text == "Two" && span.italic && span.size == Some(16)));
+        assert_eq!(blocks[2].kind, BlockKind::Paragraph);
+    }
+}
+
+#[test]
+fn readable_list_items_after_a_stray_cell_keep_their_text_and_numbering() {
+    let html = "<td>First</td><blockquote style='font-size:1px'><ol start='7' style='font-size:16px'>\
+                <li>One<i>Two</i>Three</li><li>Four</li></ol></blockquote> tail";
+    let blocks = parse(html);
+    assert_eq!(blocks.iter().map(Block::text).collect::<Vec<_>>(), ["First", "OneTwoThree", "Four", "tail"]);
+    assert_eq!(blocks[0].kind, BlockKind::Paragraph);
+    assert!(!blocks[0].in_item);
+    assert_eq!(blocks[1].kind, BlockKind::ListItem { marker: Marker::Number(7), depth: 0 });
+    assert!(blocks[1].spans.iter().any(|span| span.text == "Two" && span.italic && span.size == Some(16)));
+    assert_eq!(blocks[2].kind, BlockKind::ListItem { marker: Marker::Number(8), depth: 0 });
+    assert_eq!(blocks[3].kind, BlockKind::Paragraph);
+    assert!(!blocks[3].in_item);
+    assert_eq!(blocks[3].quote, 0);
+}
+
+#[test]
+fn an_inline_box_after_a_stray_cell_does_not_indent_following_text() {
+    let html = "<td>A</td><div style='padding-right:8px'><span style='display:inline-block;background:#ff0000'>B</span></div>tail";
+    let blocks = parse(html);
+    let after = blocks.last().expect("text after the padded block");
+    assert_eq!(after.text(), "tail");
+    assert_eq!(after.inset, [0, 0]);
+    assert!(matches!(blocks[1].kind, BlockKind::Table(_)));
+}
+
+#[test]
+fn an_empty_block_between_stray_cells_keeps_them_in_one_row() {
+    let row = ["layout[(p|A)(p|B)]"];
+    assert_eq!(dump("<td>A</td><div></div><td>B</td>"), row);
+    assert_eq!(dump("<td>A</td><div> \n <span></span> </div><td>B</td>"), row);
+}
+
+#[test]
+fn a_block_after_a_stray_cell_only_quotes_and_indents_its_own_text() {
+    let blocks = parse("<td>First</td><div style='border-left:1px solid black;padding-right:8px'>Second</div>");
+    assert_eq!(blocks.iter().map(Block::text).collect::<Vec<_>>(), ["First", "Second"]);
+    assert_eq!((blocks[0].quote, blocks[0].inset[1]), (0, 0));
+    assert_eq!((blocks[1].quote, blocks[1].inset[1]), (1, 8));
+}
+
+#[test]
 fn tables_are_capped() {
     // Rows: the last row's cell takes what follows.
     let rows: String = (0..MAX_TABLE_ROWS + 50).map(|i| format!("<tr><td>k{i}</td><td>v{i}</td></tr>")).collect();
@@ -1338,6 +1435,11 @@ fn a_picture_takes_its_size_from_its_style_where_its_attributes_give_none() {
     assert_eq!(dump(r#"a<img src="https://t.example/o.gif" style="width:1px!important;height:1px!important">b"#), ["p|ab"]);
 }
 
+/// How `span` looks, for telling two apart whatever their text (and whatever font they ask for).
+fn look(span: &Span) -> Span {
+    Span { text: String::new(), font: None, ..span.clone() }
+}
+
 /// What holds of every block, whatever the input.
 pub(crate) fn check_block(block: &Block, context: &str) {
     assert!(block.space <= MAX_SPACE, "{context}: {block:?}");
@@ -1385,7 +1487,7 @@ pub(crate) fn check_block(block: &Block, context: &str) {
         assert!(span.link.as_deref().is_none_or(is_safe_url), "{context}");
         assert!(span.size.is_none_or(|s| (MIN_FONT_PX..=MAX_FONT_PX).contains(&s)), "{context}: {span:?}");
         if let Some(next) = block.spans.get(i + 1) {
-            assert!(!span.same_format(next), "{context}: unmerged spans in {block:?}");
+            assert!(look(span) != look(next), "{context}: unmerged spans in {block:?}");
         }
     }
 }
@@ -1849,4 +1951,171 @@ proptest::proptest! {
             }
         }
     }
+}
+
+#[test]
+fn a_second_stray_cell_does_not_extend_formatting_past_its_end() {
+    for (open, close) in [
+        ("<b>", "</b>"),
+        ("<span style='color:red'>", "</span>"),
+        ("<div style='border-left:1px solid black'>", "</div>"),
+        ("<h1>", "</h1>"),
+        ("<pre>", "</pre>"),
+        ("<ol><li>", "</li></ol>"),
+    ] {
+        let html = format!("<td>First</td>{open}Before<td>Second</td>{close}TAIL");
+        let blocks = parse(&html);
+        let tail = blocks.last().expect("text after the second table");
+        assert_eq!(tail.text(), "TAIL", "{open}");
+        assert_eq!(tail.kind, BlockKind::Paragraph, "{open}");
+        assert_eq!(tail.quote, 0, "{open}");
+        assert!(!tail.in_item, "{open}");
+        assert_eq!(tail.spans, parse("TAIL")[0].spans, "{open}");
+    }
+}
+
+#[test]
+fn a_block_after_stray_cells_keeps_its_own_top_margin() {
+    assert_eq!(spaces("x<td>A</td><blockquote>Q</blockquote>"), [0, 0, 1]);
+    let blocks = parse("x<td>A</td><div style='padding-top:12px'>Q</div>");
+    assert_eq!(blocks.iter().map(|b| b.gap).collect::<Vec<_>>(), [0, 0, 12]);
+}
+
+#[test]
+fn implied_table_does_not_reopen_the_first_link() {
+    let blocks = parse("<td>First</td><a href='https://a.example'>Before<td>Second</td><a href='https://b.example'>Inside</a>TAIL");
+    assert_eq!(blocks.last().unwrap().spans.last().unwrap(), parse("TAIL")[0].spans.last().unwrap());
+}
+
+#[test]
+fn implied_table_does_not_hide_a_block_link_end() {
+    let blocks = parse("<td>First</td><a href='https://a.example' style='display:block;width:100%'>Before<td>Second</td></a>TAIL");
+    assert_eq!(blocks.last().unwrap().spans, parse("TAIL")[0].spans);
+}
+
+#[test]
+fn implied_table_does_not_hide_a_block_span_end() {
+    let blocks = parse("<td>First</td><span style='display:block;width:100%;color:red'>Before<td>Second</td></span>TAIL");
+    assert_eq!(blocks.last().unwrap().spans, parse("TAIL")[0].spans);
+}
+
+#[test]
+fn implied_table_does_not_reopen_the_first_heading() {
+    let blocks = parse("<td>First</td><h1>Before<td>Second</td><h2>Inside</h2>TAIL");
+    let tail = blocks.last().unwrap();
+    assert_eq!(tail.text(), "TAIL");
+    assert_eq!(tail.kind, BlockKind::Paragraph);
+}
+
+#[test]
+fn implied_table_does_not_interrupt_ordered_list_numbering() {
+    let blocks = parse("<ol start=7><li>One</li><td>X</td><li>Two</li></ol>");
+    let second = blocks.last().unwrap();
+    assert_eq!(second.text(), "Two");
+    assert_eq!(second.kind, BlockKind::ListItem { marker: Marker::Number(8), depth: 0 });
+}
+
+#[test]
+fn an_ignored_inline_end_does_not_split_an_implied_row() {
+    assert_eq!(dump("<span><td>A</td><div></span></div><td>B</td>"), ["layout[(p|A)(p|B)]"]);
+}
+
+#[test]
+fn an_inline_span_found_after_settling_does_not_close_a_block() {
+    let blocks = parse("<span style='display:block;width:100%'><tr><td>A</td></tr><span><div style='color:blue'><tr></span>Two</div></span>TAIL");
+    let span = blocks.iter().flat_map(|b| &b.spans).find(|span| span.text == "Two").unwrap();
+    assert_eq!(span.color, parse("<span style='color:blue'>Two</span>")[0].spans[0].color);
+}
+
+#[test]
+fn an_implied_table_does_not_hide_the_preceding_list_item() {
+    let blocks = parse("<ol start=7><li>One<td>X</td><li>Two</li>TAIL</ol>");
+    for (text, number) in [("One", 7), ("Two", 8)] {
+        let item = blocks.iter().find(|block| block.text() == text).unwrap();
+        assert_eq!(item.kind, BlockKind::ListItem { marker: Marker::Number(number), depth: 0 });
+    }
+    let tail = blocks.last().unwrap();
+    assert_eq!(tail.text(), "TAIL");
+    assert_eq!(tail.kind, BlockKind::Paragraph);
+}
+
+#[test]
+fn a_rejected_span_end_keeps_the_next_cell_in_the_implied_table() {
+    let html = "<span style='display:block;width:100%'><tr><td>A</td></tr><span><tr></span><td>B</td>";
+    let control = "<span style='display:block;width:100%'><tr><td>A</td></tr><span><tr><td>B</td>";
+    assert_eq!(spaces(html), spaces(control));
+}
+
+#[test]
+fn a_link_above_an_implied_table_ends_across_its_next_row() {
+    let blocks = parse("<td>A</td></tr><a href='https://x.example'><tr></a>TAIL");
+    assert_eq!(blocks.last().unwrap().spans, parse("TAIL")[0].spans);
+}
+
+#[test]
+fn a_new_paragraph_ends_a_colored_paragraph_across_an_implied_table() {
+    let blocks = parse("<p style='color:red'><td>A</td><p>B</p>TAIL");
+    assert_eq!(blocks.last().unwrap().spans, parse("TAIL")[0].spans);
+}
+
+#[test]
+fn a_new_paragraph_ends_a_tiny_paragraph_across_an_implied_table() {
+    let blocks = parse("<p style='font-size:1px'><td></td><p style='font-size:16px'>B</p>TAIL");
+    assert_eq!(blocks.last().unwrap().spans, parse("TAIL")[0].spans);
+}
+
+#[test]
+fn a_block_span_end_keeps_text_in_a_zero_size_css_row_hidden() {
+    let html = "<span style='display:block;width:100%'><div><div style='display:table-row;font-size:0'></span>hidden sample</div></div>";
+    assert!(!crate::to_text(html).contains("hidden sample"));
+}
+
+#[test]
+fn a_link_end_keeps_text_in_a_zero_size_css_row_hidden() {
+    let html = "<a href='https://x.example'><div><div style='display:table-row;font-size:0'></a>hidden sample</div></div>";
+    assert!(!crate::to_text(html).contains("hidden sample"));
+}
+
+#[test]
+fn a_css_row_inside_a_native_implied_table_keeps_text_hidden() {
+    let cases = [("<b>", "</b>", ""), ("<p>", "<p>", "</p>")];
+    let visible: Vec<_> = cases
+        .into_iter()
+        .filter(|(open, end, tail)| {
+            let html = format!("{open}<td>A</td><div style='display:table-row;font-size:0'>{end}hidden sample{tail}</div>");
+            crate::to_text(&html).contains("hidden sample")
+        })
+        .map(|(open, _, _)| open)
+        .collect();
+    assert!(visible.is_empty(), "CSS row text appeared after {visible:?}");
+}
+
+#[test]
+fn retained_elements_end_across_a_later_native_row() {
+    let cases = [
+        ("format", "<b>", "</b>", ""),
+        ("inline", "<span style='color:red'>", "</span>", ""),
+        ("block", "<div style='color:red'>", "</div>", ""),
+        ("block span", "<span style='display:block;width:100%;color:red'>", "</span>", ""),
+        ("block link", "<a href='https://x.example' style='display:block;width:100%'>", "</a>", ""),
+        ("quote", "<blockquote>", "</blockquote>", ""),
+        ("pre", "<pre>", "</pre>", ""),
+        ("heading", "<h1>", "</h1>", ""),
+        ("list", "<ol style='color:red'>", "</ol>", ""),
+        ("item", "<ol><li style='color:red'>", "</li>", "</ol>"),
+        ("nested heading", "<div><h1>", "</div>", ""),
+        ("nested pre", "<div><pre>", "</div>", ""),
+        ("nested quote", "<div><blockquote>", "</div>", ""),
+        ("nested item", "<ol><li>", "</ol>", ""),
+    ];
+    let plain = parse("TAIL");
+    let mut failures = Vec::new();
+    for (kind, open, end, finish) in cases {
+        let blocks = parse(&format!("<td>A</td></tr>{open}<tr>{end}TAIL{finish}"));
+        let tail = blocks.last().unwrap();
+        if tail.kind != BlockKind::Paragraph || tail.quote != 0 || tail.in_item || tail.spans != plain[0].spans {
+            failures.push((kind, tail.clone()));
+        }
+    }
+    assert!(failures.is_empty(), "retained elements affected trailing text: {failures:?}");
 }

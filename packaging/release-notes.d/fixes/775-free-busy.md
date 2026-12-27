@@ -1,1 +1,0 @@
-- Find a Time says at once that a personal Outlook.com account can't see when other people are busy, where it asked Microsoft again and again and was refused; for a calendar on an Exchange server or another server MailCraft can't ask, it no longer says the calendar is kept on this computer ([#775](https://github.com/GITHUB_REPOSITORY/issues/775)).

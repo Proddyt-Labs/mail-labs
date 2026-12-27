@@ -172,7 +172,7 @@ fn sync_tokens_are_escaped_and_checked_and_limits_clamped() {
 fn anonymous_probes_carry_no_credential_and_debug_hides_it() {
     let e = Endpoint::anonymous(Origin::parse("https://dav.example.org").unwrap());
     assert!(e.propfind_principal("/").unwrap().field("authorization").is_none());
-    assert!(ep().without_credential().options("/").unwrap().field("authorization").is_none());
+    assert!(e.options("/").unwrap().field("authorization").is_none());
     assert!(!format!("{:?}", ep()).contains("Basic"));
 }
 

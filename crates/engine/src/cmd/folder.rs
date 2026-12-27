@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .key("Mod+Shift+E")
             .params(r#"{"name": string, "parent"?: number | null (default: the folder in view, when it is `account`'s or no account is named; otherwise the account's top level. null: the account's top level), "account"?: number} — `account` says whose folder it is, and is an account that is there; a `parent` of another account's is refused rather than quietly given. Answers {"id", "account", "path"}"#),
         CommandSpec::new("folder.rename", "Rename Folder", "Folder › Actions", rename).key("F2").params(r#"{"name": string, "id"?: number}"#).selection(can_rename),
-        CommandSpec::new("folder.move", "Move Folder", "Folder › Actions", move_folder).params(r#"{"parent": number | null, "id"?: number}"#).selection(can_move),
+        CommandSpec::new("folder.move", "Move Folder", "Folder › Actions", move_folder).params(r#"{"parent": number | null, "id"?: number, "before"?: number | null} — `before`: one of the folders beside it there to go before, or null to go last (a drag's gap, #3173); without it, it goes where its name sorts"#).selection(can_move),
         CommandSpec::new("folder.delete", "Delete Folder", "Folder › Actions", delete).params(FOLDER).selection(can_delete),
         CommandSpec::new("folder.favorite", "Add to Favorites", "Folder › Favorites", favorite).params(
             r#"{"value"?: bool (default: toggle), "id"?: number} | {"value"?: bool (default: toggle), "allAccounts": "inbox"|"drafts"|"sent"|"deleted"|"archive"} — refused for a folder of an account whose Favorites come from its server (Outlook's list, which is changed in Outlook; `view.favorites` says which accounts those are). A shared mailbox's folders are favourites kept in MailCraft, whatever the account it is opened through has: nothing is written to any server for them. With `allAccounts`, that row of All Accounts (#625; All Inboxes for `inbox`) instead (#2904): listed under Favorites after the saved searches, it opens every account's folder of that kind as the row does (`view.allAccounts`). It is kept in the mailbox alone and never written to a server, whoever's Favorites come from Outlook; added only with two mailboxes at least, and hidden while there is one. Answers {"allAccounts", "favorite"}"#,
@@ -502,7 +502,23 @@ fn move_folder(s: &mut Session, v: &Value) -> CmdResult {
         Some(_) => Some(p::req_id(v, "parent")?),
         None => return Err(bad("`parent` (a folder id, or null for the top level) is required")),
     };
+    // (Null is the gap after the last of them; left out, it goes where its name sorts.)
+    let (placed, before) = (v.get("before").is_some(), opt_id(v, "before")?);
+    // (`before` is checked first: a refused one leaves the folder where it was.)
+    if let Some(b) = before {
+        let account = s.mailbox.folder(id).map(|f| f.account);
+        let bf = s.mailbox.folder(b).ok_or_else(|| {
+            let id = b;
+            failed!("no folder with id {id}", id)
+        })?;
+        if b == id || Some(bf.account) != account || bf.parent != parent || mailcraft_model::leads(bf) {
+            return Err(bad("`before` is one of the folders it goes among, other than itself and Inbox, Drafts, Sent Items and Deleted Items"));
+        }
+    }
     s.mailbox.move_folder(id, parent)?;
+    if placed {
+        s.mailbox.reorder_folder(id, before)?;
+    }
     Ok(json!({"id": id, "path": s.mailbox.folder_path(id)}))
 }
 

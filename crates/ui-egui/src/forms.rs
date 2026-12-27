@@ -809,8 +809,10 @@ pub(crate) mod kit {
     /// that the list doesn't have (no colour), each once whatever the case of its letters.
     pub fn chips_of(all: &[Category], chosen: &[String]) -> Vec<(String, Option<Color32>)> {
         let mut chips: Vec<(String, Option<Color32>)> = all.iter().map(|c| (c.name.clone(), Some(c32(c.color)))).collect();
+        // (By the key of each name, made once: comparing each pair of names spells both out again.)
+        let mut seen: std::collections::HashSet<String> = all.iter().map(|c| mailcraft_model::category_key(&c.name)).collect();
         for name in chosen {
-            if !chips.iter().any(|(n, _)| mailcraft_model::sync::same_category(n, name)) {
+            if seen.insert(mailcraft_model::category_key(name)) {
                 chips.push((name.clone(), None));
             }
         }
@@ -828,8 +830,10 @@ pub(crate) mod kit {
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            // (What is chosen as the frame begins, by key, as in [`chips_of`].)
+            let on: std::collections::HashSet<String> = chosen.iter().map(|c| mailcraft_model::category_key(c)).collect();
             for (name, color) in chips {
-                let on = chosen.iter().any(|c| mailcraft_model::sync::same_category(c, &name));
+                let on = on.contains(&mailcraft_model::category_key(&name));
                 if chip(ui, &name, on, color) {
                     toggle_chip(chosen, &name);
                 }
@@ -3019,8 +3023,10 @@ mod event {
         /// grey what the event has off it, as its chips do.
         pub(crate) fn offered_categories(&self, s: &Session) -> Vec<(String, egui::Color32)> {
             let account = self.category_account(s);
-            let listed = s.mailbox.categories_of(account).iter().map(|c| (c.name.clone(), c32(c.color)));
-            let off_list = self.categories.iter().filter(|name| s.mailbox.category_of(account, name).is_none());
+            let list = s.mailbox.categories_of(account);
+            let known: std::collections::HashSet<String> = list.iter().map(|c| mailcraft_model::category_key(&c.name)).collect();
+            let listed = list.iter().map(|c| (c.name.clone(), c32(c.color)));
+            let off_list = self.categories.iter().filter(|name| !known.contains(&mailcraft_model::category_key(name.trim())));
             listed.chain(off_list.map(|name| (name.clone(), c32(mailcraft_model::GREY_CATEGORY)))).take(200).collect()
         }
 

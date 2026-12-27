@@ -53,7 +53,7 @@ pub struct JmapJob {
     pub request: JmapMailRequest,
     /// The password, or the bearer token when [`JmapMailRequest::bearer`] says so; empty when the
     /// host holds the credential itself.
-    pub secret: String,
+    pub secret: mailcraft_model::secret::Secret,
     /// Set when the owner stops the run (Cancel): it stops before its next request.
     pub cancel: Arc<AtomicBool>,
 }
@@ -62,7 +62,7 @@ pub struct JmapJob {
 pub struct JmapFetchJob {
     pub request: JmapFetchRequest,
     /// As for a run ([`JmapJob::secret`]).
-    pub secret: String,
+    pub secret: mailcraft_model::secret::Secret,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -74,7 +74,7 @@ pub struct JmapPictureJob {
     pub session: String,
     pub bearer: bool,
     /// As for a run ([`JmapJob::secret`]); empty also when none was typed yet.
-    pub secret: String,
+    pub secret: mailcraft_model::secret::Secret,
     /// The picture's address, as the message gave it.
     pub url: String,
     /// Whether the host may look in and keep it in its picture cache ([`crate::Services::pictures`]).
@@ -134,7 +134,7 @@ impl MailApp {
         if held {
             return Some(String::new());
         }
-        self.passwords.get(&account).cloned()
+        self.passwords.get(&account).map(|p| p.to_string())
     }
 
     /// The server of the JMAP account `account` turned its secret down: it is forgotten, the next
@@ -159,7 +159,7 @@ impl MailApp {
     /// just typed. Asks for it the first time, unless the host holds the credential.
     pub(crate) fn start_jmap_mail(&mut self, account: Id, quiet: bool, p: &Value) -> Result<Value, String> {
         if let Some(typed) = p.get("password").and_then(Value::as_str).filter(|typed| !typed.is_empty()) {
-            self.passwords.insert(account, typed.to_string());
+            self.passwords.insert(account, typed.into());
         }
         // The owner asked: a credential turned down before is tried again.
         if !quiet {
@@ -179,7 +179,7 @@ impl MailApp {
         self.services.sync_cancel.store(false, Ordering::Relaxed);
         self.remote_pictures.run_started(account, &secret);
         // What it sends is marked so, on disk, before it leaves (AU3-26).
-        let pieces = self.hand_jmap(account, JmapJob { request, secret, cancel: self.services.sync_cancel.clone() })?;
+        let pieces = self.hand_jmap(account, JmapJob { request, secret: secret.into(), cancel: self.services.sync_cancel.clone() })?;
         self.sync_refused = false;
         // (Something made here while the run is under way calls it off to go up first, as a Microsoft account's does.)
         self.sync_run = Some((account, Some(self.waiting_to_go(account)), false, quiet));

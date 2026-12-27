@@ -115,6 +115,10 @@ const MAX_IDENTITY: usize = 254;
 /// is checked (seconds).
 const CLOCK_SKEW: i64 = 300;
 
+/// Ending every sign-in of a work or school account, asked for by itself and only when the owner
+/// chooses to ([`sign_in_to_end_sessions`]).
+const MICROSOFT_GRAPH_END_SESSIONS: &str = "https://graph.microsoft.com/User.RevokeSessions.All";
+
 // (The built-in values are the model's, so that what the settings show is what is used.)
 const MICROSOFT_LOGIN: &str = mailcraft_model::oauth::MICROSOFT_LOGIN;
 const GOOGLE_AUTHORIZE: &str = mailcraft_model::oauth::GOOGLE_AUTHORIZE;
@@ -645,8 +649,9 @@ pub enum FavoritesRefusal {
 /// Microsoft Graph's sending, calendar, contacts, mailbox settings and, for an account kept in step
 /// through Graph, its mail; keeping the to-dos, the rules, the automatic replies and the
 /// categories in step; reading and sending from shared mailboxes and reading the calendars shared
-/// with the owner), and what reading the Favorites of Outlook through Graph takes, which is the
-/// one thing still asked for by itself. Exactly that, and nothing more.
+/// with the owner), and what reading the Favorites of Outlook through Graph takes and what
+/// ending every sign-in does, which are the two things still asked for by themselves. Exactly that,
+/// and nothing more.
 ///
 /// A sign-in asks for no more than is here: a page that asked for one permission an
 /// administrator had not approved would send the owner to find one again.
@@ -666,6 +671,8 @@ fn admin_scope() -> String {
         MICROSOFT_GRAPH_CONTACTS,
         MICROSOFT_GRAPH_SHARED_CONTACTS,
         MICROSOFT_GRAPH_GROUPS,
+        // (Microsoft lets nobody but an administrator allow it, for any work account.)
+        MICROSOFT_GRAPH_END_SESSIONS,
         SIGN_IN_SCOPE,
     ]);
     all.collect::<Vec<_>>().join(" ")
@@ -865,6 +872,40 @@ fn sign_in_for_favorites_within(
         (Policy::Account, _) | (Policy::None, About::Scope) => FavoritesRefusal::Account,
         (Policy::None, _) => FavoritesRefusal::Other(refused.error),
     })
+}
+
+/// Ask the owner, on Microsoft's page, for the one permission that ending every sign-in of the
+/// account takes ([`crate::graph::end_sessions`]), and nothing else: no refresh token, so nothing of
+/// it outlasts the access token's hour. Asked only after the owner chose that, having removed the
+/// account (G1). An organisation may keep the permission to its administrators
+/// ([`FavoritesRefusal::Approval`]).
+///
+/// The tokens are handed over only when they are `who`'s (an address or sign-in name): the page
+/// lets another account be picked, and that one's sign-ins are not to be ended.
+pub fn sign_in_to_end_sessions(oauth: &OAuth, who: &[&str], open: &dyn Fn(&str), cancel: &AtomicBool) -> Result<Tokens, FavoritesRefusal> {
+    sign_in_to_end_sessions_at(&end_sessions_endpoints(oauth), oauth, who, open, cancel, SIGN_IN_TIMEOUT)
+}
+
+fn end_sessions_endpoints(oauth: &OAuth) -> Endpoints {
+    let scope = format!("{MICROSOFT_GRAPH_END_SESSIONS} openid profile email");
+    Endpoints { scope, consent: String::new(), fewer: String::new(), lesser: String::new(), ..Endpoints::for_resource(oauth, Resource::Graph) }
+}
+
+fn sign_in_to_end_sessions_at(
+    endpoints: &Endpoints,
+    oauth: &OAuth,
+    who: &[&str],
+    open: &dyn Fn(&str),
+    cancel: &AtomicBool,
+    patience: Duration,
+) -> Result<Tokens, FavoritesRefusal> {
+    let hint = who.iter().copied().find(|name| name.contains('@')).unwrap_or("");
+    let tokens = sign_in_for_favorites_within(endpoints, oauth, hint, open, cancel, patience)?;
+    let theirs = |name: &&str| !name.trim().is_empty() && name.trim().eq_ignore_ascii_case(tokens.email.trim());
+    if !who.iter().any(theirs) {
+        return Err(FavoritesRefusal::Other(NetError::Proto(ProtoError::Protocol("another account signed in on Microsoft's page".into()))));
+    }
+    granted(tokens, MICROSOFT_GRAPH_END_SESSIONS).map_err(FavoritesRefusal::Other)
 }
 
 /// What the tokens of an account's Graph run for a shared mailbox are asked for (#70): what its
@@ -1838,8 +1879,8 @@ fn tokens_from(answer: &Answer, earlier_refresh: &str, expected: Expected, now: 
         Some(_) => return Err(nonsense("the sign-in server's identity token can't be read")),
     }
     Ok(Tokens {
-        access: access.to_string(),
-        refresh: refresh.to_string(),
+        access: access.into(),
+        refresh: refresh.into(),
         expires_at: now.saturating_add(lifetime),
         issued_at: now,
         granted_scope: text("scope").chars().take(4096).collect(),
@@ -2376,48 +2417,6 @@ pub use permission::{Ending, Permission, permission_endpoints, sign_in_ending_vi
 mod scheme;
 use scheme::Landing;
 pub use scheme::{CustomScheme, DEFAULT_REDIRECT_HOST, DEFAULT_REDIRECT_PATH, Handback, RedirectStrategy};
-
-/// [`sign_in_at`], coming back the way `via` says: through a loopback port (what a desktop does)
-/// or through a custom scheme the platform hands back ([`RedirectStrategy::CustomScheme`]).
-/// Everything else (PKCE, the state, the consent, the trade of the code) is the same. Google's
-/// registration comes back through loopback only.
-pub fn sign_in_via(
-    endpoints: &Endpoints,
-    oauth: &OAuth,
-    login_hint: &str,
-    open: &dyn Fn(&str),
-    cancel: &AtomicBool,
-    via: &RedirectStrategy,
-) -> Result<Tokens, NetError> {
-    if matches!(via, RedirectStrategy::Loopback) {
-        return sign_in_at(endpoints, oauth, login_hint, open, cancel);
-    }
-    if oauth.provider != OAuthProvider::Microsoft {
-        return Err(NetError::Config(said!("a sign-in with {provider} comes back through a loopback port only", provider = oauth.provider.label())));
-    }
-    sign_in_refused_via(endpoints, oauth, login_hint, open, cancel, SIGN_IN_TIMEOUT, via).map_err(|refused| refused.error)
-}
-
-/// [`sign_in_via`], saying how a sign-in that brought no tokens ended ([`SignInEnd`]).
-pub fn sign_in_explained_via(
-    endpoints: &Endpoints,
-    oauth: &OAuth,
-    login_hint: &str,
-    open: &dyn Fn(&str),
-    cancel: &AtomicBool,
-    via: &RedirectStrategy,
-) -> Result<Tokens, SignInEnd> {
-    if matches!(via, RedirectStrategy::Loopback) {
-        return sign_in_explained(endpoints, oauth, login_hint, open, cancel);
-    }
-    if oauth.provider != OAuthProvider::Microsoft {
-        return Err(SignInEnd::Other(NetError::Config(said!(
-            "a sign-in with {provider} comes back through a loopback port only",
-            provider = oauth.provider.label()
-        ))));
-    }
-    sign_in_refused_via(endpoints, oauth, login_hint, open, cancel, SIGN_IN_TIMEOUT, via).map_err(SignInEnd::from)
-}
 
 mod google;
 pub use google::{refresh_google_at, revoke_google, sign_in_google_at};

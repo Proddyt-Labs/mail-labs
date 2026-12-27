@@ -664,7 +664,7 @@ fn a_job_on_hold_sends_nothing_and_shows_what_is_kept() {
         email: String::new(),
         session: served.session.clone(),
         bearer: true,
-        secret: String::new(),
+        secret: String::new().into(),
         url: WEB.into(),
         keep: true,
         hold: Some(NoPicture::Refused),

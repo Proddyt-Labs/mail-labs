@@ -19,13 +19,20 @@
 //!   doesn't recognise it always goes by what is in the file. A folder with `xdg-open <path>`
 //!   (the desktop's opener), or else `gio` or `kde-open`.
 //!
+//! Open With (#288) asks the system which program to use, where it has a window for that:
+//! **Windows:** `%SystemRoot%\System32\rundll32.exe shell32.dll,OpenAs_RunDLL <path>`, the "How
+//! do you want to open this file?" window, again started as a program, with no shell. rundll32
+//! hands the rest of its line to `OpenAs_RunDLL` as it is, and that takes it as the path, so the
+//! path goes on the line unquoted, even with a space in it ([`open_as_line`]); a path with a `"`
+//! (which no Windows file name has) is refused. Nowhere else ([`can_choose_program`]).
+//!
 //! The path must be absolute, so it can never be read as an option (a Unix path starts with `/`,
 //! a Windows one with a drive letter and `:\` or with `\\`), and nothing in it is looked at by a
 //! shell. Anything else is refused.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -74,7 +81,17 @@ fn absolute_for(opener: Opener, path: &Path) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     File,
+    /// A file, with the program the owner picks in the system's own "Open with" window.
+    FileWith,
     Folder,
+}
+
+/// Whether this platform has a window of the system's own to pick the program a file opens with
+/// (Open With, #288). Windows has one that a program can ask for; macOS and the desktops of Linux
+/// and the BSDs have none that can be started with a file's path alone, so the entry is left out
+/// there rather than shown and failing.
+pub(crate) fn can_choose_program() -> bool {
+    Opener::this_platform() == Opener::Explorer
 }
 
 /// The commands that open `path` with `opener`, in the order they are tried; none for a path that
@@ -85,6 +102,9 @@ pub(crate) fn commands_for(opener: Opener, target: Target, path: &Path) -> Vec<C
     }
     // `xdg-open` refuses `--` as an unknown option, so it is given the path alone.
     let programs: Vec<(&str, &[&str])> = match (opener, target) {
+        // The system's "Open with" window: Windows' own dialog, started as a program (no shell).
+        (Opener::Explorer, Target::FileWith) => return open_as_command(path).into_iter().collect(),
+        (Opener::MacOpen | Opener::XdgOpen, Target::FileWith) => Vec::new(),
         (Opener::Explorer, _) => vec![("explorer.exe", &[])],
         (Opener::MacOpen, _) => vec![("open", &["--"])],
         (Opener::XdgOpen, Target::File) => TYPED.iter().map(|(_, _, opener, args)| (*opener, *args)).collect(),
@@ -100,6 +120,48 @@ pub(crate) fn commands_for(opener: Opener, target: Target, path: &Path) -> Vec<C
             command
         })
         .collect()
+}
+
+/// The line rundll32 is given for Windows' "Open with" window: the entry point, a space, and the
+/// path as it is. rundll32 passes everything after the entry point's name to `OpenAs_RunDLL`,
+/// which reads it whole as the path, so quotes around it would be taken as part of the name and
+/// a path with a space would not be found. None for a path with a `"`, which would be read as a
+/// quote of the line (a Windows file name can't have one, and a cleaned name never has).
+fn open_as_line(path: &Path) -> Option<OsString> {
+    if path.as_os_str().as_encoded_bytes().contains(&b'"') {
+        return None;
+    }
+    let mut line = OsString::from("shell32.dll,OpenAs_RunDLL ");
+    line.push(path.as_os_str());
+    Some(line)
+}
+
+/// A program in Windows' System32 folder, under `system_root` (`%SystemRoot%`) when that is an
+/// absolute path, else under `C:\Windows`, so that the program is never looked for in the
+/// current folder or along `PATH`.
+fn system32_program(system_root: Option<OsString>, program: &str) -> PathBuf {
+    let root = system_root.map(PathBuf::from).filter(|r| absolute_for(Opener::Explorer, r)).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let mut whole = root.into_os_string();
+    whole.push(r"\System32\");
+    whole.push(program);
+    PathBuf::from(whole)
+}
+
+/// The command that shows Windows' "Open with" window for `path` (already known to be absolute):
+/// rundll32 from System32, given [`open_as_line`] unquoted (`raw_arg`), with no shell.
+fn open_as_command(path: &Path) -> Option<Command> {
+    let line = open_as_line(path)?;
+    let mut command = Command::new(system32_program(std::env::var_os("SystemRoot"), "rundll32.exe"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.raw_arg(line);
+    }
+    // Only Windows starts it; elsewhere the command is built for the tests, with the same line.
+    #[cfg(not(windows))]
+    command.arg(line);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Some(command)
 }
 
 /// Start the first of `commands` whose program is there: one that isn't found gives way to the
@@ -264,6 +326,16 @@ pub(crate) fn open_detached(path: &Path) -> std::io::Result<()> {
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
     let kinds = kinds_for(name, in_flatpak())?;
     open_typed(path, kinds, typer_output, Command::spawn).map(reap)
+}
+
+/// Ask the system which program to open the file at `path` with, and open it with that one
+/// (Open With, #288), leaving the system's window running on its own. Only where
+/// [`can_choose_program`]; anywhere else `Unsupported`, and nothing is started.
+pub(crate) fn open_with_detached(path: &Path) -> std::io::Result<()> {
+    if !can_choose_program() {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "this system has no window to pick a program"));
+    }
+    start_detached(Target::FileWith, path)
 }
 
 /// Open `path` as `target` and leave the opener running on its own.

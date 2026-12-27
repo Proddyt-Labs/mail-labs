@@ -31,6 +31,10 @@ pub const MAILBOX_EXT: &str = "mailcraft";
 /// records beside a folder of content (`crate::store`). One self-contained file is JSON.
 pub const INDEX_MAGIC: &[u8; 16] = b"MailCraft index\n";
 
+/// How the file of a mailbox its owner chose to have encrypted begins (`crate::store::seal`): with
+/// [`FAMILY`], so that a MailCraft from before it says a newer one wrote it and leaves it alone.
+pub const SEALED_MAGIC: &[u8; 16] = b"MailCraft sealed";
+
 /// How every mailbox file that isn't JSON begins, whatever its form: format 3's
 /// [`INDEX_MAGIC`], and whatever a newer MailCraft writes. A file that begins so but isn't a form
 /// this program reads was written by a newer one, and is said to be.
@@ -38,6 +42,10 @@ pub const FAMILY: &[u8] = b"MailCraft ";
 
 /// What the owner is told about a mailbox file of a form a newer MailCraft writes.
 pub const NEWER: &str = "this mailbox was written by a newer MailCraft";
+
+/// The message for an encrypted mailbox file where there is no key to open it with (the browser,
+/// a phone, the bytes of the file alone).
+const SEALED: &str = "this mailbox is encrypted, and opens only in MailCraft on the computer that has its key, or with its recovery key there";
 
 /// The message for a mailbox file that keeps its content in a folder beside it, read without it.
 const KEPT_BESIDE: &str = "this mailbox file keeps its messages' content in a folder beside it; open it where it is kept, or save it as one file first (File › Open & Export › Save Mailbox As)";
@@ -72,7 +80,7 @@ impl Format {
     /// The format by name, else by what the bytes start with. A mailbox file in format 3 is a
     /// mailbox whatever it is called (none of the other formats starts like one).
     pub fn detect(name: &str, bytes: &[u8]) -> Option<Format> {
-        if bytes.starts_with(INDEX_MAGIC) {
+        if bytes.starts_with(INDEX_MAGIC) || bytes.starts_with(SEALED_MAGIC) {
             return Some(Format::Mailbox);
         }
         if let Some(f) = Format::from_extension(name) {
@@ -111,6 +119,9 @@ impl Format {
 pub fn read_mailbox(bytes: &[u8]) -> Result<Mailbox, String> {
     if bytes.starts_with(INDEX_MAGIC) {
         return Err(KEPT_BESIDE.into());
+    }
+    if bytes.starts_with(SEALED_MAGIC) {
+        return Err(SEALED.into());
     }
     if bytes.starts_with(FAMILY) {
         return Err(NEWER.into());

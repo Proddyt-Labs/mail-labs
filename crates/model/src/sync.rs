@@ -56,6 +56,12 @@ pub struct FolderState {
     /// below `uid_from` does.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub uid_gaps: Vec<(u32, u32)>,
+    /// How many messages of it wait on the server for room here ([`crate::Folder::older_there`]).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub older_there: u32,
+    /// The server wouldn't open it at the last try ([`crate::Folder::not_opened`]).
+    #[serde(skip_serializing_if = "is_false")]
+    pub not_opened: bool,
     /// UIDs of the messages the mailbox has in this folder (to notice deletions and flag changes).
     pub known_uids: Vec<u32>,
     /// UIDs of messages here that are to be downloaded again, whole, to be read anew (#650:
@@ -146,14 +152,14 @@ pub struct SyncRequest {
     pub account: Account,
     /// Never written to disk or logs.
     #[serde(skip)]
-    pub password: String,
+    pub password: crate::secret::Secret,
     /// The OAuth access token of an account that signs in that way ([`Account::oauth`]), in place
     /// of a password. Never written to disk or logs.
     #[serde(skip)]
-    pub access_token: String,
+    pub access_token: crate::secret::Secret,
     /// GOA may expose separate incoming and outgoing passwords/user names. Worker memory only.
     #[serde(skip)]
-    pub smtp_password: Option<String>,
+    pub smtp_password: Option<crate::secret::Secret>,
     #[serde(skip)]
     pub smtp_username: Option<String>,
     pub folders: Vec<FolderState>,
@@ -166,6 +172,10 @@ pub struct SyncRequest {
     /// change that should reach the server at once, without reading every folder for it.
     #[serde(skip_serializing_if = "is_false")]
     pub push_only: bool,
+    /// Only what waits in the Outbox goes: the incoming server is left alone, since it turned the
+    /// sign-in away lately (#2804).
+    #[serde(skip_serializing_if = "is_false")]
+    pub send_only: bool,
     /// Changes made here since the server last heard, to push before anything is downloaded.
     /// A change is only ever made in a mailbox whose `UIDVALIDITY` is still the one `folders`
     /// has for it.
@@ -181,6 +191,12 @@ pub struct SyncRequest {
     /// opened. Never in Drafts or the Outbox, never a draft. `None` brings everything whole.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_since: Option<Timestamp>,
+    /// The device can't hold a whole mailbox (a phone, [`crate::DeviceLimits`]): what the run may
+    /// bring. Every message comes as its header and the start of its text then, whatever its
+    /// date, Drafts and drafts too: what is to be here whole is fetched afterwards, on a
+    /// connection that isn't paid by the byte (#2804). `None` on a computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<crate::device_limits::DeviceRoom>,
     /// Messages of a Gmail account's Inbox the owner moved to another of Gmail's categories here
     /// (#911), for Gmail's API: after `ops`, before anything is read. Only for an account that
     /// signs in with Google, and only while moves are switched on; empty otherwise.
@@ -270,6 +286,17 @@ pub enum IdleNote {
     Ended(IdleEnd),
 }
 
+/// A server let a sign-in with a password in nowhere without saying that the password is wrong
+/// (#2804). No secret is in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SignInNo {
+    /// The problem as the run says it (a line of its `errors`), the server's words in it.
+    pub said: String,
+    /// The password may be the reason: the owner is asked. Not when the server named another one.
+    pub ask: bool,
+}
+
 /// Why a watch on an Inbox ended ([`IdleNote::Ended`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleEnd {
@@ -280,6 +307,9 @@ pub enum IdleEnd {
     /// The server wouldn't have the sign-in, or there was nothing to sign in with: asking again
     /// with the same credentials changes nothing.
     Refused,
+    /// The server turned the watch's sign-in away and named a reason that isn't the password (too
+    /// many connections, say), or hung up on it: a run may well be let in.
+    Busy,
     /// The connection kept dropping: the watch gave up for now, not to make a server's life hard.
     TooOften,
 }
@@ -289,9 +319,9 @@ pub enum IdleEnd {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Tokens {
     /// Shown to the mail servers; good for about an hour.
-    pub access: String,
+    pub access: crate::secret::Secret,
     /// Trades for a new access token without asking the owner again; may be empty.
-    pub refresh: String,
+    pub refresh: crate::secret::Secret,
     /// When the access token stops working (Unix seconds).
     pub expires_at: i64,
     /// When it was handed out (Unix seconds); 0 when that isn't known. With [`Tokens::expires_at`]
@@ -656,6 +686,10 @@ pub struct GraphFetchResult {
     /// signs in again with Send/Receive (#653).
     #[serde(skip_serializing_if = "is_false")]
     pub auth_refused: bool,
+    /// An IMAP server let the password in nowhere without saying that it is wrong
+    /// ([`SyncResult::sign_in_unclear`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_unclear: Option<SignInNo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub busy_for: Option<u32>,
 }
@@ -734,6 +768,11 @@ pub struct FolderDelta {
     /// `complete` (#1884). The older ones a folder past the limit always leaves out don't set it.
     #[serde(skip_serializing_if = "is_false")]
     pub left_out: bool,
+    /// How many messages of the folder the server has that aren't here, and how many of them come
+    /// down once there is room: said by the piece that ends its reading
+    /// ([`crate::Folder::not_here`], [`crate::Folder::older_there`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_here: Option<(u32, u32)>,
     /// With the piece that ends a folder's reading whole: what the server's STATUS said of it
     /// before it was read ([`crate::Folder::imap_status`], #276).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1021,6 +1060,10 @@ pub struct SyncResult {
     /// `None` retains legacy host/provider token-expiry classification.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_refused: Option<bool>,
+    /// Folders the run left for the next one because the device had no room for more of them
+    /// ([`SyncRequest::device`]), and how many messages the server has in each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_read: Vec<(String, u32)>,
     /// The outgoing (SMTP) server refused the sign-in it was given (#1089): when that is the
     /// password of its own, the window forgets that one rather than the account's.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1029,6 +1072,20 @@ pub struct SyncResult {
     /// password, even when bringing mail down afterwards failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub smtp_signed_in: Option<bool>,
+    /// The incoming server let the password in nowhere without saying that it is wrong (too many
+    /// connections, a policy): it is kept, and what nobody asked for waits longer and longer before
+    /// it shows it to the server again ([`crate::SignInWait`], #2804).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_unclear: Option<SignInNo>,
+    /// The same of the outgoing server: what waits to go waits, and mail still comes in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smtp_sign_in_unclear: Option<SignInNo>,
+    /// The incoming server let the run in.
+    #[serde(skip_serializing_if = "is_false")]
+    pub signed_in: bool,
+    /// Folders the server lists and wouldn't open.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_opened: Vec<String>,
     /// The same problems as texts the window says in its language, for those a host said that
     /// way ([`SyncResult::problem`]); [`SyncResult::problems`] pairs them with `errors`. Never
     /// sent anywhere: an answer that crosses as JSON has the English only.
@@ -1109,6 +1166,8 @@ impl SyncResult {
             && self.refused.is_empty()
             && self.gmail_refused.is_empty()
             && self.gmail_unsent == 0
+            && self.not_read.is_empty()
+            && self.not_opened.is_empty()
             && self.pushed_count() == 0)
     }
 
@@ -1147,8 +1206,13 @@ impl SyncResult {
             gmail_unsent: _,
             errors: _,
             auth_refused: _,
+            not_read: _,
             smtp_auth_refused: _,
             smtp_signed_in: _,
+            sign_in_unclear: _,
+            smtp_sign_in_unclear: _,
+            signed_in: _,
+            not_opened: _,
             said: _,
             partial: _,
             progress: _,
@@ -1166,6 +1230,11 @@ impl SyncResult {
         };
         self.smtp_auth_refused = self.smtp_auth_refused.or(later.smtp_auth_refused);
         self.smtp_signed_in = self.smtp_signed_in.or(later.smtp_signed_in);
+        self.sign_in_unclear = later.sign_in_unclear.or(self.sign_in_unclear.take());
+        self.signed_in |= later.signed_in;
+        self.not_opened.extend(later.not_opened);
+        self.not_read.extend(later.not_read);
+        self.smtp_sign_in_unclear = later.smtp_sign_in_unclear.or(self.smtp_sign_in_unclear.take());
         (self.account, self.email) = (later.account, later.email);
         (self.partial, self.progress, self.step, self.stopped) = (later.partial, later.progress, later.step, later.stopped);
         self.timings.absorb(&later.timings);
@@ -1216,6 +1285,7 @@ impl SyncResult {
                         removed,
                         complete,
                         left_out,
+                        not_here,
                         status,
                         refetched,
                         refetch_done,
@@ -1249,6 +1319,7 @@ impl SyncResult {
                     folder.gmail_labels.extend(gmail_labels);
                     folder.complete |= complete;
                     folder.left_out |= left_out;
+                    folder.not_here = not_here.or(folder.not_here);
                     if status.is_some() {
                         folder.status = status;
                     }

@@ -241,10 +241,12 @@ class ComposeControllerTest {
         source.sendAnswer = SendResult.Sent(queued = true)
         c.send()
         assertTrue((c.ui.value.done as ComposeDone.Sent).queued)
+        assertEquals("Message queued. It will be sent at the next Send/Receive.", c.ui.value.done?.let { doneText(EnglishTexts, it) })
         val (other, d) = rig(composeView(to = listOf(Cast.ada)))
         other.sendAnswer = SendResult.Sent(queued = false)
         d.send()
         assertEquals(false, (d.ui.value.done as ComposeDone.Sent).queued)
+        assertEquals("Message sent.", d.ui.value.done?.let { doneText(EnglishTexts, it) })
     }
 
     @Test

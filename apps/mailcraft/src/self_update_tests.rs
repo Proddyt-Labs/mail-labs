@@ -713,3 +713,18 @@ fn the_installers_helper_has_the_lock_while_the_installer_runs() {
     assert_eq!((ran, code), (true, 0));
     assert!(wait_for_lock(&folders, Duration::ZERO));
 }
+
+#[test]
+fn the_helpers_name_doesnt_look_like_an_installer_to_windows() {
+    let name = HELPER_NAME.to_lowercase();
+    for word in ["update", "setup", "install", "patch"] {
+        assert!(!name.contains(word), "{HELPER_NAME} contains {word}");
+    }
+    assert!(name.ends_with(".exe"));
+}
+
+#[test]
+fn the_os_error_is_logged_as_a_number() {
+    assert_eq!(os_code(&io::Error::from_raw_os_error(740)), "740");
+    assert_eq!(os_code(&io::Error::other("x")), "none");
+}

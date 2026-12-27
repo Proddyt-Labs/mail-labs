@@ -1,0 +1,1 @@
+| 2026-12-26 | Android: Delete, Archive and the other buttons of a new-mail notification take it away without closing the notifications, and do nothing while the phone is locked; the order at first is Reply, Delete, Archive |

@@ -89,7 +89,7 @@ impl MailApp {
     /// The access token to hand a job for `shared`'s calendars: the one in memory when it is
     /// still good; else empty, and the host asks for one with the owner's refresh token.
     pub(crate) fn shared_calendar_access(&self, shared: Id) -> String {
-        self.shared_calendar_tokens.get(&shared).filter(|t| t.fresh(mailcraft_time::now())).map(|t| t.access.clone()).unwrap_or_default()
+        self.shared_calendar_tokens.get(&shared).filter(|t| t.fresh(mailcraft_time::now())).map(|t| t.access.clone()).unwrap_or_default().to_string()
     }
 
     /// A shared mailbox's calendar token as the page leaves it, for a host's tests (which sign

@@ -46,5 +46,7 @@ e2e = ["mailcraft-net/stand-in"]
 
 [dev-dependencies]
 mailcraft-engine = { workspace = true, features = ["test-support"] }
+# The fake IMAP and SMTP servers (#2804).
+mailcraft-net = { workspace = true, features = ["stand-in"] }
 mailcraft-charset = { workspace = true }
 

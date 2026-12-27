@@ -423,4 +423,10 @@ pub struct SendDone {
     /// (#30 part 7), whatever became of the rest: a send again gives them nothing more.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub blind_sent: Vec<String>,
+    /// The Message-ID the server gave the message as it took it, when it said one (#2952 review):
+    /// Outlook.com's SMTP server writes its own in place of the message's, and files its copy in
+    /// Sent Items under it. Empty when it said none, and for any other way of sending. A server's
+    /// word: held to size where it is taken in.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub filed_as: String,
 }

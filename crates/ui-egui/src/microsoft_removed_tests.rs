@@ -47,7 +47,7 @@ fn signed_in(w: &mut Window, id: u64) {
 }
 
 fn signed_in_with(w: &mut Window, id: u64, access: &str) {
-    w.state_mut().adopt_tokens(id, Tokens { access: access.into(), refresh: format!("{access}-r"), ..Default::default() });
+    w.state_mut().adopt_tokens(id, Tokens { access: access.into(), refresh: format!("{access}-r").into(), ..Default::default() });
 }
 
 fn page(app: &MailApp) -> Option<&'static str> {
@@ -503,4 +503,69 @@ fn a_line_stays_with_the_user_who_signed_in_whatever_the_account_is_called_since
     signed_in(&mut w, bob);
     w.run_steps(2);
     assert_eq!(page(w.state()), Some(WORK_PAGE));
+}
+
+type Asked = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
+
+/// A host that ends sign-ins as `answer` says, and what it was asked for.
+fn ending(w: &mut Window, answer: Result<(), String>) -> Asked {
+    let asked = Asked::default();
+    let seen = asked.clone();
+    w.state_mut().services.end_microsoft_sessions = Some(Box::new(move |oauth, who| {
+        seen.lock().unwrap().push((oauth.client_id, who));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(answer.clone()).unwrap();
+        rx
+    }));
+    asked
+}
+
+/// Signing out everywhere (G1): offered for a work account alone, asks first and says what else it
+/// ends, and the line goes only once it is done.
+#[test]
+fn a_work_account_can_be_signed_out_everywhere_after_a_question() {
+    let mut w = testing::window("view.mail");
+    let asked = ending(&mut w, Ok(()));
+    let id = add(&mut w, microsoft("owner@contoso.example"));
+    remove(&mut w, id);
+    w.get_by_label_contains("Sign out everywhere").click();
+    w.run_steps(3);
+    let question = super::question(w.state()).unwrap();
+    assert!(question.text.contains("not only MailCraft") && question.text.contains("owner@contoso.example"));
+    assert!(asked.lock().unwrap().is_empty(), "nothing before the yes");
+    w.state_mut().set_dialog(None);
+    w.state_mut().end_microsoft_sessions().unwrap();
+    w.run_steps(3);
+    assert_eq!(asked.lock().unwrap()[0].1[0], "owner@contoso.example");
+    assert_eq!(page(w.state()), None, "ended: nothing is owed");
+}
+
+#[test]
+fn a_refusal_keeps_the_line_and_its_page() {
+    let mut w = testing::window("view.mail");
+    let _asked = ending(&mut w, Err("Your organisation's administrator has to approve this once".into()));
+    let id = add(&mut w, microsoft("owner@contoso.example"));
+    remove(&mut w, id);
+    w.state_mut().end_microsoft_sessions().unwrap();
+    w.run_steps(3);
+    assert_eq!(page(w.state()), Some(WORK_PAGE));
+    assert!(w.state().ending_sessions.is_none(), "it can be tried again");
+}
+
+#[test]
+fn a_personal_account_or_a_script_can_not() {
+    let mut w = testing::window("view.mail");
+    let asked = ending(&mut w, Ok(()));
+    assert!(super::question(w.state()).is_none(), "nothing was removed");
+    let id = add(&mut w, microsoft("owner@outlook.com"));
+    remove(&mut w, id);
+    assert_eq!(page(w.state()), Some(PERSONAL_PAGE));
+    assert!(super::question(w.state()).is_none() && w.state_mut().end_microsoft_sessions().is_err());
+    let mut w = testing::window("view.mail");
+    let by_script = ending(&mut w, Ok(()));
+    let id = add(&mut w, microsoft("owner@contoso.example"));
+    remove(&mut w, id);
+    w.state_mut().driven = true;
+    assert!(w.state_mut().execute("ui.endMicrosoftSessions", json!({})).is_err());
+    assert!(asked.lock().unwrap().is_empty() && by_script.lock().unwrap().is_empty());
 }

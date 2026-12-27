@@ -1,6 +1,6 @@
 # Releasing MailCraft
 
-> **Last reviewed:** 2026-10-18 · **Last updated:** 2026-12-14 · **Change:** patch · **Status:** releases v0.1.0 to v0.18.0 were built and published by `release.yml` and `package.yml` on GitHub's runners, for every platform in the table below; v0.5.0 is the first with MailCraft's own release signature (`SHA256SUMS.txt.sig`, verified by the in-use key), and the Windows files are signed by UCS Care Group Limited since v0.17.0; the macOS ones aren't signed with an Apple certificate yet (gap #18).
+> **Last reviewed:** 2026-10-18 · **Last updated:** 2026-12-23 · **Change:** minor · **Status:** releases v0.1.0 to v0.19.0 were built and published by `release.yml` and `package.yml` on GitHub's runners, for every platform in the table below; v0.5.0 is the first with MailCraft's own release signature (`SHA256SUMS.txt.sig`, verified by the in-use key), and the Windows files are signed by UCS Care Group Limited since v0.17.0; the macOS ones aren't signed with an Apple certificate yet (gap #18).
 
 This file is MailCraft's release recipe. The scripts in `packaging/` are WordCraft's with MailCraft's
 names, and differ from them only where the program does (what it opens, its description, its
@@ -121,7 +121,9 @@ WordCraft does.
    Checking by hand, below); and no tag `v0.2.0` exists yet (`git ls-remote --tags origin
    v0.2.0` prints nothing; Publish would otherwise take that tag's commit). Then a repository
    admin publishes it: Releases › the draft › Edit › Publish release, or `gh release edit v0.2.0
-   --draft=false`. Only an admin can, because publishing makes the `v*` tag and the **Release
+   --draft=false`. An edit of the draft through the API (`gh api -X PATCH …/releases/<id>`) names the
+   tag every time (`-f tag_name=v0.2.0`): without it GitHub gives the draft the tag
+   `untagged-…`, and Publish would lock that one. Only an admin can, because publishing makes the `v*` tag and the **Release
    tags** ruleset lets only admins make one (Repository settings, below). With immutable
    releases on, nothing of a published release (its files, its tag) can be changed afterwards.
    The tag and the notes are not public until Publish; the run's log and step summary (the
@@ -144,8 +146,9 @@ WordCraft does.
 A run of `release.yml` builds only on `main`, and only a commit `ci-ok` passed on: the first job
 (`version`) checks both and every other job needs it, so a run on a branch, or on a commit that
 CI never passed, stops before anything is built. Only CI's own run for `main` counts: the
-`ci-ok` of `.github/workflows/ci.yml` on a push to `main` or in the merge queue, both of which run
-the whole suite, on that very commit. A pull request's `ci-ok` (which may have run only the tests
+`ci-ok` of `.github/workflows/ci.yml` on a push to `main` or in the merge queue, on that very
+commit. The merge queue runs the whole suite; so does a push, unless the merge queue's run already
+passed on the same commit. A pull request's `ci-ok` (which may have run only the tests
 of the packages it changed) and a job named `ci-ok` in any other workflow don't, and when any of
 CI's `ci-ok` checks on the commit failed or is still running, the run is refused. Every pull
 request merged through the queue gets one, documentation alone included, so the bump's merge
@@ -398,8 +401,8 @@ builds everything on `main`, unsigned, and keeps the files as workflow artifacts
 (FreeBSD only when asked for, `-f freebsd=true`: it is slow), and their `SHA256SUMS.txt` as
 `dry-run-sums` (the signing step says "unsigned"). Any maintainer may start one. It goes through
 the same jobs as a release run (build, then package, then check), checks every file against the
-digest of the job that made it, and checks that OpenSSL and xtask sign alike with a throwaway
-key. A test build names no environment, is given no secrets and publishes nothing; the Android
+digest of the job that made it, checks that OpenSSL and xtask sign alike with a throwaway key, and
+rehearses the GPG signing with another (`packaging/ci/rehearse-gpg.sh`). A test build names no environment, is given no secrets and publishes nothing; the Android
 emulator run happens on test builds, not on release runs.
 
 
@@ -407,6 +410,32 @@ Each release also carries `mailcraft-<version>.intoto.jsonl`: the build provenan
 (which workflow run, at which commit, made each file), as a file, so it can be checked without
 GitHub's command line (`gh attestation verify <file> -R UCSLabs/mailcraft` does the same
 online).
+## The GPG key
+
+Linux package managers check GPG signatures, not the ed25519 one above. `packaging/sign-gpg.sh`
+signs each .deb inside itself (`_gpgorigin`, as `debsigs` does) and `SHA256SUMS.txt` beside itself
+(`SHA256SUMS.txt.asc`), and checks every signature with the public key alone before it is published.
+Until there is a key it says so and the release goes on without. The dry run rehearses it on copies of
+its own files with a throwaway key (`packaging/ci/rehearse-gpg.sh <folder>`, which runs on any computer
+with `gpg` and `ar`): each signature must verify, and one by another key must not.
+
+- **Making the key (once, by the owner, offline):** an ed25519 signing key of the project's own, with
+  no passphrase and an expiry date: `gpg --quick-generate-key "MailCraft releases" ed25519 sign 2y`.
+- **Why ed25519, which a quantum computer would break:** what checks these signatures can check nothing
+  stronger yet. RFC 9980 gives OpenPGP post-quantum signatures (ML-DSA, SLH-DSA), but GnuPG, up to
+  2.5.25 (December 2026), neither makes nor checks them, and `gpg` is what people check
+  `SHA256SUMS.txt.asc` with and what `debsig-verify` runs by default. A signature is of no use to
+  somebody who records it today: the risk is a forged one later, which the key's two years bound.
+  Look again each time the key is renewed, and when a stable GnuPG checks RFC 9980 signatures: then
+  the new key is one of those (ML-DSA-87 with Ed448, or SLH-DSA-SHAKE-256s, as mailbox keys have).
+- **The public key** goes into the repository as `packaging/release-gpg.asc`
+  (`gpg --armor --export <fingerprint>`), and its fingerprint on the website.
+- **The secret** goes into the `release` environment as `MAILCRAFT_GPG_KEY`
+  (`gpg --armor --export-secret-keys <fingerprint>`), and nowhere else. The script holds it in a folder
+  of its own, removed when it ends.
+- **Checking by hand:** `gpg --import packaging/release-gpg.asc`, then
+  `gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt`.
+
 ## The Android release
 
 **On again from 0.17.0:** `release.yml`'s `android` and `android-e2e` jobs run only when the
@@ -557,7 +586,8 @@ and a contributor's own toolchain is theirs to choose (`rust-version` in `Cargo.
 Every cargo command CI and the release run uses `--locked` (`cargo xtask` passes it on to the
 commands it runs, and CI starts it with `cargo run --locked --package xtask`), so the lock that is
 tested and audited is the one that is built. `audit.yml` runs cargo-deny every day, on the
-workspace and on `fuzz/`'s own lock, and Dependabot proposes crate updates weekly for both.
+workspace and on `fuzz/`'s own lock, and Dependabot alerts report known
+vulnerabilities in crates. Crate updates are made by hand.
 
 ## Reproducible builds
 
@@ -643,6 +673,15 @@ and in the Flatpak (which is granted `org.freedesktop.secrets` for it).
 
 | Date | Change |
 |---|---|
+| 2026-12-23 | Dependabot opens one grouped pull request for actions and none for crates: its alerts cover crates, not actions pinned by SHA |
+| 2026-12-23 | patch: the status line names v0.19.0; an API edit of the draft names its tag, or GitHub replaces it |
+| 2026-12-22 | B11: The GPG key: signing the .deb files and `SHA256SUMS.txt` |
+| 2026-12-22 | The published files are checked by the Release artifact checks workflow; the wording on CASA no longer says every requirement is met; which files are signed |
+| 2026-12-22 | The GPG key: why it is ed25519, and when to look again |
+| 2026-12-22 | The dry run rehearses the GPG signing with a throwaway key |
+| 2026-12-19 | #984: Google desktop OAuth release readiness done for MailCraft's registration; repeat for re-verification and yearly CASA revalidation |
+| 2026-12-19 | patch: macOS declares `mailto:` (`CFBundleURLTypes`) and hands such a link to the program (#514) |
+| 2026-12-15 | minor: before every release a maintainer reads the CASA requirements against the release commit; Google readiness meets them whether or not Google asks for an assessment |
 | 2026-12-14 | patch: the status line names v0.18.0 and the Windows signature |
 | 2026-12-13 | #1525: the browser build, its manifest.json of file hashes and its archive are built twice and compared; the manifest's SHA-256 goes in the release notes; the page has no inline script or style, and the sample headers carry a Content-Security-Policy |
 | 2026-12-10 | #2606: the release gate runs under the macOS runner's Bash 3.2 (`cargo xtask workflows` checks the scripts it runs); notes edited in the earlier draft while a run uploads are kept: that draft stays and the run fails, to be re-run |

@@ -28,7 +28,7 @@ fn a_server_that_takes_no_password_here_is_said_as_before() {
     assert_eq!(result.errors, ["Couldn't check for new mail: sign-in failed: the server doesn't take a password on this connection"]);
     let error = test_account(&account, PASSWORD).unwrap_err();
     assert_eq!(error.to_string(), "sign-in failed: the server doesn't take a password on this connection");
-    assert!(error.is_refused_sign_in());
+    assert_eq!(error.unclear_sign_in(), Some(false), "the password may be good, and typing it again changes nothing");
 }
 
 #[test]

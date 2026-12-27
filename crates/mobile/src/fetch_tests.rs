@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use mailcraft_engine::Session;
 use mailcraft_host::fetch::{Access, Renewal};
+use mailcraft_host::imap::Credential;
 use mailcraft_host::secrets::secret_key;
 use mailcraft_model::sync::{
     FolderListing, GraphFetchRequest, GraphFetchResult, GraphFetched, GraphFolder, GraphMailResult, GraphMessage, GraphSearchResult, MessagePage,
@@ -125,13 +126,15 @@ pub(crate) fn runner(serve: Arc<Serve>, found: Arc<Find>, open: bool) -> (FetchR
     let asked = Arc::new(Mutex::new(Vec::new()));
     let gate = Arc::new((Mutex::new(open), Condvar::new()));
     let (log, held_gate) = (asked.clone(), gate.clone());
-    let run: FetchRunner = Arc::new(move |access: Access, work: Work, _cancel: Arc<AtomicBool>| {
+    let run: FetchRunner = Arc::new(move |credential: Credential, work: Work, _cancel: Arc<AtomicBool>| {
+        let Credential::Token(access) = credential else { panic!("a password for Microsoft") };
         let (held, refresh) = match &access {
             Access::Held(_) => (true, String::new()),
             Access::Renew { refresh, .. } => (false, refresh.clone()),
         };
         match &work {
             Work::Messages(request) => log.lock().unwrap().push(Asked::Fetch { held, refresh, request: request.clone() }),
+            Work::Imap(_) => panic!("an IMAP server asked with Microsoft's token"),
             Work::Search(request) => log.lock().unwrap().push(Asked::Search { next: request.next.clone() }),
         }
         {
@@ -154,6 +157,7 @@ pub(crate) fn runner(serve: Arc<Serve>, found: Arc<Find>, open: bool) -> (FetchR
         };
         let answer = match work {
             Work::Messages(request) => Answer::Messages(serve(&request)),
+            Work::Imap(_) => panic!("an IMAP server asked with Microsoft's token"),
             Work::Search(request) => {
                 let mut result = found(&request.query, &request.next);
                 (result.account, result.ticket) = (request.account, request.ticket);
@@ -576,4 +580,17 @@ fn hostile_ids_and_indexes_are_refused_without_a_crash() {
         assert!(block_on(core.attachment(id, 0)).is_err());
     }
     assert!(fake.fetches().is_empty());
+}
+
+/// Mail that can be read with a Microsoft token says nothing of what the owner was asked to sign in
+/// for (sending, #2603): the question stays.
+#[test]
+fn a_message_that_comes_with_a_token_leaves_the_question_to_sign_in() {
+    let (run, _fake) = runner(Arc::new(whole), nothing_found(), true);
+    let (core, _platform, account) = core_with(run, false);
+    core.sync.lock().needs_sign_in.insert(account);
+    let id = id_of(&core, "m1");
+    assert_eq!(block_on(core.open_message(id)).unwrap(), OpenState::Fetching);
+    until(&core, |e| matches!(e, Event::MessageFetched { .. }));
+    assert_eq!(block_on(core.sync_status()).unwrap().needs_sign_in, [account]);
 }

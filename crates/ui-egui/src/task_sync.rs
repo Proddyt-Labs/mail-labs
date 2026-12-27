@@ -59,7 +59,7 @@ impl MailApp {
         self.tasks_ask_tick();
         let facts = TasksFacts { reachable: self.services.graph_tasks.is_some(), running: self.tasks.busy(), busy: self.job_busy() };
         let tokens = &self.tokens;
-        let due = self.session.tasks_due(&facts, |account| tokens.get(&account).map(|t| t.refresh.clone()), now);
+        let due = self.session.tasks_due(&facts, |account| tokens.get(&account).map(|t| t.refresh.to_string()), now);
         for account in due {
             if self.start_tasks_job(account, now) {
                 return true;
@@ -83,7 +83,7 @@ impl MailApp {
     fn start_tasks_job(&mut self, account: Id, now: f64) -> bool {
         let Some(owner) = self.session.mailbox.account(account).filter(|a| a.oauth.is_some()).map(|a| a.id) else { return false };
         let kept = self.tokens.get(&account).map(|t| t.refresh.clone()).filter(|r| !r.is_empty());
-        let refresh = kept.or_else(|| self.remembered("refresh", owner));
+        let refresh = kept.or_else(|| self.remembered("refresh", owner)).map(|r| r.to_string());
         let offline = self.offline();
         let ids = mailcraft_engine::sync_driver::ClientIds {
             microsoft_chosen: &self.ui.microsoft_client_id,

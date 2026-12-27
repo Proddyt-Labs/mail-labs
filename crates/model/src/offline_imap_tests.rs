@@ -32,7 +32,9 @@ fn imap_mail_outside_by_received_date() {
     assert!(w.within(&message(account, inbox, 5, NOW - 86_400)));
     assert!(!w.within(&message(account, inbox, 5, OLD)), "older than twelve months");
     assert!(w.within(&message(account, inbox, 5, 0)), "no date");
-    assert_eq!(w.since_of(account), KeepOffline::Months12.since(NOW));
+    let since = KeepOffline::Months12.since(NOW).unwrap();
+    assert!(w.within(&message(account, inbox, 5, since)));
+    assert!(!w.within(&message(account, inbox, 5, since - 1)), "the window begins twelve months ago");
     // All keeps every message, as before.
     let (mb, account, inbox) = mailbox(KeepOffline::All);
     assert!(OfflineWindow::of(&mb, NOW).keeps_all());

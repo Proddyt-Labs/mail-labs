@@ -184,6 +184,36 @@ class MailListControllerTest {
     }
 
     @Test
+    fun aDeleteForGoodAsksFirstAndOffersNoUndo() = runBlocking {
+        val source = FakeMailSource(FakeMailSource.rows(5))
+        source.binned = setOf(1uL)
+        val c = controller(source)
+        c.show(inbox)
+        c.triage(Triage.Delete, listOf(FakeMailSource.row(1)))
+        val asked = c.ui.value.question
+        assertEquals(DeleteQuestion(listOf(1uL), 1), asked)
+        assertTrue(source.commands.isEmpty())
+        c.answer(asked!!, yes = false)
+        assertNull(c.ui.value.question)
+        assertTrue(source.commands.isEmpty())
+        c.triage(Triage.Delete, listOf(FakeMailSource.row(1)))
+        val again = c.ui.value.question!!
+        c.answer(again, yes = true)
+        assertEquals(listOf("mail.delete" to """{"ids":[1]}"""), source.commands)
+        assertEquals(false, c.ui.value.notice?.notice?.undoable)
+        // A second tap on the button does nothing more.
+        c.answer(again, yes = true)
+        assertEquals(1, source.commands.size)
+        // More of them would go than was asked about: asked again.
+        source.binned = setOf(200uL)
+        c.triage(Triage.Delete, listOf(FakeMailSource.row(2, members = 2)))
+        source.binned = setOf(200uL, 201uL)
+        c.answer(c.ui.value.question!!, yes = true)
+        assertEquals(2, c.ui.value.question?.forGood)
+        assertEquals(1, source.commands.size)
+    }
+
+    @Test
     fun aChangeThatTakesNothingAwayAsksForNoUndo() = runBlocking {
         val source = FakeMailSource(FakeMailSource.rows(3))
         val c = controller(source)

@@ -209,10 +209,19 @@ impl Account {
     /// the account keeps it, or `""` for its own address, also when none is found. Only whole
     /// addresses match, in any letter case: `ada+news@` is not `ada@`.
     pub fn reply_from(&self, m: &Message) -> String {
+        self.reply_from_of(m, false)
+    }
+
+    /// [`Account::reply_from`]; `to_oneself`: `m` is mail the owner wrote to his own mailbox and
+    /// that arrived there (#2888), so its From is the sender and the address it came to is in To
+    /// or Cc: those are looked at first, and the reply is from that address.
+    pub fn reply_from_of(&self, m: &Message, to_oneself: bool) -> String {
         if self.sender_addresses().next().is_none() {
             return String::new();
         }
-        for a in std::iter::once(&m.from).chain(m.to.iter()).chain(m.cc.iter()) {
+        let (first, rest) = (std::iter::once(&m.from), m.to.iter().chain(m.cc.iter()));
+        let order: Vec<&Address> = if to_oneself { rest.chain(first).collect() } else { first.chain(rest).collect() };
+        for a in order {
             if a.email.trim().eq_ignore_ascii_case(self.email.trim()) {
                 return String::new();
             }

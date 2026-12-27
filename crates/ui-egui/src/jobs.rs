@@ -125,6 +125,8 @@ impl MailApp {
             }
         }
         self.server_searching = Default::default();
+        // (And the sign-ins its jobs were started with, GHSA-m8gv-9w82-whgj.)
+        self.job_sign_ins.clear();
         // What was known of Exchange server calendars' reads is the old mailbox's (#2418).
         self.ews_calendar_forget();
         // What came of unsubscribing (#1207) is the old mailbox's: its message ids may name

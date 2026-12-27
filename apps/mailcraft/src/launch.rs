@@ -6,11 +6,14 @@
 
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
 use mailcraft_engine::io::OpenProgress;
+use mailcraft_host::{SecretStore, mailbox_keys};
 use mailcraft_model::Mailbox;
 use mailcraft_ui_egui::opening::{Arrival, Trouble};
+use zeroize::Zeroizing;
 
 /// Do `job` on a thread of its own and hand what it read through the receiver, then `wake` the
 /// window. A panic on the way is a mailbox that couldn't be read ([`Trouble::Stopped`]).
@@ -34,7 +37,17 @@ pub fn start(job: impl FnOnce() -> Arrival + Send + 'static, wake: impl Fn() + S
 /// The mailbox to start with and the file it is kept in (none for the sample, or without
 /// preferences), counting what is read of the file in `progress`, with what the owner is told
 /// first when the file couldn't be read, was damaged or was repaired.
-pub fn first_mailbox(sample: bool, chosen: Option<PathBuf>, progress: &OpenProgress) -> Arrival {
+///
+/// An encrypted mailbox is unlocked with its key from the credential store `store`, or with the
+/// recovery key `typed`, which the store then keeps again. Where neither opens it, nothing is read,
+/// written or begun anew: the opening screen says so and asks ([`Trouble::Locked`]).
+pub fn first_mailbox(
+    sample: bool,
+    chosen: Option<PathBuf>,
+    progress: &OpenProgress,
+    store: Option<&Arc<dyn SecretStore>>,
+    typed: Option<Zeroizing<String>>,
+) -> Arrival {
     let now = mailcraft_time::now();
     if sample {
         return Arrival::opened(mailcraft_engine::sample::mailbox(now, mailcraft_time::local_offset_minutes(now)), None);
@@ -42,6 +55,12 @@ pub fn first_mailbox(sample: bool, chosen: Option<PathBuf>, progress: &OpenProgr
     let ours = chosen.is_none();
     let path = chosen.or_else(|| crate::default_mailbox_path().filter(|_| crate::prefs_enabled()));
     let Some(path) = path else { return Arrival::opened(Mailbox::with_local_account("", ""), None) };
+    // An encrypted mailbox's content without its file: neither a first start nor a mailbox in the clear
+    // until its owner says so.
+    if mailcraft_engine::store::convert::in_sealed_place(&path) {
+        log::error!("{}: {}", path.display(), mailcraft_engine::store::convert::PLAIN_HERE);
+        return Arrival::unreadable(Trouble::PlainHere(path));
+    }
     match path.try_exists() {
         Ok(true) => {}
         Ok(false) => {
@@ -58,6 +77,19 @@ pub fn first_mailbox(sample: bool, chosen: Option<PathBuf>, progress: &OpenProgr
             let why = format!("{}: MailCraft couldn't look at the mailbox file ({e})", path.display());
             log::error!("{why}");
             return Arrival::unreadable(Trouble::Unreadable(why));
+        }
+    }
+    if mailcraft_engine::store::is_locked(&path) {
+        let unlocked = match typed {
+            Some(typed) => mailbox_keys::unlock(&path, &typed, store).map(|_| ()),
+            None => match store {
+                Some(store) => mailcraft_engine::store::unlock_with(&path, &mailbox_keys::Keys(store.clone())),
+                None => Err(mailcraft_engine::store::seal::LOCKED.to_string()),
+            },
+        };
+        if let Err(why) = unlocked {
+            log::error!("the encrypted mailbox stays closed: {why}");
+            return Arrival::unreadable(Trouble::Locked(why));
         }
     }
     match mailcraft_engine::store::open_for_window(&path, progress) {

@@ -206,6 +206,11 @@ fn counts_of_a_folder_numbered_anew_mean_nothing() {
     label0.failing.insert(BAD, MAX_TRIES);
     let result = run(&request);
     assert_eq!(new_in(&result, "Label0"), [1, BAD, 9]);
+    // Nor for what isn't here: with room for one, both others are said to wait on the server.
+    request.max_per_folder = 1;
+    let result = run(&request);
+    let label0 = result.folders.iter().rfind(|f| f.remote == "Label0" && f.complete).unwrap();
+    assert_eq!((new_in(&result, "Label0"), label0.not_here.map(|(all, _)| all)), (vec![9], Some(2)));
 }
 
 #[test]

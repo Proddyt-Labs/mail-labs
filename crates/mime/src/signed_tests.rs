@@ -5,7 +5,7 @@
 
 use proptest::prelude::*;
 
-use crate::{Sender, SignedKind, sender, signed_parts};
+use crate::{Sender, SignedKind, sender, signed_parts, signed_text};
 
 const DETACHED: &[u8] = include_bytes!("../../smime/testdata/detached.eml");
 const OPAQUE: &[u8] = include_bytes!("../../smime/testdata/opaque.eml");
@@ -201,5 +201,68 @@ proptest! {
         }
         bytes.truncate(cut);
         let _ = signed_parts(&bytes);
+    }
+}
+
+/// GHSA-pmw2-38rr-fqq9: the text a cleartext signature is read from is the text this reader
+/// shows, its transfer encoding undone the way the body's is.
+#[test]
+fn the_text_an_inline_signature_is_read_from_is_the_text_shown() {
+    let top = b"From: a@example.org\r\nContent-Type: text/plain\r\n\r\nHello\r\n";
+    let text = signed_text(top).unwrap_or_else(|| panic!("text"));
+    assert_eq!((text.text.as_slice(), text.whole, text.part.as_slice()), (&b"Hello\r\n"[..], true, &top[..]));
+    // A part that says no type is plain text (RFC 2045 §5.2).
+    assert!(signed_text(b"From: a@example.org\r\n\r\nHello\r\n").is_some_and(|t| t.whole));
+    // The first part of a list's wrapping, as it came: only part of the message.
+    let wrapped = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\nHello\r\n--m\r\nContent-Type: text/plain\r\n\r\nFooter\r\n--m--\r\n";
+    let text = signed_text(wrapped).unwrap_or_else(|| panic!("text"));
+    assert_eq!((text.text.as_slice(), text.whole), (&b"Hello"[..], false));
+    assert_eq!(text.part, b"Content-Type: text/plain\r\n\r\nHello");
+    // Base64 read on past padding, as the body's text is: the second chunk is in it.
+    let chunks = b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\nSGk=\r\nIHRoZXJl\r\n";
+    assert_eq!(signed_text(chunks).map(|t| t.text), Some(b"Hi there".to_vec()));
+    // An RFC 2231 boundary wins, as it does for the body.
+    let rfc2231 = b"Content-Type: multipart/mixed; boundary=\"x\"; boundary*0=\"m\"\r\n\r\n--x\r\n\r\nNot this\r\n--x--\r\n--m\r\nContent-Type: text/plain\r\n\r\nThis\r\n--m--\r\n";
+    assert_eq!(signed_text(rfc2231).map(|t| t.text), Some(b"This".to_vec()));
+}
+
+#[test]
+fn no_text_is_one_for_an_inline_signature_in_an_alternative_a_file_or_a_pgp_mime_message() {
+    let alternative = b"Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nHello\r\n--a\r\nContent-Type: text/html\r\n\r\n<p>Other</p>\r\n--a--\r\n";
+    assert_eq!(signed_text(alternative), None);
+    let file = b"Content-Type: text/plain\r\nContent-Disposition: attachment; filename=note.txt\r\n\r\nHello\r\n";
+    assert_eq!(signed_text(file), None);
+    let html = b"Content-Type: text/html\r\n\r\n<p>Hello</p>\r\n";
+    assert_eq!(signed_text(html), None);
+    let signed = b"Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=\"s\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nHello\r\n--s\r\nContent-Type: application/pgp-signature\r\n\r\nx\r\n--s--\r\n";
+    assert_eq!(signed_text(signed), None); // A file name makes a part a file to the pane, with no body shown (review of GHSA-pmw2-38rr-fqq9).
+    for named in [
+        &b"Content-Type: text/plain; name=\"note.txt\"\r\n\r\nHello\r\n"[..],
+        b"Content-Type: text/plain\r\nContent-Disposition: inline; filename=note.txt\r\n\r\nHello\r\n",
+        b"Content-Type: text/plain\r\nContent-Disposition: inline; filename*=utf-8''note.txt\r\n\r\nHello\r\n",
+    ] {
+        assert_eq!(signed_text(named), None, "{}", String::from_utf8_lossy(named));
+    }
+    // A text whose bytes aren't the lines it shows.
+    for charset in ["utf-16le", "UTF-16", "iso-2022-jp"] {
+        let text = format!("Content-Type: text/plain; charset={charset}\r\n\r\nHello\r\n");
+        assert_eq!(signed_text(text.as_bytes()), None, "{charset}");
+    }
+}
+
+#[test]
+fn a_type_that_is_no_media_type_is_plain_text_as_it_is_to_the_pane() {
+    for content_type in ["garbage", "text", "text/plain/extra", "/plain"] {
+        let text = format!("Content-Type: {content_type}\r\n\r\nHello\r\n");
+        assert!(signed_text(text.as_bytes()).is_some_and(|t| t.whole && t.text == b"Hello\r\n"), "{content_type}");
+    }
+    // Usual character sets keep their text.
+    assert!(signed_text(b"Content-Type: text/plain; charset=iso-8859-1\r\n\r\nHello\r\n").is_some());
+}
+
+proptest! {
+    #[test]
+    fn a_text_is_never_a_panic(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
+        let _ = signed_text(&bytes);
     }
 }

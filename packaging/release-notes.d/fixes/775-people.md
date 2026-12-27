@@ -1,1 +1,0 @@
-- People's account choices and its Address Book follow the order of the accounts in the folder pane, and so does the account a new contact goes to when People shows all accounts and the contacts folder used last is gone, can no longer take contacts, or was never chosen, where they kept the order the accounts were added in ([#775](https://github.com/GITHUB_REPOSITORY/issues/775)).

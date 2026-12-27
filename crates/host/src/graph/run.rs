@@ -115,10 +115,10 @@ pub fn graph_in_contacts(
         return out;
     }
     // (Tokens with a refresh token only, the groups' newest: the job used the one it was handed.)
-    let access = out.tokens.as_ref().map(|t| t.access.clone()).filter(|a| !a.is_empty()).unwrap_or(handed);
+    let access = out.tokens.as_ref().map(|t| t.access.clone()).filter(|a| !a.is_empty()).unwrap_or(handed.into());
     let renew = |shared: bool| {
         // (The newest refresh token there is: the run's own, when it got one.)
-        let newest = out.tokens.as_ref().map(|t| t.refresh.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| refresh.clone());
+        let newest = out.tokens.as_ref().map(|t| t.refresh.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| refresh.clone().into());
         if newest.is_empty() { Err(mailcraft_net::NetError::Config("no sign-in to renew".into())) } else { renew_contacts(&oauth, &newest, shared) }
     };
     let got = contacts_part(&ask, &access, &renew, signer.as_ref());
@@ -209,7 +209,7 @@ fn contacts_part(
                 return got;
             }
             Ok(renewed) => {
-                write = Some(renewed.tokens.access.clone());
+                write = Some(renewed.tokens.access.to_string());
                 got.tokens = Some(renewed.tokens);
             }
             Err(e) if e.is_consent_needed() => {
@@ -318,7 +318,7 @@ fn smtp_route(
     if !mail.send_by_smtp || mail.sends.is_empty() {
         return None;
     }
-    let refresh = out.tokens.as_ref().map(|t| t.refresh.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| request.refresh.clone());
+    let refresh = out.tokens.as_ref().map(|t| t.refresh.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| request.refresh.clone().into());
     if refresh.is_empty() {
         log::info!("graph sending over SMTP: no sign-in to renew; the mail waits");
         out.errors.push("Mail waits to be sent: sign in again to send it through Outlook.com's mail server".to_string());
@@ -390,7 +390,7 @@ fn opened_token(
     }
     match renew(&request.oauth, &request.refresh) {
         Ok(got) => {
-            request.access = got.tokens.access.clone();
+            request.access = got.tokens.access.to_string();
             found.tokens = Some(got.tokens);
         }
         Err(e) => {
@@ -482,7 +482,7 @@ fn graph_sending_reserving(
     if access.is_empty() && sending_shared {
         match renew_send(&request.oauth, &request.refresh) {
             Ok(got) => {
-                access = got.tokens.access.clone();
+                access = got.tokens.access.to_string();
                 out.tokens = Some(got.tokens);
             }
             Err(e) => {
@@ -513,7 +513,7 @@ fn graph_sending_reserving(
         };
         match kept {
             Ok(got) => {
-                access = got.tokens.access.clone();
+                access = got.tokens.access.to_string();
                 out.tokens = Some(got.tokens);
             }
             Err(e) => {
@@ -536,7 +536,7 @@ fn graph_sending_reserving(
         // for gets its tokens for what it covers, and says what is missing.
         match renew(&request.oauth, &request.refresh, request.favorites_scopes) {
             Ok(got) => {
-                access = got.tokens.access.clone();
+                access = got.tokens.access.to_string();
                 out.extras_missing = got.extras_missing;
                 // (Asked for without the Favorites' permissions, it says nothing of them.)
                 out.favorites_covered = request.favorites_scopes.then_some(got.covers_favorites);
@@ -640,7 +640,7 @@ fn graph_sending_reserving(
         // When Graph stops taking the token part-way (it ran out during a long run, or while the
         // computer slept), one new one from the refresh token, the newest there is (#306).
         let renewed: std::cell::RefCell<Option<mailcraft_model::sync::Tokens>> = std::cell::RefCell::new(None);
-        let refresh = out.tokens.as_ref().map(|t| t.refresh.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| request.refresh.clone());
+        let refresh = out.tokens.as_ref().map(|t| t.refresh.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| request.refresh.clone().into());
         // A token renewed part-way that is somebody else's: nothing more goes with it.
         let foreign: std::cell::RefCell<Option<mailcraft_model::sync::Tokens>> = std::cell::RefCell::new(None);
         let again = || {
@@ -653,7 +653,7 @@ fn graph_sending_reserving(
                 *foreign.borrow_mut() = Some(got.tokens);
                 return Err(NetError::Config("the renewed sign-in is another account's".into()));
             }
-            let access = got.tokens.access.clone();
+            let access = got.tokens.access.to_string();
             *renewed.borrow_mut() = Some(got.tokens);
             Ok(access)
         };
@@ -692,7 +692,7 @@ fn graph_sending_reserving(
         }
         // A token renewed part-way is the one kept, and the one the rest of the run shows.
         if let Some(tokens) = renewed.into_inner() {
-            access = tokens.access.clone();
+            access = tokens.access.to_string();
             out.tokens = Some(tokens);
         }
     }

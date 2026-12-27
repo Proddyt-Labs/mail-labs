@@ -208,13 +208,22 @@ pub fn note_sends(s: &mut Session, sends: &[SendUp]) {
         let clear = send.mime.as_ref().is_some_and(|m| m.sign_with.is_none() && m.encrypt_with.is_none() && m.encrypt != Some(true));
         // (Not one a run already carries: its answer is taken in by what that run was sent with,
         // whatever a later request, which the window may yet drop, would decide.)
-        if s.mailbox.message(send.message).is_some_and(|m| !m.sending && m.sent_clear != clear)
+        if s.mailbox.message(send.message).is_some_and(|m| !m.sending && (m.sent_clear != clear || m.sent_kept))
             && let Ok(m) = s.mailbox.message_mut(send.message)
         {
-            m.sent_clear = clear;
+            (m.sent_clear, m.sent_kept, m.sent_kept_by) = (clear, false, None);
             s.dirty = true;
         }
     }
+}
+
+/// The Message-ID a server said it gave a message it took ([`SendDone::filed_as`]), when it is
+/// plainly one: at most 998 bytes of visible ASCII, `local@domain`, no angle brackets. A host's
+/// word, so held to that here too.
+fn filed_as(said: &str) -> Option<&str> {
+    let (local, domain) = said.split_once('@')?;
+    let plain = said.len() <= 998 && said.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>'));
+    (plain && !local.is_empty() && !domain.is_empty() && !domain.contains('@')).then_some(said)
 }
 
 /// How many messages of `account` wait in its Outbox to be sent (held ones aren't).
@@ -237,6 +246,16 @@ pub fn send_done(mb: &mut Mailbox, account: Id, done: &SendDone, lang: mailcraft
     changed
 }
 
+/// Whether `message` is kept here as what was sent already, by an earlier answer: the same answer
+/// again changes nothing (a program that drives MailCraft may give it twice). Without this, one
+/// whose server's copy was listed meanwhile would be forgotten here, or that copy deleted (#2964
+/// review). Said by the message ([`mailcraft_model::Message::sent_kept`]), not by the folder it is
+/// in: its owner may have filed it elsewhere since (the Outbox included, until a run is to send it
+/// again: [`note_sends`]), or put it in Sent Items while it was being sent.
+fn taken_as_sent(mb: &Mailbox, account: Id, message: Id) -> bool {
+    mb.message(message).is_some_and(|m| m.kept_as_sent_by(account) && !m.sending)
+}
+
 /// [`send_done`] at `now`: a message's follow-up reminder set as "after so many days" counts them
 /// from the moment it went (#948), and one whose copy the server files in Sent Items waits for it.
 pub fn send_done_at(
@@ -248,6 +267,9 @@ pub fn send_done_at(
     notices: &mut Vec<String>,
     now: Option<i64>,
 ) -> bool {
+    if done.outcome == SendOutcome::Sent && taken_as_sent(mb, account, done.message) {
+        return false;
+    }
     let mut changed = false;
     // Whether the owner queued it here, as it stood before the answer: `draft_done` may take away
     // the pending change that alone says so of a draft begun elsewhere without a marker (#738).
@@ -367,20 +389,34 @@ pub fn send_done_at(
             // kept here, in Sent Items, as what was sent (read, no draft, waiting for no server), and
             // the server's copy, when it is listed, is taken for it by its Message-ID instead of
             // being a second one (`graph_down::take_page`). Should the server file no copy at all,
-            // the owner still has what was sent.
+            // the owner still has what was sent. A personal Microsoft account's message sent over
+            // SMTP is the same (#2952), under the Message-ID Outlook.com gave it as it took it
+            // (`filed_as`): its server writes one of its own in place of this program's, and files
+            // its copy in Sent Items under that, a while after the run read Sent Items. One whose
+            // server said none is forgotten, as before: its copy could never be taken for it.
             // (Only one the run was handed to send neither Encrypted nor Signed, as decided when it
             // was asked for (`sent_clear`, `note_sends`), whatever the account's settings are now:
             // what is kept here is its clear text, and the server's copy that is matched to it
             // would be the protected one. Any other, or one not known, is forgotten, as it was
-            // before, and the server's copy comes down as the message sent.)
-            if kind == Some(mailcraft_model::AccountKind::Exchange)
-                && mb.message(done.message).is_some_and(|m| m.sent_clear)
+            // before, and the server's copy comes down as the message sent. So is one with no
+            // Message-ID, an imported message sent from the Outbox, say: its copy, filed under an
+            // id of the server's, would never be taken for it, and would come down beside it,
+            // #2952 review.)
+            let by_smtp = mb.account(account).is_some_and(sends_by_smtp);
+            let filed_as = by_smtp.then(|| filed_as(&done.filed_as)).flatten();
+            let named = |m: &mailcraft_model::Message| if by_smtp { filed_as.is_some() } else { !m.message_id.is_empty() };
+            if (kind == Some(mailcraft_model::AccountKind::Exchange) || by_smtp)
+                && mb.message(done.message).is_some_and(|m| m.sent_clear && named(m))
                 && let Some(sent_items) = mb.folder_of_kind(account, FolderKind::Sent)
                 && let Ok(m) = mb.message_mut(done.message)
             {
                 m.lies_in(sent_items, account, 0, None);
                 (m.draft, m.server_draft, m.server, m.held, m.sending, m.read) = (false, None, None, String::new(), false, true);
-                m.sent_here = true;
+                (m.sent_here, m.sent_kept, m.sent_kept_by) = (true, true, Some(account));
+                if let Some(id) = filed_as {
+                    // The name the server knows it by, which a reply to it will carry.
+                    m.message_id = id.to_string();
+                }
                 return true;
             }
             // The server's copy comes down as a message of its own: it takes the reminder.
@@ -694,6 +730,7 @@ fn hold_sends(s: &mut Session, v: &Value) -> CmdResult {
             draft: None,
             draft_left: String::new(),
             blind_sent: Vec::new(),
+            filed_as: String::new(),
         };
         send_done(&mut s.mailbox, account, &done, s.interface_language, &mut said);
     }

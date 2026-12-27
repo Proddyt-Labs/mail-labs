@@ -5,41 +5,38 @@
 //! Commands). The folders listed are those of every mailbox the owner has added: the
 //! account in view's first, then the others as the folder pane has them, each as a tree in the
 //! same order under the account's name, since a move reaches another account's server too (#451).
-//! Typing narrows the list to the folders whose place or account matches and marks the first; the
-//! arrow keys, Enter, a click and a double-click choose, and OK runs `mail.move` or `mail.copy`
-//! with the folder chosen, for the messages selected then, as the ribbon's Move menu runs them
-//! (`MailApp::run`: what the window says after a move is said here too). The folders are listed
-//! as they were when the dialog opened; a search looks through all of them, and as many rows as
-//! the list shows at most are drawn.
+//! The tree is [`crate::folder_tree::FolderTree`] (#2370): a folder's subfolders opened or closed
+//! by its arrow (or the Right and Left keys), typing narrows the tree to the
+//! folders whose place or account matches (the folders above each still shown) and marks the
+//! first; the arrow keys, Enter, a click and a double-click choose, and OK runs `mail.move` or
+//! `mail.copy` with the folder chosen, for the messages selected then, as the ribbon's Move menu
+//! runs them (`MailApp::run`: what the window says after a move is said here too). The folders
+//! are listed as they were when the dialog opened, as Outlook opens them: only the folders on the way to
+//! the folder in view are open, so that one is in view (scrolled to, though a move can't go
+//! there); a search looks through all of them, and only the rows in view are drawn. OK waits until
+//! the search has looked through every folder, so that it never takes one the search will hide.
 //!
 //! The dialog moves the selection and nothing else: it takes no ids, so that whoever opens it (an
 //! agent may, through `ui.dialog`) can't have the owner move messages they didn't select. Only
 //! Senders' Move All, which has selected the messages it moves, pins them ([`MoveItems::only`]):
 //! a selected conversation's row stands for all of its messages, the other senders' too.
 
-use egui::{Key, Ui, vec2};
+use egui::Ui;
 
 use mailcraft_model::Id;
 use serde_json::{Value, json};
 
 use crate::MailApp;
-use crate::ribbon::{FolderRow, FolderScope};
-use crate::theme::{Tokens, regular};
-
-/// Most characters of the search box.
-const QUERY_MAX: usize = 120;
-/// Most rows drawn, whatever the mailbox holds.
-const ROWS_MAX: usize = 5_000;
+use crate::folder_tree::{FolderTree, Opened};
+use crate::ribbon::FolderScope;
+use crate::theme::Tokens;
 
 /// The dialog's state.
 pub struct MoveItems {
     /// Copy Items, not Move Items.
     pub copy: bool,
-    query: String,
     /// Every account's folders, as trees, read once when the dialog opened.
-    rows: Vec<FolderRow>,
-    /// The folder the keys or a click marked.
-    marked: Option<Id>,
+    tree: Box<FolderTree>,
     error: String,
     /// The messages moved, when they are pinned ([`MoveItems::only`]); else the selection.
     ids: Option<Vec<Id>>,
@@ -62,7 +59,14 @@ impl MoveItems {
         // reaches another account too. Built in one pass, as the Move to Folder menu builds it.)
         let scope = if copy { FolderScope::CopyTargets } else { FolderScope::EveryAccount };
         let (rows, _) = crate::ribbon::folder_rows(app, scope);
-        Some(MoveItems { copy, query: String::new(), rows, marked: None, error: String::new(), ids: None })
+        // (A move into the folder in view moves nothing: it isn't offered, as in Home › Move.)
+        let fixed = if copy { Default::default() } else { std::iter::once(app.session.view.folder).collect() };
+        Some(MoveItems {
+            copy,
+            tree: Box::new(FolderTree::new(rows, Opened::Down(Some(app.session.view.folder)), None, fixed)),
+            error: String::new(),
+            ids: None,
+        })
     }
 
     /// Moves exactly `ids` (those selected), never what a selected conversation's row stands for.
@@ -83,24 +87,37 @@ impl MoveItems {
     /// The folder marked now, for tests.
     #[cfg(test)]
     pub fn marked(&self) -> Option<Id> {
-        self.marked
+        self.tree.marked()
     }
 
     /// The folders listed, in order: each with its depth and its place, for tests.
     #[cfg(test)]
     pub fn listed(&self) -> Vec<(Id, usize, String)> {
-        self.rows.iter().map(|r| (r.id, r.depth, r.path.clone())).collect()
+        self.tree.listed()
+    }
+
+    /// The folders shown now, in order, for tests.
+    #[cfg(test)]
+    pub fn shown(&mut self) -> Vec<Id> {
+        self.tree.shown_folders()
     }
 
     /// Marks `folder`, as a click on its row does.
     #[cfg(test)]
     pub fn mark(&mut self, folder: Id) {
-        self.marked = Some(folder);
+        self.tree.mark(folder);
     }
 
-    /// The command OK runs with the folder marked; `None` while none is.
+    /// The folder tree, for tests.
+    #[cfg(test)]
+    pub(crate) fn tree(&mut self) -> &mut FolderTree {
+        &mut self.tree
+    }
+
+    /// The command OK runs with the folder marked; `None` while none is, and while a search is
+    /// still looking through the folders (the folder marked may be one it will hide).
     pub fn command(&self) -> Option<(&'static str, Value)> {
-        let folder = self.marked?;
+        let folder = self.tree.marked()?;
         let params = match &self.ids {
             Some(ids) => json!({"folder": folder, "ids": ids}),
             None => json!({"folder": folder}),
@@ -121,116 +138,17 @@ impl MoveItems {
         }
     }
 
-    /// The dialog's body: the search box, the list and OK and Cancel. `enter` is the frame's Enter.
+    /// The dialog's body: the search box, the tree and OK and Cancel. `enter` is the frame's Enter.
     pub fn ui(&mut self, ui: &mut Ui, app: &mut MailApp, t: &Tokens, enter: bool) -> Outcome {
-        // (A move into the folder in view moves nothing: it isn't offered, as in Home › Move.)
-        let here = (!self.copy).then_some(app.session.view.folder);
         ui.label(if self.copy { tl!("Copy the selected items to the folder:") } else { tl!("Move the selected items to the folder:") });
-        let resp =
-            ui.add(egui::TextEdit::singleline(&mut self.query).hint_text(tl!("Search folders")).char_limit(QUERY_MAX).desired_width(f32::INFINITY));
-        let resp = crate::text_menu::field(resp);
-        crate::text_menu::hold(&resp);
-        let wanted = mailcraft_model::words::fold(&self.query);
-        // (Every folder is searched; the rows drawn stop at the most a list shows.)
-        let words = mailcraft_model::words::words(&self.query);
-        let shown: Vec<usize> = (0..self.rows.len()).filter(|i| wanted.is_empty() || self.rows[*i].matches(&wanted, &words)).take(ROWS_MAX).collect();
-        let choosable: Vec<Id> = shown.iter().map(|i| self.rows[*i].id).filter(|f| Some(*f) != here).collect();
-        // A search marks its first match; a folder that is no longer listed isn't marked.
-        if resp.changed() {
-            self.marked = if wanted.is_empty() { None } else { choosable.first().copied() };
-        }
-        if self.marked.is_some_and(|m| !choosable.contains(&m)) {
-            self.marked = None;
-        }
-        let (down, up) = ui.input(|i| (i.key_pressed(Key::ArrowDown), i.key_pressed(Key::ArrowUp)));
-        if (down || up) && !choosable.is_empty() {
-            let last = choosable.len() - 1;
-            let at = self.marked.and_then(|m| choosable.iter().position(|f| *f == m));
-            let next = match (at, down) {
-                (None, true) => 0,
-                (None, false) => last,
-                (Some(i), true) => {
-                    if i >= last {
-                        0
-                    } else {
-                        i + 1
-                    }
-                }
-                (Some(i), false) => i.checked_sub(1).unwrap_or(last),
-            };
-            self.marked = choosable.get(next).copied();
-        }
-        let mut chosen = false;
-        // (Two mailboxes can each have an Inbox: then a folder says whose it is.)
-        let several = self.rows.first().is_some_and(|f| self.rows.iter().any(|r| r.account != f.account));
-        egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
-            for &i in &shown {
-                let row = &self.rows[i];
-                // (Above each account's tree: its name, which a search's matches show instead.
-                // With one account there is nothing to tell apart, so no heading.)
-                if wanted.is_empty()
-                    && several
-                    && let Some(heading) = &row.heading
-                {
-                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::hover());
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, heading));
-                    crate::theme::paint_clipped(
-                        ui.painter(),
-                        egui::pos2(r.min.x + 10.0, r.center().y),
-                        (r.max.x - r.min.x - 20.0).max(40.0),
-                        heading,
-                        crate::theme::bold(12.0),
-                        t.text_dim,
-                    );
-                }
-                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), egui::Sense::click());
-                let can = Some(row.id) != here;
-                // (Painted: its name, whether it is marked and whether it can be, for a screen reader.
-                // The account is named too when the list holds more than one, so that two Inboxes
-                // are told apart.)
-                let marked = self.marked == Some(row.id);
-                let said = if several { format!("{} - {}", row.path, row.account) } else { row.path.clone() };
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, can, &said));
-                // (A folder is chosen, AccessKit's `selected`, not switched on: as in `gmail_tabs`.)
-                ui.ctx().accesskit_node_builder(resp.id, |node| node.set_selected(marked));
-                if marked {
-                    ui.painter().rect_filled(r, 4.0, t.selection);
-                    if down || up {
-                        ui.scroll_to_rect(r, None);
-                    }
-                } else if can && resp.hovered() {
-                    ui.painter().rect_filled(r, 4.0, t.hover);
-                }
-                let (text, x): (&str, f32) = if wanted.is_empty() {
-                    (&row.name, r.min.x + 10.0 + 16.0 * row.depth.min(12) as f32)
-                } else if several {
-                    // (A search's matches name their account: the same place exists in each.)
-                    (&said, r.min.x + 10.0)
-                } else {
-                    (&row.path, r.min.x + 10.0)
-                };
-                let ink = if can { t.text } else { t.text_disabled };
-                crate::theme::paint_clipped(ui.painter(), egui::pos2(x, r.center().y), (r.max.x - x - 10.0).max(40.0), text, regular(13.0), ink);
-                if can && resp.clicked() {
-                    self.marked = Some(row.id);
-                }
-                if can && resp.double_clicked() {
-                    self.marked = Some(row.id);
-                    chosen = true;
-                }
-            }
-            if shown.is_empty() {
-                ui.label(egui::RichText::new(tl!("No folders match")).color(t.text_dim));
-            }
-        });
+        let chosen = self.tree.ui(ui, t, 320.0, enter);
         if !self.error.is_empty() {
             ui.label(egui::RichText::new(self.error.as_str()).color(t.red));
         }
-        let (ok, cancel) = crate::dialogs::buttons(ui, tl!("OK"), self.marked.is_some());
+        let (ok, cancel) = crate::dialogs::buttons(ui, tl!("OK"), self.command().is_some());
         if cancel {
             return Outcome::Close;
         }
-        if ok || chosen || (enter && self.marked.is_some()) { self.go(app) } else { Outcome::Open }
+        if ok || chosen.is_some() { self.go(app) } else { Outcome::Open }
     }
 }

@@ -612,6 +612,12 @@ pub struct Message {
     /// rule can't tell from it what they said (#566).
     #[serde(skip_serializing_if = "is_false")]
     pub headers_cut: bool,
+    /// Some of its MIME parts weren't read, past what the reader takes of one message (1,000
+    /// parts, 20 levels of multipart, `mailcraft_mime`): files and text after them are missing
+    /// from what is kept here, and nothing in the message says so (#3139). Not for a message
+    /// whose server lists its files itself.
+    #[serde(skip_serializing_if = "is_false")]
+    pub parts_cut: bool,
     /// Some of its categories were left out as its server listed it
     /// ([`crate::sync::GraphMessage::categories_cut`]): they are the server's still once it is
     /// fetched, so a rule can't tell from it what they said (#566).
@@ -705,21 +711,43 @@ pub struct Message {
     pub sealed: crate::encrypting::Sealed,
     /// A Microsoft account's draft sent here as the draft its server has (#1160): kept in Sent
     /// Items under that server id while the server may still list it in Drafts, a draft, for a
-    /// while. An Exchange server account's message sent as MIME is kept the same way, with no
-    /// server id, until the server's copy is listed and taken for it by its Message-ID
-    /// ([`Message::sent_clear`]). No move into Sent Items goes up for it (Exchange files it there
-    /// itself), and a listing of it as a draft outside Sent Items is not followed. Cleared once the
+    /// while. An Exchange server account's message sent as MIME, and a personal Microsoft
+    /// account's message sent over SMTP (#2952), is kept the same way, with no server id, until
+    /// the server's copy is listed and taken for it by its Message-ID ([`Message::sent_clear`]).
+    /// No move into Sent Items goes up for it (Exchange and Outlook.com file it there itself),
+    /// and a listing of it as a draft outside Sent Items is not followed. Cleared once the
     /// server says it is gone from a folder other than Sent Items. False for every other message.
     #[serde(skip_serializing_if = "is_false")]
     pub sent_here: bool,
-    /// An Exchange server account's message that the run it was handed to sends neither Signed nor
-    /// Encrypted, as decided when the run was asked for (#2211): only such a message is kept here
-    /// as what was sent once it has gone, whatever its account's settings are by the time the
-    /// answer comes. Stays with it, through moves, until the server's copy is listed and taken for
-    /// it by its Message-ID; one deleted for good before then has that copy deleted when it is
-    /// listed ([`crate::Mailbox::sent_copies_unwanted`]). False when not known: never kept.
+    /// An Exchange server account's message (#2211), or a personal Microsoft account's sent over
+    /// SMTP (#2952), that the run it was handed to sends neither Signed nor Encrypted, as decided
+    /// when the run was asked for: only such a message, with a Message-ID (for one sent over SMTP,
+    /// the one Outlook.com gave it, [`crate::sync::SendDone::filed_as`]), is kept here as what
+    /// was sent once it has gone, whatever its account's settings are by the time the answer
+    /// comes. Stays with it, through moves within its account, until the server's copy is listed
+    /// and taken for it by its Message-ID; one deleted for good or moved to another account before
+    /// then has that copy deleted when it is listed ([`crate::Mailbox::sent_copies_unwanted`]).
+    /// False when not known: never kept.
     #[serde(skip_serializing_if = "is_false")]
     pub sent_clear: bool,
+    /// Kept here as what was sent ([`Message::sent_clear`]): the answer that it went was taken in,
+    /// and the same answer again changes nothing, wherever the message lies by then (#2964
+    /// review). False again once it is handed to a run to be sent, and for a copy of it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub sent_kept: bool,
+    /// The account that sent it, of a message kept as sent ([`Message::sent_kept`]): another
+    /// account's answer is its own, so that moved there and sent again, it has gone (#2965). `None`
+    /// when an earlier build kept it: the account it lies in, until it leaves ([`Message::lies_in`]).
+    /// Beside `sent_kept`, not in its place, so that a mailbox opens in a build that knows only
+    /// that one, and what such a build saved keeps its meaning (CodeRabbit on #3307).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
+    pub sent_kept_by: Option<Id>,
+    /// The account that kept it as sent ([`Message::sent_clear`]) and that it was moved out of
+    /// before its server's copy was listed: that copy is this message's, and goes with it
+    /// ([`crate::Mailbox::sent_copies_unwanted`]), not with another copy here of the same
+    /// Message-ID (CodeRabbit on #2964). `None` for every other message, and for a copy of it.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
+    pub sent_moved_from: Option<Id>,
     /// For a reply or forward written here and not sent yet: the message it answers or forwards,
     /// which is marked so once this has gone (#154), not when Send is pressed. `None` for every
     /// other message, and once it is sent.
@@ -885,6 +913,11 @@ impl Message {
         self.send_at.is_some_and(|at| at > now)
     }
 
+    /// Whether it is kept here as what `account` sent, in which it lies ([`Message::sent_kept`]).
+    pub fn kept_as_sent_by(&self, account: Id) -> bool {
+        self.sent_kept && self.account == account && self.sent_kept_by.is_none_or(|by| by == account)
+    }
+
     /// It lies in `folder` of `account` from now on: the message `uid` of that folder's server
     /// mailbox (0: none yet), of which the server last said `synced`. A copy of it that was
     /// expected where it lay is no longer what it waits for ([`Message::placed`], #451). Out of the
@@ -898,6 +931,10 @@ impl Message {
         // Kept as sent by the account it was sent from, it is not another account's (#2211 review):
         // that one's server files no copy of it to take it for, nor to delete when it goes.
         self.sent_clear &= account == self.account;
+        // (One an earlier build kept: it says so now, as any kept since does from the start.)
+        if self.sent_kept && account != self.account {
+            self.sent_kept_by.get_or_insert(self.account);
+        }
         (self.folder, self.account, self.uid, self.synced) = (folder, account, uid, synced);
         self.placed.clear();
     }

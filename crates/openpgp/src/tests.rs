@@ -23,7 +23,7 @@ fn no(_: &Fingerprint, _: &str) -> bool {
 
 /// The outcome alone, for the tests that don't look at what is covered.
 fn verify(message: &[u8], from: &str, keys: &KeyRing, now: u64, verified: impl Fn(&Fingerprint, &str) -> bool) -> Option<Outcome> {
-    crate::verify(message, from, keys, now, verified).map(|c| c.outcome)
+    crate::message::verify(message, from, keys, now, verified).map(|c| c.outcome)
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn a_signed_message_inside_a_mailing_list_wrapper_is_found_but_only_partly_signe
         "From: list@example.org\r\nContent-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n--outer\r\n{content_type}\r\n\r\n{body}\r\n--outer\r\nContent-Type: text/plain\r\n\r\nList footer\r\n--outer--\r\n"
     );
     // The footer isn't signed: the signature is good, but the message isn't Verified.
-    let checked = crate::verify(wrapped.as_bytes(), ALICE, &ring(&[&alice]), LATER, yes).unwrap();
+    let checked = crate::message::verify(wrapped.as_bytes(), ALICE, &ring(&[&alice]), LATER, yes).unwrap();
     assert_eq!(checked.coverage, Coverage { whole: false, path: vec![0], span: None });
     let Outcome::Valid { why, .. } = checked.outcome else { panic!("{checked:?}") };
     assert_eq!(why, NotVerified { partly_signed: true, ..NotVerified::default() });

@@ -137,7 +137,7 @@ fn outside_of(s: &Session, account: Option<Id>, window: &OfflineWindow) -> Vec<I
 /// are counted at the worst quoted-printable can make them, which is what non-ASCII text is
 /// written as: every byte three characters, and a soft line break after 25 of them (78 for 25,
 /// a little over three times).
-fn too_large_to_fetch_again(s: &Session, m: &Message) -> bool {
+pub(crate) fn too_large_to_fetch_again(s: &Session, m: &Message) -> bool {
     s.mailbox.account(m.account).is_some_and(|a| a.kind == AccountKind::Imap) && on_server_at_most(m) > MAX_IMAP_MESSAGE
 }
 
@@ -205,6 +205,7 @@ pub(crate) fn thin_these(s: &mut Session, ids: impl IntoIterator<Item = Id>) -> 
         return done;
     }
     s.let_go(&thinned);
+    s.forget_signatures(&thinned);
     s.mailbox_changed();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(path) = s.path.clone() {

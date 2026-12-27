@@ -1,1 +1,0 @@
-- When an online archive is set up for an Exchange server mailbox that had none, Show Online Archive in the menu of the account's heading asks the server at once, instead of within a week ([#2683](https://github.com/GITHUB_REPOSITORY/issues/2683)).

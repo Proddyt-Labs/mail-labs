@@ -1,1 +1,0 @@
-- While the main window is out of sight, MailCraft also releases the in-memory mailbox word index and reloads it from disk when you search or bring the window back ([#2883](https://github.com/GITHUB_REPOSITORY/issues/2883)).

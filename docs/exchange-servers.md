@@ -138,7 +138,7 @@ stand-in that refuses what the tester saw refused.
 |---|---|
 | Knows no schema version after `Exchange2010_SP2` (`ErrorInvalidServerVersion`) | Asks for Exchange 2013's version first; on that refusal, asks once more for `Exchange2010_SP2`, and keeps to it for the rest of the run (one step down, no more). The version learnt isn't kept with the account, so each Send/Receive (and each download of whole messages) starts with one request the server refuses |
 | Has neither the preview nor the follow-up flag (a schema fault) | A server answering in a version older than Exchange 2013's isn't asked for them, and a schema fault from such a server is read as their lack. A schema fault from a server answering in a newer version is left as the error it is |
-| Won't give the recipients in the list of a folder's changes (`ErrorInvalidPropertyForOperation`) | They are asked with `GetItem`, a hundred messages to a request |
+| Won't give the recipients in the list of a folder's changes (`ErrorInvalidPropertyForOperation`) | They are asked with `GetItem`, a hundred messages to a request. The check of what a folder holds, before it is deleted for good, asks for the ids alone (#3189; not yet tried on this server) |
 | Changes a message only when it is named with its change key, even when told to write over what is there | The change is refused once without it; MailCraft then asks for the item's key and sends the change again with it, and asks for the key first for every change after that in the run. A draft known without a key is handled the same way |
 
 Without the preview, a message from such a server shows no preview line in the message list, and its
@@ -154,7 +154,7 @@ the server's, and a message sent to the account came down with its sender, subje
 
 | What the server does | What MailCraft does now |
 |---|---|
-| Leaves each item's `ItemId` out of a folder's changes (`SyncFolderItems`) when anything else is asked for with the ids, `BaseShape` `Default` or any `AdditionalProperties` | A page that comes without its ids steps that folder's listing down to the ids alone (`IdOnly`), then asks what a list shows of the messages with `GetItem`, a hundred to a request. If the ids alone don't make the page readable either, the folder is blocked and the other folders are listed as they were |
+| Leaves each item's `ItemId` out of a folder's changes (`SyncFolderItems`) when anything else is asked for with the ids, `BaseShape` `Default` or any `AdditionalProperties` | A page that comes without its ids steps that folder's listing down to the ids alone (`IdOnly`), then asks what a list shows of the messages with `GetItem`, a hundred to a request. If the ids alone don't make the page readable either, the folder is blocked and the other folders are listed as they were. The check of what a folder holds, before it is deleted for good, asks for the ids alone from the start (#3189; not yet tried on this server) |
 | Gives the ids and the fields in `GetItem` and `FindItem` | `GetItem` is asked by id; a message the server says is gone since it was listed is left out, and a page with a message the server won't answer for is held back and its folder blocked, so that it is read again |
 | Answers in Exchange 2010 SP2's version (no preview, no follow-up flag) | As for Exchange Server 2010 above: the recipients are asked with `GetItem`, and there is no preview line or flag from the server |
 

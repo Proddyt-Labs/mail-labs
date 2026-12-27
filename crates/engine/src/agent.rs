@@ -132,6 +132,8 @@ const SAFE: &[&str] = &[
     "file.print",
     "file.saveAsPdf",
     "file.info",
+    // Whether the mailbox is encrypted on disk: never its key, and nothing is changed.
+    "file.encryption",
     // Reads what is known of the automatic replies (and has the window read them again).
     "account.automaticReplies",
     "edit.undo",
@@ -695,6 +697,7 @@ const SETTINGS: &[&str] = &[
     "ui.keepPictures",
     "ui.senderImages",
     "ui.desktopAlerts",
+    "ui.privateTitles",
     "ui.closeToTray",
     "ui.dockBadge",
     "ui.repliesInWindow",
@@ -708,6 +711,10 @@ const SETTINGS: &[&str] = &[
 ];
 
 const NEVER: &[&str] = &[
+    // Pictures by plain http, where https didn't bring them: the owner's yes alone.
+    "ui.downloadPicturesUnencrypted",
+    // Every sign-in of the owner's Microsoft account, in every program: the owner's click alone.
+    "ui.endMicrosoftSessions",
     // Opening an Encrypted message again may bring up the owner's PIN or passphrase prompt (#30 part 6).
     "mail.decryptAgain",
     // Which key an account Digitally signs with, and whether always (#30): the owner's alone.
@@ -716,6 +723,11 @@ const NEVER: &[&str] = &[
     "account.setEncryption",
     "ui.signatureFile",
     "ui.chooseSignatureFile",
+    // Whether the mailbox is encrypted on this computer, and its recovery key: the owner's alone.
+    "ui.encryptMailbox",
+    "ui.decryptMailbox",
+    "ui.encryptionLeftovers",
+    "ui.showRecoveryKey",
     // The owner's Dismiss and Snooze of a follow-up reminder (#948): an agent never does either
     // for the owner.
     "mail.dismissReminder",
@@ -799,6 +811,8 @@ const NEVER: &[&str] = &[
     "ui.calendarPaste",
     // A file from a message opened with another program: only ever the owner's own doing.
     "mail.openAttachment",
+    "mail.openAttachmentWith",
+    "ui.openPicture",
     "ui.openDraftAttachment",
     "ui.previewAttachment",
     // Installing a new version, or going back to the one before: only the owner's click.
@@ -3158,6 +3172,61 @@ pub fn describe(s: &Session, id: &str, params: &Value) -> String {
     what
 }
 
+/// The effect a folder-delete confirmation can authorize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FolderDeleteEffect {
+    MoveToDeletedItems(Id),
+    RecoverableOnExchange,
+    Permanent,
+}
+
+fn folder_delete_effect(s: &Session, id: Id, messages: &[Id]) -> FolderDeleteEffect {
+    let mailbox = &s.mailbox;
+    if let Some(destination) = mailbox.folder_delete_destination(id) {
+        return FolderDeleteEffect::MoveToDeletedItems(destination);
+    }
+    let Some(account) = mailbox.folder(id).and_then(|folder| mailbox.account(folder.account)) else {
+        return FolderDeleteEffect::Permanent;
+    };
+    if account.kind != mailcraft_model::AccountKind::Exchange {
+        return FolderDeleteEffect::Permanent;
+    }
+    // Exchange can only recover what its soft-deleted folders held on this server.
+    let mut server_folders = std::collections::HashSet::new();
+    for folder in mailbox.subtree(id) {
+        let Some(server) =
+            mailbox.folder(folder).filter(|f| f.account == account.id).and_then(|f| f.server.as_ref()).filter(|server| !server.id.is_empty())
+        else {
+            return FolderDeleteEffect::Permanent;
+        };
+        server_folders.insert(server.id.as_str());
+    }
+    if messages.iter().all(|&id| {
+        mailbox.message(id).is_some_and(|m| {
+            m.account == account.id
+                && m.moving_out.is_none()
+                // Exchange draft sync does not store MailCraft's saved send delay.
+                && !(m.draft && m.send_at.is_some())
+                && m.server.as_ref().is_some_and(|copy| !copy.gone && !copy.id.is_empty() && server_folders.contains(copy.folder.as_str()))
+                && !m.server_draft.as_ref().is_some_and(|draft| {
+                    // A save can be pending even when nothing needs to go up. Compare the whole
+                    // draft as sync does, including parts kept on disk. Without a readable draft
+                    // and a server baseline, we cannot promise that its contents are recoverable.
+                    draft.pending
+                        && (draft.synced.is_none()
+                            || s.loaded_message_where(id, |_| true)
+                                .ok()
+                                .and_then(|m| crate::cmd::graph_drafts::draft_up(&m))
+                                .is_none_or(|up| up.has_fields() || up.attachments.is_some()))
+                })
+        })
+    }) {
+        FolderDeleteEffect::RecoverableOnExchange
+    } else {
+        FolderDeleteEffect::Permanent
+    }
+}
+
 fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
     let label = s.registry.get(id).map(|c| c.label).unwrap_or(id);
     let st = |k: &str| p::str(params, k).unwrap_or("");
@@ -3281,13 +3350,36 @@ fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
             let ids = taken(params);
             format!("permanently delete {}", messages_text(s, &ids))
         }
-        "folder.empty" | "folder.delete" => {
+        "folder.empty" => {
             let f = p::id_strict(params, "id").map(|f| f.unwrap_or(s.view.folder)).unwrap_or_default();
             let name = s.mailbox.folder(f).map(|f| quoted(&f.name)).unwrap_or_else(|| "a folder".to_string());
-            // Every message that goes with it, those in the folders under it too.
-            let n = if id == "folder.empty" { crate::cmd::folder::emptied(s, f).len() } else { crate::cmd::folder::deleted_with(s, f).len() };
-            let verb = if id == "folder.empty" { "permanently empty" } else { "permanently delete the folder" };
-            format!("{verb} {name} and the {} in it", plural(n, "{n} message", "{n} messages"))
+            let n = crate::cmd::folder::emptied(s, f).len();
+            format!("permanently empty {name} and the {} in it", plural(n, "{n} message", "{n} messages"))
+        }
+        "folder.delete" => {
+            let f = p::id_strict(params, "id").map(|f| f.unwrap_or(s.view.folder)).unwrap_or_default();
+            let name = s.mailbox.folder(f).map(|f| quoted(&f.name)).unwrap_or_else(|| "a folder".to_string());
+            // Count the messages in its subfolders too, as the deletion does.
+            let messages = crate::cmd::folder::deleted_with(s, f);
+            let n = u64::try_from(messages.len()).unwrap_or(u64::MAX);
+            let text = match folder_delete_effect(s, f, &messages) {
+                FolderDeleteEffect::MoveToDeletedItems(_) => s.interface_language.tn(
+                    n,
+                    "move the folder {folder} and the {n} message in it to Deleted Items",
+                    "move the folder {folder} and the {n} messages in it to Deleted Items",
+                ),
+                FolderDeleteEffect::RecoverableOnExchange => s.interface_language.tn(
+                    n,
+                    "delete the folder {folder} and the {n} message in it and request a recoverable deletion on Exchange",
+                    "delete the folder {folder} and the {n} messages in it and request a recoverable deletion on Exchange",
+                ),
+                FolderDeleteEffect::Permanent => s.interface_language.tn(
+                    n,
+                    "permanently delete the folder {folder} and the {n} message in it",
+                    "permanently delete the folder {folder} and the {n} messages in it",
+                ),
+            };
+            mailcraft_i18n::fmt(text, &[("folder", &name), ("n", &n.to_string())])
         }
         // (#1401) Counted now: a different count on the yes is another question.
         "mail.removeImportedDuplicates" => {

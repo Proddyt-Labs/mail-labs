@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Build the browser version and pack it:  $DIST/mailcraft-web-<version>.tar.gz
 #
 # Usage: packaging/web/package.sh [--skip-build]

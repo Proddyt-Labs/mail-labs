@@ -20,8 +20,10 @@
 //! state; one the server refused is put back to how the server has it and said once per run and
 //! kind of change (S20); one the server no longer has the message for leaves here with it (S17).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use mailcraft_model::messages::Chunk;
 use mailcraft_model::sync::{CategoriesUp, FlagUp, GraphMessage, MessageChange, MessageChangeDone, MessageOutcome, ServerMessage, same_category};
 use mailcraft_model::{AccountKind, FlagStatus, Folder, FolderKind, Id, Mailbox, Message, Queued};
 use mailcraft_time::{DateTime, Timestamp};
@@ -31,50 +33,90 @@ use crate::Session;
 /// The changes of messages made in `account` that its server hasn't heard of: at most `limit`
 /// spelled out, and how many there are.
 pub fn message_changes(s: &Session, account: Id, limit: usize) -> (Vec<MessageChange>, usize) {
+    let (changes, count, _) = walk(s, account, limit);
+    (changes, count)
+}
+
+/// [`message_changes`]'s count, and how many of `account`'s drafts have a change waiting to go
+/// ([`super::graph_drafts::pending`]), in one walk: for [`super::graph_mail::unpushed`].
+pub(super) fn counts(s: &Session, account: Id) -> (usize, usize) {
+    let (_, count, drafts) = walk(s, account, 0);
+    (count, drafts)
+}
+
+/// [`message_changes`], and the drafts waiting to go. The messages are walked chunk by chunk
+/// (`Messages::chunks`), and what each chunk held for `account` is kept
+/// ([`WalkMemo`]): a chunk that is the same allocation as at the last walk holds the same messages,
+/// so its count is the one found then, and one that held no change isn't looked into again (#2594:
+/// the count is asked after every change to the mailbox, and walked every message each time).
+fn walk(s: &Session, account: Id, limit: usize) -> (Vec<MessageChange>, usize, usize) {
     let mb = &s.mailbox;
-    let (mut changes, mut count) = (Vec::new(), 0usize);
-    // (`None`: it can't go after all, which is looked at only for one that is spelled out.)
-    let mut note = |change: &dyn Fn() -> Option<MessageChange>| {
-        if changes.len() < limit {
-            let Some(change) = change() else { return };
-            changes.push(change);
-        }
-        count += 1;
-    };
+    let mut noted = Noted { changes: Vec::new(), count: 0, limit };
     let today = s.instant_of(DateTime::at_midnight(s.today()));
     let now = s.now();
     // What waits in the Outbox is sent, not moved (R3.4.2).
     let outbox = mb.folder_of_kind(account, FolderKind::Outbox);
     let sent_items = mb.folder_of_kind(account, FolderKind::Sent);
+    let chunks = mb.messages.chunks();
+    let known = s.walk_memo.known(account, WalkContext::of(s, account), chunks);
+    let mut found: Vec<(Id, Weak<Chunk>, Found)> = Vec::new();
+    let mut moving_out: HashSet<Id> = known.iter().filter(|(_, f)| f.moving_out).map(|(k, _)| *k).collect();
+    let mut drafts = 0usize;
     // Where each folder's mail goes on the server, worked out once per folder: [`destination`]
     // finds the folder by a walk over the folders and copies its server id, and this walk asks
-    // it of every message of the account, at each count of what waits to go (#2594).
-    let mut destinations: std::collections::HashMap<Id, Option<(String, Option<Id>)>> = std::collections::HashMap::new();
+    // it of every message of the account in a chunk it looks into.
+    let mut destinations: HashMap<Id, Option<(String, Option<Id>)>> = HashMap::new();
     let mut last: Option<(Id, Option<(String, Option<Id>)>)> = None;
-    for m in mb.messages.values().filter(|m| m.account == account && Some(m.folder) != outbox) {
-        let Some(server) = m.server.as_ref().filter(|server| !server.gone && !server.id.is_empty()) else { continue };
-        if let Some(update) = update_of(m, server, today, now) {
-            note(&|| Some(update.clone()));
+    for (key, chunk) in chunks {
+        let was = noted.count;
+        if let Some(f) = known.get(key)
+            && (f.changes == 0 || noted.changes.len() >= limit)
+        {
+            // As it was: nothing in it to spell out, only to count.
+            noted.count = noted.count.saturating_add(f.changes);
+            drafts = drafts.saturating_add(f.drafts);
+            continue;
         }
-        // A draft sent here as the server's draft is in Sent Items here at once, and Exchange
-        // files it there itself: moved meanwhile, it would be refused while it is being sent and
-        // put back into Drafts here (#1160). Only while the server has it in Drafts still: one it
-        // has anywhere else is moved as any other.
-        let filed_by_server = m.sent_here
-            && Some(m.folder) == sent_items
-            && mb.folder_by_server(account, &server.folder).and_then(|f| mb.folder(f)).is_some_and(|f| f.kind == FolderKind::Drafts);
-        // A move refused that couldn't be put back isn't asked again while it lies there (#1928).
-        let refused = server.refused_move == Some(m.folder);
-        // (Mail of one folder mostly comes in a run of ids: the folder before is asked first.)
-        if last.as_ref().is_none_or(|(f, _)| *f != m.folder) {
-            let to = destinations.entry(m.folder).or_insert_with(|| destination(mb, account, m.folder)).clone();
-            last = Some((m.folder, to));
+        let mut here = Found::default();
+        for m in chunk.values() {
+            here.moving_out |= m.moving_out.as_ref().is_some_and(|out| out.account == account);
+            here.drafts += usize::from(super::graph_drafts::waits_to_go(m, account, outbox));
+            if m.account != account || Some(m.folder) == outbox {
+                continue;
+            }
+            let Some(server) = m.server.as_ref().filter(|server| !server.gone && !server.id.is_empty()) else { continue };
+            if let Some(update) = update_of(m, server, today, now) {
+                noted.note(|| Some(update.clone()));
+            }
+            // A draft sent here as the server's draft is in Sent Items here at once, and Exchange
+            // files it there itself: moved meanwhile, it would be refused while it is being sent and
+            // put back into Drafts here (#1160). Only while the server has it in Drafts still: one it
+            // has anywhere else is moved as any other.
+            let filed_by_server = m.sent_here
+                && Some(m.folder) == sent_items
+                && mb.folder_by_server(account, &server.folder).and_then(|f| mb.folder(f)).is_some_and(|f| f.kind == FolderKind::Drafts);
+            // A move refused that couldn't be put back isn't asked again while it lies there (#1928).
+            let refused = server.refused_move == Some(m.folder);
+            // (Mail of one folder mostly comes in a run of ids: the folder before is asked first.)
+            if last.as_ref().is_none_or(|(f, _)| *f != m.folder) {
+                let to = destinations.entry(m.folder).or_insert_with(|| destination(mb, account, m.folder)).clone();
+                last = Some((m.folder, to));
+            }
+            let to = last.as_ref().and_then(|(_, to)| to.as_ref());
+            if let Some((to, to_folder)) = to.filter(|(to, _)| *to != server.folder && !filed_by_server && !refused) {
+                noted.note(|| Some(MessageChange::Move { message: m.id, id: server.id.clone(), to: to.clone(), to_folder: *to_folder }));
+            }
         }
-        let to = last.as_ref().and_then(|(_, to)| to.as_ref());
-        if let Some((to, to_folder)) = to.filter(|(to, _)| *to != server.folder && !filed_by_server && !refused) {
-            note(&|| Some(MessageChange::Move { message: m.id, id: server.id.clone(), to: to.clone(), to_folder: *to_folder }));
+        here.changes = noted.count.saturating_sub(was);
+        drafts = drafts.saturating_add(here.drafts);
+        if here.moving_out {
+            moving_out.insert(*key);
+        } else {
+            moving_out.remove(key);
         }
+        found.push((*key, Arc::downgrade(chunk), here));
     }
+    s.walk_memo.note(account, found);
     for queued in mb.queued.iter().filter(|q| q.account() == account) {
         match queued {
             Queued::CopyMessage { id, to, copy, marker, .. } => {
@@ -85,25 +127,129 @@ pub fn message_changes(s: &Session, account: Id, limit: usize) -> (Vec<MessageCh
                     None if here.account == account => (to.clone(), None),
                     None => continue,
                 };
-                note(&|| Some(MessageChange::Copy { copy: *copy, id: id.clone(), to: to.clone(), to_folder, marker: marker.clone() }));
+                noted.note(|| Some(MessageChange::Copy { copy: *copy, id: id.clone(), to: to.clone(), to_folder, marker: marker.clone() }));
             }
-            Queued::DeleteMessage { id, .. } => note(&|| Some(MessageChange::Delete { id: id.clone() })),
+            Queued::DeleteMessage { id, .. } => noted.note(|| Some(MessageChange::Delete { id: id.clone() })),
             // (Made by the run with the whole message: `graph_place`.)
             Queued::DeleteFolder { .. } | Queued::PlaceMessage { .. } => {}
         }
     }
     // Moved out of the account, whole, and saved so: the server's copy goes. Moved into another
-    // mailbox of the same owner's (#70): once the copy is on that mailbox's server.
+    // mailbox of the same owner's (#70): once the copy is on that mailbox's server. (Only the
+    // chunks that hold one are looked into.)
     let current = s.file_is_current();
-    for m in mb.messages.values() {
-        let Some(out) = m.moving_out.as_ref().filter(|out| out.account == account) else { continue };
-        // Every part of one on this computer is read back only when it goes into the request: not
-        // for a count, nor for what waits past the limit.
-        if super::graph_place::safe_here(s, m, current, false) {
-            note(&|| super::graph_place::safe_here(s, m, current, true).then(|| MessageChange::MovedOut { message: m.id, id: out.id.clone() }));
+    for (_, chunk) in chunks.iter().filter(|(key, _)| moving_out.contains(key)) {
+        for m in chunk.values() {
+            let Some(out) = m.moving_out.as_ref().filter(|out| out.account == account) else { continue };
+            // Every part of one on this computer is read back only when it goes into the request: not
+            // for a count, nor for what waits past the limit.
+            if super::graph_place::safe_here(s, m, current, false) {
+                noted.note(|| {
+                    super::graph_place::safe_here(s, m, current, true).then(|| MessageChange::MovedOut { message: m.id, id: out.id.clone() })
+                });
+            }
         }
     }
-    (changes, count)
+    (noted.changes, noted.count, drafts)
+}
+
+/// The changes a walk spells out, at most `limit`, and how many there are.
+struct Noted {
+    changes: Vec<MessageChange>,
+    count: usize,
+    limit: usize,
+}
+
+impl Noted {
+    /// One change, spelled out while there is room (`None`: it can't go after all, which is looked
+    /// at only for one that is spelled out).
+    fn note(&mut self, change: impl FnOnce() -> Option<MessageChange>) {
+        if self.changes.len() < self.limit {
+            let Some(change) = change() else { return };
+            self.changes.push(change);
+        }
+        self.count += 1;
+    }
+}
+
+/// What a walk found in one chunk of messages for an account ([`WalkMemo`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Found {
+    /// Changes of its messages waiting to go (marks and moves).
+    changes: usize,
+    /// One of its messages is being moved out of the account.
+    moving_out: bool,
+    /// Drafts of the account in it whose change waits to go.
+    drafts: usize,
+}
+
+/// What the walk reads besides the messages of a chunk: the account's kind and its folders, as
+/// [`destination`] and the check for a draft Exchange files itself read them. Another one, and every
+/// chunk is walked again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WalkContext {
+    kind: Option<AccountKind>,
+    /// Each folder of the account: its id, the one it lies in (a special folder is one that lies in
+    /// none), kind, server id, whether it waits for the server's
+    /// listing, and whether the server is to make it ([`made_on_server`]).
+    folders: Vec<(Id, Option<Id>, FolderKind, Option<String>, bool, bool)>,
+}
+
+impl WalkContext {
+    fn of(s: &Session, account: Id) -> WalkContext {
+        let mb = &s.mailbox;
+        // (Whether a folder holds mail from the folders' counts while they are of the mailbox as it
+        // is: [`made_on_server`] looks for it by a walk, over the whole mailbox when it holds none.)
+        let counts = s.fresh_counts();
+        let holds = |folder: Id| counts.map_or_else(|| mb.messages_in(folder).next().is_some(), |c| c.total(folder) > 0);
+        let folders = mb
+            .folders
+            .iter()
+            .filter(|f| f.account == account)
+            .map(|f| {
+                (
+                    f.id,
+                    f.parent,
+                    f.kind,
+                    f.server.as_ref().map(|s| s.id.clone()),
+                    f.awaiting_listing,
+                    f.server.is_none() && made_on_server_if(mb, f, &holds),
+                )
+            })
+            .collect();
+        WalkContext { kind: mb.account(account).map(|a| a.kind), folders }
+    }
+}
+
+/// What the walks over each account's messages found, chunk by chunk, under what
+/// ([`message_changes`]). In memory only; asked through `&Session`, hence the lock.
+#[derive(Debug, Default)]
+pub(crate) struct WalkMemo {
+    kept: Mutex<HashMap<Id, (WalkContext, BTreeMap<Id, (Weak<Chunk>, Found)>)>>,
+}
+
+impl WalkMemo {
+    /// What is known of `account`'s chunks as they are now: of each that is the same allocation as
+    /// when it was walked under the same `context`. The rest is forgotten.
+    fn known(&self, account: Id, context: WalkContext, chunks: &BTreeMap<Id, Arc<Chunk>>) -> HashMap<Id, Found> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let (was, found) = kept.entry(account).or_default();
+        if *was != context {
+            *was = context;
+            found.clear();
+        }
+        found.retain(|key, (seen, _)| chunks.get(key).is_some_and(|chunk| std::ptr::eq(seen.as_ptr(), Arc::as_ptr(chunk))));
+        found.iter().map(|(key, (_, f))| (*key, *f)).collect()
+    }
+
+    /// What a walk found in the chunks it looked into.
+    fn note(&self, account: Id, walked: Vec<(Id, Weak<Chunk>, Found)>) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, found) = kept.entry(account).or_default();
+        for (key, seen, f) in walked {
+            found.insert(key, (seen, f));
+        }
+    }
 }
 
 /// The server's id of the folder `folder` of `account`, and the folder itself when the server
@@ -130,11 +276,16 @@ pub(super) fn destination(mb: &Mailbox, account: Id, folder: Id) -> Option<(Stri
 /// server that already has an `Archive` folder gives it its id by the listing, whose name is
 /// matched (`graph_mail::adopt`); the Outbox is the queue here and never goes up.
 pub(super) fn made_on_server(mb: &Mailbox, f: &Folder) -> bool {
+    made_on_server_if(mb, f, &|folder| mb.messages_in(folder).next().is_some())
+}
+
+/// [`made_on_server`], `holds` saying whether a folder holds mail.
+fn made_on_server_if(mb: &Mailbox, f: &Folder, holds: &dyn Fn(Id) -> bool) -> bool {
     f.kind == FolderKind::Archive
         && !f.awaiting_listing
         && mb.account(f.account).is_some_and(|a| a.kind == mailcraft_model::AccountKind::Exchange)
         && mb.folder_of_kind(f.account, FolderKind::Inbox).and_then(|i| mb.folder(i)).is_some_and(|i| i.server.is_some())
-        && mb.messages_in(f.id).next().is_some()
+        && holds(f.id)
 }
 
 /// Whether two lists of categories hold the same names, whatever their order and case.
@@ -580,3 +731,7 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "graph_up_walk_tests.rs"]
 mod walk_tests;
+
+#[cfg(test)]
+#[path = "graph_up_chunk_tests.rs"]
+mod chunk_tests;

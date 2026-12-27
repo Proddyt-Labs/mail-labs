@@ -655,6 +655,12 @@ msgid "A certificate or key to sign with is chosen"
 msgstr "Izbrano je potrdilo ali ključ za podpisovanje"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "A change of this mailbox's encryption left these files and folders beside it:"
+msgstr "Sprememba šifriranja tega poštnega predala je ob njem pustila te datoteke in mape:"
+
+#. interface
 #: crates/ui-egui/src/dav_settings.rs
 #, fuzzy
 msgid "A change still waiting to be sent to the previous calendar server is lost: {titles}."
@@ -940,8 +946,8 @@ msgstr "Slika na spletu pošiljatelju sporoči, da ste odprli sporočilo, in kda
 msgid "A picture you asked for is kept for a month, so that reading the message again doesn't ask its sender's server again. Nothing kept is ever run, and it is checked like a new download before it is shown."
 msgstr "Slika, ki ste jo zahtevali, se hrani en mesec, da ponovno branje sporočila ne vpraša znova strežnika pošiljatelja. Nič shranjenega se nikoli ne zažene, pred prikazom pa se preveri kot nov prenos."
 
-#. interface
-#: crates/ui-egui/src/account_setup.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountSetup.kt crates/ui-egui/src/account_setup.rs
 #, fuzzy
 msgid "A port is a number from 1 to 65535"
 msgstr "Vrata so število od 1 do 65535"
@@ -1067,10 +1073,22 @@ msgid "A text signature file is at most 10,000 characters."
 msgstr "Datoteka z besedilnim podpisom ima lahko največ 10.000 znakov."
 
 #. interface
+#: crates/ui-egui/src/account_setup.rs
+#, fuzzy
+msgid "A time zone of its own"
+msgstr "Lasten časovni pas"
+
+#. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "A web address, an email address, a phone number (tel:) or another address such as ms-settings:network-vpn. With nothing selected, the address is put in as it is."
 msgstr "Spletni naslov, e-poštni naslov, telefonska številka (tel:) ali drug naslov, na primer ms-settings:network-vpn. Če ni nič izbrano, se naslov vstavi tak, kot je."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "A whole part of the mailbox's content isn't here: its folder, or a file that holds the headers of many messages. Most often a disk or share isn't connected, or the folder is still being copied. Nothing was changed yet."
+msgstr "Manjka cel del vsebine poštnega predala: njegova mapa ali datoteka z glavami številnih sporočil. Najpogosteje disk ali mapa v skupni rabi ni povezana ali pa se mapa še kopira. Nič še ni bilo spremenjeno."
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -1330,12 +1348,6 @@ msgstr "Dodaj stolpec tabele"
 msgid "Add Table Row"
 msgstr "Dodaj vrstico tabele"
 
-#. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt
-#, fuzzy
-msgid "Add a Microsoft account to read your mail here."
-msgstr "Dodajte Microsoftov račun, da tukaj berete svojo pošto."
-
 #. interface
 #: crates/ui-egui/src/compose/editor.rs
 #, fuzzy
@@ -1437,6 +1449,12 @@ msgstr "Dodaj račun"
 #, fuzzy
 msgid "Add an account first"
 msgstr "Najprej dodaj račun"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt
+#, fuzzy
+msgid "Add an account to read your mail here."
+msgstr "Dodajte račun, da boste svojo pošto brali tukaj."
 
 #. interface
 #: crates/ui-egui/src/account_setup.rs
@@ -1701,6 +1719,12 @@ msgstr "Dnevni red"
 #, fuzzy
 msgid "Agree to the addresses outside your identity provider's domain, or enter others"
 msgstr "Strinjajte se z naslovi zunaj domene vašega ponudnika identitete ali vnesite druge"
+
+#. interface
+#: crates/ui-egui/src/alerts.rs
+#, fuzzy
+msgid "Alerts say only that mail arrived or a reminder is due. For a shared screen, or alerts shown while the computer is locked."
+msgstr "Opozorila povedo le, da je prispela pošta ali da je čas za opomnik. Za zaslon v skupni rabi ali opozorila, ki se prikazujejo, ko je računalnik zaklenjen."
 
 #. ribbon
 #: crates/ui-egui/src/ribbon.rs
@@ -2087,6 +2111,12 @@ msgid "An authority on the way to a trusted one doesn't allow the certificate to
 msgstr "Overitelj na poti do zaupanja vrednega overitelja ne dovoli, da se potrdilo uporabi na ta način."
 
 #. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "An encrypted mailbox was kept here, and the file in its place isn't encrypted, or is gone."
+msgstr "Tu je bil shranjen šifriran poštni predal, datoteka na njegovem mestu pa ni šifrirana ali je ni."
+
+#. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "An https:// or webcal:// address. Nothing is read until you press Subscribe. The calendar is listed under Other Calendars, read-only, and brought up to date from the web every hour and when you press Send/Receive; you can choose another time in File › Info. Its address is asked for over an encrypted connection, with nothing that says who you are. A private address holds a secret: it is kept like a password, in your system's credential store when you let MailCraft remember sign-ins, and otherwise until you quit."
@@ -2161,6 +2191,12 @@ msgid "Another MailCraft tab keeps the mailbox stored in this browser, or that i
 msgstr "Nabiralnik, shranjen v tem brskalniku, upravlja drug zavihek MailCraft, ali pa to še ni znano: drugi nabiralnik se tu ne shrani. Ko bo ta zavihek smel, ga bo čez shranjenega za vedno zapisal le ukaz Zamenjaj shranjeni nabiralnik."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Another mailbox was opened meanwhile, so nothing was changed. Start again for the mailbox you want."
+msgstr "Medtem je bil odprt drug poštni predal, zato ni bilo nič spremenjeno. Začnite znova pri želenem poštnem predalu."
+
+#. interface
 #: crates/ui-egui/src/import_pst.rs
 #, fuzzy
 msgid "Another mailbox was opened: the import stopped."
@@ -2213,6 +2249,12 @@ msgstr "Odgovorite na vabilo. Program vas vpraša, ali naj obvesti organizatorja
 #, fuzzy
 msgid "Any other mail server"
 msgstr "Kateri koli drug poštni strežnik"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Any provider that offers IMAP. You sign in with a password, or with an app password where the provider asks for one."
+msgstr "Kateri koli ponudnik, ki ponuja IMAP. Prijavite se z geslom ali z geslom za aplikacije, če ga ponudnik zahteva."
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -2615,6 +2657,12 @@ msgid "Ask once more for the pictures that couldn't be downloaded."
 msgstr "Še enkrat zahtevajte slike, ki jih ni bilo mogoče prenesti."
 
 #. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Ask the Credential Store Again"
+msgstr "Znova vprašaj shrambo poverilnic"
+
+#. interface
 #: crates/ui-egui/src/reading/invitation.rs
 #, fuzzy
 msgid "Ask the account's server for the calendar round this meeting now."
@@ -2679,6 +2727,12 @@ msgstr "Poizvedovanje pri strežniku, kdaj so vsi prosti…"
 #, fuzzy
 msgid "Asking the server…"
 msgstr "Poizvedovanje pri strežniku…"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Asking the system's credential store…"
+msgstr "Poizvedovanje v sistemski shrambi poverilnic…"
 
 #. interface
 #: crates/ui-egui/src/account_setup/exchange.rs
@@ -3435,6 +3489,12 @@ msgstr "Koledarji in stiki z drugega strežnika: niso nastavljeni"
 #. interface
 #: crates/ui-egui/src/dav_settings.rs
 #, fuzzy
+msgid "Calendars and contacts wait until the mail server accepts the password they share with it."
+msgstr "Koledarji in stiki čakajo, da poštni strežnik sprejme geslo, ki ga delijo z njim."
+
+#. interface
+#: crates/ui-egui/src/dav_settings.rs
+#, fuzzy
 msgid "Calendars and contacts: not set up"
 msgstr "Koledarji in stiki: ni nastavljeno"
 
@@ -3559,7 +3619,7 @@ msgid "Can't sign"
 msgstr "Ni mogoče podpisati"
 
 #. android, interface
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MovePerson.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/PersonEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/help.rs crates/ui-egui/src/chrome.rs crates/ui-egui/src/close_to_tray.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/encryption.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/gnome_accounts.rs crates/ui-egui/src/import_pst.rs crates/ui-egui/src/import_tree.rs crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/printing.rs crates/ui-egui/src/report_problem.rs crates/ui-egui/src/security.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MovePerson.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/PersonEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/help.rs crates/ui-egui/src/chrome.rs crates/ui-egui/src/close_to_tray.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/encryption.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/gnome_accounts.rs crates/ui-egui/src/import_pst.rs crates/ui-egui/src/import_tree.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/printing.rs crates/ui-egui/src/report_problem.rs crates/ui-egui/src/security.rs
 #, fuzzy
 msgid "Cancel"
 msgstr "Prekliči"
@@ -3621,6 +3681,12 @@ msgstr "Prekliči vpis"
 #, fuzzy
 msgid "Cancel This Meeting?"
 msgstr "Želite preklicati to srečanje?"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Cancel, bring it back and try again. Only if you know that it is gone for good, go on: you are asked once more."
+msgstr "Prekličite, ga vrnite in poskusite znova. Nadaljujte samo, če veste, da je za vedno izgubljen: vprašani boste še enkrat."
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -3878,6 +3944,12 @@ msgstr "Spremeni nastavitve računa"
 msgid "Change email address"
 msgstr "Spremeni e-poštni naslov"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Change password"
+msgstr "Spremeni geslo"
+
 #. interface
 #: crates/ui-egui/src/widgets.rs
 #, fuzzy
@@ -3889,6 +3961,12 @@ msgstr "Spremeni barvo"
 #, fuzzy
 msgid "Change the name the folder pane shows for this shared mailbox, and its colour"
 msgstr "Spremeni ime, ki ga podokno map pokaže za ta nabiralnik v skupni rabi, in njegovo barvo"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Change the server settings"
+msgstr "Spremeni nastavitve strežnikov"
 
 #. interface
 #: crates/ui-egui/src/backstage.rs
@@ -4411,7 +4489,7 @@ msgid "Clock"
 msgstr "Ura"
 
 #. android, interface, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/IncomingLayers.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/find_replace.rs crates/ui-egui/src/folder_properties.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/import_pst.rs crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/merge_contacts.rs crates/ui-egui/src/reminders.rs crates/ui-egui/src/report_problem.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/senders.rs crates/ui-egui/src/spelling_dialog.rs crates/ui-egui/src/symbol.rs crates/ui-egui/src/sync_panel.rs crates/ui-egui/src/tasks_view.rs crates/ui-egui/src/view_source.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/IncomingLayers.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/find_replace.rs crates/ui-egui/src/folder_properties.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/import_pst.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/merge_contacts.rs crates/ui-egui/src/reminders.rs crates/ui-egui/src/report_problem.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/senders.rs crates/ui-egui/src/spelling_dialog.rs crates/ui-egui/src/symbol.rs crates/ui-egui/src/sync_panel.rs crates/ui-egui/src/tasks_view.rs crates/ui-egui/src/view_source.rs
 #, fuzzy
 msgid "Close"
 msgstr "Zapri"
@@ -4733,10 +4811,16 @@ msgid "Contacts that stay where they were, because they weren't moved to the ser
 msgstr "Stiki, ki ostanejo, kjer so bili, ker še niso bili premaknjeni v strežnik: {n}."
 
 #. android, interface
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/opening.rs crates/ui-egui/src/server_sync.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/opening.rs crates/ui-egui/src/server_sync.rs
 #, fuzzy
 msgid "Continue"
 msgstr "Nadaljuj"
+
+#. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Continue Without It"
+msgstr "Nadaljuj brez njega"
 
 #. interface
 #: crates/ui-egui/src/reading.rs
@@ -4793,7 +4877,7 @@ msgid "Copies a short message with the address of Microsoft's page where an admi
 msgstr "Kopira kratko sporočilo z naslovom Microsoftove strani, na kateri skrbnik vaše organizacije odobri MailCraft, enkrat za vse. Nič se ne pošlje: sami ga prilepite v pošto ali klepet."
 
 #. command label, interface, name, ribbon
-#: crates/engine/src/cmd/format.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/menubar.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/view_source.rs
+#: crates/engine/src/cmd/format.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/menubar.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/view_source.rs
 #, fuzzy
 msgid "Copy"
 msgstr "Kopiraj"
@@ -5168,8 +5252,8 @@ msgstr "„{subject}“ ni bilo mogoče poslati: {error}"
 msgid "Couldn't send '{subject}': {why}. It is held in the Outbox."
 msgstr "„{subject}“ ni bilo mogoče poslati: {why}. Sporočilo čaka v Odpošlji."
 
-#. why a mail server couldn't be used
-#: crates/net/src/sync.rs
+#. what a command says, why a mail server couldn't be used
+#: crates/mobile/src/mail_accounts.rs crates/net/src/sync.rs
 #, fuzzy
 msgid "Couldn't send mail"
 msgstr "Pošte ni bilo mogoče poslati"
@@ -5345,6 +5429,12 @@ msgstr "Varčevanje s podatki je vklopljeno, zato slike počakajo, dokler jih ne
 #. interface
 #: crates/ui-egui/src/data_removal.rs
 #, fuzzy
+msgid "Data in this browser"
+msgstr "Podatki v tem brskalniku"
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
 msgid "Data on this computer"
 msgstr "Podatki v tem računalniku"
 
@@ -5513,7 +5603,7 @@ msgid "Delayed until {when}"
 msgstr "Odloženo do {when}"
 
 #. android, command label, interface, name, ribbon, ribbon location
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingToolbar.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/junk.rs crates/engine/src/cmd/mail.rs crates/engine/src/cmd/people.rs crates/engine/src/cmd/tasks.rs crates/ui-egui/src/agent_gate.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/people_view.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/signatures.rs crates/ui-egui/src/swipe.rs crates/ui-egui/src/tasks_view.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingToolbar.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/junk.rs crates/engine/src/cmd/mail.rs crates/engine/src/cmd/people.rs crates/engine/src/cmd/tasks.rs crates/ui-egui/src/agent_gate.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/people_view.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/signatures.rs crates/ui-egui/src/swipe.rs crates/ui-egui/src/tasks_view.rs
 #, fuzzy
 msgid "Delete"
 msgstr "Izbriši"
@@ -5576,8 +5666,8 @@ msgstr "Izbriši povabila na srečanja po odgovoru"
 msgid "Delete My Copy"
 msgstr "Izbriši mojo kopijo"
 
-#. command label, interface, ribbon
-#: crates/engine/src/cmd/mail.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
+#. android, command label, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt crates/engine/src/cmd/mail.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Delete Permanently"
 msgstr "Trajno izbriši"
@@ -6086,6 +6176,12 @@ msgstr "Prenesi sporočila v celoti"
 msgid "Download Pictures"
 msgstr "Prenesi slike"
 
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Download Pictures Without Encryption"
+msgstr "Prenesi slike brez šifriranja"
+
 #. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
@@ -6109,6 +6205,12 @@ msgstr "Samodejno prenašaj slike v pošti"
 #, fuzzy
 msgid "Download Pictures in Mail from Contacts"
 msgstr "Prenašaj slike v pošti od stikov"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Download Without Encryption"
+msgstr "Prenesi brez šifriranja"
 
 #. command label
 #: crates/engine/src/cmd/zimbra_mail.rs
@@ -6193,6 +6295,18 @@ msgstr "Znova prenesi bajte, v katerih je prispelo to sporočilo"
 #, fuzzy
 msgid "Download the bytes this message came as again, to check its Digital signature"
 msgstr "Znova prenesite bajte, v katerih je prispelo to sporočilo, da preverite digitalni podpis"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Download without encryption"
+msgstr "Prenesi brez šifriranja"
+
+#. interface
+#: crates/ui-egui/src/reading/remote.rs
+#, fuzzy
+msgid "Download without encryption…"
+msgstr "Prenesi brez šifriranja…"
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/PicturesSettings.kt
@@ -6570,8 +6684,8 @@ msgstr "Pošlji koledar"
 msgid "Email Message"
 msgstr "E-poštno sporočilo"
 
-#. interface
-#: crates/ui-egui/src/account_setup.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup.rs
 #, fuzzy
 msgid "Email address"
 msgstr "E-poštni naslov"
@@ -6635,10 +6749,22 @@ msgid "Enable Rule"
 msgstr "Omogoči pravilo"
 
 #. command label, interface, ribbon, ribbon location
-#: crates/engine/src/cmd/encrypting.rs crates/engine/src/cmd/signing.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/ribbon.rs
+#: crates/engine/src/cmd/encrypting.rs crates/engine/src/cmd/signing.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Encrypt"
 msgstr "Šifriraj"
+
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Encrypt This Mailbox"
+msgstr "Šifriraj ta poštni predal"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Encrypt This Mailbox…"
+msgstr "Šifriraj ta poštni predal…"
 
 #. interface
 #: crates/ui-egui/src/encryption.rs
@@ -6668,8 +6794,14 @@ msgstr[1] "Šifrirano ob Pošlji {n} prejemnikoma in vam"
 msgstr[2] "Šifrirano ob Pošlji {n} prejemnikom in vam"
 msgstr[3] "Šifrirano ob Pošlji {n} prejemnikom in vam"
 
-#. command label
-#: crates/engine/src/cmd/encrypting.rs
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Encrypting the mailbox…"
+msgstr "Šifriranje poštnega predala…"
+
+#. command label, interface
+#: crates/engine/src/cmd/encrypting.rs crates/ui-egui/src/mailbox_encryption.rs
 #, fuzzy
 msgid "Encryption"
 msgstr "Šifriranje"
@@ -6913,6 +7045,12 @@ msgid "Everything else is gone. MailCraft quits when you close this."
 msgstr "Vse drugo je izginilo. MailCraft se zapre, ko zaprete to."
 
 #. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "Everything else is gone. MailCraft starts again when you close this."
+msgstr "Vse drugo je odstranjeno. Ko to zaprete, se MailCraft zažene znova."
+
+#. interface
 #: crates/ui-egui/src/backstage.rs
 #, fuzzy
 msgid "Everything here in one .mailcraft file"
@@ -6923,6 +7061,12 @@ msgstr "Vse tukaj v eni datoteki .mailcraft"
 #, fuzzy
 msgid "Everything in \"{folder}\" will be permanently deleted."
 msgstr "Vse v mapi „{folder}“ bo trajno izbrisano."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Everything is written again and read back before the mailbox is switched to it. If the computer stops meanwhile, the mailbox stays whole."
+msgstr "Vse se zapiše na novo in za preverjanje prebere, preden poštni predal preklopi na to. Če se računalnik medtem ustavi, poštni predal ostane cel."
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/SettingsPages.kt
@@ -7166,6 +7310,42 @@ msgstr "Podpis iz datoteke"
 msgid "File:"
 msgstr "Datoteka:"
 
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Files Left by a Change of Encryption"
+msgstr "Datoteke, ostale po spremembi šifriranja"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Files from a change of its encryption are still beside it, and don't fit the mailbox file there is now: the file may have been replaced, or changed on another computer. They may hold the only copy of some mail:"
+msgstr "Ob poštnem predalu so še vedno datoteke iz spremembe šifriranja, ki se ne ujemajo z njegovo sedanjo datoteko: morda je bila zamenjana ali spremenjena v drugem računalniku. Morda vsebujejo edino kopijo neke pošte:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Files from a change of its encryption are still beside it, and may hold mail that isn't encrypted:"
+msgstr "Ob poštnem predalu so še vedno datoteke iz spremembe šifriranja, ki morda vsebujejo nešifrirano pošto:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Files from a change of its encryption are still beside it:"
+msgstr "Ob poštnem predalu so še vedno datoteke iz spremembe šifriranja:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Files from a change of the mailbox's encryption are still beside it: see File › Info."
+msgstr "Ob poštnem predalu so še vedno datoteke iz spremembe šifriranja: glejte Datoteka › Informacije."
+
+#. interface
+#: crates/ui-egui/src/attached_files.rs
+#, fuzzy
+msgid "Files in This Message"
+msgstr "Datoteke v tem sporočilu"
+
 #. interface
 #: crates/ui-egui/src/reading.rs
 #, fuzzy
@@ -7177,6 +7357,12 @@ msgstr "Datotek v šifriranem sporočilu še ni mogoče odpreti ali shraniti"
 #, fuzzy
 msgid "Files like this can carry macros, which run as programs do. Open it only if you know who sent it and expect it."
 msgstr "Takšne datoteke lahko vsebujejo makre, ki se izvajajo kot programi. Odprite jo samo, če veste, kdo jo je poslal, in jo pričakujete."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Files written for the change couldn't be removed again, and may hold mail that isn't encrypted. Close what may be using them (a backup, a virus scanner), then remove them in File › Info."
+msgstr "Datotek, zapisanih za spremembo, ni bilo mogoče spet odstraniti in morda vsebujejo nešifrirano pošto. Zaprite, kar jih morda uporablja (varnostno kopiranje, protivirusni program), nato jih odstranite v Datoteka › Informacije."
 
 #. android, ribbon
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListBar.kt crates/ui-egui/src/ribbon.rs
@@ -7387,7 +7573,7 @@ msgid "Flag the message and remind me:"
 msgstr "Označi sporočilo z zastavico in me opomni:"
 
 #. android, name
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailRowParts.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt crates/engine/src/session.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailRowParts.kt crates/engine/src/session.rs
 #, fuzzy
 msgid "Flagged"
 msgstr "Z zastavico"
@@ -7607,6 +7793,12 @@ msgstr "Za zdaj opravila ostanejo na tem računalniku, samodejni odgovori pa se 
 #, fuzzy
 msgid "For now, your automatic replies aren't changed: {error}"
 msgstr "Za zdaj se vaši samodejni odgovori ne spremenijo: {error}"
+
+#. interface
+#: crates/ui-egui/src/account_setup.rs
+#, fuzzy
+msgid "For the times of this account's mail in the list and the reading pane. Without one, they follow File › Options."
+msgstr "Za čase pošte tega računa na seznamu in v podoknu za branje. Brez njega veljajo nastavitve v Datoteka › Možnosti."
 
 #. interface
 #: crates/ui-egui/src/ews_setup.rs
@@ -8152,6 +8344,12 @@ msgstr "Pojdi"
 msgid "Go Back to the Previous Version"
 msgstr "Pojdi nazaj na prejšnjo različico"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Go On Without Them"
+msgstr "Nadaljuj brez njih"
+
 #. ribbon, ribbon location
 #: crates/engine/src/cmd/calendar_extra.rs crates/engine/src/cmd/view.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
@@ -8163,6 +8361,12 @@ msgstr "Pojdi na"
 #, fuzzy
 msgid "Go back to version {version}"
 msgstr "Pojdi nazaj na različico {version}"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Go on the way I was going"
+msgstr "Nadaljuj v isti smeri"
 
 #. command label, interface, ribbon
 #: crates/engine/src/cmd/view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
@@ -8375,6 +8579,12 @@ msgid "Group"
 msgstr "Skupina"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Group of the recovery key"
+msgstr "Skupina obnovitvenega ključa"
+
+#. interface
 #: crates/ui-egui/src/merge_contacts.rs
 #, fuzzy
 msgid "Group {n} of {total}"
@@ -8530,6 +8740,12 @@ msgstr "Skrij podrobnosti"
 msgid "Hide MailCraft"
 msgstr "Skrij MailCraft"
 
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Hide Names and Subjects in Titles and Alerts"
+msgstr "Skrij imena in zadeve v naslovih in opozorilih"
+
 #. command label, interface
 #: crates/engine/src/cmd/ews_mail.rs crates/ui-egui/src/nav.rs
 #, fuzzy
@@ -8547,6 +8763,12 @@ msgstr "Skrij to kopijo"
 #, fuzzy
 msgid "Hide details"
 msgstr "Skrij podrobnosti"
+
+#. interface
+#: crates/ui-egui/src/alerts.rs
+#, fuzzy
+msgid "Hide names and subjects in desktop alerts and window titles"
+msgstr "Skrij imena in zadeve v namiznih opozorilih in naslovih oken"
 
 #. interface
 #: crates/ui-egui/src/secret_field.rs
@@ -8721,6 +8943,12 @@ msgid "I Have the Copy: Replace It"
 msgstr "Kopijo imam: nadomesti"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "I have kept it"
+msgstr "Ključ imam shranjen"
+
+#. interface
 #: crates/ui-egui/src/account_setup/oauth_settings.rs
 #, fuzzy
 msgid "I trust these addresses"
@@ -8769,6 +8997,12 @@ msgid "If Google's page says the setting isn't available, either 2-Step Verifica
 msgstr "Če Googlova stran pravi, da nastavitev ni na voljo, je dvostopenjsko preverjanje izklopljeno ali pa račun gesel za aplikacije ne dovoljuje (nekateri delovni ali šolski računi, računi z Napredno zaščito in računi, katerih dvostopenjsko preverjanje uporablja samo varnostne ključe)."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "If another computer shares this folder, let it finish and let the folder be brought up to date first. If you put a file back from a backup, or aren't sure, move them aside: they are renamed where they are, and nothing is lost."
+msgstr "Če to mapo uporablja tudi drug računalnik, naj najprej konča in naj se mapa posodobi. Če ste datoteko vrnili iz varnostne kopije ali niste prepričani, jih dajte na stran: preimenujejo se na svojem mestu in nič se ne izgubi."
+
+#. interface
 #: crates/ui-egui/src/account_setup/help.rs
 #, fuzzy
 msgid "If no browser opened, check that this computer has a default browser (on Windows: Settings, Apps, Default apps), then press Open the page again."
@@ -8803,6 +9037,12 @@ msgstr "Če ta stran sporoči, da potrebujete odobritev skrbnika"
 #, fuzzy
 msgid "If the option isn't there, {service} doesn't offer app passwords for that account."
 msgstr "Če te možnosti ni, {service} za ta račun ne ponuja gesel za aplikacije."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "If they may still come back (from a backup, a cloud drive or another disk), cancel, bring them back and try again. If you go on, everything else is converted, and what is damaged stays where it is."
+msgstr "Če se lahko še vrnejo (iz varnostne kopije, pogona v oblaku ali z drugega diska), prekličite, jih vrnite in poskusite znova. Če nadaljujete, se pretvori vse drugo, kar je poškodovano, pa ostane, kjer je."
 
 #. interface
 #: crates/ui-egui/src/account_setup.rs
@@ -8857,6 +9097,18 @@ msgstr "Če imate lasten skrbniški račun, vam prva izbira omogoča, da se z nj
 #, fuzzy
 msgid "If you have one, paste its application (client) ID here. It comes from a Microsoft Entra app registration: a public client with the redirect URI http://localhost, for accounts in any directory and personal accounts."
 msgstr "Če ga imate, sem prilepite njegov ID aplikacije (odjemalca). Izhaja iz registracije aplikacije v Microsoft Entra: javni odjemalec z URI preusmeritve http://localhost, za račune v katerem koli imeniku in osebne račune."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "If you remove them, what only they hold is gone for good."
+msgstr "Če jih odstranite, je to, kar je samo v njih, za vedno izgubljeno."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "If you use what is there now, the mail MailCraft keeps here from now on isn't encrypted. Encrypted content beside it is left where it is."
+msgstr "Če uporabite to, kar je tu zdaj, pošta, ki jo bo MailCraft odslej hranil tu, ne bo šifrirana. Šifrirana vsebina ob njem ostane, kjer je."
 
 #. interface
 #: crates/ui-egui/src/account_setup/help.rs
@@ -9275,6 +9527,12 @@ msgstr "Pri odgovoru vključi izvirno sporočilo"
 msgid "Incoming mail (IMAP)"
 msgstr "Dohodna pošta (IMAP)"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Incoming mail server (IMAP)"
+msgstr "Strežnik za dohodno pošto (IMAP)"
+
 #. command label, ribbon
 #: crates/engine/src/cmd/format.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
@@ -9455,6 +9713,12 @@ msgstr "Izdajatelj:"
 msgid "Issued to"
 msgstr "Izdano za"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "It Is Gone for Good"
+msgstr "Za vedno je izgubljen"
+
 #. what a command says
 #: crates/engine/src/cmd/signing.rs
 #, fuzzy
@@ -9472,6 +9736,12 @@ msgstr "Ni ga bilo mogoče šifrirati: {why}. Ni bilo poslano; Pošlji znova pos
 #, fuzzy
 msgid "It couldn't be opened: the key doesn't open it, or it was damaged."
 msgstr "Ni bilo mogoče odpreti: ključ ga ne odpre ali pa je bilo poškodovano."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "It doesn't protect the mailbox while you are signed in to this computer. Messages you export or save, attachments you open and MailCraft's settings aren't encrypted. An older MailCraft can't open the mailbox. Search builds its index anew at each start."
+msgstr "Poštnega predala ne varuje, medtem ko ste prijavljeni v ta računalnik. Sporočila, ki jih izvozite ali shranite, priloge, ki jih odprete, in nastavitve programa MailCraft niso šifrirani. Starejši MailCraft tega poštnega predala ne more odpreti. Iskanje ob vsakem zagonu znova zgradi svoje kazalo."
 
 #. interface
 #: crates/ui-egui/src/meeting_dialogs.rs
@@ -9557,8 +9827,8 @@ msgstr "Zdaj je {when}."
 msgid "It is on this device only: nothing is sent to or fetched from a server."
 msgstr "Samo na tej napravi: nič se ne pošlje na strežnik in nič se ne prenese z njega."
 
-#. interface
-#: crates/ui-egui/src/dialogs.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "It is removed from the mail server too, and that can't be undone."
 msgstr "Odstrani se tudi s poštnega strežnika in tega ni mogoče razveljaviti."
@@ -9668,8 +9938,8 @@ msgstr "Njegova pošta se sinhronizira prek Microsoft Graph, brez poštnih stre�
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt
 #, fuzzy
-msgid "Its mail on this phone and its sign-in are removed. Nothing is deleted from Microsoft's servers, and you can add the account again later."
-msgstr "Njegova pošta na tem telefonu in njegova prijava se odstranita. Z Microsoftovih strežnikov se ne izbriše nič, račun pa lahko pozneje znova dodate."
+msgid "Its mail on this phone and its sign-in are removed. Nothing is deleted from the mail server, and you can add the account again later."
+msgstr "Pošta računa v tem telefonu in njegova prijava se odstranita. S poštnega strežnika se nič ne izbriše, račun pa lahko pozneje znova dodate."
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -10053,6 +10323,12 @@ msgstr "Samo na tem računalniku"
 msgid "Kept on this computer only: invitations and repeating events aren't sent to the server yet"
 msgstr "Shranjeno samo na tem računalniku: povabila in ponavljajoči se dogodki se še ne pošiljajo na strežnik"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Kept only in this phone's secure store."
+msgstr "Shranjeno samo v varni shrambi tega telefona."
+
 #. interface
 #: crates/ui-egui/src/account_setup/oauth_settings.rs
 #, fuzzy
@@ -10425,7 +10701,7 @@ msgid "Logs"
 msgstr "Dnevniki"
 
 #. interface
-#: crates/ui-egui/src/reading/invitation.rs
+#: crates/ui-egui/src/opening.rs crates/ui-egui/src/reading/invitation.rs
 #, fuzzy
 msgid "Look Again"
 msgstr "Poglej znova"
@@ -10495,6 +10771,12 @@ msgstr "Iskanje vašega strežnika Exchange…"
 #, fuzzy
 msgid "Looking for your certificates and keys…"
 msgstr "Iskanje vaših potrdil in ključev …"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Looking for your mail servers…"
+msgstr "Iskanje vaših poštnih strežnikov…"
 
 #. interface
 #: crates/ui-egui/src/check_names.rs
@@ -10838,6 +11120,12 @@ msgstr "MailCraft še ni mogel shraniti vaših zadnjih sprememb. Poskusil bo zno
 msgid "MailCraft couldn't set aside the saved mailbox it couldn't read, so changes aren't saved this time. Free up space and restart the app."
 msgstr "MailCraft ni mogel odložiti shranjenega poštnega predala, ki ga ni mogel prebrati, zato spremembe tokrat niso shranjene. Sprostite prostor in znova zaženite program."
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccounts.kt
+#, fuzzy
+msgid "MailCraft couldn't sign in to the mail servers. Nothing was kept."
+msgstr "MailCraft se ni mogel prijaviti v poštna strežnika. Nič ni bilo shranjeno."
+
 #. what a command says
 #: crates/model/src/mailbox.rs
 #, fuzzy
@@ -10867,6 +11155,12 @@ msgstr "MailCraft map računa JMAP še ne preimenuje in ne premika: njegov stre�
 #, fuzzy
 msgid "MailCraft doesn't support POP yet. Use your provider's IMAP server instead (usually imap.<your domain>, port 993)."
 msgstr "MailCraft še ne podpira POP. Namesto tega uporabite ponudnikov strežnik IMAP (običajno imap.<vaša domena>, vrata 993)."
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "MailCraft found no mail servers for this address and guessed the usual names. Check them with your provider before you sign in."
+msgstr "MailCraft za ta naslov ni našel poštnih strežnikov in je ugibal običajna imena. Pred prijavo jih preverite pri svojem ponudniku."
 
 #. interface
 #: crates/ui-egui/src/microsoft_removed.rs
@@ -10976,6 +11270,12 @@ msgstr "MailCraft hrani pravila tega računa na tem računalniku: pravilo teče,
 msgid "MailCraft moves a JMAP account's mail only between the folders its server has: the next Send/Receive would bring it back"
 msgstr "MailCraft premika pošto računa JMAP samo med mapami, ki jih ima njegov strežnik: naslednje Pošlji/prejmi bi jo vrnilo"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "MailCraft needs the password of {address}. Nothing is sent or received until you type it."
+msgstr "MailCraft potrebuje geslo za {address}. Dokler ga ne vnesete, se nič ne pošlje in nič ne prejme."
+
 #. interface
 #: crates/ui-egui/src/auto_replies.rs
 #, fuzzy
@@ -10993,6 +11293,18 @@ msgstr "MailCraft najprej potrebuje vaše dovoljenje za spremembo samodejnih odg
 #, fuzzy
 msgid "MailCraft needs your system browser to sign in. You can also use a Google app password."
 msgstr "MailCraft za prijavo potrebuje vaš sistemski brskalnik. Uporabite lahko tudi geslo aplikacije Google."
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "MailCraft no longer keeps track of these sign-ins. They may still be in the system's credential store, in entries named MailCraft."
+msgstr "MailCraft tem prijavam ne sledi več. Morda so še vedno v sistemski shrambi poverilnic, v vnosih z imenom MailCraft."
+
+#. interface
+#: crates/ui-egui/src/security.rs
+#, fuzzy
+msgid "MailCraft no longer keeps track of this key. It may still be in the system's credential store, in an entry named MailCraft."
+msgstr "MailCraft temu ključu ne sledi več. Morda je še vedno v sistemski shrambi poverilnic, v vnosu z imenom MailCraft."
 
 #. interface
 #: crates/ui-egui/src/updates.rs
@@ -11159,6 +11471,12 @@ msgstr "Iskanje vaših ključev v MailCraftu se je ustavilo brez odgovora. Posku
 #, fuzzy
 msgid "Mailbox"
 msgstr "Poštni predal"
+
+#. command label, interface
+#: crates/engine/src/cmd/file.rs crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Mailbox Encryption"
+msgstr "Šifriranje poštnega predala"
 
 #. interface
 #: crates/ui-egui/src/signatures.rs
@@ -11354,12 +11672,6 @@ msgstr "Označi kot preverjeno"
 msgid "Mark it as read"
 msgstr "Označi kot prebrano"
 
-#. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt
-#, fuzzy
-msgid "Marked as read"
-msgstr "Označeno kot prebrano"
-
 #. interface
 #: crates/ui-egui/src/mail_view.rs
 #, fuzzy
@@ -11447,7 +11759,7 @@ msgid "Merged PRs"
 msgstr "Združene zahteve"
 
 #. android, interface, name, ribbon, ribbon location
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt crates/engine/src/cmd/compose.rs crates/engine/src/cmd/edit.rs crates/engine/src/cmd/format.rs crates/engine/src/cmd/quote_edit.rs crates/engine/src/cmd/send_later.rs crates/engine/src/cmd/unsubscribe.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/menubar.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt crates/engine/src/cmd/compose.rs crates/engine/src/cmd/edit.rs crates/engine/src/cmd/format.rs crates/engine/src/cmd/quote_edit.rs crates/engine/src/cmd/send_later.rs crates/engine/src/cmd/unsubscribe.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/menubar.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs crates/ui-egui/src/windows.rs
 #, fuzzy
 msgid "Message"
 msgstr "Sporočilo"
@@ -11483,8 +11795,8 @@ msgstr "Meni sporočila"
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposeHost.kt
 #, fuzzy
-msgid "Message queued. Sending from this phone is not available yet."
-msgstr "Sporočilo je v vrsti. Pošiljanje s tega telefona še ni na voljo."
+msgid "Message queued. It will be sent at the next Send/Receive."
+msgstr "Sporočilo je v vrsti. Odposlano bo ob naslednjem Pošlji/prejmi."
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposeHost.kt
@@ -11607,7 +11919,7 @@ msgid "Microsoft Application ID"
 msgstr "ID aplikacije Microsoft"
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
 #, fuzzy
 msgid "Microsoft account"
 msgstr "Microsoftov račun"
@@ -11659,6 +11971,24 @@ msgstr "Microsoft osebnemu računu (Outlook.com) ne sporoči, kdaj so drugi zase
 #, fuzzy
 msgid "Microsoft has no mailbox at this address"
 msgstr "Microsoft nima nabiralnika na tem naslovu"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/Accounts.kt
+#, fuzzy
+msgid "Microsoft has the mail of this address, so you sign in on Microsoft's page."
+msgstr "Pošto tega naslova ima Microsoft, zato se prijavite na Microsoftovi strani."
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Microsoft is being asked already: finish on its page in the browser"
+msgstr "Microsoft je že prejel zahtevo: dokončajte na njegovi strani v brskalniku"
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Microsoft is signing {address} out everywhere. It can take a few minutes."
+msgstr "Microsoft povsod odjavlja račun {address}. To lahko traja nekaj minut."
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/People.kt
@@ -11809,6 +12139,12 @@ msgstr "Microsoftova stran se je vrnila brez odobritve: odobritev je bila tam za
 #, fuzzy
 msgid "Microsoft's page opens in your browser to ask for your permission, once."
 msgstr "Stran Microsoft se enkrat odpre v brskalniku in vpraša za vaše dovoljenje."
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Microsoft's page opens to ask for that permission. Microsoft lets only an administrator of your organisation allow it, once for everybody in it."
+msgstr "Odpre se Microsoftova stran, ki zaprosi za to dovoljenje. Microsoft dovoli, da ga odobri le skrbnik vaše organizacije, enkrat za vse v njej."
 
 #. interface
 #: crates/ui-egui/src/account_setup/help.rs
@@ -12029,6 +12365,12 @@ msgstr "Premakni ponavljajoči se element"
 #, fuzzy
 msgid "Move Rule"
 msgstr "Premakni pravilo"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Move Them Aside"
+msgstr "Daj na stran"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -12982,12 +13324,6 @@ msgstr "V to kopijo niso vgrajene zahvale sodelavcem."
 msgid "No copies on this computer of mail its server has were found"
 msgstr "Na tem računalniku ni bilo najdenih kopij pošte, ki jo ima strežnik"
 
-#. interface
-#: crates/ui-egui/src/lib.rs
-#, fuzzy
-msgid "No credential store answered (on Linux, GNOME Keyring or KWallet provides one)"
-msgstr "Nobena shramba poverilnic ni odgovorila (v Linuxu jo zagotavlja GNOME Keyring ali KWallet)"
-
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt
 #, fuzzy
@@ -13043,7 +13379,7 @@ msgid "No file manager could be started to show the folder."
 msgstr "Upravitelja datotek ni bilo mogoče zagnati za prikaz mape."
 
 #. interface
-#: crates/ui-egui/src/move_items.rs crates/ui-egui/src/ribbon.rs
+#: crates/ui-egui/src/folder_tree.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "No folders match"
 msgstr "Nobena mapa se ne ujema"
@@ -13091,13 +13427,13 @@ msgid "No messages in this folder."
 msgstr "V tej mapi ni sporočil."
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt
 #, fuzzy
 msgid "No messages match."
 msgstr "Nobeno sporočilo se ne ujema."
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt
 #, fuzzy
 msgid "No messages."
 msgstr "Ni sporočil."
@@ -13679,6 +14015,12 @@ msgid "Nothing else is on your calendar at that time."
 msgstr "Takrat v vašem koledarju ni ničesar drugega."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Nothing had to be moved. The mailbox's encryption can be changed again."
+msgstr "Ničesar ni bilo treba premakniti. Šifriranje poštnega predala je spet mogoče spremeniti."
+
+#. interface
 #: crates/ui-egui/src/sync_panel.rs
 #, fuzzy
 msgid "Nothing has been sent or received yet."
@@ -13835,6 +14177,12 @@ msgid "Nothing was done: what you were asked about has changed since. Ask again.
 msgstr "Nič ni bilo storjeno: to, o čemer ste bili vprašani, se je medtem spremenilo. Vprašajte znova."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Nothing was removed. The folders are beside the mailbox under these names. Delete them yourself once you are sure you don't need them:"
+msgstr "Nič ni bilo odstranjeno. Mape so ob poštnem predalu pod temi imeni. Ko boste prepričani, da jih ne potrebujete, jih izbrišite sami:"
+
+#. interface
 #: crates/ui-egui/src/opening.rs
 #, fuzzy
 msgid "Nothing was replaced: another mailbox opened in this window since you were asked. Ask again."
@@ -13947,6 +14295,12 @@ msgstr "okt"
 #, fuzzy
 msgid "October"
 msgstr "oktober"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Of these, the following keep their messages' text and attachments in the mailbox's own folder: moved elsewhere alone, they lose them. To keep them whole, copy the whole folder the mailbox is in to another place first:"
+msgstr "Med njimi imajo naslednje besedilo sporočil in priloge v lastni mapi poštnega predala: če jih premaknete same, jih izgubijo. Če jih želite ohraniti cele, najprej kopirajte drugam celotno mapo, v kateri je poštni predal:"
 
 #. android, interface
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/PicturesSettings.kt crates/ui-egui/src/backstage.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/spelling.rs
@@ -14182,12 +14536,6 @@ msgstr "Spletni arhiv – {address}"
 msgid "Online meeting"
 msgstr "Spletno srečanje"
 
-#. what a command says
-#: crates/mobile/src/sync_api.rs
-#, fuzzy
-msgid "Only a Microsoft account signs in on the phone for now."
-msgstr "Na telefonu se za zdaj prijavi samo Microsoftov račun."
-
 #. interface
 #: crates/ui-egui/src/windows.rs
 #, fuzzy
@@ -14319,6 +14667,12 @@ msgid "Only the meeting's organizer can change its time."
 msgstr "Čas srečanja lahko spremeni samo organizator."
 
 #. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Only the owner can sign out of Microsoft everywhere, in the window"
+msgstr "Povsod se lahko iz Microsofta odjavi le lastnik, in sicer v oknu"
+
+#. interface
 #: crates/ui-egui/src/view_source.rs
 #, fuzzy
 msgid "Only the topmost lines come from your own server: the sender can write the others."
@@ -14373,13 +14727,25 @@ msgid "Only while MailCraft isn't the window in front, and only for the Inboxes 
 msgstr "Samo kadar MailCraft ni okno v ospredju in samo za mape Prejeto vaših lastnih računov."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Only you can do this, with a click in File › Info: it is never done for a script or an agent"
+msgstr "To lahko storite le vi, s klikom v Datoteka › Informacije: nikoli se ne izvede za skript ali agenta"
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Only you can stop tracking sign-ins, in the window"
+msgstr "Sledenje prijavam lahko ustavite samo vi, v oknu"
+
+#. interface
 #: crates/ui-egui/src/digital_signatures.rs
 #, fuzzy
 msgid "Only you choose how this account signs, in the window"
 msgstr "Samo vi izberete, kako ta račun podpisuje, v oknu"
 
 #. android, interface, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/reading.rs crates/ui-egui/src/reading/encrypted.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt crates/ui-egui/src/attached_files.rs crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/reading.rs crates/ui-egui/src/reading/encrypted.rs crates/ui-egui/src/reading/select.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs
 #, fuzzy
 msgid "Open"
 msgstr "Odpri"
@@ -14405,6 +14771,12 @@ msgstr "Odpri & izvozi"
 #, fuzzy
 msgid "Open Attachment"
 msgstr "Odpri prilogo"
+
+#. command label
+#: crates/engine/src/cmd/mail.rs
+#, fuzzy
+msgid "Open Attachment With…"
+msgstr "Odpri prilogo z…"
 
 #. ribbon
 #: crates/ui-egui/src/ribbon.rs
@@ -14472,6 +14844,12 @@ msgstr "Odpri datoteko nabiralnika"
 msgid "Open Microsoft's page"
 msgstr "Odpri Microsoftovo stran"
 
+#. command label, interface
+#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Open Picture"
+msgstr "Odpri sliko"
+
 #. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
@@ -14503,6 +14881,12 @@ msgid "Open Shared Calendar…"
 msgstr "Odpri koledar v skupni rabi…"
 
 #. interface
+#: crates/ui-egui/src/attached_files.rs crates/ui-egui/src/reading.rs crates/ui-egui/src/reading/select.rs
+#, fuzzy
+msgid "Open With…"
+msgstr "Odpri z…"
+
+#. interface
 #: crates/ui-egui/src/backstage.rs
 #, fuzzy
 msgid "Open a mailbox of your organisation that you were given Full Access to, such as a team's, under this account"
@@ -14513,6 +14897,12 @@ msgstr "V tem računu odprite nabiralnik vaše organizacije, do katerega imate p
 #, fuzzy
 msgid "Open a message you sent as a new one"
 msgstr "Odpri poslano sporočilo kot novo"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Open an Encrypted Mailbox"
+msgstr "Odpri šifriran poštni predal"
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TodayScreen.kt
@@ -14651,6 +15041,12 @@ msgstr "Odpri ta koledar"
 #, fuzzy
 msgid "Open this message with your keys"
 msgstr "Odpri to sporočilo z vašimi ključi"
+
+#. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Open with the Recovery Key"
+msgstr "Odpri z obnovitvenim ključem"
 
 #. android, interface
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt crates/ui-egui/src/attachment_open.rs
@@ -14862,6 +15258,12 @@ msgstr "Drugi računi in Na tem računalniku"
 msgid "Other addresses of this mailbox that its mail server lets it send from. They count as yours: a reply to mail sent to one is sent from it."
 msgstr "Drugi naslovi tega nabiralnika, s katerih poštni strežnik dovoli pošiljanje. Štejejo kot vaši: odgovor na pošto, poslano na enega od njih, se pošlje z njega."
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Other mail account (IMAP)"
+msgstr "Drug poštni račun (IMAP)"
+
 #. what a command says
 #: crates/engine/src/cmd/calendar_opened.rs
 #, fuzzy
@@ -14904,6 +15306,12 @@ msgstr "Odpošlji"
 msgid "Outgoing mail (SMTP)"
 msgstr "Odhodna pošta (SMTP)"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Outgoing mail server (SMTP)"
+msgstr "Strežnik za odhodno pošto (SMTP)"
+
 #. interface
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -14945,6 +15353,12 @@ msgstr "Outlookovih priljubljenih za ta račun ni mogoče pokazati, zato so prik
 #, fuzzy
 msgid "Outlook.com"
 msgstr "Outlook.com"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Outlook.com, Hotmail and Microsoft 365. You sign in on Microsoft's page."
+msgstr "Outlook.com, Hotmail in Microsoft 365. Prijavite se na Microsoftovi strani."
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt
@@ -15085,6 +15499,12 @@ msgid "Part of the mailbox file is damaged and was left out, so some recent chan
 msgstr "Del datoteke nabiralnika je poškodovan in je bil izpuščen, zato lahko manjkajo nekatere nedavne spremembe. Datoteka, kakršna je bila, se ob naslednjem shranjevanju nabiralnika ohrani poleg nje."
 
 #. interface
+#: crates/ui-egui/src/private_settings.rs
+#, fuzzy
+msgid "Part of the settings can't be read yet, so sign-ins remembered for other mailboxes may still be in the credential store. MailCraft removes them once it can read which they are."
+msgstr "Dela nastavitev še ni mogoče prebrati, zato so prijave, shranjene za druge poštne predale, morda še v shrambi poverilnic. MailCraft jih bo odstranil, ko bo lahko prebral, katere so."
+
+#. interface
 #: crates/ui-egui/src/reading/signature.rs
 #, fuzzy
 msgid "Part of this message is Digitally signed by {signer}, and verified; the rest isn't signed."
@@ -15096,8 +15516,8 @@ msgstr "Del tega sporočila je digitalno podpisan od {signer} in preverjen; preo
 msgid "Part of your mailbox is damaged"
 msgstr "Del vašega nabiralnika je poškodovan"
 
-#. interface
-#: crates/ui-egui/src/account_setup.rs crates/ui-egui/src/dav_settings.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/dav_settings.rs
 #, fuzzy
 msgid "Password"
 msgstr "Geslo"
@@ -15434,6 +15854,12 @@ msgstr ""
 msgid "Pop Out"
 msgstr "Odpri v oknu"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Port"
+msgstr "Vrata"
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -15566,8 +15992,8 @@ msgstr "Samo primarna pošta"
 msgid "Primary, Social, Promotions, Updates and Forums, as Gmail sorts your Inbox. Your mail stays in the Inbox."
 msgstr "Primarno, Družabno, Promocije, Posodobitve in Forumi, kot Gmail razvršča Prejeto. Vaša pošta ostane v mapi Prejeto."
 
-#. command label, interface, ribbon location
-#: crates/engine/src/cmd/file.rs crates/ui-egui/src/backstage.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/printing.rs
+#. command label, interface, ribbon, ribbon location
+#: crates/engine/src/cmd/file.rs crates/ui-egui/src/backstage.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/printing.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Print"
 msgstr "Natisni"
@@ -15875,7 +16301,7 @@ msgstr ""
 "za branje"
 
 #. command label, ribbon, ribbon location
-#: crates/engine/src/cmd/mail.rs crates/engine/src/cmd/view.rs crates/ui-egui/src/ribbon.rs
+#: crates/engine/src/cmd/mail.rs crates/engine/src/cmd/view.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Reading Pane"
 msgstr "Podokno za branje"
@@ -16045,6 +16471,18 @@ msgstr "Znova poveži z Googlom"
 #, fuzzy
 msgid "Reconnect with Google if your sign-in expired or was revoked. Your downloaded mail and account settings stay in place."
 msgstr "Znova se povežite z Googlom, če je prijava potekla ali je bila preklicana. Prenesena pošta in nastavitve računa ostanejo."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Recovery Key"
+msgstr "Obnovitveni ključ"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Recovery key"
+msgstr "Obnovitveni ključ"
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -16259,6 +16697,12 @@ msgstr "Odstrani podatke programa MailCraft s tega računalnika"
 #. interface
 #: crates/ui-egui/src/data_removal.rs
 #, fuzzy
+msgid "Remove MailCraft's data from this browser…"
+msgstr "Odstrani podatke programa MailCraft iz tega brskalnika…"
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
 msgid "Remove MailCraft's data from this computer…"
 msgstr "Odstrani podatke programa MailCraft s tega računalnika…"
 
@@ -16315,6 +16759,18 @@ msgstr "Odstrani koledar v skupni rabi"
 #, fuzzy
 msgid "Remove Shared Mailbox"
 msgstr "Odstrani skupni nabiralnik"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Remove Sign-ins"
+msgstr "Odstrani prijave"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Remove Them"
+msgstr "Odstrani"
 
 #. command label
 #: crates/ui-egui/src/lib.rs
@@ -16397,6 +16853,12 @@ msgstr "Odstrani povezavo"
 #, fuzzy
 msgid "Remove local data"
 msgstr "Odstrani lokalne podatke"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Remove or Move Them Aside…"
+msgstr "Odstrani ali daj na stran…"
 
 #. interface
 #: crates/ui-egui/src/compose.rs
@@ -16619,7 +17081,7 @@ msgid "Replies and forwards"
 msgstr "Odgovori in posredovanja"
 
 #. android, command label, interface, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/Reply.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt crates/engine/src/cmd/compose.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/ribbon.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/Reply.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt crates/engine/src/cmd/compose.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Reply"
 msgstr "Odgovori"
@@ -17170,6 +17632,12 @@ msgstr "Shrani vse priloge"
 msgid "Save All Attachments…"
 msgstr "Shrani vse priloge…"
 
+#. interface
+#: crates/ui-egui/src/attached_files.rs
+#, fuzzy
+msgid "Save All Files in This Message…"
+msgstr "Shrani vse datoteke v tem sporočilu…"
+
 #. ribbon, ribbon location
 #: crates/engine/src/cmd/file.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
@@ -17177,7 +17645,7 @@ msgid "Save As"
 msgstr "Shrani kot"
 
 #. interface
-#: crates/ui-egui/src/opened_message.rs crates/ui-egui/src/reading.rs
+#: crates/ui-egui/src/attached_files.rs crates/ui-egui/src/opened_message.rs crates/ui-egui/src/reading.rs
 #, fuzzy
 msgid "Save As…"
 msgstr "Shrani kot…"
@@ -17605,7 +18073,7 @@ msgid "Search contacts"
 msgstr "Išči stike"
 
 #. interface
-#: crates/ui-egui/src/move_items.rs crates/ui-egui/src/ribbon.rs
+#: crates/ui-egui/src/folder_tree.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Search folders"
 msgstr "Išči mape"
@@ -17659,7 +18127,7 @@ msgid "Searching the server…"
 msgstr "Iskanje po strežniku…"
 
 #. interface
-#: crates/ui-egui/src/address_book.rs crates/ui-egui/src/dav_settings.rs
+#: crates/ui-egui/src/address_book.rs crates/ui-egui/src/dav_settings.rs crates/ui-egui/src/folder_tree.rs
 #, fuzzy
 msgid "Searching…"
 msgstr "Iskanje…"
@@ -17675,6 +18143,12 @@ msgstr "Drugi časovni pas"
 #, fuzzy
 msgid "Security"
 msgstr "Varnost"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Seeing to the files beside the mailbox…"
+msgstr "Urejanje datotek ob poštnem predalu…"
 
 #. what a command says
 #: crates/engine/src/sync_driver/free_busy.rs
@@ -18388,6 +18862,12 @@ msgstr "Ločena nastavitev"
 msgid "September"
 msgstr "september"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Server"
+msgstr "Strežnik"
+
 #. interface
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -18727,6 +19207,18 @@ msgstr "Pokaži slikovne priloge kot slike"
 #, fuzzy
 msgid "Show Progress"
 msgstr "Pokaži napredek"
+
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Show Recovery Key"
+msgstr "Pokaži obnovitveni ključ"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Show Recovery Key…"
+msgstr "Pokaži obnovitveni ključ…"
 
 #. command label
 #: crates/ui-egui/src/lib.rs
@@ -19084,6 +19576,24 @@ msgstr "Prijavi se znova"
 msgid "Sign In Again for Automatic Replies"
 msgstr "Prijavi se znova za samodejne odgovore"
 
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Sign Out Everywhere"
+msgstr "Odjavi se povsod"
+
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Sign Out of Microsoft Everywhere"
+msgstr "Odjavi se iz Microsofta povsod"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Sign in"
+msgstr "Prijava"
+
 #. android, interface
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -19131,6 +19641,12 @@ msgstr "Znova se prijavite, ko skrbnik odobri"
 #, fuzzy
 msgid "Sign in again: Microsoft's page opens in your browser. Mail and your calendar work as they are meanwhile."
 msgstr "Znova se prijavite: Microsoftova stran se odpre v vašem brskalniku. Pošta in vaš koledar medtem delujeta kot doslej."
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Sign in on Microsoft's page in the browser to sign out everywhere"
+msgstr "Za odjavo povsod se prijavite na Microsoftovi strani v brskalniku"
 
 #. interface
 #: crates/ui-egui/src/lib.rs
@@ -19233,6 +19749,18 @@ msgstr "Prijavite se s Pošlji/prejmi, da vidite, kdaj so drugi zasedeni."
 #, fuzzy
 msgid "Sign in with your identity provider (OAuth 2.0) instead"
 msgstr "Namesto tega se prijavite pri svojem ponudniku identitete (OAuth 2.0)"
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Sign out everywhere"
+msgstr "Odjavi se povsod"
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Sign out everywhere…"
+msgstr "Odjavi se povsod…"
 
 #. interface
 #: crates/ui-egui/src/digital_signatures.rs
@@ -19353,6 +19881,12 @@ msgstr "Prijava poteka na strani ponudnika identitete v spletnem brskalniku, na 
 #, fuzzy
 msgid "Signing in stopped unexpectedly"
 msgstr "Prijava se je nepričakovano ustavila"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Signing in to your mail servers…"
+msgstr "Prijavljanje v vaše poštne strežnike…"
 
 #. interface
 #: crates/ui-egui/src/account_setup.rs
@@ -19558,6 +20092,12 @@ msgstr "Nekaterih sporočil ni bilo mogoče povleči ven: vseh po prvih 20 in ti
 msgid "Some of it is still there, as listed above. MailCraft quits when you close this."
 msgstr "Del je še vedno tam, kot je navedeno zgoraj. MailCraft se zapre, ko to zaprete."
 
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "Some of it is still there, as listed above. MailCraft starts again when you close this."
+msgstr "Nekaj podatkov je še vedno tu, kot je navedeno zgoraj. Ko to zaprete, se MailCraft zažene znova."
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt
 #, fuzzy
@@ -19581,6 +20121,24 @@ msgstr "Nekateri od teh so v koledarjih, prikazanih tam, kjer je bil izbran čas
 #, fuzzy
 msgid "Some of these invite the people to a new meeting and some tell them of a change: cut them one at a time, so that each is asked about on its own. Nothing was changed."
 msgstr "Nekateri od teh vabijo ljudi na nov sestanek, nekateri pa jih obveščajo o spremembi: izrežite jih enega za drugim, da je vsak vprašan posebej. Nič ni bilo spremenjeno."
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Some of this message's pictures couldn't be downloaded over an encrypted connection. Without one, anyone on the network between you and the sender's server can see which pictures you download, and can change them."
+msgstr "Nekaterih slik tega sporočila ni bilo mogoče prenesti prek šifrirane povezave. Brez nje lahko vsakdo v omrežju med vami in pošiljateljevim strežnikom vidi, katere slike prenašate, in jih lahko spremeni."
+
+#. interface
+#: crates/ui-egui/src/private_settings.rs
+#, fuzzy
+msgid "Some of your settings (such as remembered senders and recent files) can't be read: their key isn't in this computer's credential store. MailCraft keeps them, and they come back when the key does."
+msgstr "Nekaterih vaših nastavitev (na primer zapomnjenih pošiljateljev in nedavnih datotek) ni mogoče prebrati: njihovega ključa ni v shrambi poverilnic tega računalnika. MailCraft jih hrani in vrnejo se, ko se vrne ključ."
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Some remembered sign-ins may still be in the system's credential store. Unlock it if it is locked, then press Remove Sign-ins in File › Options."
+msgstr "Nekatere zapomnjene prijave so morda še vedno v sistemski shrambi poverilnic. Če je zaklenjena, jo odklenite, nato pritisnite Odstrani prijave v Datoteka › Možnosti."
 
 #. interface
 #: crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/reading/invitation.rs
@@ -19803,6 +20361,30 @@ msgstr "Indeksiranje še poteka: nekatera starejša pošta se išče počasneje"
 #, fuzzy
 msgid "Stop"
 msgstr "Ustavi"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Stop Encrypting"
+msgstr "Prenehaj šifrirati"
+
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Stop Encrypting This Mailbox"
+msgstr "Prenehaj šifrirati ta poštni predal"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Stop Encrypting This Mailbox…"
+msgstr "Prenehaj šifrirati ta poštni predal…"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs crates/ui-egui/src/security.rs
+#, fuzzy
+msgid "Stop Tracking"
+msgstr "Prenehaj slediti"
 
 #. command label
 #: crates/engine/src/cmd/dav_account.rs
@@ -20163,6 +20745,12 @@ msgstr "Oznake"
 #, fuzzy
 msgid "Take back that you verified it"
 msgstr "Umakni potrditev preverjanja"
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "Take everything MailCraft keeps here with you when you are done with a shared computer."
+msgstr "Ko končate delo v računalniku v skupni rabi, odstranite vse, kar MailCraft hrani tukaj."
 
 #. interface
 #: crates/ui-egui/src/data_removal.rs
@@ -20537,6 +21125,12 @@ msgid "That isn't a GitHub username: letters, digits and single hyphens, 39 at m
 msgstr "To ni uporabniško ime za GitHub: črke, števke in posamezni vezaji, največ 39. Če ga nimate, pustite polje prazno."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "That isn't it. Look at the key you kept; Cancel starts over with another key."
+msgstr "To ni pravo. Poglejte ključ, ki ste ga shranili; Prekliči začne znova z drugim ključem."
+
+#. interface
 #: crates/ui-egui/src/import_pst.rs
 #, fuzzy
 msgid "That isn't the password of this file."
@@ -20651,7 +21245,7 @@ msgid "The UCS Labs name and logo are trademarks of UCS Care Group Limited; see 
 msgstr "Ime in logotip UCS Labs sta blagovni znamki družbe UCS Care Group Limited; glejte TRADEMARKS.md."
 
 #. what a command says
-#: crates/mobile/src/sync_api.rs
+#: crates/mobile/src/mail_accounts.rs crates/mobile/src/sync_api.rs
 #, fuzzy
 msgid "The account can't be signed in now."
 msgstr "V račun se zdaj ni mogoče prijaviti."
@@ -20680,8 +21274,8 @@ msgstr "Računa ni bilo mogoče dodati"
 msgid "The account couldn't be set up. Check the details, or type the server's address in Server settings."
 msgstr "Računa ni bilo mogoče nastaviti. Preverite podatke ali v nastavitve strežnika vnesite naslov strežnika."
 
-#. what a command says
-#: crates/mobile/src/fetch.rs
+#. interface, what a command says
+#: crates/mobile/src/fetch.rs crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "The account has to be signed in again."
 msgstr "V račun se je treba znova prijaviti."
@@ -20795,6 +21389,12 @@ msgid "The approval didn't go through."
 msgstr "Odobritev ni uspela."
 
 #. interface
+#: crates/ui-egui/src/attached_files.rs
+#, fuzzy
+msgid "The attached message has no files"
+msgstr "Priloženo sporočilo nima datotek"
+
+#. interface
 #: crates/ui-egui/src/attachment_preview.rs
 #, fuzzy
 msgid "The attachment preview could not be opened."
@@ -20811,6 +21411,12 @@ msgstr "Predogled priloge je potekel."
 #, fuzzy
 msgid "The browser can't read files by path"
 msgstr "Brskalnik ne more brati datotek po poti"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption_none.rs
+#, fuzzy
+msgid "The browser keeps no mailbox file to encrypt"
+msgstr "Brskalnik ne hrani datoteke poštnega predala, ki bi jo bilo mogoče šifrirati"
 
 #. interface
 #: crates/ui-egui/src/opened_message.rs
@@ -21008,6 +21614,12 @@ msgstr[1] "Koledarski strežnik ni sprejel {n} novih dogodkov: hranita se v kole
 msgstr[2] "Koledarski strežnik ni sprejel {n} novih dogodkov: hranijo se v koledarju na tem računalniku."
 msgstr[3] "Koledarski strežnik ni sprejel {n} novih dogodkov: hranijo se v koledarju na tem računalniku."
 
+#. what a command says
+#: crates/engine/src/cmd/remote.rs
+#, fuzzy
+msgid "The calendar server has more of this than MailCraft shows (a very long text, or very many categories), and changing it here would lose the rest: change it on the server."
+msgstr "Strežnik koledarja ima več, kot prikazuje MailCraft (zelo dolgo besedilo ali zelo veliko kategorij), in s spremembo tukaj bi se preostalo izgubilo: spremenite to na strežniku."
+
 #. interface
 #: crates/ui-egui/src/dav_job.rs
 #, fuzzy
@@ -21151,6 +21763,18 @@ msgstr "Potrdila ni izdal overitelj, ki mu ta računalnik zaupa."
 #, fuzzy
 msgid "The certificates and keys couldn't be looked for."
 msgstr "Potrdil in ključev ni bilo mogoče poiskati."
+
+#. what a command says
+#: crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "The check of the mail servers couldn't be started."
+msgstr "Preverjanja poštnih strežnikov ni bilo mogoče začeti."
+
+#. what a command says
+#: crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "The check of the mail servers stopped unexpectedly."
+msgstr "Preverjanje poštnih strežnikov se je nepričakovano ustavilo."
 
 #. interface
 #: crates/ui-egui/src/digital_signatures.rs
@@ -21445,6 +22069,18 @@ msgid "The file's passphrase:"
 msgstr "Geslo datoteke:"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The files in the clear are removed afterwards. A solid-state drive, a snapshot or a backup may still hold what was in them."
+msgstr "Nešifrirane datoteke se nato odstranijo. Pogon SSD, posnetek diska ali varnostna kopija lahko še vedno hrani njihovo vsebino."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The files the change of the mailbox's encryption left are gone."
+msgstr "Datotek, ostalih po spremembi šifriranja poštnega predala, ni več."
+
+#. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "The folder \"{folder}\" and everything in it will be deleted."
@@ -21539,6 +22175,12 @@ msgid "The kept contact is always merged"
 msgstr "Ohranjeni stik se vedno združi"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The key couldn't be kept in the system's credential store: the recovery key is asked for again next time."
+msgstr "Ključa ni bilo mogoče shraniti v sistemsko shrambo poverilnic: naslednjič boste znova morali vnesti obnovitveni ključ."
+
+#. interface
 #: crates/ui-egui/src/security.rs
 #, fuzzy
 msgid "The key couldn't be removed from the system's credential store."
@@ -21557,6 +22199,12 @@ msgid "The key is not marked as verified."
 msgstr "Ključ ni označen kot preverjen."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The key isn't in the system's credential store. The recovery key you wrote down is the only copy."
+msgstr "Ključa ni v sistemski shrambi poverilnic. Obnovitveni ključ, ki ste si ga zapisali, je edina kopija."
+
+#. interface
 #: crates/ui-egui/src/reading/signature.rs
 #, fuzzy
 msgid "The key that made it isn't one that may sign."
@@ -21567,6 +22215,12 @@ msgstr "Ključ, ki ga je ustvaril, ni tak, ki sme podpisovati."
 #, fuzzy
 msgid "The key was removed from this computer."
 msgstr "Ključ je bil odstranjen s tega računalnika."
+
+#. ribbon location
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "The line above the status bar after a Microsoft work or school account is removed"
+msgstr "Vrstica nad vrstico stanja po odstranitvi Microsoftovega službenega ali šolskega računa"
 
 #. interface
 #: crates/ui-egui/src/favorites_sync.rs
@@ -21640,6 +22294,24 @@ msgstr "Logotip je prva slika podpisa: dodajte jo z Vstavi sliko."
 msgid "The mail of this account is then downloaded again from Microsoft. The newest messages show within minutes; the rest follows in the background."
 msgstr "Pošta tega računa se nato znova prenese iz Microsofta. Najnovejša sporočila se pokažejo v nekaj minutah; preostanek sledi v ozadju."
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccounts.kt
+#, fuzzy
+msgid "The mail server didn't accept this user name and password. Check them and try again."
+msgstr "Poštni strežnik ni sprejel tega uporabniškega imena in gesla. Preverite ju in poskusite znova."
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "The mail server of {address} didn't let MailCraft sign in, and didn't say that the password is wrong. If you changed it, type the new one."
+msgstr "Poštni strežnik za {address} MailCraftu ni dovolil prijave in ni povedal, da je geslo napačno. Če ste ga spremenili, vnesite novega."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mail, attachments, calendars and contacts MailCraft keeps on this computer are encrypted, with a key kept in the system's credential store. Whoever gets at the disk or a copy of the files can't read them without it."
+msgstr "Pošta, priloge, koledarji in stiki, ki jih MailCraft hrani v tem računalniku, so šifrirani s ključem, shranjenim v sistemski shrambi poverilnic. Kdor pride do diska ali kopije datotek, jih brez njega ne more prebrati."
+
 #. interface
 #: crates/ui-egui/src/backstage.rs
 #, fuzzy
@@ -21669,6 +22341,42 @@ msgstr "Poštnega predala ni bilo mogoče prebrati."
 #, fuzzy
 msgid "The mailbox holds as much from this server as it may."
 msgstr "Poštni predal hrani s tega strežnika, kolikor lahko."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox is encrypted on this computer now."
+msgstr "Poštni predal je zdaj v tem računalniku šifriran."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox is encrypted on this computer. Its key is in the system's credential store."
+msgstr "Poštni predal je v tem računalniku šifriran. Njegov ključ je v sistemski shrambi poverilnic."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox is no longer encrypted on this computer."
+msgstr "Poštni predal v tem računalniku ni več šifriran."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox is written to this computer's disk in the clear again: whoever gets at the disk or a copy of the files can read it."
+msgstr "Poštni predal se na disk tega računalnika znova zapiše nešifriran: kdor pride do diska ali kopije datotek, ga lahko prebere."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox isn't encrypted on this computer: whoever can read its files can read your mail."
+msgstr "Poštni predal v tem računalniku ni šifriran: kdor lahko bere njegove datoteke, lahko bere vašo pošto."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox kept here was encrypted, but the mailbox file isn't, or is gone. Its encryption may not have finished changing when the computer stopped or the folder was copied, a cloud drive may not have brought the file here yet, or someone may have replaced it."
+msgstr "Poštni predal, ki je bil shranjen tu, je bil šifriran, njegova datoteka pa ni šifrirana ali je ni. Sprememba šifriranja se morda ni končala, ko se je računalnik ustavil ali je bila mapa kopirana, pogon v oblaku datoteke morda še ni prinesel sem ali pa jo je kdo zamenjal."
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -21701,6 +22409,30 @@ msgid "The mailbox kept in this browser is replaced by the other one as soon as 
 msgstr "Nabiralnik, shranjen v tem brskalniku, se dokončno nadomesti z drugim, takoj ko se ta shrani."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox's encryption can't be changed here: it isn't kept in a file of this computer"
+msgstr "Šifriranja poštnega predala tu ni mogoče spremeniti: ni shranjen v datoteki tega računalnika"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox's encryption can't be changed while they are there."
+msgstr "Dokler so tam, šifriranja poštnega predala ni mogoče spremeniti."
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "The mailbox's encryption is being changed"
+msgstr "Šifriranje poštnega predala se pravkar spreminja"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox's encryption wasn't changed."
+msgstr "Šifriranje poštnega predala ni bilo spremenjeno."
+
+#. interface
 #: crates/ui-egui/src/meeting_dialogs.rs
 #, fuzzy
 msgid "The meeting these proposals are for isn't on your calendar."
@@ -21717,6 +22449,12 @@ msgstr "Združeni stik bi imel več potrdil in ključev, kot jih stik sme vsebov
 #, fuzzy
 msgid "The merged contact's {field} would be too large ({now}, at most {max}), so the contacts aren't merged. Choose one contact's {field} for it, or shorten them first."
 msgstr "Polje {field} združenega stika bi bilo preveliko ({now}, največ {max}), zato stiki niso združeni. Zanj izberite polje {field} enega stika ali jih najprej skrajšajte."
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "The message above after Up, below after Down; below after a click"
+msgstr "Sporočilo zgoraj po puščici gor, spodaj po puščici dol; spodaj po kliku"
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/SettingsScreen.kt
@@ -21747,6 +22485,12 @@ msgstr "Sporočila ni bilo mogoče prenesti. Čez nekaj minut poskusite znova."
 #, fuzzy
 msgid "The message for your administrator could not be made."
 msgstr "Sporočila za vašega skrbnika ni bilo mogoče ustvariti."
+
+#. interface, what a command says
+#: crates/engine/src/cmd/save_all.rs crates/ui-egui/src/attached_files.rs crates/ui-egui/src/files.rs
+#, fuzzy
+msgid "The message has more parts than MailCraft reads: some files may be missing."
+msgstr "Sporočilo ima več delov, kot jih MailCraft prebere: nekatere datoteke morda manjkajo."
 
 #. interface
 #: crates/ui-egui/src/attachment_open.rs
@@ -22085,6 +22829,18 @@ msgid "The recipients changed while you were asked: it wasn't sent. Press Send a
 msgstr "Prejemniki so se spremenili, medtem ko ste bili vprašani: sporočilo ni bilo poslano. Znova pritisnite Pošlji."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The recovery key is on the clipboard: paste it into your password manager, then copy something else."
+msgstr "Obnovitveni ključ je v odložišču: prilepite ga v svoj upravitelj gesel in nato kopirajte kaj drugega."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The recovery key is shown here. Copy puts it on the clipboard."
+msgstr "Tukaj je prikazan obnovitveni ključ. Gumb Kopiraj ga da v odložišče."
+
+#. interface
 #: crates/ui-egui/src/account_setup/oauth_settings.rs
 #, fuzzy
 msgid "The redirect port is a number from 1 to 65535, or empty for any free one"
@@ -22299,6 +23055,12 @@ msgid "The sender's name shows {shown}, but the message came from {real}."
 msgstr "Ime pošiljatelja kaže {shown}, sporočilo pa je prišlo z {real}."
 
 #. interface
+#: crates/ui-egui/src/reading/remote.rs
+#, fuzzy
+msgid "The sender's server doesn't seem to offer these pictures over an encrypted connection. It asks first."
+msgstr "Pošiljateljev strežnik teh slik očitno ne ponuja prek šifrirane povezave. Pred prenosom se prikaže vprašanje."
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "The series needs a day to end by"
@@ -22370,6 +23132,12 @@ msgstr "Strežnik ni izročil 1 sporočila iz „{name}“"
 msgid "The server didn't hand over {count} messages of \"{name}\""
 msgstr "Strežnik ni izročil {count} sporočil iz „{name}“"
 
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "The server didn't say that the password is wrong, so MailCraft keeps it. If you changed it, type the new one. If not, try again."
+msgstr "Strežnik ni povedal, da je geslo napačno, zato ga MailCraft obdrži. Če ste ga spremenili, vnesite novega. Če ga niste, poskusite znova."
+
 #. what a command says
 #: crates/engine/src/sync_driver/free_busy.rs
 #, fuzzy
@@ -22435,6 +23203,12 @@ msgstr "Strežnik je zaseden. Čez nekaj minut poskusite znova."
 #, fuzzy
 msgid "The server no longer has the online archive: changes made in it that hadn't reached the server are lost"
 msgstr "Strežnik nima več spletnega arhiva: spremembe v njem, ki še niso prišle na strežnik, so izgubljene"
+
+#. what a command says
+#: crates/mobile/src/fetch.rs
+#, fuzzy
+msgid "The server of this account can't be searched from the phone yet."
+msgstr "V strežniku tega računa iz telefona še ni mogoče iskati."
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -22905,6 +23679,18 @@ msgid "The system's credential store"
 msgstr "Sistemska shramba poverilnic"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The system's credential store couldn't keep the key and give it back, so the mailbox wasn't encrypted: without it MailCraft couldn't open the mailbox at the next start."
+msgstr "Sistemska shramba poverilnic ključa ni mogla shraniti in vrniti, zato poštni predal ni bil šifriran: brez njega ga MailCraft ob naslednjem zagonu ne bi mogel odpreti."
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "The system's credential store didn't answer (on Linux, GNOME Keyring or KWallet provides one)"
+msgstr "Sistemska shramba poverilnic se ni odzvala (v Linuxu jo zagotavlja GNOME Keyring ali KWallet)"
+
+#. interface
 #: crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "The system's credential store is locked, or unlocking it was refused"
@@ -23061,6 +23847,12 @@ msgid "There is no picture on the clipboard."
 msgstr "V odložišču ni slike."
 
 #. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "There is no removed Microsoft account to sign out"
+msgstr "Ni odstranjenega Microsoftovega računa, ki bi ga bilo mogoče odjaviti"
+
+#. interface
 #: crates/ui-egui/src/opening.rs
 #, fuzzy
 msgid "There is no stored mailbox to download"
@@ -23137,6 +23929,24 @@ msgid "These are meetings somebody else organizes; you are invited to them. Dele
 msgstr "To so sestanki, ki jih organizira nekdo drug; vi ste povabljeni nanje. Z brisanjem se odstranijo samo iz vašega koledarja, organizator pa ni obveščen, da ne boste prišli. Zavrnitev obvesti organizatorja, če tako izberete."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These are still there, because they are in use, or hold something that couldn't be read or that an encrypted copy needs. You can move the folders aside in File › Info:"
+msgstr "To je še vedno tu, ker je v uporabi ali pa vsebuje nekaj, česar ni bilo mogoče prebrati ali kar potrebuje šifrirana kopija. Mape lahko daste na stran v Datoteka › Informacije:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These are still there, because they couldn't be removed or hold something that couldn't be read or isn't MailCraft's. Remove them yourself once you don't need them:"
+msgstr "To je še vedno tu, ker ni bilo mogoče odstraniti ali pa vsebuje nekaj, česar ni bilo mogoče prebrati ali kar ne pripada programu MailCraft. Ko tega ne boste več potrebovali, odstranite sami:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These are still there: they couldn't be removed, hold something that couldn't be read or isn't MailCraft's, or may belong to another mailbox. They may hold mail that isn't encrypted. Remove them yourself once you don't need them:"
+msgstr "To je še vedno tu: ni bilo mogoče odstraniti, vsebuje nekaj, česar ni bilo mogoče prebrati ali kar ne pripada programu MailCraft, ali pa morda pripada drugemu poštnemu predalu. Morda vsebuje nešifrirano pošto. Ko tega ne boste več potrebovali, odstranite sami:"
+
+#. interface
 #: crates/ui-egui/src/meeting_dialogs/share.rs
 #, fuzzy
 msgid "These are the answers this computer has been told of."
@@ -23155,16 +23965,40 @@ msgid "These contacts can't be merged here: fewer than two of them can be change
 msgstr "Teh stikov tukaj ni mogoče združiti: spremeniti je mogoče manj kot dva."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These copies, kept when the mailbox file was damaged or changed, stay encrypted, and so does the folder with what they hold. Keep the recovery key for as long as you keep them:"
+msgstr "Te kopije, shranjene, ko je bila datoteka poštnega predala poškodovana ali spremenjena, ostanejo šifrirane, prav tako mapa z njihovo vsebino. Obnovitveni ključ hranite, dokler hranite njih:"
+
+#. interface
 #: crates/ui-egui/src/data_removal.rs
 #, fuzzy
 msgid "These could not be removed. Remove them yourself:"
 msgstr "Teh ni bilo mogoče odstraniti. Odstranite jih sami:"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These files and folders beside it aren't encrypted, and may hold your mail. Remove them yourself once you don't need them:"
+msgstr "Te datoteke in mape ob poštnem predalu niso šifrirane in morda vsebujejo vašo pošto. Ko jih ne boste več potrebovali, jih odstranite sami:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These folders of the mailbox were moved aside. If mail is missing its text or attachments, close MailCraft and give the folder its old name again, without “.aside-” and what follows it. Delete them yourself once nothing is missing:"
+msgstr "Te mape poštnega predala so bile dane na stran. Če sporočilom manjka besedilo ali priloge, zaprite MailCraft in mapi vrnite staro ime, brez ».aside-« in tega, kar sledi. Ko nič več ne manjka, jih izbrišite sami:"
+
+#. interface
 #: crates/ui-egui/src/encryption.rs
 #, fuzzy
 msgid "These recipients have no Public key, so the message can't be Encrypted for them:"
 msgstr "Ti prejemniki nimajo javnega ključa, zato sporočila zanje ni mogoče šifrirati:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These reports of imports don't say which mailbox they belong to, and there is another one in the folder. They stay as they are, not encrypted, and name messages and folders:"
+msgstr "Ta poročila o uvozih ne povedo, kateremu poštnemu predalu pripadajo, v mapi pa je še drug. Ostanejo, kot so, nešifrirana, in navajajo imena sporočil in map:"
 
 #. interface
 #: crates/ui-egui/src/dav_settings.rs
@@ -23208,8 +24042,8 @@ msgstr "Teh se ni premikalo:"
 msgid "They are on the web, and fetching them would tell the sender that you opened this message."
 msgstr "So na spletu in njihov prenos bi pošiljatelju sporočil, da ste odprli to sporočilo."
 
-#. interface
-#: crates/ui-egui/src/dialogs.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "They are removed from the mail server too, and that can't be undone."
 msgstr "Odstranijo se tudi s poštnega strežnika in tega ni mogoče razveljaviti."
@@ -23225,6 +24059,12 @@ msgstr "Odstrani se jih tudi s poštnega strežnika."
 #, fuzzy
 msgid "They are saved to a file you choose, which you attach to the issue on GitHub. They are never put in the link."
 msgstr "Shranijo se v datoteko, ki jo izberete in jo priložite prijavi na GitHubu. V povezavo nikoli ne gredo."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "They don't fit the mailbox file there is now, or didn't once, and may hold the only copy of some mail, so they can only be moved aside."
+msgstr "Ne ustrezajo sedanji datoteki poštnega predala ali ji nekoč niso ustrezale in lahko vsebujejo edino kopijo nekatere pošte, zato jih je mogoče le dati na stran."
 
 #. interface
 #: crates/ui-egui/src/merge_contacts.rs
@@ -23262,6 +24102,12 @@ msgstr "Ta račun ne uporablja prijave z Google."
 msgid "This account doesn't send mail from MailCraft, so it can't unsubscribe by mail."
 msgstr "Ta račun ne pošilja pošte iz MailCraft, zato se z njim ni mogoče odjaviti po pošti."
 
+#. what a command says
+#: crates/mobile/src/sync_api.rs
+#, fuzzy
+msgid "This account doesn't sign in on a page of its provider."
+msgstr "Ta račun se ne prijavi na strani svojega ponudnika."
+
 #. interface
 #: crates/ui-egui/src/approval.rs crates/ui-egui/src/calendar_sync.rs crates/ui-egui/src/favorites_sync.rs crates/ui-egui/src/lib.rs
 #, fuzzy
@@ -23279,6 +24125,12 @@ msgstr "Ta račun nima poštnega strežnika, prek katerega bi bilo mogoče posla
 #, fuzzy
 msgid "This account has no sign-in with Microsoft"
 msgstr "Ta račun nima prijave z Microsoftom"
+
+#. what a command says
+#: crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "This account is already on the phone."
+msgstr "Ta račun je že v telefonu."
 
 #. interface
 #: crates/ui-egui/src/account_setup.rs
@@ -23723,6 +24575,16 @@ msgid "This event is kept by the server of {who}. It can be moved to another cal
 msgstr "Ta dogodek hrani strežnik {who}. Premaknete ga lahko v drug koledar tega računa, ne pa ven iz njega: če ga vzamete ven, se tam izbriše."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "This file (an older copy of the mailbox, or the report of an import) isn't encrypted, and is deleted too. Move it elsewhere first to keep it:"
+msgid_plural "These files (older copies of the mailbox and reports of imports) aren't encrypted, and are deleted too. Move them elsewhere first to keep them:"
+msgstr[0] "Ta datoteka (starejša kopija poštnega predala ali poročilo o uvozu) ni šifrirana in bo prav tako izbrisana. Če jo želite obdržati, jo najprej premaknite drugam:"
+msgstr[1] "Ti datoteki (starejši kopiji poštnega predala ali poročili o uvozih) nista šifrirani in bosta prav tako izbrisani. Če ju želite obdržati, ju najprej premaknite drugam:"
+msgstr[2] "Te datoteke (starejše kopije poštnega predala in poročila o uvozih) niso šifrirane in bodo prav tako izbrisane. Če jih želite obdržati, jih najprej premaknite drugam:"
+msgstr[3] "Te datoteke (starejše kopije poštnega predala in poročila o uvozih) niso šifrirane in bodo prav tako izbrisane. Če jih želite obdržati, jih najprej premaknite drugam:"
+
+#. interface
 #: crates/ui-egui/src/import_pst.rs
 #, fuzzy
 msgid "This file can't be imported: {why}"
@@ -23883,6 +24745,12 @@ msgstr "Ta ključ ne more ustvariti digitalnih podpisov: noben od njegovih klju�
 #, fuzzy
 msgid "This key has no passphrase, so MailCraft doesn't keep it. Add one in GnuPG (gpg --edit-key <key>, then passwd) and import it again."
 msgstr "Ta ključ nima gesla, zato ga MailCraft ne hrani. Dodajte geslo v GnuPG (gpg --edit-key <key>, nato passwd) in ključ znova uvozite."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "This key opens the mailbox when the system's credential store can't. Keep it somewhere other than this computer."
+msgstr "Ta ključ odpre poštni predal, kadar ga sistemska shramba poverilnic ne more. Hranite ga drugje, ne v tem računalniku."
 
 #. what a command says
 #: crates/engine/src/private_keys.rs
@@ -24071,6 +24939,12 @@ msgid "This message has a warning about its sender: move it to Junk E-mail inste
 msgstr "To sporočilo ima opozorilo o pošiljatelju: premaknite ga v mapo Neželena pošta, namesto da se odjavite."
 
 #. interface
+#: crates/ui-egui/src/reading.rs
+#, fuzzy
+msgid "This message has more parts than MailCraft reads. Some of its files or text may be missing here."
+msgstr "To sporočilo ima več delov, kot jih MailCraft prebere. Nekatere njegove datoteke ali del besedila tu morda manjkajo."
+
+#. interface
 #: crates/ui-egui/src/send_warnings.rs
 #, fuzzy
 msgid "This message has more recipients than MailCraft checks: only the first one was looked at."
@@ -24188,8 +25062,8 @@ msgstr "To sporočilo je bilo poslano z nizko pomembnostjo."
 msgid "This message was sent with an older encryption that can't tell whether it was changed, so someone could have altered it to send what it says to a web address. Its pictures are never downloaded."
 msgstr "To sporočilo je bilo poslano s starejšim šifriranjem, ki ne more ugotoviti, ali je bilo na poti spremenjeno, zato bi ga lahko nekdo spremenil, da bi poslal, kar piše v njem, na spletni naslov. Njegove slike se nikoli ne prenesejo."
 
-#. interface
-#: crates/ui-egui/src/dialogs.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "This message will be permanently deleted."
 msgstr "To sporočilo bo trajno izbrisano."
@@ -24199,6 +25073,12 @@ msgstr "To sporočilo bo trajno izbrisano."
 #, fuzzy
 msgid "This message's Digital signature can't be checked."
 msgstr "Digitalnega podpisa tega sporočila ni mogoče preveriti."
+
+#. interface
+#: crates/ui-egui/src/reading/remote.rs
+#, fuzzy
+msgid "This message's pictures are downloaded over an encrypted connection only"
+msgstr "Slike tega sporočila se prenašajo le prek šifrirane povezave"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -24238,6 +25118,18 @@ msgstr "Te osebe ni bilo mogoče prebrati."
 msgid "This phone"
 msgstr "Ta telefon"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt
+#, fuzzy
+msgid "This phone keeps the newest mail. There is more on the mail server."
+msgstr "Ta telefon hrani najnovejšo pošto. Na poštnem strežniku je je še več."
+
+#. what a command says
+#: crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "This phone's secure store couldn't keep the password, so nothing was kept."
+msgstr "Varna shramba tega telefona gesla ni mogla shraniti, zato ni bilo shranjeno nič."
+
 #. interface
 #: crates/ui-egui/src/reading/select.rs
 #, fuzzy
@@ -24249,6 +25141,12 @@ msgstr "Te slike ni mogoče kopirati"
 #, fuzzy
 msgid "This picture couldn't be downloaded: {why}."
 msgstr "Te slike ni bilo mogoče prenesti: {why}."
+
+#. interface
+#: crates/ui-egui/src/attachment_open.rs
+#, fuzzy
+msgid "This picture is in an Encrypted message. To open it, MailCraft leaves a decrypted copy of it on this computer, in its folder of opened files, until it can delete it, usually when MailCraft quits. Open it anyway?"
+msgstr "Ta slika je v šifriranem sporočilu. Da jo odpre, MailCraft pusti njeno dešifrirano kopijo v tem računalniku, v svoji mapi odprtih datotek, dokler je ne more izbrisati, običajno ob zaprtju MailCrafta. Jo vseeno odprem?"
 
 #. interface
 #: crates/ui-egui/src/reading/view.rs
@@ -24279,6 +25177,12 @@ msgstr "Ta slika je na spletu. Ta različica ne more prenesti slik."
 #, fuzzy
 msgid "This picture was downloaded, but can't be shown."
 msgstr "Ta slika je bila prenesena, a je ni mogoče pokazati."
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "This removes everything MailCraft keeps in this browser: the mailbox with its mail, contacts, calendar and tasks, and the settings. Changes that aren't saved are lost, and MailCraft starts again with nothing."
+msgstr "To odstrani vse, kar MailCraft hrani v tem brskalniku: poštni predal s pošto, stiki, koledarjem in opravili ter nastavitve. Neshranjene spremembe se izgubijo in MailCraft začne znova brez vsega."
 
 #. interface
 #: crates/ui-egui/src/data_removal.rs
@@ -24328,6 +25232,12 @@ msgstr "Računa tega nabiralnika v skupni rabi ni več: odstranite nabiralnik v 
 msgid "This signature has a picture or its own layout. Change it on the computer."
 msgstr "Ta podpis ima sliko ali lastno postavitev. Spremenite ga v računalniku."
 
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "This signs {address} out of Microsoft everywhere: every program, phone and browser that uses this account, not only MailCraft, has to sign in again. Microsoft has no way to end MailCraft's sign-in alone."
+msgstr "To račun {address} povsod odjavi iz Microsofta: vsak program, telefon in brskalnik, ki uporablja ta račun, ne le MailCraft, se mora znova prijaviti. Microsoft ne omogoča, da bi končali samo prijavo programa MailCraft."
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AboutPages.kt
 #, fuzzy
@@ -24339,6 +25249,12 @@ msgstr "Ta sinhronizacija potrebuje približno {needed}. Ta telefon ima {free} p
 #, fuzzy
 msgid "This system has no place MailCraft knows for S/MIME certificates with a private key."
 msgstr "Ta sistem nima mesta, ki ga MailCraft pozna za potrdila S/MIME z zasebnim ključem."
+
+#. interface
+#: crates/ui-egui/src/attachment_open.rs
+#, fuzzy
+msgid "This system has no window to pick the program a file opens with."
+msgstr "Ta sistem nima okna za izbiro programa, s katerim se datoteka odpre."
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskDraft.kt
@@ -24475,7 +25391,7 @@ msgid "Time scale"
 msgstr "Časovno merilo"
 
 #. interface
-#: crates/ui-egui/src/backstage.rs
+#: crates/ui-egui/src/account_setup.rs crates/ui-egui/src/backstage.rs
 #, fuzzy
 msgid "Time zone"
 msgstr "Časovni pas"
@@ -24769,7 +25685,7 @@ msgid "Trusted certificate (SHA-256 fingerprint):"
 msgstr "Zaupanja vredno potrdilo (prstni odtis SHA-256):"
 
 #. interface
-#: crates/ui-egui/src/reading/encrypted.rs
+#: crates/ui-egui/src/dialogs.rs crates/ui-egui/src/reading/encrypted.rs
 #, fuzzy
 msgid "Try Again"
 msgstr "Poskusi znova"
@@ -24786,8 +25702,8 @@ msgstr "Znova prenesi slike"
 msgid "Try Signing In Again"
 msgstr "Znova se prijavi"
 
-#. interface
-#: crates/ui-egui/src/account_setup/help.rs crates/ui-egui/src/backstage.rs crates/ui-egui/src/nav.rs crates/ui-egui/src/reading/remote.rs crates/ui-egui/src/reading/unsubscribe.rs crates/ui-egui/src/report_problem.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup/help.rs crates/ui-egui/src/backstage.rs crates/ui-egui/src/nav.rs crates/ui-egui/src/reading/remote.rs crates/ui-egui/src/reading/unsubscribe.rs crates/ui-egui/src/report_problem.rs
 #, fuzzy
 msgid "Try again"
 msgstr "Poskusi znova"
@@ -24815,6 +25731,12 @@ msgstr "torek"
 #, fuzzy
 msgid "Turn on attachment previews in File › Options."
 msgstr "Vklopite predoglede prilog v Datoteka › Možnosti."
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Turn remembering off first"
+msgstr "Najprej izklopite pomnjenje"
 
 #. interface
 #: crates/ui-egui/src/updates.rs
@@ -24865,6 +25787,12 @@ msgid "Type a name in the search box to search the organisation's address list"
 msgstr "V iskalno polje vnesite ime, da preiščete seznam naslovov organizacije"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Type group {n} of the recovery key, from where you kept it, to show that you have it."
+msgstr "Vnesite skupino {n} obnovitvenega ključa, od tam, kjer ga hranite, da pokažete, da ga imate."
+
+#. interface
 #: crates/ui-egui/src/auto_replies.rs
 #, fuzzy
 msgid "Type the account's password with Send/Receive first, then change your automatic replies."
@@ -24881,6 +25809,24 @@ msgstr "Vpišite ime strežnika za dohodno pošto"
 #, fuzzy
 msgid "Type the outgoing server's password"
 msgstr "Vnesite geslo strežnika za odhodno pošto"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Type the password"
+msgstr "Vnesi geslo"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Type the password again"
+msgstr "Znova vnesite geslo"
+
+#. android, what a command says
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountSetup.kt crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "Type the password."
+msgstr "Vnesite geslo."
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -24899,6 +25845,12 @@ msgstr "Vpišite svoj naslov. MailCraft poišče vaše poštne strežnike in na�
 #, fuzzy
 msgid "Type your e-mail address and MailCraft finds the rest: Microsoft 365, Outlook.com, Google and other providers, or a mailbox on this device only"
 msgstr "Vpišite svoj e-poštni naslov in MailCraft poišče ostalo: Microsoft 365, Outlook.com, Google in druge ponudnike ali nabiralnik samo v tej napravi"
+
+#. android, what a command says
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountSetup.kt crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "Type your whole e-mail address."
+msgstr "Vnesite svoj celotni e-poštni naslov."
 
 #. interface
 #: crates/ui-egui/src/backstage.rs
@@ -24947,6 +25899,12 @@ msgstr "Razveljavi {what}"
 #, fuzzy
 msgid "Unfolded"
 msgstr "Razprto"
+
+#. interface
+#: crates/ui-egui/src/security.rs
+#, fuzzy
+msgid "Unlock the store and try again, or let MailCraft stop keeping track of the key: it may then still be there."
+msgstr "Odklenite shrambo in poskusite znova ali pustite, da MailCraft ključu ne sledi več: morda je potem še vedno tam."
 
 #. interface
 #: crates/ui-egui/src/mail_view.rs
@@ -25206,6 +26164,12 @@ msgid "Use Google sign-in instead"
 msgstr "Namesto tega uporabi prijavo z Google"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Use It without Encryption"
+msgstr "Uporabi brez šifriranja"
+
+#. interface
 #: crates/ui-egui/src/lib.rs crates/ui-egui/src/shared_mailboxes.rs
 #, fuzzy
 msgid "Use Send/Receive to sign in to {address}"
@@ -25313,8 +26277,8 @@ msgstr "Namesto tega uporabi lastnega ponudnika identitete…"
 msgid "Use {address}"
 msgstr "Uporabi {address}"
 
-#. interface
-#: crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/dav_settings.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/dav_settings.rs
 #, fuzzy
 msgid "User name"
 msgstr "Uporabniško ime"
@@ -25444,6 +26408,12 @@ msgstr "Počakaj pred pošiljanjem"
 #, fuzzy
 msgid "Wait before sending"
 msgstr "Počakaj pred pošiljanjem"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Wait for the import to finish first"
+msgstr "Najprej počakajte, da se uvoz konča"
 
 #. interface
 #: crates/ui-egui/src/attachment_preview.rs
@@ -25613,6 +26583,12 @@ msgstr "Iz česa je sestavljeno"
 msgid "What it opens to is larger than MailCraft keeps open at once."
 msgstr "To, kar se prikaže ob odprtju, je večje, kot MailCraft hrani odprto naenkrat."
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "What kind of account is it?"
+msgstr "Za kakšen račun gre?"
+
 #. interface
 #: crates/ui-egui/src/sync_panel.rs
 #, fuzzy
@@ -25660,6 +26636,12 @@ msgstr "Izrezano se je medtem spremenilo; izrežite znova, da prilepite"
 #, fuzzy
 msgid "What was open when it was closed"
 msgstr "Kar je bilo odprto ob zaprtju"
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "What was remembered may still be in the system's credential store, in entries named MailCraft."
+msgstr "Kar je bilo zapomnjeno, je morda še vedno v sistemski shrambi poverilnic, v vnosih z imenom MailCraft."
 
 #. interface
 #: crates/ui-egui/src/graph_fetch.rs
@@ -25748,6 +26730,12 @@ msgstr "Ob odpiranju"
 #, fuzzy
 msgid "When this account's sign-in lacks the permission, MailCraft asks for it. Turn off to stop being asked; File › Info › Ask again still asks."
 msgstr "Če prijava tega računa nima dovoljenja, ga MailCraft zahteva. Izklopite, da vas ne bo več spraševal; Datoteka › Informacije › Vprašaj znova vseeno vpraša."
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "When you continue, MailCraft looks up the mail servers of the part after the @. The rest of your address isn't sent."
+msgstr "Ko nadaljujete, MailCraft poišče poštne strežnike za del za znakom @. Preostanek vašega naslova se ne pošlje."
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -25862,6 +26850,12 @@ msgstr "Windows hrani potrdilo in njegov zasebni ključ v vaši shrambi potrdil 
 #, fuzzy
 msgid "With this off, nothing about pictures from the web is written to this computer's disk. They are held in memory only while MailCraft runs, and dropped when the window is hidden or you clear pictures. A picture is then downloaded again when it is next needed, so its server may see more openings. Pictures already kept stay until you clear them."
 msgstr "Ko je to izklopljeno, se nič od slik s spleta ne zapiše na disk tega računalnika. Ostanejo le v pomnilniku, dokler MailCraft teče, in se zavržejo, ko je okno skrito ali slike počistite. Slika se nato ob naslednji potrebi znova prenese, zato lahko njen strežnik vidi več odprtij. Že shranjene slike ostanejo, dokler jih ne počistite."
+
+#. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Without it MailCraft starts with an empty mailbox that is kept nowhere, and leaves the encrypted one as it is."
+msgstr "Brez njega MailCraft začne s praznim poštnim predalom, ki se ne shranjuje nikamor, šifriranega pa pusti takega, kot je."
 
 #. interface
 #: crates/ui-egui/src/calendar_view.rs
@@ -26019,6 +27013,12 @@ msgstr "Piši nova sporočila iz tega računa, kadar ni prikazan noben drug rač
 msgid "Write on a Light Background"
 msgstr "Pisanje na svetlem ozadju"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Write this key down, or keep it in a password manager, somewhere other than this computer. It opens the mailbox when the system's credential store can't."
+msgstr "Ta ključ si zapišite ali ga shranite v upravitelju gesel, drugje kot v tem računalniku. Odpre poštni predal, kadar ga sistemska shramba poverilnic ne more."
+
 #. ribbon
 #: crates/ui-egui/src/ribbon.rs
 #, fuzzy
@@ -26042,6 +27042,12 @@ msgstr "Napišite svoje sporočilo"
 #, fuzzy
 msgid "Write your signature"
 msgstr "Napišite svoj podpis"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Writing the mailbox in the clear…"
+msgstr "Zapisovanje nešifriranega poštnega predala…"
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -26170,6 +27176,12 @@ msgid "You forwarded this message."
 msgstr "To sporočilo je posredovano."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "You get a recovery key to write down. If the credential store loses the key and you have no recovery key, nobody can open the mailbox again: only mail that is still on a server comes back."
+msgstr "Dobite obnovitveni ključ, ki si ga zapišite. Če shramba poverilnic izgubi ključ in obnovitvenega ključa nimate, poštnega predala ne more nihče več odpreti: vrne se le pošta, ki je še na strežniku."
+
+#. interface
 #: crates/ui-egui/src/reading/invitation.rs
 #, fuzzy
 msgid "You haven't answered this invitation yet."
@@ -26241,6 +27253,12 @@ msgstr "To srečanje je pogojno sprejeto."
 msgid "You're working offline. Turn off Work Offline (Send / Receive) to connect."
 msgstr "Delate brez povezave. Če se želite povezati, izklopite Delo brez povezave (Pošlji/prejmi)."
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Your address's domain names mail servers of another domain: {hosts}. Your password goes there. Sign in only if that is your provider."
+msgstr "Domena vašega naslova navaja poštne strežnike druge domene: {hosts}. Vaše geslo gre tja. Prijavite se samo, če je to vaš ponudnik."
+
 #. interface
 #: crates/ui-egui/src/auto_replies.rs
 #, fuzzy
@@ -26294,6 +27312,12 @@ msgstr "DNS vaše domene ne imenuje strežnika za samodejno nastavitev. MailCraf
 #, fuzzy
 msgid "Your domain's DNS points its autodiscover name at {host}, but doesn't name it in the record for Exchange's automatic setup. It may be a web host rather than your organisation's mail server."
 msgstr "DNS vaše domene usmeri ime autodiscover na {host}, a ga ne navede v zapisu za samodejno nastavitev Exchange. Morda je spletni gostitelj in ne poštni strežnik vaše organizacije."
+
+#. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Your encrypted mailbox's file isn't here"
+msgstr "Datoteke vašega šifriranega poštnega predala ni tu"
 
 #. interface
 #: crates/ui-egui/src/account_setup/help.rs
@@ -26368,6 +27392,12 @@ msgid "Your mailbox has: {days} · {from} – {to}"
 msgstr "Vaš nabiralnik ima: {days} · {from} – {to}"
 
 #. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Your mailbox is encrypted"
+msgstr "Vaš poštni predal je šifriran"
+
+#. interface
 #: crates/ui-egui/src/auto_replies.rs
 #, fuzzy
 msgid "Your mailbox is sending automatic replies. Click to change them."
@@ -26379,8 +27409,8 @@ msgstr "Vaš nabiralnik pošilja samodejne odgovore. Kliknite, če jih želite s
 msgid "Your mailbox was repaired"
 msgstr "Vaš nabiralnik je bil popravljen"
 
-#. interface
-#: crates/ui-egui/src/account_setup.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup.rs
 #, fuzzy
 msgid "Your name"
 msgstr "Vaše ime"
@@ -26661,7 +27691,7 @@ msgid "`notice` is installsItself or didntStart"
 msgstr "`notice` je installsItself ali didntStart"
 
 #. interface
-#: crates/ui-egui/src/updates.rs
+#: crates/ui-egui/src/lib.rs crates/ui-egui/src/updates.rs
 #, fuzzy
 msgid "`value` is true or false"
 msgstr "`value` je true ali false"
@@ -26726,6 +27756,18 @@ msgstr "koledar z imenom „{name}“ že obstaja"
 msgid "a category needs a name"
 msgstr "kategorija potrebuje ime"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "a cloud drive put away a copy of the mailbox that MailCraft kept beside it; nothing was changed: have the drive download the files beside the mailbox, and try again"
+msgstr "pogon v oblaku je umaknil kopijo poštnega predala, ki jo je MailCraft hranil ob njem; nič ni bilo spremenjeno: naj pogon prenese datoteke ob poštnem predalu, nato poskusite znova"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "a cloud drive put part of the mailbox's content away; nothing was changed: have the drive download the mailbox's folder, and try again"
+msgstr "pogon v oblaku je umaknil del vsebine poštnega predala; nič ni bilo spremenjeno: naj pogon prenese mapo poštnega predala, nato poskusite znova"
+
 #. what a command says
 #: crates/model/src/rich.rs
 #, fuzzy
@@ -26750,6 +27792,12 @@ msgstr "Doma"
 #, fuzzy
 msgid "a contact's card keeps at most 32 keys"
 msgstr "kartica stika hrani največ 32 ključev"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "a copy of the mailbox, or the report of an import, that you weren't shown turned up beside it; nothing was changed: start again to see it"
+msgstr "ob poštnem predalu se je pojavila njegova kopija ali poročilo o uvozu, ki vam ni bilo pokazano; nič ni bilo spremenjeno: začnite znova, da ga vidite"
 
 #. what a command says
 #: crates/engine/src/cmd/graph_drafts.rs
@@ -27027,12 +28075,6 @@ msgstr "prijava s ponudnikom identitete se uporablja samo z lastnimi poštnimi s
 msgid "a sign-in with your own identity provider is for mail only, not Microsoft Graph"
 msgstr "prijava z lastnim ponudnikom identitete je samo za pošto, ne za Microsoft Graph"
 
-#. why a mail server couldn't be used
-#: crates/net/src/oauth.rs
-#, fuzzy
-msgid "a sign-in with {provider} comes back through a loopback port only"
-msgstr "prijava s ponudnikom {provider} se vrne samo prek povratnih vrat (loopback)"
-
 #. why a command can't run
 #: crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
@@ -27153,6 +28195,12 @@ msgstr "računa ni mogoče postaviti pred samega sebe"
 msgid "an account has {max} sender addresses at most"
 msgstr "račun ima največ {max} naslovov pošiljatelja"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "an encrypted mailbox was kept here, but the mailbox file isn't encrypted, or is gone; it may have been replaced, or a change of its encryption may not have finished: open it in MailCraft's window to say what to do"
+msgstr "tu je bil shranjen šifriran poštni predal, njegova datoteka pa ni šifrirana ali je ni; morda je bila zamenjana ali se sprememba njenega šifriranja ni končala: odprite jo v oknu programa MailCraft in povejte, kaj storiti"
+
 #. what a command says
 #: crates/engine/src/cmd/calendar.rs
 #, fuzzy
@@ -27178,7 +28226,7 @@ msgid "and"
 msgstr "in"
 
 #. android, interface
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TodayScreen.kt crates/ui-egui/src/reading.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TodayScreen.kt crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/reading.rs
 #, fuzzy
 msgid "and {n} more"
 msgid_plural "and {n} more"
@@ -27227,6 +28275,12 @@ msgstr "prispelo {date}"
 #, fuzzy
 msgid "at most 200 messages can be forwarded together"
 msgstr "skupaj je mogoče posredovati največ 200 sporočil"
+
+#. what a command says
+#: crates/engine/src/cmd/attached.rs
+#, fuzzy
+msgid "attachment {index} isn't an attached message"
+msgstr "priloga {index} ni priloženo sporočilo"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -27397,6 +28451,20 @@ msgstr "dan"
 msgid "delete it"
 msgstr "izbriši jo"
 
+#. what a command says
+#: crates/engine/src/agent.rs
+msgid "delete the folder {folder} and the {n} message in it and request a recoverable deletion on Exchange"
+msgid_plural "delete the folder {folder} and the {n} messages in it and request a recoverable deletion on Exchange"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+msgstr[3] ""
+
+#. interface
+#: crates/ui-egui/src/compose_window.rs
+msgid "discard"
+msgstr ""
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -27444,6 +28512,12 @@ msgstr "vsi na @{domain}"
 #, fuzzy
 msgid "expected and replacement must be on one line"
 msgstr "iskano in nadomestno besedilo morata biti v eni vrstici"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "files from an earlier change of the mailbox's encryption are still beside it; nothing was changed: File › Info lists them, and can remove them or move them aside"
+msgstr "ob poštnem predalu so še vedno datoteke iz prejšnje spremembe šifriranja; nič ni bilo spremenjeno: Datoteka › Informacije jih navaja ter jih lahko odstrani ali da na stran"
 
 #. what a command says
 #: crates/model/src/oauth.rs
@@ -27844,6 +28918,18 @@ msgid "it sets more than one importance"
 msgstr "nastavi več kot eno pomembnost"
 
 #. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "it stopped before it was done"
+msgstr "ustavilo se je, preden je bilo končano"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "it stopped before it was done; the mailbox is whole, as it was or as it was to be"
+msgstr "ustavilo se je, preden je bilo končano; poštni predal je cel, tak, kot je bil, ali tak, kot naj bi postal"
+
+#. interface
 #: crates/ui-egui/src/graph_switch.rs crates/ui-egui/src/import_tree.rs
 #, fuzzy
 msgid "it stopped unexpectedly"
@@ -27860,6 +28946,18 @@ msgstr "okno odmakne od sporočila, ki ga piše lastnik"
 #, fuzzy
 msgid "it took too long"
 msgstr "trajalo je predolgo"
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "it was kept, because encrypted copies of the mailbox can't be opened without it"
+msgstr "je ostal, ker brez njega ni mogoče odpreti šifriranih kopij poštnega predala"
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "it was kept, because the mailbox, which is still there, can't be opened without it"
+msgstr "ohranjen je bil, ker poštnega predala, ki je še vedno tam, brez njega ni mogoče odpreti"
 
 #. why a mail server couldn't be used
 #: crates/net/src/send.rs
@@ -27992,6 +29090,15 @@ msgstr "premakni jo v {folder}"
 #, fuzzy
 msgid "move it to {folder} - {who}"
 msgstr "premakni jo v {folder} - {who}"
+
+#. what a command says
+#: crates/engine/src/agent.rs
+msgid "move the folder {folder} and the {n} message in it to Deleted Items"
+msgid_plural "move the folder {folder} and the {n} messages in it to Deleted Items"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+msgstr[3] ""
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -28252,7 +29359,7 @@ msgid "no message is being written"
 msgstr "nobeno sporočilo se ne piše"
 
 #. what a command says
-#: crates/engine/src/cmd/attach_item.rs crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/check_again.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/file.rs crates/engine/src/cmd/graph_send.rs crates/engine/src/cmd/item_from_message.rs crates/engine/src/cmd/mail.rs crates/engine/src/cmd/mail_source.rs crates/engine/src/cmd/mod.rs crates/engine/src/cmd/people.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/rules.rs crates/engine/src/cmd/save_all.rs crates/engine/src/cmd/save_picture.rs crates/engine/src/cmd/send_later.rs crates/engine/src/cmd/tasks.rs crates/engine/src/print.rs crates/engine/src/session.rs
+#: crates/engine/src/cmd/attach_item.rs crates/engine/src/cmd/attached.rs crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/check_again.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/file.rs crates/engine/src/cmd/graph_send.rs crates/engine/src/cmd/item_from_message.rs crates/engine/src/cmd/mail.rs crates/engine/src/cmd/mail_source.rs crates/engine/src/cmd/mod.rs crates/engine/src/cmd/people.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/rules.rs crates/engine/src/cmd/save_all.rs crates/engine/src/cmd/save_picture.rs crates/engine/src/cmd/send_later.rs crates/engine/src/cmd/tasks.rs crates/engine/src/print.rs crates/engine/src/session.rs
 #, fuzzy
 msgid "no message with id {id}"
 msgstr "ni sporočila z identifikatorjem {id}"
@@ -28593,6 +29700,15 @@ msgstr "lastnik"
 msgid "past"
 msgstr "minulo"
 
+#. what a command says
+#: crates/engine/src/agent.rs
+msgid "permanently delete the folder {folder} and the {n} message in it"
+msgid_plural "permanently delete the folder {folder} and the {n} messages in it"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+msgstr[3] ""
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -28695,6 +29811,11 @@ msgstr "preklic"
 msgid "safe"
 msgstr "varno"
 
+#. interface
+#: crates/ui-egui/src/compose_window.rs
+msgid "save"
+msgstr ""
+
 #. what a command says
 #: crates/engine/src/cmd/signature.rs
 #, fuzzy
@@ -28748,6 +29869,11 @@ msgstr "najprej izberite opravilo"
 #, fuzzy
 msgid "select an appointment first"
 msgstr "najprej izberite sestanek"
+
+#. interface
+#: crates/ui-egui/src/reading/invitation.rs
+msgid "send"
+msgstr ""
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -28892,6 +30018,12 @@ msgid "someone@example.org or @example.org"
 msgstr "someone@example.org ali @example.org"
 
 #. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "something MailCraft kept there may still be there: unlock it if it is locked, look for entries named MailCraft and delete them, but keep those with “mailbox-key” in the name, unless this list says that they could not be removed: a mailbox may still need them"
+msgstr "nekaj, kar je MailCraft tam shranil, je morda še vedno tam: če je zaklenjena, jo odklenite, poiščite vnose z imenom MailCraft in jih izbrišite, vendar obdržite tiste z »mailbox-key« v imenu, razen če ta seznam pravi, da jih ni bilo mogoče odstraniti: poštni predal jih morda še potrebuje"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "subject contains {words}"
@@ -28945,6 +30077,12 @@ msgstr "to je preveč, da bi prilepili v eno sporočilo"
 msgid "that is too soon: pick a time at least a minute from now (or send it now)"
 msgstr "to je prekmalu: izberite čas vsaj eno minuto od zdaj (ali ga pošljite zdaj)"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "that isn't a recovery key as MailCraft writes them: look for a mistyped letter or digit"
+msgstr "to ni obnovitveni ključ, kot ga zapisuje MailCraft: poiščite napačno vneseno črko ali številko"
+
 #. what a command says
 #: crates/model/src/mailbox.rs
 #, fuzzy
@@ -28956,6 +30094,12 @@ msgstr "to ni e-poštni naslov"
 #, fuzzy
 msgid "that isn't on the list"
 msgstr "tega ni na seznamu"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "that isn't the key of this mailbox (or the beginning of its file is damaged)"
+msgstr "to ni ključ tega poštnega predala (ali pa je začetek njegove datoteke poškodovan)"
 
 #. what a command says
 #: crates/engine/src/import_pst.rs
@@ -29178,6 +30322,24 @@ msgstr "adresar ne sprejema kartic v različici kartice tega stika, pri pretvorb
 #, fuzzy
 msgid "the app's own code failed"
 msgstr "lastna koda programa je spodletela"
+
+#. what a command says
+#: crates/engine/src/cmd/attached.rs crates/engine/src/cmd/save_all.rs
+#, fuzzy
+msgid "the attached message has no file {inner}"
+msgstr "priloženo sporočilo nima datoteke {inner}"
+
+#. what a command says
+#: crates/engine/src/cmd/save_all.rs
+#, fuzzy
+msgid "the attached message has no files to save"
+msgstr "priloženo sporočilo nima datotek za shranjevanje"
+
+#. what a command says
+#: crates/engine/src/cmd/attached.rs
+#, fuzzy
+msgid "the attached message is larger than {mb} MB"
+msgstr "priloženo sporočilo je večje od {mb} MB"
 
 #. what a command says
 #: crates/mobile/src/attachments.rs
@@ -29412,6 +30574,12 @@ msgstr "datoteka je prazna"
 #, fuzzy
 msgid "the file is larger than a file of Public keys can be (1 MB)"
 msgstr "datoteka je večja, kot sme biti datoteka javnih ključev (1 MB)"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "the files from the earlier change don't fit the mailbox file there is now, and may hold the only copy of some mail; nothing was removed: move them aside instead"
+msgstr "datoteke iz prejšnje spremembe se ne ujemajo s sedanjo datoteko poštnega predala in morda vsebujejo edino kopijo neke pošte; nič ni bilo odstranjeno: raje jih dajte na stran"
 
 #. why a command can't run
 #: crates/engine/src/cmd/folder.rs
@@ -29683,11 +30851,29 @@ msgstr "imena poštnega strežnika ni mogoče poslati s prijavo"
 msgid "the mailbox couldn't be saved first, so it stays open ({e})"
 msgstr "poštnega predala ni bilo mogoče najprej shraniti, zato ostane odprt ({e})"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "the mailbox file was replaced by another one meanwhile (a cloud drive or a backup may have put an earlier one back), so the files beside it that weren't gone yet were kept. Close MailCraft, make sure that the mailbox file you want is in place, and start again: File › Info lists what is left"
+msgstr "datoteko poštnega predala je medtem zamenjala druga (oblačni pogon ali varnostna kopija je morda vrnila prejšnjo), zato so bile datoteke ob njej, ki še niso bile odstranjene, ohranjene. Zaprite MailCraft, poskrbite, da je na mestu želena datoteka poštnega predala, in ga znova zaženite: Datoteka › Informacije pokaže, kaj je ostalo"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "the mailbox file's name has characters that aren't text, so it can't be encrypted; nothing was changed: rename the file and its folders, and try again"
+msgstr "ime datoteke poštnega predala vsebuje znake, ki niso besedilo, zato je ni mogoče šifrirati; nič ni bilo spremenjeno: preimenujte datoteko in njene mape ter poskusite znova"
+
 #. what a command says
 #: crates/engine/src/io.rs
 #, fuzzy
 msgid "the mailbox has no folders"
 msgstr "poštni predal nima map"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "the mailbox is open in another MailCraft: close it there, and try again"
+msgstr "poštni predal je odprt v drugem MailCraftu: zaprite ga tam in poskusite znova"
 
 #. what a command says
 #: crates/engine/src/session.rs
@@ -29732,7 +30918,7 @@ msgid "the message has no HTML signature"
 msgstr "sporočilo nima podpisa HTML"
 
 #. what a command says
-#: crates/engine/src/cmd/compose.rs crates/engine/src/cmd/mail.rs crates/engine/src/session.rs
+#: crates/engine/src/cmd/attached.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/mail.rs crates/engine/src/session.rs
 #, fuzzy
 msgid "the message has no attachment {index}"
 msgstr "sporočilo nima priloge {index}"
@@ -29790,6 +30976,12 @@ msgstr "sporočila za posredovanje so skupaj večja od {mb} MB"
 #, fuzzy
 msgid "the name couldn't be looked up"
 msgstr "imena ni bilo mogoče poiskati"
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "the names of some sign-ins and private keys kept there couldn't be read, so they may still be there: look for entries named MailCraft, but keep those with “mailbox-key” in the name, unless this list says that they could not be removed: a mailbox may still need them"
+msgstr "imen nekaterih tam shranjenih prijav in zasebnih ključev ni bilo mogoče prebrati, zato so morda še vedno tam: poiščite vnose z imenom MailCraft, vendar obdržite tiste z »mailbox-key« v imenu, razen če ta seznam pravi, da jih ni bilo mogoče odstraniti: poštni predal jih morda še potrebuje"
 
 #. why a mail server couldn't be used
 #: crates/net/src/transport.rs
@@ -30234,6 +31426,12 @@ msgstr "strežnik ponuja samo starejše šifriranje (nabori CBC), ki ga MailCraf
 #, fuzzy
 msgid "the server refused the connection"
 msgstr "strežnik je zavrnil povezavo"
+
+#. why a mail server couldn't be used
+#: crates/net/src/lib.rs
+#, fuzzy
+msgid "the server refused the {protocol} command {command}: {reason}"
+msgstr "strežnik je zavrnil ukaz {command} protokola {protocol}: {reason}"
 
 #. why a mail server couldn't be used
 #: crates/proto/src/imap/mod.rs
@@ -30835,6 +32033,12 @@ msgstr "tega poštnega predala ni mogoče doseči prek Microsoft Graph (MailboxN
 msgid "this mailbox has no room left for another Encrypted message"
 msgstr "v tem poštnem predalu ni več prostora za še eno šifrirano sporočilo"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "this mailbox is encrypted, and its key isn't available; enter its recovery key to open it"
+msgstr "ta poštni predal je šifriran in njegov ključ ni na voljo; za odpiranje vnesite njegov obnovitveni ključ"
+
 #. what a command says
 #: crates/engine/src/cmd/file.rs
 #, fuzzy
@@ -30894,6 +32098,11 @@ msgstr "to sporočilo nima zadeve za iskanje"
 #, fuzzy
 msgid "this message is in the Snoozed folder already"
 msgstr "to sporočilo je že v mapi Odloženo"
+
+#. what a command says
+#: crates/engine/src/cmd/calendar/invitation.rs
+msgid "this message isn't downloaded yet: open it once you're online, then answer its invitation"
+msgstr ""
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs
@@ -31386,6 +32595,12 @@ msgid "{address} looks like {like}, which you write to, but isn't the same addre
 msgstr "{address} je videti kot {like}, ki mu pišete, a ni isti naslov."
 
 #. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "{address} wasn't signed out everywhere"
+msgstr "Račun {address} ni bil povsod odjavljen"
+
+#. interface
 #: crates/ui-egui/src/shared_mailboxes.rs
 #, fuzzy
 msgid "{address}: {error}. It will try again at the next Send/Receive."
@@ -31815,6 +33030,12 @@ msgstr "{name} je priloga: ne more iti v besedilo ({why})"
 msgid "{name} is being sent and received now. Use Stop."
 msgstr "Za {name} zdaj poteka pošiljanje in prejemanje. Uporabite Ustavi."
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "{name} is encrypted, and this computer's credential store doesn't have its key. Type its recovery key to open it."
+msgstr "Poštni predal {name} je šifriran, shramba poverilnic tega računalnika pa nima njegovega ključa. Za odpiranje vnesite njegov obnovitveni ključ."
+
 #. what a command says
 #: crates/engine/src/cmd/contacts_remote.rs
 #, fuzzy
@@ -32154,6 +33375,26 @@ msgstr[0] "{n} telo sporočila ali priloga manjka v mapi vsebine poštnega preda
 msgstr[1] "{n} telesi sporočil ali prilogi manjkata v mapi vsebine poštnega predala ali sta poškodovani."
 msgstr[2] "{n} telesa sporočil ali priloge manjkajo v mapi vsebine poštnega predala ali so poškodovana."
 msgstr[3] "{n} teles sporočil ali prilog manjka v mapi vsebine poštnega predala ali je poškodovanih."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "{n} body, attachment or header of your mail is missing from this computer or damaged. Nothing was changed yet."
+msgid_plural "{n} bodies, attachments or headers of your mail are missing from this computer or damaged. Nothing was changed yet."
+msgstr[0] "{n} telo, priloga ali glava vaše pošte manjka v tem računalniku ali je poškodovana. Nič še ni bilo spremenjeno."
+msgstr[1] "{n} telesi, prilogi ali glavi vaše pošte manjkata v tem računalniku ali sta poškodovani. Nič še ni bilo spremenjeno."
+msgstr[2] "{n} telesa, priloge ali glave vaše pošte manjkajo v tem računalniku ali so poškodovane. Nič še ni bilo spremenjeno."
+msgstr[3] "{n} teles, prilog ali glav vaše pošte manjka v tem računalniku ali je poškodovanih. Nič še ni bilo spremenjeno."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "{n} body, attachment or header was missing or damaged already, and still is."
+msgid_plural "{n} bodies, attachments or headers were missing or damaged already, and still are."
+msgstr[0] "{n} telo, priloga ali glava je manjkala ali bila poškodovana že prej in je še vedno."
+msgstr[1] "{n} telesi, prilogi ali glavi sta manjkali ali bili poškodovani že prej in sta še vedno."
+msgstr[2] "{n} telesa, priloge ali glave so manjkale ali bile poškodovane že prej in so še vedno."
+msgstr[3] "{n} teles, prilog ali glav je manjkalo ali bilo poškodovanih že prej in je še vedno."
 
 #. interface
 #: crates/ui-egui/src/reading/unsubscribe.rs
@@ -32692,7 +33933,7 @@ msgstr[2] "{n} sporočila"
 msgstr[3] "{n} sporočil"
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt
 #, fuzzy
 msgid "{n} message archived"
 msgid_plural "{n} messages archived"
@@ -32742,7 +33983,7 @@ msgstr[2] "{n} sporočila se v tem zagonu niso dala premakniti med kategorijami 
 msgstr[3] "{n} sporočil se v tem zagonu ni dalo premakniti med kategorijami Gmail; čaka na naslednji zagon"
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt
 #, fuzzy
 msgid "{n} message deleted"
 msgid_plural "{n} messages deleted"
@@ -32832,7 +34073,7 @@ msgstr[2] "{n} sporočila, premaknjena v račun: Pošlji/prejmi jih postavi na s
 msgstr[3] "{n} sporočil, premaknjenih v račun: Pošlji/prejmi jih postavi na strežnik Microsoft brez večine njihovih glav (na primer Received)"
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt
 #, fuzzy
 msgid "{n} message moved to Junk"
 msgid_plural "{n} messages moved to Junk"
@@ -32931,8 +34172,8 @@ msgstr[1] "{n} sporočili sta bili izpuščeni, ker ju ni bilo mogoče prenesti.
 msgstr[2] "{n} sporočila so bila izpuščena, ker jih ni bilo mogoče prenesti."
 msgstr[3] "{n} sporočil je bilo izpuščenih, ker jih ni bilo mogoče prenesti."
 
-#. interface
-#: crates/ui-egui/src/dialogs.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "{n} message will be permanently deleted."
 msgid_plural "{n} messages will be permanently deleted."
@@ -33280,16 +34521,6 @@ msgstr[0] "{n} problem"
 msgstr[1] "{n} problema"
 msgstr[2] "{n} problemi"
 msgstr[3] "{n} problemov"
-
-#. interface
-#: crates/ui-egui/src/lib.rs
-#, fuzzy
-msgid "{n} remembered sign-in could not be removed from the credential store"
-msgid_plural "{n} remembered sign-ins could not be removed from the credential store"
-msgstr[0] "{n} zapomnjena prijava se ni dala odstraniti iz shrambe poverilnic"
-msgstr[1] "{n} zapomljeni prijavi se nista dali odstraniti iz shrambe poverilnic"
-msgstr[2] "{n} zapomnjene prijave se niso dale odstraniti iz shrambe poverilnic"
-msgstr[3] "{n} zapomnjenih prijav se ni dalo odstraniti iz shrambe poverilnic"
 
 #. interface
 #: crates/ui-egui/src/alerts.rs
@@ -33890,6 +35121,82 @@ msgstr "−Bin"
 #, fuzzy
 msgid "−Lines"
 msgstr "−Vrstice"
+
+#, fuzzy
+#~ msgid "Marked as read"
+#~ msgstr "Označeno kot prebrano"
+
+#, fuzzy
+#~ msgid "a sign-in with {provider} comes back through a loopback port only"
+#~ msgstr "prijava s ponudnikom {provider} se vrne samo prek povratnih vrat (loopback)"
+
+#, fuzzy
+#~ msgid "Its mail server didn't accept the password. Nothing is sent or received until you type it again."
+#~ msgstr "Poštni strežnik računa gesla ni sprejel. Dokler ga znova ne vnesete, se nič ne pošlje ali prejme."
+
+#, fuzzy
+#~ msgid "The password of {address} has to be typed again: its mail server didn't accept the one MailCraft had."
+#~ msgstr "Geslo za {address} je treba znova vnesti: poštni strežnik ni sprejel tistega, ki ga je imel MailCraft."
+
+#, fuzzy
+#~ msgid "Add a Microsoft account to read your mail here."
+#~ msgstr "Dodajte Microsoftov račun, da tukaj berete svojo pošto."
+
+#, fuzzy
+#~ msgid "Its mail on this phone and its sign-in are removed. Nothing is deleted from Microsoft's servers, and you can add the account again later."
+#~ msgstr "Njegova pošta na tem telefonu in njegova prijava se odstranita. Z Microsoftovih strežnikov se ne izbriše nič, račun pa lahko pozneje znova dodate."
+
+#, fuzzy
+#~ msgid "Only a Microsoft account signs in on the phone for now."
+#~ msgstr "Na telefonu se za zdaj prijavi samo Microsoftov račun."
+
+#, fuzzy
+#~ msgid "An encrypted mailbox was kept here, and its encrypted content is still beside it. But its file is gone, or another one that isn't encrypted is in its place. A cloud drive may not have brought it here yet, or someone may have replaced it."
+#~ msgstr "Tu je bil shranjen šifriran poštni predal in njegova šifrirana vsebina je še vedno ob njem. Njegove datoteke pa ni ali pa je na njenem mestu druga, ki ni šifrirana. Morda je pogon v oblaku še ni prenesel sem ali pa jo je kdo zamenjal."
+
+#, fuzzy
+#~ msgid "Files from a change of its encryption are still beside it, and don't fit the mailbox file there is now: the file may have been replaced, or changed on another computer. MailCraft leaves them alone, because they may hold the only copy of some mail."
+#~ msgstr "Ob poštnem predalu so še vedno datoteke iz spremembe šifriranja, ki se ne ujemajo z njegovo sedanjo datoteko: morda je bila zamenjana ali spremenjena v drugem računalniku. MailCraft jih pusti pri miru, ker morda vsebujejo edino kopijo neke pošte."
+
+#, fuzzy
+#~ msgid "Files from a change of its encryption are still beside it, and may hold mail that isn't encrypted. MailCraft tries to remove them again when the mailbox is next opened."
+#~ msgstr "Ob poštnem predalu so še vedno datoteke, nastale pri spremembi njegovega šifriranja, in morda vsebujejo nešifrirano pošto. MailCraft jih bo znova poskusil odstraniti ob naslednjem odprtju poštnega predala."
+
+#, fuzzy
+#~ msgid "Files written for the change couldn't be removed again, and may hold mail that isn't encrypted. Close what may be using them (a backup, a virus scanner): MailCraft tries again when the mailbox is next opened."
+#~ msgstr "Datotek, zapisanih zaradi spremembe, ni bilo mogoče odstraniti in morda vsebujejo nešifrirano pošto. Zaprite, kar jih morda uporablja (varnostno kopiranje, protivirusni program): MailCraft bo znova poskusil ob naslednjem odprtju poštnega predala."
+
+#, fuzzy
+#~ msgid "an encrypted mailbox was kept here, and the file in its place isn't encrypted; its encrypted content is still beside it: open it in MailCraft's window to say what to do"
+#~ msgstr "tu je bil shranjen šifriran poštni predal, datoteka na njegovem mestu pa ni šifrirana; njegova šifrirana vsebina je še vedno ob njej: odprite ga v oknu programa MailCraft in povejte, kaj storiti"
+
+#, fuzzy
+#~ msgid "files from an earlier change of the mailbox's encryption are beside it, and don't fit the mailbox file there is now; nothing was changed, and they are left alone"
+#~ msgstr "ob poštnem predalu so datoteke iz prejšnje spremembe šifriranja, ki se ne ujemajo z njegovo sedanjo datoteko; nič ni bilo spremenjeno in ostanejo, kot so"
+
+#, fuzzy
+#~ msgid "These are still there, because they couldn't be removed or hold something that couldn't be read or isn't MailCraft's. They may hold mail that isn't encrypted. Remove them yourself once you don't need them:"
+#~ msgstr "To je še vedno tu, ker ni bilo mogoče odstraniti ali pa vsebuje nekaj, česar ni bilo mogoče prebrati ali kar ne pripada programu MailCraft. Morda vsebuje nešifrirano pošto. Ko tega ne boste več potrebovali, odstranite sami:"
+
+#, fuzzy
+#~ msgid "Files from before its encryption changed are still beside it. MailCraft tries to remove them again when the mailbox is next opened."
+#~ msgstr "Ob poštnem predalu so še vedno datoteke iz časa pred spremembo njegovega šifriranja. MailCraft jih bo znova poskusil odstraniti ob naslednjem odprtju poštnega predala."
+
+#, fuzzy
+#~ msgid "part of the mailbox's content isn't on this computer just now (a cloud drive put it away, a disk or share isn't connected, or its folder is still being copied); nothing was changed: bring it back, and try again"
+#~ msgstr "dela vsebine poštnega predala trenutno ni v tem računalniku (umaknil ga je pogon v oblaku, disk ali mapa v skupni rabi ni povezana ali pa se njegova mapa še kopira); nič ni bilo spremenjeno: vrnite ga in poskusite znova"
+
+#, fuzzy
+#~ msgid "No credential store answered (on Linux, GNOME Keyring or KWallet provides one)"
+#~ msgstr "Nobena shramba poverilnic ni odgovorila (v Linuxu jo zagotavlja GNOME Keyring ali KWallet)"
+
+#, fuzzy
+#~ msgid "{n} remembered sign-in could not be removed from the credential store"
+#~ msgid_plural "{n} remembered sign-ins could not be removed from the credential store"
+#~ msgstr[0] "{n} zapomnjena prijava se ni dala odstraniti iz shrambe poverilnic"
+#~ msgstr[1] "{n} zapomljeni prijavi se nista dali odstraniti iz shrambe poverilnic"
+#~ msgstr[2] "{n} zapomnjene prijave se niso dale odstraniti iz shrambe poverilnic"
+#~ msgstr[3] "{n} zapomnjenih prijav se ni dalo odstraniti iz shrambe poverilnic"
 
 #, fuzzy
 #~ msgid "Preview: calendars are read-only for now."

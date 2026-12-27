@@ -115,7 +115,75 @@ fn quick_actions_make_room_only_for_a_floating_scrollbar() {
         let card_room = ROW_CARD_INSET + QUICK_CARD_GAP;
         let inset = if overlay { crate::widgets::OVERLAY_SCROLL_INSET.max(card_room) } else { card_room };
         assert!((flag.max.x - (rect.max.x - inset)).abs() < 0.01);
-        assert!(delete.max.x < flag.min.x);
+        // Delete is under the flag, and the time ends before them both.
+        assert_eq!((delete.min.x, delete.max.x), (flag.min.x, flag.max.x));
+        let time = harness.state().hit.rect("messageTime", row.id).unwrap();
+        assert!(time.max.x <= delete.min.x, "{time:?} {delete:?}");
+    }
+}
+
+/// A Microsoft account's Inbox searched everywhere: a message found here and two on the server,
+/// flagged there, in a window with a floating scroll bar or a lane.
+fn with_server_results(overlay: bool) -> Window {
+    use mailcraft_model::sync::{FolderListing, GraphFolder, GraphMailResult, GraphMessage, GraphSearchResult, ServerMessage};
+    const OWNER: &str = "owner@example.org";
+    let mut app = app(overlay);
+    let s = &mut app.session;
+    let owner = s.run("account.add", &json!({"email": OWNER, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
+    let inbox = GraphFolder { id: "in".into(), name: "Inbox".into(), kind: mailcraft_model::FolderKind::Inbox, ..Default::default() };
+    let listing = FolderListing { folders: vec![inbox], complete: true };
+    let result = GraphMailResult { account: owner, email: OWNER.into(), listing: Some(listing), ..Default::default() };
+    s.run("sync.applyGraph", &json!({"result": result})).unwrap();
+    s.run("view.search", &json!({"query": "checklist", "scope": "everywhere"})).unwrap();
+    let asked = s.run("sync.graphSearchRequest", &json!({})).unwrap()["requests"][0].clone();
+    let messages: Vec<GraphMessage> = (0..2)
+        .map(|i| GraphMessage {
+            server: ServerMessage { id: format!("AAkA-{i}"), folder: "in".into(), flag: FlagStatus::Flagged, ..Default::default() },
+            subject: format!("Older checklist {i}"),
+            received: NOW - 86_400 * (i + 40),
+            ..Default::default()
+        })
+        .collect();
+    let found = GraphSearchResult { account: owner, email: OWNER.into(), ticket: asked["ticket"].as_u64().unwrap(), messages, ..Default::default() };
+    s.run("sync.applyGraphSearch", &json!({"result": found})).unwrap();
+    window(app)
+}
+
+/// A search's results on the server end their times where the list's rows do, with a floating
+/// scroll bar or a lane.
+#[test]
+fn the_servers_results_line_their_times_up_with_the_lists() {
+    for overlay in [false, true] {
+        let mut harness = with_server_results(overlay);
+        let rows = drawn(&mut harness);
+        let Some((row, _)) = rows.first() else { panic!("no local result drawn, overlay {overlay}") };
+        let hit = &harness.state().hit;
+        let local = hit.rect("messageTime", row.id).unwrap();
+        let server = hit.rect("serverResultTime", 0).unwrap_or_else(|| panic!("no server result drawn, overlay {overlay}"));
+        assert!((local.max.x - server.max.x).abs() < 0.01, "overlay {overlay}: {local:?} {server:?}");
+        let inset = if overlay { crate::widgets::OVERLAY_SCROLL_INSET } else { 0.0 };
+        let result = hit.rect("serverResult", 0).unwrap();
+        assert!((server.max.x - (result.max.x - TIME_RIGHT - inset)).abs() <= 1.0, "overlay {overlay}: {server:?} {result:?}");
+    }
+}
+
+/// A flagged result on the server wears its flag in the list's flag column, where a message row's
+/// flag is, with a floating scroll bar or a lane, the row's selection a card or a bar.
+#[test]
+fn the_servers_results_put_their_flags_in_the_lists_flag_column() {
+    for theme in ["light", "classicLight"] {
+        for overlay in [false, true] {
+            let mut harness = with_server_results(overlay);
+            harness.state_mut().execute("ui.theme", json!({"value": theme})).unwrap();
+            harness.run_steps(3);
+            let (row, rect) = drawn(&mut harness)[0].clone();
+            harness.event(egui::Event::PointerMoved(rect.center()));
+            harness.run_steps(2);
+            let hit = &harness.state().hit;
+            let local = hit.rect("messageFlag", row.id).unwrap();
+            let server = hit.rect("serverResultFlag", 0).unwrap_or_else(|| panic!("no server flag drawn, {theme} overlay {overlay}"));
+            assert!((local.center().x - server.center().x).abs() < 0.01, "{theme} overlay {overlay}: {local:?} {server:?}");
+        }
     }
 }
 

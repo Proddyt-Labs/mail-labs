@@ -429,9 +429,11 @@ fn header_names(s: &Session) -> [&'static str; 5] {
     [lang.t("From:"), lang.t("Sent:"), lang.t("To:"), lang.t("Cc:"), lang.t("Subject:")]
 }
 
-/// When the original was sent, as its header line says it.
-fn sent_on(s: &Session, m: &Message) -> String {
-    let at = s.local(m.date);
+/// When the original was sent, as its header line says it: by the clock the mail of `shown_by`,
+/// the account the original is in, is shown by (#1903), so a reply to a Halifax account's mail says
+/// the time the list shows; an online archive's own, though its owner's account sends the reply.
+fn sent_on(s: &Session, m: &Message, shown_by: Id) -> String {
+    let at = mailcraft_time::DateTime::from_timestamp(m.date, s.mail_offset_at(shown_by, m.date));
     s.date_time_said(at)
 }
 
@@ -451,22 +453,23 @@ fn quoted_list(list: &[Address]) -> String {
 /// are in the message's header block, which a big mailbox keeps outside memory: brought in here,
 /// and only for an account that has aliases.
 fn reply_from(s: &Session, m: &Message) -> String {
+    let to_oneself = wrote_to_oneself(s, m);
     let Some(a) = s.mailbox.account(m.account) else { return String::new() };
     if a.aliases().next().is_none() {
         return String::new();
     }
     match s.mailbox.messages.get(&m.id) {
-        Some(whole) if !m.header_block.is_loaded() => a.reply_from(&s.with_header_block(whole.clone())),
-        _ => a.reply_from(m),
+        Some(whole) if !m.header_block.is_loaded() => a.reply_from_of(&s.with_header_block(whole.clone()), to_oneself),
+        _ => a.reply_from_of(m, to_oneself),
     }
 }
 
 /// The original message under a reply or forward, as plain text.
-fn quoted(s: &Session, m: &Message) -> String {
+fn quoted(s: &Session, m: &Message, shown_by: Id) -> String {
     let [from, sent, to, cc, subject] = header_names(s);
     let mut out = format!("\n\n{}\n", s.interface_language.t(ORIGINAL));
     out.push_str(&format!("{from} {}\n", m.from.full()));
-    out.push_str(&format!("{sent} {}\n", sent_on(s, m)));
+    out.push_str(&format!("{sent} {}\n", sent_on(s, m, shown_by)));
     if !m.to.is_empty() {
         out.push_str(&format!("{to} {}\n", quoted_list(&m.to)));
     }
@@ -542,13 +545,13 @@ fn remove_forward_headers(s: &mut Session, _: &Value) -> CmdResult {
 /// (`mailcraft_html::quotable`): it goes to other people, whose programs might run what ours never
 /// would. With it, the pictures written into the original (`data:`) that it shows, each to go
 /// as a part of its own ([`Written`]).
-fn quoted_html(s: &Session, m: &Message, html: &str, envs: &[mailcraft_html::Env]) -> (String, Vec<Attachment>) {
+fn quoted_html(s: &Session, m: &Message, shown_by: Id, html: &str, envs: &[mailcraft_html::Env]) -> (String, Vec<Attachment>) {
     let e = mailcraft_html::escape;
     let [from, sent, to, cc, subject] = header_names(s).map(e);
     let mut out = String::from(QUOTE_MARK);
     out.push_str(QUOTE_HEADER);
     out.push_str(&format!("<b>{from}</b> {}<br>", e(&m.from.full())));
-    out.push_str(&format!("<b>{sent}</b> {}<br>", e(&sent_on(s, m))));
+    out.push_str(&format!("<b>{sent}</b> {}<br>", e(&sent_on(s, m, shown_by))));
     if !m.to.is_empty() {
         out.push_str(&format!("<b>{to}</b> {}<br>", e(&quoted_list(&m.to))));
     }
@@ -749,6 +752,20 @@ fn to_itself(s: &Session, m: &Message) -> bool {
     (!m.to.is_empty() || !m.cc.is_empty()) && m.to.iter().chain(&m.cc).chain(&m.bcc).all(mine)
 }
 
+/// `m` is mail the owner wrote from one of this account's addresses to nobody but this account's
+/// own addresses (its own and its aliases, which a reply can be from; mail to a shared mailbox is
+/// still answered to it) and that is anywhere but in Sent Items or the Outbox: it arrived, so it is answered as mail
+/// received, to its sender, from the address it came to (#2888). In Sent Items it is the owner's
+/// own copy and goes to its recipients (#1727). Elsewhere (the Inbox, a folder it was moved to) it
+/// can't be told from the received one: both are the owner's, and a reply to the sender is the
+/// one that is never wrong about whom the mail came from. Mail to others too is still taken for the
+/// owner's own wherever it is (#797): its recipients are the ones to answer.
+fn wrote_to_oneself(s: &Session, m: &Message) -> bool {
+    let sent_side = s.mailbox.folder(m.folder).is_some_and(|f| matches!(f.kind, FolderKind::Sent | FolderKind::Outbox));
+    let own = |a: &Address| s.mailbox.account(m.account).is_some_and(|acc| acc.is_own(&a.email));
+    !sent_side && sent_from(s, m.account, &m.from.email) && to_itself(s, m) && m.to.iter().chain(&m.cc).chain(&m.bcc).all(own)
+}
+
 /// The To line of a reply to `m`, sent from `from` (an address of the account `m` is answered
 /// from, `""` for its own); `sent_as`: `m` is the owner's own Sent copy from a sender address
 /// ([`own_sent_copy_from`], #1313), so `from` is that address and counts as the owner's here (only
@@ -761,7 +778,8 @@ fn to_itself(s: &Session, m: &Message) -> bool {
 ///   rest): a form writing to its own mailbox with another of the owner's accounts in Reply-To
 ///   (#2769). A Sent copy from a send-as address is no form's: this step passes it over;
 /// - when it was sent from this account's side to others, or is such a Sent copy, its To
-///   addresses, less the address the reply is from (#1727);
+///   addresses, less the address the reply is from (#1727); not mail the owner wrote to his own
+///   mailbox outside Sent Items ([`wrote_to_oneself`], #2888): that goes to its sender;
 /// - its sender.
 fn reply_line(s: &Session, m: &Message, from: &str, sent_as: bool) -> Vec<Address> {
     let acc = s.mailbox.account(m.account);
@@ -779,12 +797,13 @@ fn reply_line(s: &Session, m: &Message, from: &str, sent_as: bool) -> Vec<Addres
         return to;
     }
     let sent = sent_from(s, m.account, &m.from.email);
+    let to_oneself = wrote_to_oneself(s, m);
     if sent && to_itself(s, m) {
         for a in m.reply_to.iter().filter(|a| !is_from(a)) {
             add(&mut to, a);
         }
     }
-    if to.is_empty() && (sent || sent_as) {
+    if to.is_empty() && ((sent && !to_oneself) || sent_as) {
         for a in m.to.iter().filter(|a| !is_from(a)) {
             add(&mut to, a);
         }
@@ -815,7 +834,9 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
     if m.unfetched && s.mailbox.account(m.account).is_some_and(|a| a.kind == mailcraft_model::AccountKind::Imap) {
         return Err(fail("this message isn't downloaded yet: open it once you're online, then reply to it or forward it"));
     }
-    // (Answered from the account that sends: the copy here is this command's own.)
+    // (Answered from the account that sends: the copy here is this command's own. Its quoted
+    // date is still by the clock of the account it is in, an online archive's too.)
+    let shown_by = m.account;
     m.account = composing_account(s, m.account);
     // From the address the original was sent to (#797), or the one the owner sent it from.
     let sent_as = own_sent_copy_from(s, &m);
@@ -857,7 +878,7 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
     let mut attachments = Vec::new();
     let quote = match shown {
         Some(html) if quoting => {
-            let (html, written) = quoted_html(s, &m, html, &envs);
+            let (html, written) = quoted_html(s, &m, shown_by, html, &envs);
             let text = quote_text(s.interface_language.t(ORIGINAL), &html);
             // A forward keeps ordinary files separate from the pictures belonging to the
             // quoted original, so the attachment strip does not list the pictures again.
@@ -869,12 +890,20 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
                 shown_pictures(&m, &html)
             };
             pictures.extend(written);
-            Some(Quote { text, html, pictures, forward: mode == ComposeMode::Forward })
+            Some(Quote {
+                text,
+                html,
+                pictures,
+                forward: mode == ComposeMode::Forward,
+                encrypted: s.mailbox.message(m.id).is_some_and(|o| s.stored_encrypted(o)),
+            })
         }
         _ => None,
     };
-    let body = if quoting && quote.is_none() { quoted(s, &m) } else { String::new() };
+    let body = if quoting && quote.is_none() { quoted(s, &m, shown_by) } else { String::new() };
     let sig = chosen_signature(s, m.account, &from, None, true);
+    // Follow the original as read, except that replies keep the chosen HTML signature's formatting.
+    let html = shown.is_some() || (mode != ComposeMode::Forward && sig.as_ref().and_then(Signature::html).is_some());
     // A line to write on, a blank one, then the signature above the original.
     let body = if sig.is_some() { format!("\n{}", body.strip_prefix('\n').unwrap_or(&body)) } else { body };
     if mode == ComposeMode::Forward && quote.is_none() {
@@ -890,8 +919,7 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
         cc: format_list(&cc),
         subject: prefixed(if mode == ComposeMode::Forward { "FW" } else { "RE" }, &m.subject),
         body: RichBody::from_plain(&body),
-        // A reply is written the way the original was read: HTML to HTML, plain text to plain text.
-        format: if shown.is_some() { BodyFormat::Html } else { BodyFormat::Plain },
+        format: if html { BodyFormat::Html } else { BodyFormat::Plain },
         quote,
         attachments,
         in_reply_to: if mode == ComposeMode::Forward { String::new() } else { m.message_id.clone() },
@@ -1426,6 +1454,16 @@ fn restored_signature<'h>(m: &Message, html: &'h str, quote_at: Option<usize>) -
     Some((before, InsertedSignature { text, html: Some(cleaned), parts, ..Default::default() }, after))
 }
 
+/// Whether the original quoted in `m`, a draft opened again or a sent message to send again, was
+/// an Encrypted message (`Quote::encrypted`): `m` itself is, or the original it says it answers
+/// is, as far as that original is still here and the same message. One whose original isn't
+/// known (it doesn't say, or that is gone) counts as one, so its pictures are asked about before
+/// they are opened (#288).
+fn quoted_encrypted(s: &Session, m: &Message) -> bool {
+    let original = m.answers.as_ref().and_then(|a| s.mailbox.message(a.message).filter(|o| a.message_id.is_empty() || o.message_id == a.message_id));
+    s.stored_encrypted(m) || original.is_none_or(|o| s.stored_encrypted(o))
+}
+
 /// The message being written made again from `m` (a draft opened, a sent message to send again):
 /// its recipients, subject, text, files and the original quoted under it as they were.
 fn reopened(s: &Session, m: &Message) -> Result<Compose, CmdError> {
@@ -1477,7 +1515,13 @@ fn reopened(s: &Session, m: &Message) -> Result<Compose, CmdError> {
                 Some(own),
                 // (A draft of a forward says so, `answers_of`; one that says nothing, its original
                 // gone before it was saved, is taken for one: its pictures go rather than are lost.)
-                Some(Quote { text, html: quoted, pictures, forward: m.answers.as_ref().is_none_or(|a| a.forward) }),
+                Some(Quote {
+                    text,
+                    html: quoted,
+                    pictures,
+                    forward: m.answers.as_ref().is_none_or(|a| a.forward),
+                    encrypted: quoted_encrypted(s, m),
+                }),
             )
         }
         None => (m.body.html.clone(), None),
@@ -2595,7 +2639,9 @@ pub(super) fn send_now(s: &mut Session) -> CmdResult {
     {
         sd.marker = super::graph_drafts::marker(&tag, id, now);
     }
-    if !queued {
+    if queued {
+        s.message_sent(account.id);
+    } else {
         s.mailbox.mark_answered(id);
     }
     if let Some(d) = c.draft {

@@ -454,6 +454,7 @@ private fun mailListActions(
     onTriage = { triage, row -> scope.launch { controller.triage(triage, listOf(row)) } },
     onUndo = { command -> scope.launch { controller.undo(command) } },
     onNoticeShown = { seq -> controller.noticeShown(seq) },
+    onAnswer = { question, yes -> scope.launch { controller.answer(question, yes) } },
 )
 
 /** Puts a plain text on the clipboard; what can't be is left. */

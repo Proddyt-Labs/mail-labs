@@ -41,11 +41,7 @@ fn shrink(bytes: &[u8]) -> Option<(Vec<u8>, &'static str)> {
         return None;
     }
     let mut decoder = reader.into_decoder().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_ALLOC);
-    decoder.set_limits(limits).ok()?;
+    decoder.set_limits(limits()).ok()?;
     let (w, h) = decoder.dimensions();
     if bytes.len() <= MAX_PICTURE_BYTES && w <= u32::from(MAX_SHOWN_WIDTH) {
         return None;
@@ -86,12 +82,32 @@ fn shrink(bytes: &[u8]) -> Option<(Vec<u8>, &'static str)> {
     None
 }
 
+/// What decoding one picture may take.
+fn limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    limits
+}
+
+/// The frames of a GIF, each decoded within [`limits`]: a frame says its own size, whatever the
+/// picture's is, and room is made for it before any of it is read.
+fn gif_frames(bytes: &[u8]) -> image::ImageResult<image::Frames<'_>> {
+    use image::AnimationDecoder as _;
+    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
+    decoder.set_limits(limits())?;
+    Ok(decoder.into_frames())
+}
+
 /// Whether the picture has more than one frame.
 fn moves(bytes: &[u8], format: ImageFormat) -> bool {
-    use image::AnimationDecoder as _;
     match format {
-        ImageFormat::Gif => image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).is_ok_and(|d| d.into_frames().take(2).count() > 1),
+        ImageFormat::Gif => gif_frames(bytes).is_ok_and(|frames| frames.take(2).count() > 1),
         ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).is_ok_and(|d| d.has_animation()),
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod picture_fit_tests;

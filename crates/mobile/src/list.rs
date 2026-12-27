@@ -186,8 +186,28 @@ impl Core {
             if s.mailbox.message(id).map(|m| m.folder) != Some(folder) {
                 return Ok(false);
             }
+            // (Nobody can be asked from a notification: what a Delete would remove for good stays.)
+            if command == "mail.delete" && s.mailbox.deletes_for_good(&[id]) > 0 {
+                return Err(CoreError::Failed { reason: "it would be deleted for good, which the owner is asked about in the app".to_string() });
+            }
             s.run(&command, &serde_json::json!({ "ids": [id] }))?;
             Ok(true)
+        })
+        .await
+    }
+
+    /// The list's Delete of `ids`. Those in Deleted Items (or whose account has none) go for good,
+    /// which the owner is asked about first: when more of them would than the `agreed` number,
+    /// nothing is done and that number is the answer. 0: deleted. The count and the command are one
+    /// step on the session's thread, so nothing moves a message in between.
+    pub async fn delete_mail(&self, ids: Vec<u64>, agreed: u32) -> Result<u32, CoreError> {
+        self.call(move |s| {
+            let going = u32::try_from(s.mailbox.deletes_for_good(&ids)).unwrap_or(u32::MAX);
+            if going > agreed {
+                return Ok(going);
+            }
+            s.run("mail.delete", &serde_json::json!({ "ids": ids }))?;
+            Ok(0)
         })
         .await
     }

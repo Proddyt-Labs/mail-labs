@@ -551,6 +551,7 @@ fn message() -> impl Strategy<Value = Message> {
             results_aside_end_dropped: false,
             draft: true,
             headers_cut: false,
+            parts_cut: false,
             original: None,
         },
     )

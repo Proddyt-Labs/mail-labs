@@ -586,6 +586,9 @@ pub struct PlaceState {
     menu_link: Option<Arc<str>>,
     /// The picture that was under the pointer then, when it is one that is shown.
     menu_picture: Option<Pick>,
+    /// Whether the system has a window to pick the program a picture opens with (#288), as the
+    /// host said at the last frame: Open With… is in the picture's menu only then.
+    can_open_with: bool,
     /// A copy was asked for of a selection that reaches the end of a message that was still
     /// being laid out: it is made when the layout is whole.
     copy_when_laid: bool,
@@ -620,6 +623,7 @@ impl PlaceState {
             recipients_open: [false; 3],
             menu_link: None,
             menu_picture: None,
+            can_open_with: false,
             copy_when_laid: false,
             seen: None,
             mine: false,
@@ -708,8 +712,21 @@ impl PlaceState {
     }
 
     pub(super) fn set_menu_picture(&mut self, picture: Option<&super::layout::PictureItem>) {
-        // (A drawing is shown, but is not one of the kinds Save Picture As writes: no entry for it, #565.)
-        self.menu_picture = picture.filter(|picture| !mailcraft_html::looks_like_svg(&picture.data)).map(|picture| Pick::new(self.message, picture));
+        self.menu_picture = picture.and_then(|picture| self.pick(picture));
+    }
+
+    /// The picture as Save Picture As and Open take it. (A drawing is shown, but is not one of the
+    /// kinds they write: none for it, #565.)
+    pub(super) fn pick(&self, picture: &super::layout::PictureItem) -> Option<Pick> {
+        (!mailcraft_html::looks_like_svg(&picture.data)).then(|| Pick::new(self.message, picture))
+    }
+
+    pub(super) fn can_open_with(&self) -> bool {
+        self.can_open_with
+    }
+
+    pub(super) fn set_can_open_with(&mut self, can: bool) {
+        self.can_open_with = can;
     }
 
     /// The picture at `seg` is what is selected in the body (a right click on a picture that is
@@ -952,6 +969,9 @@ pub(super) enum Action {
     SelectAll,
     CopyLink(Arc<str>),
     SavePicture(Pick),
+    /// Open the picture with the computer's program for pictures, or (`true`) with the program the
+    /// owner picks in the system's window (#288).
+    OpenPicture(Pick, bool),
 }
 
 /// The picture a right click was on, for Save Picture As: of a part of the message (`cid:`) its
@@ -986,6 +1006,25 @@ impl Pick {
             _ => json!({"data": mailcraft_engine::cmd::base64_encode(&self.data)}),
         }
     }
+
+    /// The parameters of `ui.openPicture` (#288): those of [`Pick::params`], with the program to
+    /// pick (`with`) and where the picture is shown, so that one of an Encrypted message is asked
+    /// about first (`attachment_open::picture_question`): the message it is shown in, also when
+    /// its bytes are given; and for the original quoted below a message being written, that it is
+    /// that quote's, which keeps whether its original was Encrypted even once that is deleted.
+    pub(super) fn open_params(&self, session: &mailcraft_engine::Session, place: Place, with: bool) -> Value {
+        let mut params = self.params(session);
+        if let Some(map) = params.as_object_mut() {
+            map.insert("with".into(), json!(with));
+            if self.message != 0 {
+                map.entry("id").or_insert(json!(self.message));
+            }
+            if place == Place::Quote {
+                map.insert("quote".into(), json!(true));
+            }
+        }
+        params
+    }
 }
 
 /// `place` as a command's parameters.
@@ -1006,6 +1045,10 @@ pub(super) fn act(app: &mut MailApp, place: Place, action: Action) {
         Action::SavePicture(pick) => {
             let params = pick.params(&app.session);
             app.run("mail.savePicture", params)
+        }
+        Action::OpenPicture(pick, with) => {
+            let params = pick.open_params(&app.session, place, with);
+            app.run(crate::attachment_open::OPEN_PICTURE, params)
         }
     };
 }
@@ -1122,7 +1165,7 @@ impl Marks {
 
 /// The items of a text's menu: Copy, and for the body Select All, on a picture Save Picture As,
 /// and, on a link, Copy Link Address. What was chosen.
-pub(super) fn menu(ui: &mut Ui, can_copy: bool, body: bool, link: Option<&Arc<str>>, picture: Option<&Pick>) -> Option<Action> {
+pub(super) fn menu(ui: &mut Ui, can_copy: bool, body: bool, link: Option<&Arc<str>>, picture: Option<&Pick>, can_open_with: bool) -> Option<Action> {
     let item = |ui: &mut Ui, enabled: bool, label: &str, key: &str| crate::text_menu::menu_item(ui, enabled, label, key).clicked();
     let mut chosen = None;
     if item(ui, can_copy, "Copy", "Mod+C") {
@@ -1134,6 +1177,12 @@ pub(super) fn menu(ui: &mut Ui, can_copy: bool, body: bool, link: Option<&Arc<st
     // (Only a picture that is shown has one: a blocked picture is a stand-in, and has no bytes.)
     if let Some(pick) = picture {
         ui.separator();
+        if item(ui, true, tl_later!("Open"), "") {
+            chosen = Some(Action::OpenPicture(pick.clone(), false));
+        }
+        if can_open_with && item(ui, true, tl_later!("Open With…"), "") {
+            chosen = Some(Action::OpenPicture(pick.clone(), true));
+        }
         if item(ui, true, tl_later!("Save Picture As…"), "") {
             chosen = Some(Action::SavePicture(pick.clone()));
         }
@@ -1233,7 +1282,7 @@ pub(super) fn header(app: &mut MailApp, ui: &Ui, place: Place, mut fields: Field
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
         field.response.context_menu(|ui| {
-            if let Some(chosen) = menu(ui, selected.is_some(), false, None, None) {
+            if let Some(chosen) = menu(ui, selected.is_some(), false, None, None, false) {
                 action = Some(chosen);
             }
         });

@@ -68,8 +68,8 @@ fn an_invitation_from_another_zone_lands_at_the_right_time_here() {
         let e = event_in(&format!("DTSTART;TZID={tzid}:{written}\r\nDURATION:PT1H"), chicago);
         assert_eq!((e.start, e.end), (here, here.add_minutes(60)), "{tzid} {written}");
         // It says where it was made, unless that is where it is read.
-        let own = Zone::named(tzid).unwrap();
-        assert_eq!(e.start_zone, if own.same_clock(chicago, 1_790_000_000) { String::new() } else { own.id() }, "{tzid}");
+        let read_there = ["America/Chicago", "Central Standard Time"].contains(&tzid);
+        assert_eq!(e.start_zone, if read_there { String::new() } else { Zone::named(tzid).unwrap().id() }, "{tzid}");
     }
     // An end in another zone: a flight.
     let flight = event_in("DTSTART;TZID=America/Chicago:20261012T110000\r\nDTEND;TZID=Asia/Tokyo:20261013T140000", chicago);

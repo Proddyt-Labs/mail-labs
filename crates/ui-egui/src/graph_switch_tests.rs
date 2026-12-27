@@ -237,7 +237,7 @@ fn on_graph(name: &str, answer: fn() -> crate::GraphResult) -> (MailApp, Id, Arc
     // Only the runs the tests start (no round of Send/Receive by itself).
     app.session.driver.set_auto_sync(false);
     app.session.mailbox.account_mut(account).unwrap().kind = AccountKind::Microsoft;
-    let refresh = Tokens { access: String::new(), refresh: "kept-refresh".into(), expires_at: 0, ..Default::default() };
+    let refresh = Tokens { access: String::new().into(), refresh: "kept-refresh".into(), expires_at: 0, ..Default::default() };
     app.tokens.insert(account, refresh);
     app.services.sync = Some(Box::new(|_req: SyncRequest| mpsc::channel().1));
     let runs = Arc::new(Mutex::new(Vec::new()));
@@ -353,7 +353,7 @@ type Done = Arc<Mutex<Option<(std::path::PathBuf, mailcraft_model::Mailbox, mpsc
 fn copying_host(app: &mut MailApp) -> Done {
     let pending: Done = Arc::default();
     let kept = pending.clone();
-    app.services.write_copy = Some(Box::new(move |path, mailbox| {
+    app.services.write_copy = Some(Box::new(move |_, path, mailbox| {
         let (tx, rx) = mpsc::channel();
         *kept.lock().unwrap() = Some((path, mailbox, tx));
         rx
@@ -454,7 +454,7 @@ fn a_copy_written_for_a_mailbox_that_was_replaced_switches_nobody() {
     let (mut app, account, dir) = app("swap-copy");
     let (tx, rx) = mpsc::channel();
     let rx = Mutex::new(Some(rx));
-    app.services.write_copy = Some(Box::new(move |_, _| rx.lock().unwrap().take().unwrap_or_else(|| mpsc::channel().1)));
+    app.services.write_copy = Some(Box::new(move |_, _, _| rx.lock().unwrap().take().unwrap_or_else(|| mpsc::channel().1)));
     app.switch_to_graph(account, "switchWithout").unwrap();
     assert!(app.graph_switch_copy.is_some());
     // Another file is opened, with an account of the same id that is on IMAP with Microsoft.
@@ -472,7 +472,7 @@ fn a_copy_that_finishes_after_a_swap_the_window_has_not_noticed_yet_is_dropped()
     let (mut app, account, dir) = app("swap-late");
     let (tx, rx) = mpsc::channel();
     let rx = Mutex::new(Some(rx));
-    app.services.write_copy = Some(Box::new(move |_, _| rx.lock().unwrap().take().unwrap_or_else(|| mpsc::channel().1)));
+    app.services.write_copy = Some(Box::new(move |_, _, _| rx.lock().unwrap().take().unwrap_or_else(|| mpsc::channel().1)));
     app.switch_to_graph(account, "switchWithout").unwrap();
     app.session.replace_mailbox(same_mailbox_again(), None);
     tx.send(Ok(())).unwrap();

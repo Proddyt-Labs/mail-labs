@@ -15,7 +15,7 @@ use crate::{MailApp, Services};
 #[derive(Clone, Default)]
 struct Recorder {
     shown: Arc<Mutex<Vec<DesktopAlert>>>,
-    clicks: Arc<Mutex<Vec<u64>>>,
+    clicks: Arc<Mutex<Vec<Click>>>,
     trouble: Option<AlertTrouble>,
     refreshed: Arc<Mutex<usize>>,
     dropped: Arc<Mutex<Vec<u64>>>,
@@ -29,7 +29,7 @@ impl AlertHost for Recorder {
     fn trouble(&self) -> Option<AlertTrouble> {
         self.trouble
     }
-    fn clicked(&self) -> Vec<u64> {
+    fn clicked(&self) -> Vec<Click> {
         std::mem::take(&mut *self.clicks.lock().unwrap())
     }
     fn refresh(&self) {
@@ -271,13 +271,38 @@ fn a_click_brings_the_message_up_and_nothing_else_opens_anything() {
     let alert = recorder.shown.lock().unwrap()[0].clone();
     let Opens::Message { message, .. } = alert.opens else { panic!("{alert:?}") };
     // A key the window never handed out is nobody's.
-    recorder.clicks.lock().unwrap().extend([alert.key + 100, 0]);
+    recorder.clicks.lock().unwrap().extend([click(alert.key + 100), click(0)]);
     frame(&mut app, &ctx, false);
     assert_ne!(app.session.sel.focus(), Some(message));
-    recorder.clicks.lock().unwrap().push(alert.key);
+    recorder.clicks.lock().unwrap().push(click(alert.key));
     frame(&mut app, &ctx, false);
     assert_eq!(app.session.view.folder, inbox);
     assert_eq!(app.session.sel.focus(), Some(message));
+}
+
+fn click(key: u64) -> Click {
+    Click { key, token: None }
+}
+
+#[test]
+fn the_token_a_click_came_with_is_handed_to_the_host_once() {
+    let (mut app, recorder, account, inbox) = window();
+    let ctx = egui::Context::default();
+    run(&mut app, &ctx, false, account, inbox, &[(2, "Rowan Pike", "Lunch?")]);
+    let key = recorder.shown.lock().unwrap()[0].key;
+    let token = "gnome-shell/MailCraft/2741-5-host_TIME812";
+    recorder.clicks.lock().unwrap().push(Click { key, token: Some(token.into()) });
+    frame(&mut app, &ctx, false);
+    assert_eq!(take_activation(&mut app).as_deref(), Some(token));
+    assert_eq!(take_activation(&mut app), None, "once");
+    // A click without one: nothing to hand on (the window asks for the focus, as before).
+    recorder.clicks.lock().unwrap().push(click(key));
+    frame(&mut app, &ctx, false);
+    assert_eq!(take_activation(&mut app), None);
+    // A key the window never handed out opens nothing, so brings nothing in front either.
+    recorder.clicks.lock().unwrap().push(Click { key: key + 100, token: Some(token.into()) });
+    frame(&mut app, &ctx, false);
+    assert_eq!(take_activation(&mut app), None);
 }
 
 /// CodeRabbit on #3050: on macOS an alert waits for leave to show alerts and the host says yes to
@@ -298,7 +323,7 @@ fn an_alert_the_system_dropped_comes_off_what_ui_alerts_says_was_shown() {
     assert_eq!(shown[0]["title"], "Noor");
     // A click on it, should one come, opens nothing.
     let Opens::Message { message, .. } = handed[0].opens else { panic!("{:?}", handed[0]) };
-    recorder.clicks.lock().unwrap().push(handed[0].key);
+    recorder.clicks.lock().unwrap().push(click(handed[0].key));
     frame(&mut app, &ctx, false);
     assert_ne!(app.session.sel.focus(), Some(message));
 }
@@ -831,4 +856,33 @@ fn held_mail_is_let_go_of_when_another_mailbox_is_opened() {
     frame(&mut app, &ctx, false);
     assert!(app.alerts.held.is_none());
     assert!(shown_subjects(&recorder).is_empty());
+}
+
+/// The switch that hides names and subjects (D8): off unless turned on, and then nothing of a
+/// message or an appointment reaches the system, in an alert or in a window's title.
+#[test]
+fn names_and_subjects_can_be_left_out_of_alerts_and_titles() {
+    let (mut app, recorder, account, inbox) = window();
+    let ctx = egui::Context::default();
+    assert!(!app.ui.private_titles, "shown unless the owner hides them");
+    run(&mut app, &ctx, false, account, inbox, &[(3, "Rowan Pike", "Lunch?")]);
+    let title = app.title_stem();
+    assert_eq!(app.execute("ui.privateTitles", json!({})).unwrap(), json!({"value": true}));
+    run(&mut app, &ctx, false, account, inbox, &[(4, "Rowan Pike", "Secret plans")]);
+    reminders_due(&mut app, &[reminder("Visit to the clinic", "Ward 7")]);
+    let shown = recorder.shown.lock().unwrap().clone();
+    let said: Vec<_> = shown.iter().map(|a| (a.title.as_str(), a.body.as_str())).collect();
+    assert_eq!(said, [("Rowan Pike", "Lunch?"), ("New mail", "1 new message"), ("Reminders", "1 reminder is due")]);
+    // A click opens the same message all the same.
+    assert!(matches!(shown[1].opens, Opens::Message { .. }));
+    assert_ne!(app.title_stem(), title);
+    assert_eq!(app.title_stem(), "Mail");
+    // Several at once are counted as before.
+    let many = Planned { kind: AlertKind::Mail, title: "New mail".into(), body: "9 new messages".into(), opens: Opens::Folder { folder: inbox } };
+    assert_eq!(without_names(many.clone()), many);
+    let many = plan_reminders(&vec![reminder("x", "y"); AT_ONCE + 1], true, false).remove(0);
+    assert_eq!(without_names(many.clone()), many);
+    assert!(app.execute("ui.privateTitles", json!({"value": "yes"})).is_err());
+    assert_eq!(app.execute("ui.privateTitles", json!({"value": false})).unwrap(), json!({"value": false}));
+    assert_eq!(app.title_stem(), title);
 }

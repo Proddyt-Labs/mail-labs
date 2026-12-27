@@ -835,12 +835,35 @@ fn a_sent_encrypted_message_keeps_the_encrypted_message_and_never_the_clear_text
     s.run("sync.apply", &json!({"result": SyncResult { account: a, email, sent: vec![id], ..Default::default() }})).unwrap();
     // Sent Items holds the Encrypted message; its text is a note.
     let sent = s.mailbox.message(id).unwrap();
-    assert_eq!(sent.original_bytes(), Some(body.as_slice()));
+    let kept = String::from_utf8(sent.original_bytes().unwrap().to_vec()).unwrap();
+    // (Under the header it went with, #3106.)
+    assert!(kept.ends_with("\r\n\r\nMAMCAQE=\r\n") && kept.contains("To: maya@lumen.example\r\n"), "{kept}");
+    assert!(kept.contains("Subject: Rota\r\n") && !kept.contains("4417"), "{kept}");
+    for field in [
+        "MIME-Version: 1.0",
+        "Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"",
+        "Content-Transfer-Encoding: base64",
+        "Content-Disposition: attachment; filename=\"smime.p7m\"",
+    ] {
+        let name = field.split(':').next().unwrap();
+        assert_eq!(kept.lines().filter(|l| l.starts_with(name)).collect::<Vec<_>>(), [field]);
+    }
     assert!(!sent.body.text.contains("4417") && sent.attachments.is_empty());
     assert!(sent.sealed.take().is_none(), "handed back once");
     // It can't be sent again as a new message: there is no text to send.
     let e = s.run("mail.resend", &json!({"id": id})).unwrap_err().to_string();
     assert!(e.contains("Encrypted"), "{e}");
+}
+
+/// CodeRabbit on #3208: under a header with more fields than are read, the kept message would no
+/// longer be told for an Encrypted one: its body alone is kept.
+#[test]
+fn a_header_too_large_to_read_past_is_not_put_over_a_sent_body() {
+    let body = Original::new(mailcraft_mime::smime_enveloped(b"0\x03\x02\x01\x01").unwrap()).unwrap();
+    let with = |fields: usize| Message { headers: vec![("X-Note".into(), "a".into()); fields], ..Default::default() };
+    let kept = |fields| super::account::under_its_header(&with(fields), body.clone());
+    assert!(kept(5) != body && mailcraft_mime::is_encrypted(&kept(5).data));
+    assert!(kept(5_000) == body);
 }
 
 /// Review of #1116: sent Encrypted, and what it went as isn't handed back here (the slot was lost,
@@ -1601,7 +1624,7 @@ fn a_run_of_any_path_holds_a_message_kept_encrypted_in_the_outbox() {
     let outbox = s.mailbox.folder_of_kind(a, FolderKind::Outbox).unwrap();
     let id = s.mailbox.add_message(Message { folder: outbox, account: a, subject: "Kept".into(), sealed_draft: true, ..Default::default() }).unwrap();
     // Each entry point leaves it out on its own, before anything held it (CodeRabbit on #1116).
-    let planned = crate::sync_driver::plan_graph_mail(&s, a, true, "refresh".into());
+    let planned = crate::sync_driver::plan_graph_mail(&mut s, a, true, "refresh".into());
     assert!(matches!(&planned, Ok(crate::sync_driver::MailStart::Run(plan)) if plan.mail.sends.is_empty()), "a run without it");
     assert!(crate::cmd::graph_mail::graph_mail_request(&s, a).unwrap().sends.is_empty());
     let _ = s.send_hold_unanswered(a);
@@ -1829,6 +1852,7 @@ fn a_saved_draft_is_kept_as_the_sent_copy_only_when_it_went_clear() {
             draft: up.draft.as_ref().map(|d| mailcraft_model::sync::DraftDone { id: d.id.clone(), ..Default::default() }),
             draft_left: String::new(),
             blind_sent: Vec::new(),
+            filed_as: String::new(),
         };
         crate::cmd::graph_send::send_done(&mut s.mailbox, a, &done, Default::default(), &mut Vec::new());
         if keyed {

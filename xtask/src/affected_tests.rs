@@ -33,6 +33,20 @@ fn pr(list: &[&str]) -> Plan {
     plan("pull_request", false, Some(&files(list)), &workspace())
 }
 
+const LINUX_ONLY: &str = r#"[{"os":"ubuntu-24.04","part":"all"}]"#;
+/// A pull request's: Windows in parts.
+const NO_MACOS: &str = concat!(
+    r#"[{"os":"ubuntu-24.04","part":"all"},"#,
+    r#"{"os":"windows-latest","part":"core"},{"os":"windows-latest","part":"ui"},{"os":"windows-latest","part":"rest"}]"#
+);
+/// A push to main's or a run's by hand: nothing in parts.
+const WHOLE: &str = r#"[{"os":"ubuntu-24.04","part":"all"},{"os":"windows-latest","part":"all"}]"#;
+const ALL_OS: &str = concat!(
+    r#"[{"os":"ubuntu-24.04","part":"all"},"#,
+    r#"{"os":"macos-latest","part":"core"},{"os":"macos-latest","part":"ui"},{"os":"macos-latest","part":"rest"},"#,
+    r#"{"os":"windows-latest","part":"core"},{"os":"windows-latest","part":"ui"},{"os":"windows-latest","part":"rest"}]"#
+);
+
 fn always() -> String {
     TREE_WIDE.iter().map(|(_, t)| *t).collect::<Vec<_>>().join(" | ")
 }
@@ -120,11 +134,12 @@ fn a_missing_or_empty_diff_runs_everything() {
 fn the_label_and_every_other_event_run_everything() {
     let p = plan("pull_request", true, Some(&files(&["crates/ui-egui/src/a.rs"])), &workspace());
     assert!(p.full.as_deref().is_some_and(|r| r.contains("full-ci")));
+    assert_eq!(p.matrix(), NO_MACOS);
     for event in ["push", "schedule", "workflow_dispatch"] {
         let p = plan(event, false, None, &workspace());
         assert!(p.full.as_deref().is_some_and(|r| r.contains(event)), "{event}");
         assert_eq!(p.filter(), "");
-        assert_eq!(p.matrix(), NO_MACOS);
+        assert_eq!(p.matrix(), WHOLE);
         assert!(p.rust && p.android_app && p.android_rust, "{event}");
     }
 }

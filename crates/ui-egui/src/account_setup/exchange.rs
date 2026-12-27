@@ -318,7 +318,7 @@ impl AccountSetup {
         let job = EwsSetupJob {
             email: self.email.trim().to_string(),
             username: self.username.trim().to_string(),
-            password: if certificate_only { String::new() } else { self.password.0.clone() },
+            password: if certificate_only { String::new().into() } else { self.password.0.clone().into() },
             url,
             trusted,
             certificate_only,

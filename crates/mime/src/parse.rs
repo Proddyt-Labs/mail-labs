@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::{AUTH_AS, DIRECTIONALITY, MAX_AUTH_AS, is_results_aside};
 use crate::{Attachment, FlagStatus, Importance, Message};
 
-use crate::header::{self, Headers, parse_params};
+use crate::header::{self, Headers, Params, parse_params};
 use crate::words::{decode_words, has_words};
 use crate::{address, charset, media, transfer};
 
@@ -105,6 +105,7 @@ pub(crate) fn parse_opening(bytes: &[u8], opaque_limit: usize) -> Message {
     };
     message.body.html = walk.html;
     message.attachments = walk.attachments;
+    message.parts_cut = walk.cut;
     message
 }
 
@@ -321,6 +322,8 @@ struct Walk {
     html: Option<String>,
     attachments: Vec<Attachment>,
     parts: usize,
+    /// Parts were left unread: past [`MAX_PARTS`], or in a multipart deeper than [`MAX_DEPTH`].
+    cut: bool,
     /// Opaque signed parts opened so far, and the bytes of what they held ([`MAX_OPAQUE`],
     /// [`MAX_OPAQUE_BYTES`]).
     opaque: usize,
@@ -335,16 +338,17 @@ struct Walk {
 impl Walk {
     fn part(&mut self, headers: &Headers, body: &[u8], depth: usize, parent: Parent) {
         if self.parts >= MAX_PARTS {
+            self.cut = true;
             return;
         }
         self.parts += 1;
         let content_type = headers.get("content-type").map(parse_params).unwrap_or_default();
-        let declared = Some(content_type.value.as_str()).filter(|t| is_media_type(t));
-        // RFC 2045: a part that doesn't say what it is, is plain text.
-        let media_type = declared.unwrap_or("text/plain");
+        let declared = declared_type(&content_type);
+        let media_type = declared.unwrap_or(UNDECLARED);
 
         if let Some(subtype) = media_type.strip_prefix("multipart/") {
             if depth >= MAX_DEPTH {
+                self.cut = true;
                 return;
             }
             let Some(boundary) = content_type.get("boundary").filter(|b| !b.is_empty()) else {
@@ -357,7 +361,11 @@ impl Walk {
                 "related" => Parent::Related,
                 _ => Parent::Other,
             };
-            for piece in split_multipart(body, boundary, MAX_PARTS.saturating_sub(self.parts)) {
+            // One piece more than there is room for says whether any were left out.
+            let room = MAX_PARTS.saturating_sub(self.parts);
+            let pieces = split_multipart(body, boundary, room.saturating_add(1));
+            self.cut |= pieces.len() > room;
+            for piece in pieces.into_iter().take(room) {
                 let (part_headers, part_body) = header::split(piece, false);
                 self.part(&part_headers, part_body, depth + 1, kind);
             }
@@ -365,15 +373,14 @@ impl Walk {
         }
 
         let disposition = headers.get("content-disposition").map(parse_params).unwrap_or_default();
-        let file_name = disposition.text("filename").or_else(|| content_type.text("name")).filter(|n| !n.is_empty());
+        let file_name = file_name(&content_type, &disposition);
         let attached = disposition.value == "attachment" || file_name.is_some();
         let encoding = headers.get("content-transfer-encoding").map(|e| e.trim().to_ascii_lowercase()).unwrap_or_default();
 
         if !attached && (media_type == "text/plain" || media_type == "text/html") {
             // The line end that closes a message is not part of its text.
             let raw = if depth == 0 { body.strip_suffix(b"\r\n").or_else(|| body.strip_suffix(b"\n")).unwrap_or(body) } else { body };
-            let text = charset::decode(&decode(raw, &encoding), content_type.get("charset").unwrap_or(""));
-            let text = charset::unix_lines(text.trim_start_matches('\u{feff}'));
+            let text = shown_text(&decode(raw, &encoding), &content_type);
             if media_type == "text/html" {
                 self.add_html(text, parent)
             } else {
@@ -397,7 +404,10 @@ impl Walk {
         let data = Arc::new(decode(body, &encoding));
         // A TNEF stream (`winmail.dat`): the files Outlook wrapped in it come first, then the
         // stream itself, which keeps what of it isn't read here.
-        let tnef_type = matches!(mime.as_str(), "application/ms-tnef" | "application/vnd.ms-tnef") || name.eq_ignore_ascii_case("winmail.dat");
+        // (Never a signature's part, whatever it is called: files taken out of it would be shown as
+        // the message's, and nobody signed them, GHSA-fq73-px8r-vrp4.)
+        let tnef_type = matches!(mime.as_str(), "application/ms-tnef" | "application/vnd.ms-tnef")
+            || (name.eq_ignore_ascii_case("winmail.dat") && !crate::signed::is_signature_type(&mime));
         // Only a stream that reads takes the one place: a broken one before it (a version that
         // can't be read) doesn't keep a good one shut.
         if tnef_type && self.tnef < MAX_TNEF && data.len() <= MAX_TNEF_BYTES && mailcraft_tnef::is_tnef(&data) && self.open_tnef(&data) {
@@ -485,8 +495,27 @@ impl Walk {
     }
 }
 
+/// What a part that doesn't say what it is, is (RFC 2045 §5.2).
+const UNDECLARED: &str = "text/plain";
+
+/// The media type a part says it is of, when it says one.
+fn declared_type(content_type: &Params) -> Option<&str> {
+    Some(content_type.value.as_str()).filter(|t| is_media_type(t))
+}
+
+/// The name of the file a part is sent as, when it is given one.
+fn file_name(content_type: &Params, disposition: &Params) -> Option<String> {
+    disposition.text("filename").or_else(|| content_type.text("name")).filter(|n| !n.is_empty())
+}
+
+/// The bytes of a text part, its transfer encoding undone, as the text that is shown.
+fn shown_text(bytes: &[u8], content_type: &Params) -> String {
+    let text = charset::decode(bytes, content_type.get("charset").unwrap_or(""));
+    charset::unix_lines(text.trim_start_matches('\u{feff}'))
+}
+
 /// `type/subtype`, both there.
-fn is_media_type(t: &str) -> bool {
+pub(crate) fn is_media_type(t: &str) -> bool {
     t.split_once('/').is_some_and(|(kind, sub)| !kind.is_empty() && !sub.is_empty() && !sub.contains('/'))
 }
 

@@ -1,1 +1,0 @@
-- In a large mailbox, the window pauses about half as long each time the background chooses the next messages to download whole ([#2594](https://github.com/UCSLabs/mailcraft/issues/2594)).

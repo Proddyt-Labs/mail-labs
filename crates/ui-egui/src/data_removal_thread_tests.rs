@@ -456,7 +456,8 @@ impl SecretStore for Troubled {
         self.flagged.open();
     }
     fn take_trouble(&self) -> Option<crate::StoreTrouble> {
-        if std::thread::current().id() != self.window {
+        // (Asked before the delete too, when there is nothing to tell.)
+        if std::thread::current().id() != self.window && self.locked.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(self.frames_done.wait(Duration::from_secs(10)), "the window never had its frames");
         }
         self.locked.swap(false, std::sync::atomic::Ordering::SeqCst).then_some(crate::StoreTrouble::Locked)

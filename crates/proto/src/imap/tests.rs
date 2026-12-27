@@ -96,14 +96,37 @@ fn a_wrong_password_is_an_auth_error_that_never_shows_it() {
     assert!(!imap.is_authenticated());
     assert!(!format!("{err} {err:?} {imap:?}").contains("hunter2"));
 
-    // BAD is not about the password.
+    // BAD doesn't say that it is wrong, but it was shown and not taken (#2804).
     let mut s = Script::new("A0001 BAD what\r\n");
-    assert_eq!(Imap::resume(&mut s).login("ada", "hunter2"), Err(ProtoError::Rejected("what".into())));
+    let mut imap = Imap::resume(&mut s);
+    assert_eq!(imap.login("ada", "hunter2"), Err(ProtoError::NotSignedIn("what".into())));
+    assert!(imap.password_was_sent() && !imap.password_was_refused());
 
     // Refused before the literal went out: the password is never sent.
     let mut s = Script::new("A0001 NO no literals here\r\n");
-    assert!(matches!(Imap::resume(&mut s).login("ada", "pässwörd"), Err(ProtoError::Auth(_))));
+    assert!(matches!(Imap::resume(&mut s).login("ada", "pässwörd"), Err(ProtoError::NotSignedIn(_))));
     assert_eq!(s.sent(), "A0001 LOGIN \"ada\" {10}\r\n");
+
+    // Whatever ends LOGIN before the password's turn, it wasn't shown (#2804), and a no can't be about it.
+    for (user, replies, sent) in [
+        ("ada", "", false),
+        ("ada", "A0001 NO [AUTHENTICATIONFAILED] no\r\n", false),
+        ("ädä", "", false),
+        ("ädä", "+ go on\r\n", false),
+        ("ada", "+ go on\r\n", true),
+        ("ädä", "+ go on\r\n+ go on\r\n", true),
+    ] {
+        let mut s = Script::new(replies);
+        let mut imap = Imap::resume(&mut s);
+        assert!(imap.login(user, "pässwörd").is_err());
+        assert_eq!((imap.password_was_sent(), imap.password_was_refused()), (sent, false), "{user} {replies}");
+        assert_eq!(s.sent().contains("pässwörd"), sent, "{user} {replies}");
+    }
+    for user in ["ada", "ädä"] {
+        let mut s = Script::new(if user == "ada" { "" } else { "+ go on\r\n" });
+        let mut imap = Imap::resume(&mut s);
+        assert!(imap.login(user, "hunter2").is_err() && imap.password_was_sent(), "{user}");
+    }
 
     // Nothing at all is sent when it can't be.
     let mut s = Script::new("A0001 OK welcome\r\n");
@@ -115,7 +138,7 @@ fn a_wrong_password_is_an_auth_error_that_never_shows_it() {
 fn no_password_for_a_server_that_disabled_login() {
     let mut s = Script::new("* OK [CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED] ready\r\nA0001 OK welcome\r\n");
     let mut imap = Imap::connect(&mut s).unwrap();
-    assert!(matches!(imap.login("ada", "hunter2"), Err(ProtoError::Auth(_))));
+    assert!(matches!(imap.login("ada", "hunter2"), Err(ProtoError::SignInBusy(_))));
     assert_eq!(s.sent(), "");
 }
 

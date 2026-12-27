@@ -92,14 +92,14 @@ fn fetch_bench() {
         let none = HashSet::new();
         let one: HashSet<(Id, String)> = [(account, "gone".to_string())].into_iter().collect();
         let queue = median_ms(|| {
-            std::hint::black_box(fetch_queue_passing_over(&mb, account, 25, NOW, &none));
+            std::hint::black_box(fetch_queue_passing_over(&mb, account, 25, NOW, &none, None));
         });
         let passing = median_ms(|| {
-            std::hint::black_box(fetch_queue_passing_over(&mb, account, 25, NOW, &one));
+            std::hint::black_box(fetch_queue_passing_over(&mb, account, 25, NOW, &one, None));
         });
         // (Without the walk for messages being moved out, which #2596 makes cheap.)
         let of_account = median_ms(|| {
-            std::hint::black_box(fetch_queue_of_account(&mb, account, 25, NOW, &|_| false));
+            std::hint::black_box(fetch_queue_of_account(&mb, account, 25, NOW, &|_| false, None));
         });
         let window = median_ms(|| {
             std::hint::black_box(OfflineWindow::of(&mb, NOW));

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b16cd6c58d525433633f758dd762998d284f04e8c94bb975ac293465438fbb7d # shrinks to inline = false, at_lines = true, puts = [(Index(12707757028555468892), "Content-Disposition: attachment; filename=\"Mallory.txt\"\r\n")]

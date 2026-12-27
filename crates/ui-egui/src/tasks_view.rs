@@ -40,6 +40,15 @@ const TITLE_X: f32 = 44.0;
 const LABEL_W: f32 = 112.0;
 /// Characters of notes the details pane lays out; longer notes end with an ellipsis.
 const NOTES_MAX: usize = 20_000;
+/// The narrowest and widest the pane at the window's left is ([`crate::nav::side_panel`]).
+pub(crate) const SIDE_MIN: f32 = 160.0;
+const SIDE_MOST: f32 = 420.0;
+/// The narrowest a task's details are, and the width they open with when there is room.
+pub(crate) const DETAILS_MIN: f32 = 260.0;
+const DETAILS_W: f32 = 340.0;
+/// The room the list keeps beside a task's details, for its titles: in a small window the pane at
+/// the left gives way first, then the details.
+pub(crate) const LIST_MIN: f32 = 320.0;
 /// The widest the account beside a row's title gets.
 const PLACE_W: f32 = 200.0;
 
@@ -52,16 +61,27 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
     let lists = lists(app, ui.ctx());
     filter_pane(app, ui, &lists.counts);
     let frame = egui::Frame::NONE.fill(t.surface).stroke(Stroke::new(1.0, t.border));
+    // The pane at the window's right edge has the rounded corners: the details when they are shown.
+    let mut details_shown = None;
     if let Some(task) = app.session.sel.task.and_then(|id| app.session.mailbox.tasks.get(&id).cloned()) {
-        let max = (ui.available_width() - 320.0).max(260.0);
-        egui::Panel::right("task_details")
-            .default_size(340.0f32.min(max))
-            .size_range(260.0..=max)
+        let max = (ui.available_width() - LIST_MIN).max(DETAILS_MIN);
+        let shown = egui::Panel::right("task_details")
+            .default_size(DETAILS_W.min(max))
+            .size_range(DETAILS_MIN..=max)
             .resizable(true)
-            .frame(frame)
+            .frame(
+                frame
+                    .corner_radius(crate::nav::right_corner(true))
+                    .inner_margin(egui::Margin { bottom: crate::nav::SHEET_CORNER as i8, ..Default::default() }),
+            )
             .show(ui, |ui| details(app, ui, &task));
+        app.hit.add("taskDetails", task.id, shown.response.rect);
+        details_shown = Some(shown.response.rect);
     }
-    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.surface)).show(ui, |ui| list(app, ui, &lists));
+    // (The list's own corners are square beside the details.)
+    let central = if details_shown.is_some() { egui::Frame::NONE.fill(t.surface) } else { crate::nav::right_frame(&t, true) };
+    let list_shown = egui::CentralPanel::default().frame(central).show(ui, |ui| list(app, ui, &lists));
+    crate::nav::sheet_right(ui.painter(), details_shown.unwrap_or(list_shown.response.rect), &t, true);
 }
 
 // ---- grouping ----
@@ -364,9 +384,18 @@ fn open_message(app: &mut MailApp, id: Id) {
 
 fn filter_pane(app: &mut MailApp, ui: &mut Ui, counts: &[usize; 5]) {
     let t = Tokens::get(ui.ctx());
-    let frame = egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border));
-    egui::Panel::left("task_filters").default_size(200.0).size_range(160.0..=320.0).resizable(true).frame(frame).show(ui, |ui| {
-        crate::nav::module_foot(app, ui);
+    crate::nav::restore_side_width(app, ui);
+    // Beside a task's details the list keeps room for its titles: in a small window this pane
+    // gives way first, before the details (the owner's width stays theirs, and comes back with
+    // more room).
+    let panel = crate::nav::side_panel(app);
+    let panel = if app.session.sel.task.is_some() {
+        panel.size_range(SIDE_MIN..=(ui.available_width() - DETAILS_W - LIST_MIN).clamp(SIDE_MIN, SIDE_MOST))
+    } else {
+        panel
+    };
+    let side = panel.show_separator_line(t.pane_rule).frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
+        crate::nav::left_sheet(app, ui, &t, t.panel);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(6.0);
         widgets::pane_heading(ui, tl!("My Tasks"));
@@ -398,6 +427,7 @@ fn filter_pane(app: &mut MailApp, ui: &mut Ui, counts: &[usize; 5]) {
             }
         }
     });
+    crate::nav::keep_side_width(app, ui, side.response.rect);
 }
 
 /// A row of the pane on the left: an icon, a name, and a count on the right (red when `warn`).

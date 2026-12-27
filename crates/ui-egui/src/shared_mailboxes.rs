@@ -104,7 +104,7 @@ impl MailApp {
         let ask = GraphRequest {
             account: mailbox,
             oauth: self.effective_oauth(oauth),
-            refresh,
+            refresh: refresh.to_string(),
             // (Renewed for the run, with what reading a shared mailbox takes.)
             access: String::new(),
             outbox: Vec::new(),
@@ -145,6 +145,7 @@ impl MailApp {
         }
         self.sync_run = Some((account, None, false, quiet));
         self.graph_rx = Some((account, quiet, false, opening, rx));
+        self.note_job_sign_in(crate::jobs::JobKind::Graph, account);
         self.session.sync_status = tl!("Sending and receiving…").to_string();
         Ok(json!({"started": true, "account": account, "graph": true, "shared": true}))
     }

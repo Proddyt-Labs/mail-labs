@@ -1,1 +1,0 @@
-| 2026-12-18 | #2594: in a large mailbox the background fetch chooses its next batch with cheap tests per message (the Outboxes found once, the ids passed over asked without a copy of each message's, the window's date asked first): about half the time on the window's thread, 107 ms to 55 ms for 212,000 messages, and the same batch as before |

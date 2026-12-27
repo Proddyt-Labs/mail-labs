@@ -23,7 +23,7 @@ pub fn check_calendar_in(request: CalendarCheckRequest, zone: &str, offset_at: &
     if access.is_empty() {
         match oauth::refresh_graph(&request.oauth, &request.refresh) {
             Ok(got) => {
-                access = got.tokens.access.clone();
+                access = got.tokens.access.to_string();
                 out.tokens = Some(got.tokens);
             }
             Err(e) => {
@@ -54,7 +54,7 @@ pub fn free_busy(request: FreeBusyRequest) -> FreeBusyResult {
     if access.is_empty() {
         match oauth::refresh_graph(&request.oauth, &request.refresh) {
             Ok(got) => {
-                access = got.tokens.access.clone();
+                access = got.tokens.access.to_string();
                 out.tokens = Some(got.tokens);
             }
             Err(e) => {

@@ -619,7 +619,14 @@ fn a_reminder_follows_a_sent_message_whose_copy_the_server_files_itself() {
         let sent_at = NOON + DAY;
         // (Sent clear, as the run asked for records it: `graph_send::note_sends`.)
         w.s.mailbox.message_mut(id).unwrap().sent_clear = kind == Ews;
-        let done = SendDone { message: id, outcome: SendOutcome::Sent, draft: None, draft_left: String::new(), blind_sent: Vec::new() };
+        let done = SendDone {
+            message: id,
+            outcome: SendOutcome::Sent,
+            draft: None,
+            draft_left: String::new(),
+            blind_sent: Vec::new(),
+            filed_as: String::new(),
+        };
         super::graph_send::send_done_at(
             &mut w.s.mailbox,
             w.account,

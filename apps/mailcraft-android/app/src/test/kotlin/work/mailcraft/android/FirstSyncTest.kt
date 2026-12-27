@@ -19,7 +19,7 @@ import uniffi.mailcraft_mobile.SyncAnswer
 /** Signs in to account 7 (an invented address) as soon as it is asked, or fails as told. */
 private class SigningIn(
     var result: SignInResult = SignInResult.SignedIn(7u, "ada@example.org", "Ada Example"),
-) : AccountsApi {
+) : NoMailApi() {
     val kept = mutableListOf<KeepChoice>()
 
     /** What happens while the sign-in runs (the window reading the list again). */
@@ -93,6 +93,7 @@ class FirstSyncTest {
 
     private fun addAccount(keep: (AccountActions) -> Unit = {}) {
         val actions = hub.controller.actions()
+        actions.onMicrosoft()
         actions.onEmail("ada@example.org")
         keep(actions)
         actions.onSignIn()
@@ -172,6 +173,7 @@ class FirstSyncTest {
             },
         )
         val actions = hub.controller.actions()
+        actions.onMicrosoft()
         actions.onEmail("ada@example.org")
         actions.onSignIn()
         // The first ask was refused; nothing is left asked for to start later by itself.
@@ -319,6 +321,7 @@ class FirstSyncTest {
             },
         )
         val actions = hub.controller.actions()
+        actions.onMicrosoft()
         actions.onEmail("ada@example.org")
         actions.onSignIn()
         assertTrue(rounds.isEmpty())

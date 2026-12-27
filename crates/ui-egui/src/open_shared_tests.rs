@@ -77,7 +77,8 @@ fn listed(owner: Id, calendars: Vec<RemoteCalendar>, refused: Vec<OpenedRefusal>
 /// Start the account's next calendar job and take in its answer.
 fn job(app: &mut MailApp) {
     // (A job that brought no events counts as a failure, which waits: not what these look at.)
-    app.session.driver.calendar.book.forget_all_failures();
+    let accounts: Vec<Id> = app.session.mailbox.accounts.iter().map(|a| a.id).collect();
+    accounts.iter().for_each(|id| app.session.driver.calendar.book.forget_failures(*id));
     assert!(app.calendar_tick_at(true, 1.0e9), "a calendar job was started");
     app.poll_calendar();
 }
@@ -222,7 +223,7 @@ fn a_person_the_server_lists_as_well_is_offered_for_removal_once() {
         ..Default::default()
     };
     answers.lock().unwrap().push_back(listed(owner, vec![main_calendar(), cy_calendar(), server_has_it.clone()], vec![]));
-    app.session.driver.calendar.book.forget_all_checked();
+    app.session.driver.calendar.book.forget_checked(owner);
     app.session.driver.calendar.checked.remove(&owner);
     job(&mut app);
     let Some(crate::dialogs::Dialog::Confirm { command, params, ask }) = &app.dialog else { panic!("offered") };
@@ -281,7 +282,7 @@ fn ops_copy() -> RemoteCalendar {
 /// The account's list comes again with the next job.
 fn list_again(app: &mut MailApp, owner: Id, answers: &Answers, calendars: Vec<RemoteCalendar>) {
     answers.lock().unwrap().push_back(listed(owner, calendars, vec![]));
-    app.session.driver.calendar.book.forget_all_checked();
+    app.session.driver.calendar.book.forget_checked(owner);
     app.session.driver.calendar.checked.remove(&owner);
     job(app);
 }

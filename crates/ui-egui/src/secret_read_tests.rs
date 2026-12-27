@@ -93,7 +93,7 @@ fn window(store: &Locked) -> (MailApp, Id, Id, Seen) {
     let seen = Seen::default();
     let note = seen.clone();
     a.services.sync = Some(Box::new(move |req: SyncRequest| {
-        note.lock().unwrap().push(req.password.clone());
+        note.lock().unwrap().push(req.password.to_string());
         let (tx, rx) = mpsc::channel();
         tx.send(SyncResult { account: req.account.id, ..Default::default() }).unwrap();
         rx

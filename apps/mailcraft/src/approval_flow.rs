@@ -284,7 +284,7 @@ fn organisation() -> (MailApp, mailcraft_model::Id, Arc<Mutex<Microsoft>>) {
     app.services.admin_consent_link = Some(Box::new(|oauth, tenant| mailcraft_net::oauth::admin_consent_url(oauth, tenant).ok()));
     let seen = microsoft.clone();
     app.services.sync = Some(Box::new(move |request: SyncRequest| {
-        seen.lock().unwrap().syncs.push(request.access_token.clone());
+        seen.lock().unwrap().syncs.push(request.access_token.to_string());
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = tx.send(SyncResult { account: request.account.id, ..Default::default() });
         rx

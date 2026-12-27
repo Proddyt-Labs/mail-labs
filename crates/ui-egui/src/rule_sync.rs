@@ -103,7 +103,7 @@ impl MailApp {
         self.rules_ask_tick();
         let facts = RulesFacts { reachable: self.services.graph_rules.is_some(), running: self.rules.rx.is_some(), busy: self.job_busy() };
         let tokens = &self.tokens;
-        let due = self.session.rules_due(&facts, |account| tokens.get(&account).map(|t| t.refresh.clone()), now);
+        let due = self.session.rules_due(&facts, |account| tokens.get(&account).map(|t| t.refresh.to_string()), now);
         for plan in due {
             if self.start_rules_job(plan.account, plan.writes, now) {
                 return true;
@@ -150,7 +150,14 @@ impl MailApp {
             .collect();
         let given = fingerprint(&refresh);
         let sent = upload.clone();
-        let job = RulesJob { account: owner, oauth: self.effective_oauth(oauth), refresh, upload, folders, cancel: Default::default() };
+        let job = RulesJob {
+            account: owner,
+            oauth: self.effective_oauth(oauth),
+            refresh: refresh.to_string(),
+            upload,
+            folders,
+            cancel: Default::default(),
+        };
         let Some(graph) = self.services.graph_rules.as_ref().filter(|_| !self.offline()) else { return false };
         let rx = graph(job);
         // What goes to be made is not sent again until an answer, or the server's rules read
@@ -158,6 +165,7 @@ impl MailApp {
         rules_remote::mark_sent(&mut self.session, &sent);
         self.rules.sending = sent;
         self.rules.rx = Some((account, now, given, rx));
+        self.note_job_sign_in(crate::jobs::JobKind::Rules, account);
         self.rules.opening = self.session.openings();
         self.session.rules_started(account, now);
         true
@@ -168,7 +176,7 @@ impl MailApp {
     pub fn poll_rules(&mut self) {
         let Some((account, started, given, rx)) = &self.rules.rx else { return };
         let (account, started, given) = (*account, *started, *given);
-        let (result, ended_early) = match rx.try_recv() {
+        let (mut result, ended_early) = match rx.try_recv() {
             Ok(result) => (result, false),
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -190,6 +198,11 @@ impl MailApp {
         if !ended_early {
             let told = result.uploaded.as_ref().map_or(&[][..], |u| u.outcomes.as_slice());
             rules_remote::not_sent(&mut self.session, &sending, told);
+        }
+        // Only for the sign-in the job was started with (GHSA-m8gv-9w82-whgj): else the tokens go
+        // before anything looks at them, so that no renewal is counted that wasn't kept.
+        if !self.job_sign_in_held(crate::jobs::JobKind::Rules, account) {
+            result.tokens = None;
         }
         let mut errors = result.errors;
         if let Some(tokens) = &result.tokens

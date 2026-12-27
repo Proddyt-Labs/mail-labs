@@ -1,1 +1,0 @@
-| 2026-12-18 | #2594: the status bar's note of delayed mail reads the Outboxes' own messages from the folders' counts instead of walking every message each second: 9 ms to 0.02 ms in 212,000 messages, the same note |

@@ -654,6 +654,12 @@ msgid "A certificate or key to sign with is chosen"
 msgstr "Ki van választva az aláíráshoz használt tanúsítvány vagy kulcs"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "A change of this mailbox's encryption left these files and folders beside it:"
+msgstr "A postafiók titkosításának módosítása ezeket a fájlokat és mappákat hagyta mellette:"
+
+#. interface
 #: crates/ui-egui/src/dav_settings.rs
 #, fuzzy
 msgid "A change still waiting to be sent to the previous calendar server is lost: {titles}."
@@ -937,11 +943,11 @@ msgstr "Egy weben lévő kép elárulja a feladójának, hogy megnyitotta az üz
 msgid "A picture you asked for is kept for a month, so that reading the message again doesn't ask its sender's server again. Nothing kept is ever run, and it is checked like a new download before it is shown."
 msgstr "Egy kép, amit kértél, egy hónapig megmarad, így az üzenet olvasása nem teszi szükségessé a feladó szerverét. Semmi sem futtatható, és úgy van beállítva, mint egy új letöltés, mielőtt megjelenik."
 
-#. interface
-#: crates/ui-egui/src/account_setup.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountSetup.kt crates/ui-egui/src/account_setup.rs
 #, fuzzy
 msgid "A port is a number from 1 to 65535"
-msgstr "A kikötő 1-65535"
+msgstr "A port 1 és 65535 közötti szám"
 
 #. interface
 #: crates/ui-egui/src/attachment_preview.rs
@@ -1064,10 +1070,22 @@ msgid "A text signature file is at most 10,000 characters."
 msgstr "A szöveges aláírásfájl legfeljebb 10 000 karakter lehet."
 
 #. interface
+#: crates/ui-egui/src/account_setup.rs
+#, fuzzy
+msgid "A time zone of its own"
+msgstr "Saját időzóna"
+
+#. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "A web address, an email address, a phone number (tel:) or another address such as ms-settings:network-vpn. With nothing selected, the address is put in as it is."
 msgstr "Webcím, e-mail cím, telefonszám (tel:) vagy más cím, mint például ms-beállítások:network-vpn. A semmi sem válogatott, a cím kerül be, mint van."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "A whole part of the mailbox's content isn't here: its folder, or a file that holds the headers of many messages. Most often a disk or share isn't connected, or the folder is still being copied. Nothing was changed yet."
+msgstr "A postafiók tartalmának egy egész része hiányzik: a mappája, vagy egy fájl, amely sok üzenet fejlécét tartalmazza. Legtöbbször egy lemez vagy megosztás nincs csatlakoztatva, vagy a mappa másolása még tart. Még semmi sem változott."
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -1327,12 +1345,6 @@ msgstr "Táblázatoszlop hozzáadása"
 msgid "Add Table Row"
 msgstr "Táblázatsor hozzáadása"
 
-#. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt
-#, fuzzy
-msgid "Add a Microsoft account to read your mail here."
-msgstr "Adjon hozzá egy Microsoft-fiókot, hogy itt olvashassa a leveleit."
-
 #. interface
 #: crates/ui-egui/src/compose/editor.rs
 #, fuzzy
@@ -1434,6 +1446,12 @@ msgstr "Fiók hozzáadása"
 #, fuzzy
 msgid "Add an account first"
 msgstr "Előbb adjon hozzá egy fiókot"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt
+#, fuzzy
+msgid "Add an account to read your mail here."
+msgstr "Adjon hozzá egy fiókot, hogy itt olvashassa a leveleit."
 
 #. interface
 #: crates/ui-egui/src/account_setup.rs
@@ -1694,6 +1712,12 @@ msgstr "Napirend"
 #, fuzzy
 msgid "Agree to the addresses outside your identity provider's domain, or enter others"
 msgstr "Fogadja el az identitásszolgáltató tartományán kívüli címeket, vagy adjon meg másokat"
+
+#. interface
+#: crates/ui-egui/src/alerts.rs
+#, fuzzy
+msgid "Alerts say only that mail arrived or a reminder is due. For a shared screen, or alerts shown while the computer is locked."
+msgstr "Az értesítések csak annyit közölnek, hogy levél érkezett, vagy hogy egy emlékeztető esedékes. Megosztott képernyőhöz, vagy ha az értesítések a számítógép zárolt állapotában is megjelennek."
 
 #. ribbon
 #: crates/ui-egui/src/ribbon.rs
@@ -2080,6 +2104,12 @@ msgid "An authority on the way to a trusted one doesn't allow the certificate to
 msgstr "Egy megbízható személyhez vezető út nem teszi lehetővé, hogy a tanúsítványt így használják."
 
 #. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "An encrypted mailbox was kept here, and the file in its place isn't encrypted, or is gone."
+msgstr "Itt egy titkosított postafiók volt, és a helyén lévő fájl nincs titkosítva, vagy hiányzik."
+
+#. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "An https:// or webcal:// address. Nothing is read until you press Subscribe. The calendar is listed under Other Calendars, read-only, and brought up to date from the web every hour and when you press Send/Receive; you can choose another time in File › Info. Its address is asked for over an encrypted connection, with nothing that says who you are. A private address holds a secret: it is kept like a password, in your system's credential store when you let MailCraft remember sign-ins, and otherwise until you quit."
@@ -2150,6 +2180,12 @@ msgid "Another MailCraft tab keeps the mailbox stored in this browser, or that i
 msgstr "Egy másik MailCraft-lap kezeli az ebben a böngészőben tárolt postafiókot, vagy ez még nem ismert: a másik postafiók nem mentődik ide. Amint ez a lap megteheti, csak A tárolt postafiók cseréje írja végleg a tárolt fölé."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Another mailbox was opened meanwhile, so nothing was changed. Start again for the mailbox you want."
+msgstr "Időközben egy másik postafiók nyílt meg, ezért semmi sem változott. Kezdje újra annál a postafióknál, amelyiknél szeretné."
+
+#. interface
 #: crates/ui-egui/src/import_pst.rs
 #, fuzzy
 msgid "Another mailbox was opened: the import stopped."
@@ -2202,6 +2238,12 @@ msgstr "Válaszoljon a meghívóra, és megkérdezem, hogy elmondja-e a szervez�
 #, fuzzy
 msgid "Any other mail server"
 msgstr "Más levelezési kiszolgáló"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Any provider that offers IMAP. You sign in with a password, or with an app password where the provider asks for one."
+msgstr "Bármely szolgáltató, amely kínál IMAP-ot. Jelszóval jelentkezik be, vagy alkalmazásjelszóval, ha a szolgáltató azt kér."
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -2602,6 +2644,12 @@ msgid "Ask once more for the pictures that couldn't be downloaded."
 msgstr "Kérd meg még egyszer azokat a képeket, amiket nem lehet letölteni."
 
 #. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Ask the Credential Store Again"
+msgstr "A hitelesítőadat-tároló ismételt lekérdezése"
+
+#. interface
 #: crates/ui-egui/src/reading/invitation.rs
 #, fuzzy
 msgid "Ask the account's server for the calendar round this meeting now."
@@ -2666,6 +2714,12 @@ msgstr "Ha megkérdezzük a szervert, mikor mindenki szabad…"
 #, fuzzy
 msgid "Asking the server…"
 msgstr "A szerver megkérdezése…"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Asking the system's credential store…"
+msgstr "A rendszer hitelesítőadat-tárolójának lekérdezése…"
 
 #. interface
 #: crates/ui-egui/src/account_setup/exchange.rs
@@ -3420,6 +3474,12 @@ msgstr "Naptárak és névjegyek másik kiszolgálóról: nincs beállítva"
 #. interface
 #: crates/ui-egui/src/dav_settings.rs
 #, fuzzy
+msgid "Calendars and contacts wait until the mail server accepts the password they share with it."
+msgstr "A naptárak és a névjegyek arra várnak, hogy a levelezőkiszolgáló elfogadja a vele közös jelszót."
+
+#. interface
+#: crates/ui-egui/src/dav_settings.rs
+#, fuzzy
 msgid "Calendars and contacts: not set up"
 msgstr "Naptárak és névjegyek: nincs beállítva"
 
@@ -3544,7 +3604,7 @@ msgid "Can't sign"
 msgstr "Nem tudom aláírni."
 
 #. android, interface
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MovePerson.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/PersonEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/help.rs crates/ui-egui/src/chrome.rs crates/ui-egui/src/close_to_tray.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/encryption.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/gnome_accounts.rs crates/ui-egui/src/import_pst.rs crates/ui-egui/src/import_tree.rs crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/printing.rs crates/ui-egui/src/report_problem.rs crates/ui-egui/src/security.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MovePerson.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/PersonEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/help.rs crates/ui-egui/src/chrome.rs crates/ui-egui/src/close_to_tray.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/encryption.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/gnome_accounts.rs crates/ui-egui/src/import_pst.rs crates/ui-egui/src/import_tree.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/printing.rs crates/ui-egui/src/report_problem.rs crates/ui-egui/src/security.rs
 #, fuzzy
 msgid "Cancel"
 msgstr "Mégse"
@@ -3606,6 +3666,12 @@ msgstr "Bejelentkezés törlése"
 #, fuzzy
 msgid "Cancel This Meeting?"
 msgstr "Lemondani ezt a találkozót?"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Cancel, bring it back and try again. Only if you know that it is gone for good, go on: you are asked once more."
+msgstr "Kattintson a Mégse gombra, állítsa vissza, és próbálja újra. Csak akkor folytassa, ha tudja, hogy végleg elveszett: a program még egyszer rákérdez."
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -3860,6 +3926,12 @@ msgstr "A fiókbeállítások módosítása"
 msgid "Change email address"
 msgstr "e-mail cím módosítása"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Change password"
+msgstr "Jelszó módosítása"
+
 #. interface
 #: crates/ui-egui/src/widgets.rs
 #, fuzzy
@@ -3871,6 +3943,12 @@ msgstr "A szín megváltoztatása"
 #, fuzzy
 msgid "Change the name the folder pane shows for this shared mailbox, and its colour"
 msgstr "A név módosítása a mappában található panelek szerint a megosztott postafiókban, és annak színe"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Change the server settings"
+msgstr "A kiszolgálók beállításainak módosítása"
 
 #. interface
 #: crates/ui-egui/src/backstage.rs
@@ -4393,7 +4471,7 @@ msgid "Clock"
 msgstr "Óra"
 
 #. android, interface, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/IncomingLayers.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/find_replace.rs crates/ui-egui/src/folder_properties.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/import_pst.rs crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/merge_contacts.rs crates/ui-egui/src/reminders.rs crates/ui-egui/src/report_problem.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/senders.rs crates/ui-egui/src/spelling_dialog.rs crates/ui-egui/src/symbol.rs crates/ui-egui/src/sync_panel.rs crates/ui-egui/src/tasks_view.rs crates/ui-egui/src/view_source.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/IncomingLayers.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/find_replace.rs crates/ui-egui/src/folder_properties.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/import_pst.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/merge_contacts.rs crates/ui-egui/src/reminders.rs crates/ui-egui/src/report_problem.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/senders.rs crates/ui-egui/src/spelling_dialog.rs crates/ui-egui/src/symbol.rs crates/ui-egui/src/sync_panel.rs crates/ui-egui/src/tasks_view.rs crates/ui-egui/src/view_source.rs
 #, fuzzy
 msgid "Close"
 msgstr "Bezárás"
@@ -4713,10 +4791,16 @@ msgid "Contacts that stay where they were, because they weren't moved to the ser
 msgstr "A helyükön maradó névjegyek, mert még nem lettek áthelyezve a kiszolgálóra: {n}."
 
 #. android, interface
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/opening.rs crates/ui-egui/src/server_sync.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/opening.rs crates/ui-egui/src/server_sync.rs
 #, fuzzy
 msgid "Continue"
 msgstr "Folytassa"
+
+#. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Continue Without It"
+msgstr "Folytatás nélküle"
 
 #. interface
 #: crates/ui-egui/src/reading.rs
@@ -4773,7 +4857,7 @@ msgid "Copies a short message with the address of Microsoft's page where an admi
 msgstr "Kimásol egy rövid üzenetet annak a Microsoft-oldalnak a címével, ahol a rendszergazda az egész szervezet számára jóváhagyhatja a MailCraft használatát. A másolás nem küld üzenetet. A szöveget e-mailbe vagy csevegésbe illesztheti."
 
 #. command label, interface, name, ribbon
-#: crates/engine/src/cmd/format.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/menubar.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/view_source.rs
+#: crates/engine/src/cmd/format.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/menubar.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/view_source.rs
 #, fuzzy
 msgid "Copy"
 msgstr "Másolás"
@@ -5148,8 +5232,8 @@ msgstr "Nem tudtam elküldeni a \"{subject}\"-t: {error}"
 msgid "Couldn't send '{subject}': {why}. It is held in the Outbox."
 msgstr "A(z) „{subject}” üzenet nem küldhető el. Ok: {why}. Az üzenet a Postázandó üzenetek mappában marad."
 
-#. why a mail server couldn't be used
-#: crates/net/src/sync.rs
+#. what a command says, why a mail server couldn't be used
+#: crates/mobile/src/mail_accounts.rs crates/net/src/sync.rs
 #, fuzzy
 msgid "Couldn't send mail"
 msgstr "Nem tudtam levelet küldeni."
@@ -5325,6 +5409,12 @@ msgstr "Az adatforgalom-csökkentő be van kapcsolva, ezért a képek megvárjá
 #. interface
 #: crates/ui-egui/src/data_removal.rs
 #, fuzzy
+msgid "Data in this browser"
+msgstr "Adatok ebben a böngészőben"
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
 msgid "Data on this computer"
 msgstr "Adatok a számítógépről"
 
@@ -5489,7 +5579,7 @@ msgid "Delayed until {when}"
 msgstr "Késleltetve eddig: {when}"
 
 #. android, command label, interface, name, ribbon, ribbon location
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingToolbar.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/junk.rs crates/engine/src/cmd/mail.rs crates/engine/src/cmd/people.rs crates/engine/src/cmd/tasks.rs crates/ui-egui/src/agent_gate.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/people_view.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/signatures.rs crates/ui-egui/src/swipe.rs crates/ui-egui/src/tasks_view.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingToolbar.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/junk.rs crates/engine/src/cmd/mail.rs crates/engine/src/cmd/people.rs crates/engine/src/cmd/tasks.rs crates/ui-egui/src/agent_gate.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/people_view.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/signatures.rs crates/ui-egui/src/swipe.rs crates/ui-egui/src/tasks_view.rs
 #, fuzzy
 msgid "Delete"
 msgstr "Törlés"
@@ -5550,8 +5640,8 @@ msgstr "A megkeresések törlése a válaszadás után"
 msgid "Delete My Copy"
 msgstr "A másolat törlése"
 
-#. command label, interface, ribbon
-#: crates/engine/src/cmd/mail.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
+#. android, command label, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt crates/engine/src/cmd/mail.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Delete Permanently"
 msgstr "Végleges törlés"
@@ -6060,6 +6150,12 @@ msgstr "Üzenetek letöltése teljes"
 msgid "Download Pictures"
 msgstr "Képek letöltése"
 
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Download Pictures Without Encryption"
+msgstr "Képek letöltése titkosítás nélkül"
+
 #. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
@@ -6083,6 +6179,12 @@ msgstr "Képek automatikus letöltése a Mail-ben"
 #, fuzzy
 msgid "Download Pictures in Mail from Contacts"
 msgstr "Képek letöltése a névjegyekről érkező levelekben"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Download Without Encryption"
+msgstr "Letöltés titkosítás nélkül"
 
 #. command label
 #: crates/engine/src/cmd/zimbra_mail.rs
@@ -6167,6 +6269,18 @@ msgstr "A levél érkezéskori bájtjainak újbóli letöltése"
 #, fuzzy
 msgid "Download the bytes this message came as again, to check its Digital signature"
 msgstr "Töltse le a bájtokat, ez az üzenet ismét jött, hogy ellenőrizze a digitális aláírás"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Download without encryption"
+msgstr "Letöltés titkosítás nélkül"
+
+#. interface
+#: crates/ui-egui/src/reading/remote.rs
+#, fuzzy
+msgid "Download without encryption…"
+msgstr "Letöltés titkosítás nélkül…"
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/PicturesSettings.kt
@@ -6542,8 +6656,8 @@ msgstr "e-mail naptár"
 msgid "Email Message"
 msgstr "E-mail"
 
-#. interface
-#: crates/ui-egui/src/account_setup.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup.rs
 #, fuzzy
 msgid "Email address"
 msgstr "e-mail cím"
@@ -6605,10 +6719,22 @@ msgid "Enable Rule"
 msgstr "Szabályok engedélyezése"
 
 #. command label, interface, ribbon, ribbon location
-#: crates/engine/src/cmd/encrypting.rs crates/engine/src/cmd/signing.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/ribbon.rs
+#: crates/engine/src/cmd/encrypting.rs crates/engine/src/cmd/signing.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Encrypt"
 msgstr "Titkosítás"
+
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Encrypt This Mailbox"
+msgstr "A postafiók titkosítása"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Encrypt This Mailbox…"
+msgstr "A postafiók titkosítása…"
 
 #. interface
 #: crates/ui-egui/src/encryption.rs
@@ -6636,8 +6762,14 @@ msgid_plural "Encrypted at Send to {n} recipients and you"
 msgstr[0] "Küldéskor titkosítva {n} címzettnek és Önnek"
 msgstr[1] "Küldéskor titkosítva {n} címzettnek és Önnek"
 
-#. command label
-#: crates/engine/src/cmd/encrypting.rs
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Encrypting the mailbox…"
+msgstr "A postafiók titkosítása folyamatban…"
+
+#. command label, interface
+#: crates/engine/src/cmd/encrypting.rs crates/ui-egui/src/mailbox_encryption.rs
 #, fuzzy
 msgid "Encryption"
 msgstr "Titkosítás"
@@ -6867,6 +6999,12 @@ msgid "Everything else is gone. MailCraft quits when you close this."
 msgstr "A többi eltűnt, és a MailCraft kiszáll, ha ezt lezárod."
 
 #. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "Everything else is gone. MailCraft starts again when you close this."
+msgstr "Minden más eltűnt. A MailCraft újraindul, amikor ezt bezárja."
+
+#. interface
 #: crates/ui-egui/src/backstage.rs
 #, fuzzy
 msgid "Everything here in one .mailcraft file"
@@ -6877,6 +7015,12 @@ msgstr "Minden adat egyetlen .mailcraft fájlban"
 #, fuzzy
 msgid "Everything in \"{folder}\" will be permanently deleted."
 msgstr "A \"{folder}\" minden részletét véglegesen törölni fogjuk."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Everything is written again and read back before the mailbox is switched to it. If the computer stops meanwhile, the mailbox stays whole."
+msgstr "A program mindent újra kiír és ellenőrzésül visszaolvas, mielőtt a postafiók átállna rá. Ha a számítógép közben leáll, a postafiók ép marad."
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/SettingsPages.kt
@@ -7118,6 +7262,42 @@ msgstr "Fájlaláírás"
 msgid "File:"
 msgstr "Fájl:"
 
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Files Left by a Change of Encryption"
+msgstr "Titkosításmódosításból maradt fájlok"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Files from a change of its encryption are still beside it, and don't fit the mailbox file there is now: the file may have been replaced, or changed on another computer. They may hold the only copy of some mail:"
+msgstr "A titkosítás módosításából származó fájlok még a postafiók mellett vannak, és nem illenek a mostani fájljához: lehet, hogy azt kicserélték, vagy egy másik számítógépen módosították. Egyes levelek egyetlen példányát tartalmazhatják:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Files from a change of its encryption are still beside it, and may hold mail that isn't encrypted:"
+msgstr "A titkosítás módosításából származó fájlok még a postafiók mellett vannak, és titkosítatlan leveleket tartalmazhatnak:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Files from a change of its encryption are still beside it:"
+msgstr "A titkosítás módosításából származó fájlok még a postafiók mellett vannak:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Files from a change of the mailbox's encryption are still beside it: see File › Info."
+msgstr "A titkosítás módosításából származó fájlok még a postafiók mellett vannak: lásd Fájl › Információ."
+
+#. interface
+#: crates/ui-egui/src/attached_files.rs
+#, fuzzy
+msgid "Files in This Message"
+msgstr "Fájlok ebben az üzenetben"
+
 #. interface
 #: crates/ui-egui/src/reading.rs
 #, fuzzy
@@ -7129,6 +7309,12 @@ msgstr "A titkosított levelek fájljai még nem nyithatók meg vagy menthetők"
 #, fuzzy
 msgid "Files like this can carry macros, which run as programs do. Open it only if you know who sent it and expect it."
 msgstr "Az ilyen fájlok makrókat hordozhatnak, amik programként futnak. Csak akkor nyissa ki, ha tudja, ki küldte és számít rá."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Files written for the change couldn't be removed again, and may hold mail that isn't encrypted. Close what may be using them (a backup, a virus scanner), then remove them in File › Info."
+msgstr "A módosításhoz írt fájlokat nem lehetett újra eltávolítani, és titkosítatlan leveleket tartalmazhatnak. Zárja be, ami használhatja őket (biztonsági mentés, víruskereső), majd távolítsa el őket itt: Fájl › Információ."
 
 #. android, ribbon
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListBar.kt crates/ui-egui/src/ribbon.rs
@@ -7339,7 +7525,7 @@ msgid "Flag the message and remind me:"
 msgstr "Üzenet megjelölése és emlékeztetés:"
 
 #. android, name
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailRowParts.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt crates/engine/src/session.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailRowParts.kt crates/engine/src/session.rs
 #, fuzzy
 msgid "Flagged"
 msgstr "Megjelölve"
@@ -7555,6 +7741,12 @@ msgstr "Egyelőre a feladatok ezen a számítógépen maradnak, és az automatik
 #, fuzzy
 msgid "For now, your automatic replies aren't changed: {error}"
 msgstr "Egyelőre az automatikus válaszok nem módosulnak: {error}"
+
+#. interface
+#: crates/ui-egui/src/account_setup.rs
+#, fuzzy
+msgid "For the times of this account's mail in the list and the reading pane. Without one, they follow File › Options."
+msgstr "A fiók leveleinek időpontjaihoz a listában és az olvasóablakban. Nélküle a Fájl › Beállítások szerintiek."
 
 #. interface
 #: crates/ui-egui/src/ews_setup.rs
@@ -8090,6 +8282,12 @@ msgstr "Menj!"
 msgid "Go Back to the Previous Version"
 msgstr "Vissza az előző verzióhoz"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Go On Without Them"
+msgstr "Folytatás nélkülük"
+
 #. ribbon, ribbon location
 #: crates/engine/src/cmd/calendar_extra.rs crates/engine/src/cmd/view.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
@@ -8101,6 +8299,12 @@ msgstr "Ugrás"
 #, fuzzy
 msgid "Go back to version {version}"
 msgstr "Menj vissza a verzióhoz {version}"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Go on the way I was going"
+msgstr "Folytatás ugyanabban az irányban"
 
 #. command label, interface, ribbon
 #: crates/engine/src/cmd/view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
@@ -8313,6 +8517,12 @@ msgid "Group"
 msgstr "Csoport"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Group of the recovery key"
+msgstr "A helyreállítási kulcs csoportja"
+
+#. interface
 #: crates/ui-egui/src/merge_contacts.rs
 #, fuzzy
 msgid "Group {n} of {total}"
@@ -8468,6 +8678,12 @@ msgstr "Részletek elrejtése"
 msgid "Hide MailCraft"
 msgstr "MailCraft elrejtése"
 
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Hide Names and Subjects in Titles and Alerts"
+msgstr "Nevek és tárgyak elrejtése a címsorokban és értesítésekben"
+
 #. command label, interface
 #: crates/engine/src/cmd/ews_mail.rs crates/ui-egui/src/nav.rs
 #, fuzzy
@@ -8485,6 +8701,12 @@ msgstr "A másolat elrejtése"
 #, fuzzy
 msgid "Hide details"
 msgstr "Részletek elrejtése"
+
+#. interface
+#: crates/ui-egui/src/alerts.rs
+#, fuzzy
+msgid "Hide names and subjects in desktop alerts and window titles"
+msgstr "Nevek és tárgyak elrejtése az asztali értesítésekben és az ablakok címsorában"
 
 #. interface
 #: crates/ui-egui/src/secret_field.rs
@@ -8659,6 +8881,12 @@ msgid "I Have the Copy: Replace It"
 msgstr "Megvan a másolat: lecserélés"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "I have kept it"
+msgstr "Eltettem a kulcsot"
+
+#. interface
 #: crates/ui-egui/src/account_setup/oauth_settings.rs
 #, fuzzy
 msgid "I trust these addresses"
@@ -8707,6 +8935,12 @@ msgid "If Google's page says the setting isn't available, either 2-Step Verifica
 msgstr "Ha a Google oldala szerint a beállítás nem érhető el, vagy a kétlépéses azonosítás ki van kapcsolva, vagy a fiók nem engedélyezi az alkalmazásjelszavakat (egyes munkahelyi vagy iskolai fiókok, a Speciális védelmet használó fiókok, és azok a fiókok, amelyek kétlépéses azonosítása csak biztonsági kulcsokat használ)."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "If another computer shares this folder, let it finish and let the folder be brought up to date first. If you put a file back from a backup, or aren't sure, move them aside: they are renamed where they are, and nothing is lost."
+msgstr "Ha egy másik számítógép is használja ezt a mappát, előbb várja meg, hogy végezzen, és a mappa frissüljön. Ha biztonsági mentésből állított vissza egy fájlt, vagy nem biztos a dolgában, tegye félre őket: a helyükön kapnak új nevet, és semmi nem vész el."
+
+#. interface
 #: crates/ui-egui/src/account_setup/help.rs
 #, fuzzy
 msgid "If no browser opened, check that this computer has a default browser (on Windows: Settings, Apps, Default apps), then press Open the page again."
@@ -8741,6 +8975,12 @@ msgstr "Ha az oldal szerint admin jóváhagyás kell,"
 #, fuzzy
 msgid "If the option isn't there, {service} doesn't offer app passwords for that account."
 msgstr "Ha az opció nem látható, a {service} nem kínál alkalmazásjelszavakat ehhez a fiókhoz."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "If they may still come back (from a backup, a cloud drive or another disk), cancel, bring them back and try again. If you go on, everything else is converted, and what is damaged stays where it is."
+msgstr "Ha még visszakerülhetnek (biztonsági másolatból, felhőmeghajtóról vagy másik lemezről), kattintson a Mégse gombra, állítsa vissza őket, és próbálja újra. Ha folytatja, minden más átalakul, a sérült részek pedig ott maradnak, ahol vannak."
 
 #. interface
 #: crates/ui-egui/src/account_setup.rs
@@ -8795,6 +9035,18 @@ msgstr "Ha van saját adminisztrátori fiókod, az első választási lehetősé
 #, fuzzy
 msgid "If you have one, paste its application (client) ID here. It comes from a Microsoft Entra app registration: a public client with the redirect URI http://localhost, for accounts in any directory and personal accounts."
 msgstr "Ha már van saját alkalmazásregisztrációja, illessze be az alkalmazás (ügyfél) azonosítóját. A Microsoft Entra nyilvános ügyfélalkalmazást vár, http://localhost átirányítási URI-val, bármely címtár fiókjaihoz és személyes fiókokhoz."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "If you remove them, what only they hold is gone for good."
+msgstr "Ha eltávolítja őket, végleg elvész, ami csak bennük van meg."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "If you use what is there now, the mail MailCraft keeps here from now on isn't encrypted. Encrypted content beside it is left where it is."
+msgstr "Ha azt használja, ami most itt van, a MailCraft által ezután itt őrzött levelek nem lesznek titkosítva. A mellette lévő titkosított tartalom ott marad, ahol van."
 
 #. interface
 #: crates/ui-egui/src/account_setup/help.rs
@@ -9211,6 +9463,12 @@ msgstr "Az eredeti üzenet beillesztése válaszadáskor"
 msgid "Incoming mail (IMAP)"
 msgstr "Bejövő levél (IMAP)"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Incoming mail server (IMAP)"
+msgstr "Bejövő levelek kiszolgálója (IMAP)"
+
 #. command label, ribbon
 #: crates/engine/src/cmd/format.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
@@ -9391,6 +9649,12 @@ msgstr "Kibocsátó:"
 msgid "Issued to"
 msgstr "Kibocsátva"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "It Is Gone for Good"
+msgstr "Végleg elveszett"
+
 #. what a command says
 #: crates/engine/src/cmd/signing.rs
 #, fuzzy
@@ -9408,6 +9672,12 @@ msgstr "Nem sikerült titkosítani: {why}. Nem lett elküldve; az Újraküldés 
 #, fuzzy
 msgid "It couldn't be opened: the key doesn't open it, or it was damaged."
 msgstr "Nem sikerült megnyitni: a kulcs nem nyitja meg, vagy sérült."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "It doesn't protect the mailbox while you are signed in to this computer. Messages you export or save, attachments you open and MailCraft's settings aren't encrypted. An older MailCraft can't open the mailbox. Search builds its index anew at each start."
+msgstr "Nem védi a postafiókot, amíg Ön be van jelentkezve erre a számítógépre. Az exportált vagy mentett üzenetek, a megnyitott mellékletek és a MailCraft beállításai nincsenek titkosítva. Régebbi MailCraft nem tudja megnyitni a postafiókot. A keresés minden indításkor újra felépíti az indexét."
 
 #. interface
 #: crates/ui-egui/src/meeting_dialogs.rs
@@ -9493,8 +9763,8 @@ msgstr "Új időpont: {when}."
 msgid "It is on this device only: nothing is sent to or fetched from a server."
 msgstr "Csak ezen az eszközön van: semmi sem kerül elküldésre vagy levételre egy szerverről."
 
-#. interface
-#: crates/ui-egui/src/dialogs.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "It is removed from the mail server too, and that can't be undone."
 msgstr "A postaszerverből is eltávolítják, és ezt nem lehet visszacsinálni."
@@ -9604,8 +9874,8 @@ msgstr "A levelei lépésben haladnak a Microsoft Graph-on, a levelező szervere
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt
 #, fuzzy
-msgid "Its mail on this phone and its sign-in are removed. Nothing is deleted from Microsoft's servers, and you can add the account again later."
-msgstr "A fiók levelei ezen a telefonon és a bejelentkezése eltávolításra kerülnek. A Microsoft szervereiről semmi sem törlődik, a fiókot később újra hozzáadhatja."
+msgid "Its mail on this phone and its sign-in are removed. Nothing is deleted from the mail server, and you can add the account again later."
+msgstr "A fiók levelei ezen a telefonon és a bejelentkezése törlődnek. A levelezőkiszolgálóról semmi sem törlődik, és a fiókot később újra hozzáadhatja."
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -9987,6 +10257,12 @@ msgstr "Csak ezen a számítógépen tárolva"
 msgid "Kept on this computer only: invitations and repeating events aren't sent to the server yet"
 msgstr "Csak ezen a számítógépen maradt: meghívók és ismétlődő események még nem kerülnek a szerverre"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Kept only in this phone's secure store."
+msgstr "Csak a telefon biztonságos tárolójában őrizzük meg."
+
 #. interface
 #: crates/ui-egui/src/account_setup/oauth_settings.rs
 #, fuzzy
@@ -10359,7 +10635,7 @@ msgid "Logs"
 msgstr "Naplók"
 
 #. interface
-#: crates/ui-egui/src/reading/invitation.rs
+#: crates/ui-egui/src/opening.rs crates/ui-egui/src/reading/invitation.rs
 #, fuzzy
 msgid "Look Again"
 msgstr "Nézd meg újra!"
@@ -10429,6 +10705,12 @@ msgstr "Keresem a csere szerverét…"
 #, fuzzy
 msgid "Looking for your certificates and keys…"
 msgstr "Tanúsítványok és kulcsok keresése…"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Looking for your mail servers…"
+msgstr "A levelezőkiszolgálók keresése…"
 
 #. interface
 #: crates/ui-egui/src/check_names.rs
@@ -10772,6 +11054,12 @@ msgstr "A MailCraft még nem tudta elmenteni a legutóbbi módosításokat. Újr
 msgid "MailCraft couldn't set aside the saved mailbox it couldn't read, so changes aren't saved this time. Free up space and restart the app."
 msgstr "A MailCraft nem tudta félretenni az olvashatatlan mentett postafiókot, ezért ezúttal a módosítások nem kerülnek mentésre. Szabadítson fel helyet, és indítsa újra az alkalmazást."
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccounts.kt
+#, fuzzy
+msgid "MailCraft couldn't sign in to the mail servers. Nothing was kept."
+msgstr "A MailCraft nem tudott bejelentkezni a levelezőkiszolgálókra. Semmi sem lett megőrizve."
+
 #. what a command says
 #: crates/model/src/mailbox.rs
 #, fuzzy
@@ -10801,6 +11089,12 @@ msgstr "A MailCraft még nem nevezi át vagy mozgatja át a JMAP fiók mappáit:
 #, fuzzy
 msgid "MailCraft doesn't support POP yet. Use your provider's IMAP server instead (usually imap.<your domain>, port 993)."
 msgstr "MailCraft még nem támogatja a POP-t. Használja a szolgáltató IMAP szerverét helyette (általában az imap. < domain>, port 993)."
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "MailCraft found no mail servers for this address and guessed the usual names. Check them with your provider before you sign in."
+msgstr "A MailCraft nem talált levelezőkiszolgálót ehhez a címhez, ezért a szokásos neveket feltételezte. Bejelentkezés előtt ellenőrizze őket a szolgáltatójánál."
 
 #. interface
 #: crates/ui-egui/src/microsoft_removed.rs
@@ -10910,6 +11204,12 @@ msgstr "A MailCraft a fiók szabályait ezen a számítógépen tárolja. A szab
 msgid "MailCraft moves a JMAP account's mail only between the folders its server has: the next Send/Receive would bring it back"
 msgstr "MailCraft csak a szerverének mappái között mozgatja a JMAP fiókját: a következő Küldés/fogadó visszahozná"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "MailCraft needs the password of {address}. Nothing is sent or received until you type it."
+msgstr "A MailCraftnak szüksége van a(z) {address} jelszavára. Amíg be nem írja, semmi sem érkezik és semmi sem megy el."
+
 #. interface
 #: crates/ui-egui/src/auto_replies.rs
 #, fuzzy
@@ -10927,6 +11227,18 @@ msgstr "MailCraft szüksége van az engedély, hogy változtasson az automatikus
 #, fuzzy
 msgid "MailCraft needs your system browser to sign in. You can also use a Google app password."
 msgstr "A MailCraft-nak szüksége van a rendszerböngészőjére, hogy bejelentkezzen. A Google alkalmazás jelszót is használhatja."
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "MailCraft no longer keeps track of these sign-ins. They may still be in the system's credential store, in entries named MailCraft."
+msgstr "A MailCraft már nem követi ezeket a bejelentkezéseket. Még a rendszer hitelesítőadat-tárolójában lehetnek, MailCraft nevű bejegyzésekben."
+
+#. interface
+#: crates/ui-egui/src/security.rs
+#, fuzzy
+msgid "MailCraft no longer keeps track of this key. It may still be in the system's credential store, in an entry named MailCraft."
+msgstr "A MailCraft már nem követi ezt a kulcsot. Még a rendszer hitelesítőadat-tárolójában lehet, egy MailCraft nevű bejegyzésben."
 
 #. interface
 #: crates/ui-egui/src/updates.rs
@@ -11091,6 +11403,12 @@ msgstr "MailCraft válasz nélkül megállt a kulcsaid keresése."
 #, fuzzy
 msgid "Mailbox"
 msgstr "Postafiók"
+
+#. command label, interface
+#: crates/engine/src/cmd/file.rs crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Mailbox Encryption"
+msgstr "Postafiók titkosítása"
 
 #. interface
 #: crates/ui-egui/src/signatures.rs
@@ -11286,12 +11604,6 @@ msgstr "A hitelesített jelölés"
 msgid "Mark it as read"
 msgstr "Megjelölés olvasottként"
 
-#. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt
-#, fuzzy
-msgid "Marked as read"
-msgstr "Olvasottnak jelölve"
-
 #. interface
 #: crates/ui-egui/src/mail_view.rs
 #, fuzzy
@@ -11377,7 +11689,7 @@ msgid "Merged PRs"
 msgstr "Egyesített PR-ek"
 
 #. android, interface, name, ribbon, ribbon location
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt crates/engine/src/cmd/compose.rs crates/engine/src/cmd/edit.rs crates/engine/src/cmd/format.rs crates/engine/src/cmd/quote_edit.rs crates/engine/src/cmd/send_later.rs crates/engine/src/cmd/unsubscribe.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/menubar.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt crates/engine/src/cmd/compose.rs crates/engine/src/cmd/edit.rs crates/engine/src/cmd/format.rs crates/engine/src/cmd/quote_edit.rs crates/engine/src/cmd/send_later.rs crates/engine/src/cmd/unsubscribe.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/menubar.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs crates/ui-egui/src/windows.rs
 #, fuzzy
 msgid "Message"
 msgstr "Üzenet"
@@ -11413,8 +11725,8 @@ msgstr "Üzenetmenü"
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposeHost.kt
 #, fuzzy
-msgid "Message queued. Sending from this phone is not available yet."
-msgstr "Az üzenet sorba került. Erről a telefonról még nem lehet küldeni."
+msgid "Message queued. It will be sent at the next Send/Receive."
+msgstr "Az üzenet sorba került. A következő Küldés/fogadással megy el."
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposeHost.kt
@@ -11537,7 +11849,7 @@ msgid "Microsoft Application ID"
 msgstr "Microsoft alkalmazásazonosító"
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
 #, fuzzy
 msgid "Microsoft account"
 msgstr "Microsoft-fiók"
@@ -11589,6 +11901,24 @@ msgstr "A Microsoft személyes fióknak (Outlook.com) nem mondja meg, mikor vann
 #, fuzzy
 msgid "Microsoft has no mailbox at this address"
 msgstr "A Microsoftnak nincs postafiókja ezen a címen."
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/Accounts.kt
+#, fuzzy
+msgid "Microsoft has the mail of this address, so you sign in on Microsoft's page."
+msgstr "Ennek a címnek a leveleit a Microsoft kezeli, ezért a Microsoft oldalán jelentkezik be."
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Microsoft is being asked already: finish on its page in the browser"
+msgstr "A Microsoft már megkapta a kérést: fejezze be a műveletet a Microsoft oldalán a böngészőben"
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Microsoft is signing {address} out everywhere. It can take a few minutes."
+msgstr "A Microsoft mindenhol kijelentkezteti ezt a fiókot: {address}. Ez néhány percig is eltarthat."
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/People.kt
@@ -11739,6 +12069,12 @@ msgstr "A Microsoft oldala engedély nélkül jött vissza: ott nem volt érvén
 #, fuzzy
 msgid "Microsoft's page opens in your browser to ask for your permission, once."
 msgstr "A Microsoft oldala megnyílik a böngészőben, hogy egyszer engedélyt kérjen Öntől."
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Microsoft's page opens to ask for that permission. Microsoft lets only an administrator of your organisation allow it, once for everybody in it."
+msgstr "Megnyílik a Microsoft oldala, amely ezt az engedélyt kéri. A Microsoft csak a szervezet rendszergazdájának engedi, hogy megadja, egyszer, a szervezet minden tagja számára."
 
 #. interface
 #: crates/ui-egui/src/account_setup/help.rs
@@ -11957,6 +12293,12 @@ msgstr "A visszatérő elem áthelyezése"
 #, fuzzy
 msgid "Move Rule"
 msgstr "Mozgás szabály"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Move Them Aside"
+msgstr "Félretétel"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -12906,12 +13248,6 @@ msgstr "Nem építettek be hozzá hozzájáruló krediteket."
 msgid "No copies on this computer of mail its server has were found"
 msgstr "Nem találtak másolatot ezen a számítógépen a szervere"
 
-#. interface
-#: crates/ui-egui/src/lib.rs
-#, fuzzy
-msgid "No credential store answered (on Linux, GNOME Keyring or KWallet provides one)"
-msgstr "Nem válaszolt hiteles bolt (a Linux, a GNOME Keyring vagy a KWallet biztosít egyet)"
-
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt
 #, fuzzy
@@ -12967,7 +13303,7 @@ msgid "No file manager could be started to show the folder."
 msgstr "A fájlkezelő nem mutathatja meg a mappát."
 
 #. interface
-#: crates/ui-egui/src/move_items.rs crates/ui-egui/src/ribbon.rs
+#: crates/ui-egui/src/folder_tree.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "No folders match"
 msgstr "Nincs megfelelő mappa"
@@ -13015,13 +13351,13 @@ msgid "No messages in this folder."
 msgstr "Ebben a mappában nincs üzenet."
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt
 #, fuzzy
 msgid "No messages match."
 msgstr "Nincs találat."
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt
 #, fuzzy
 msgid "No messages."
 msgstr "Nincs üzenet."
@@ -13603,6 +13939,12 @@ msgid "Nothing else is on your calendar at that time."
 msgstr "Semmi más nincs a naptáradban."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Nothing had to be moved. The mailbox's encryption can be changed again."
+msgstr "Semmit nem kellett áthelyezni. A postafiók titkosítása újra módosítható."
+
+#. interface
 #: crates/ui-egui/src/sync_panel.rs
 #, fuzzy
 msgid "Nothing has been sent or received yet."
@@ -13759,6 +14101,12 @@ msgid "Nothing was done: what you were asked about has changed since. Ask again.
 msgstr "Semmi sem történt: amire rákérdeztünk, azóta megváltozott. Próbálja újra."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Nothing was removed. The folders are beside the mailbox under these names. Delete them yourself once you are sure you don't need them:"
+msgstr "Semmi nem lett eltávolítva. A mappák ezeken a neveken vannak a postafiók mellett. Törölje őket saját maga, ha biztos benne, hogy nincs rájuk szüksége:"
+
+#. interface
 #: crates/ui-egui/src/opening.rs
 #, fuzzy
 msgid "Nothing was replaced: another mailbox opened in this window since you were asked. Ask again."
@@ -13871,6 +14219,12 @@ msgstr "okt."
 #, fuzzy
 msgid "October"
 msgstr "október"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Of these, the following keep their messages' text and attachments in the mailbox's own folder: moved elsewhere alone, they lose them. To keep them whole, copy the whole folder the mailbox is in to another place first:"
+msgstr "Ezek közül a következők üzeneteinek szövege és mellékletei a postafiók saját mappájában vannak: ha csak ezeket helyezi át, elveszítik azokat. Ha teljes egészükben meg szeretné tartani őket, előbb másolja máshová a teljes mappát, amelyben a postafiók van:"
 
 #. android, interface
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/PicturesSettings.kt crates/ui-egui/src/backstage.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/spelling.rs
@@ -14106,12 +14460,6 @@ msgstr "Online archívum – {address}"
 msgid "Online meeting"
 msgstr "Online értekezlet"
 
-#. what a command says
-#: crates/mobile/src/sync_api.rs
-#, fuzzy
-msgid "Only a Microsoft account signs in on the phone for now."
-msgstr "Csak egy Microsoft-fiókot hívunk."
-
 #. interface
 #: crates/ui-egui/src/windows.rs
 #, fuzzy
@@ -14241,6 +14589,12 @@ msgid "Only the meeting's organizer can change its time."
 msgstr "Csak a találkozó szervezője tudja megváltoztatni az idejét."
 
 #. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Only the owner can sign out of Microsoft everywhere, in the window"
+msgstr "Csak a tulajdonos jelentkezhet ki mindenhol a Microsoftból, az ablakban"
+
+#. interface
 #: crates/ui-egui/src/view_source.rs
 #, fuzzy
 msgid "Only the topmost lines come from your own server: the sender can write the others."
@@ -14295,13 +14649,25 @@ msgid "Only while MailCraft isn't the window in front, and only for the Inboxes 
 msgstr "Csak akkor, amikor a MailCraft ablaka nincs előtérben, és csak a saját fiókok Beérkezett üzenetek mappáihoz."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Only you can do this, with a click in File › Info: it is never done for a script or an agent"
+msgstr "Ezt csak Ön teheti meg, egy kattintással itt: Fájl › Információ. Szkript vagy ügynök kérésére soha nem történik meg"
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Only you can stop tracking sign-ins, in the window"
+msgstr "Csak Ön szüntetheti meg a bejelentkezések követését, az ablakban"
+
+#. interface
 #: crates/ui-egui/src/digital_signatures.rs
 #, fuzzy
 msgid "Only you choose how this account signs, in the window"
 msgstr "Hogy ez a fiók hogyan írjon alá, csak Ön döntheti el, az ablakban"
 
 #. android, interface, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/reading.rs crates/ui-egui/src/reading/encrypted.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt crates/ui-egui/src/attached_files.rs crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/reading.rs crates/ui-egui/src/reading/encrypted.rs crates/ui-egui/src/reading/select.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs
 #, fuzzy
 msgid "Open"
 msgstr "Megnyitás"
@@ -14327,6 +14693,12 @@ msgstr "Megnyitás és exportálás"
 #, fuzzy
 msgid "Open Attachment"
 msgstr "A csatolás megnyitása"
+
+#. command label
+#: crates/engine/src/cmd/mail.rs
+#, fuzzy
+msgid "Open Attachment With…"
+msgstr "A csatolás megnyitása ezzel…"
 
 #. ribbon
 #: crates/ui-egui/src/ribbon.rs
@@ -14394,6 +14766,12 @@ msgstr "Postafiókfájl megnyitása"
 msgid "Open Microsoft's page"
 msgstr "A Microsoft oldalának megnyitása"
 
+#. command label, interface
+#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Open Picture"
+msgstr "Kép megnyitása"
+
 #. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
@@ -14425,6 +14803,12 @@ msgid "Open Shared Calendar…"
 msgstr "Megosztott naptár megnyitása…"
 
 #. interface
+#: crates/ui-egui/src/attached_files.rs crates/ui-egui/src/reading.rs crates/ui-egui/src/reading/select.rs
+#, fuzzy
+msgid "Open With…"
+msgstr "Megnyitás ezzel…"
+
+#. interface
 #: crates/ui-egui/src/backstage.rs
 #, fuzzy
 msgid "Open a mailbox of your organisation that you were given Full Access to, such as a team's, under this account"
@@ -14435,6 +14819,12 @@ msgstr "Ezzel a fiókkal megnyithat egy szervezeti postafiókot, például a csa
 #, fuzzy
 msgid "Open a message you sent as a new one"
 msgstr "Elküldött üzenet megnyitása új üzenetként"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Open an Encrypted Mailbox"
+msgstr "Titkosított postafiók megnyitása"
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TodayScreen.kt
@@ -14573,6 +14963,12 @@ msgstr "A naptár megnyitása"
 #, fuzzy
 msgid "Open this message with your keys"
 msgstr "A levél megnyitása a kulcsaival"
+
+#. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Open with the Recovery Key"
+msgstr "Megnyitás a helyreállítási kulccsal"
 
 #. android, interface
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt crates/ui-egui/src/attachment_open.rs
@@ -14784,6 +15180,12 @@ msgstr "Más fiókok és a helyi fiók"
 msgid "Other addresses of this mailbox that its mail server lets it send from. They count as yours: a reply to mail sent to one is sent from it."
 msgstr "A postafiók további címei, amelyekről a levelezőkiszolgáló engedi a küldést. Ezek az Ön címeinek számítanak: az egyikre küldött levélre adott válasz arról a címről megy."
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Other mail account (IMAP)"
+msgstr "Egyéb levelezőfiók (IMAP)"
+
 #. what a command says
 #: crates/engine/src/cmd/calendar_opened.rs
 #, fuzzy
@@ -14826,6 +15228,12 @@ msgstr "Postázandó üzenetek"
 msgid "Outgoing mail (SMTP)"
 msgstr "Kimenő posta (SMTP)"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Outgoing mail server (SMTP)"
+msgstr "Kimenő levelek kiszolgálója (SMTP)"
+
 #. interface
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -14867,6 +15275,12 @@ msgstr "Ennél a fióknál az Outlook kedvencei nem érhetők el. A MailCraft a 
 #, fuzzy
 msgid "Outlook.com"
 msgstr "Outlook.com"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Outlook.com, Hotmail and Microsoft 365. You sign in on Microsoft's page."
+msgstr "Outlook.com, Hotmail és Microsoft 365. A Microsoft oldalán jelentkezik be."
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt
@@ -15007,6 +15421,12 @@ msgid "Part of the mailbox file is damaged and was left out, so some recent chan
 msgstr "A postafiókfájl sérült része kimaradt, ezért egyes újabb módosítások hiányozhatnak. A következő mentéskor a MailCraft megőrzi az eredeti fájlt az új mellett."
 
 #. interface
+#: crates/ui-egui/src/private_settings.rs
+#, fuzzy
+msgid "Part of the settings can't be read yet, so sign-ins remembered for other mailboxes may still be in the credential store. MailCraft removes them once it can read which they are."
+msgstr "A beállítások egy része még nem olvasható, ezért a más postafiókokhoz megjegyzett bejelentkezések még a hitelesítőadat-tárolóban lehetnek. A MailCraft eltávolítja őket, amint el tudja olvasni, melyek azok."
+
+#. interface
 #: crates/ui-egui/src/reading/signature.rs
 #, fuzzy
 msgid "Part of this message is Digitally signed by {signer}, and verified; the rest isn't signed."
@@ -15018,8 +15438,8 @@ msgstr "Az üzenet egy részét digitálisan írta alá {signer}, és ellenőriz
 msgid "Part of your mailbox is damaged"
 msgstr "A postafiókád egy része megsérült."
 
-#. interface
-#: crates/ui-egui/src/account_setup.rs crates/ui-egui/src/dav_settings.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/dav_settings.rs
 #, fuzzy
 msgid "Password"
 msgstr "Jelszó"
@@ -15356,6 +15776,12 @@ msgstr ""
 msgid "Pop Out"
 msgstr "Megnyitás külön ablakban"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Port"
+msgstr "Port"
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -15488,8 +15914,8 @@ msgstr "Csak elsődleges levelek"
 msgid "Primary, Social, Promotions, Updates and Forums, as Gmail sorts your Inbox. Your mail stays in the Inbox."
 msgstr "Primary, Social, Promóciók, Frissítések és fórumok, ahogy Gmail rendezi a postafiókát. A posta az Inbox-ban marad."
 
-#. command label, interface, ribbon location
-#: crates/engine/src/cmd/file.rs crates/ui-egui/src/backstage.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/printing.rs
+#. command label, interface, ribbon, ribbon location
+#: crates/engine/src/cmd/file.rs crates/ui-egui/src/backstage.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/printing.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Print"
 msgstr "Nyomtatás"
@@ -15793,7 +16219,7 @@ msgid ""
 msgstr "Olvasóablak"
 
 #. command label, ribbon, ribbon location
-#: crates/engine/src/cmd/mail.rs crates/engine/src/cmd/view.rs crates/ui-egui/src/ribbon.rs
+#: crates/engine/src/cmd/mail.rs crates/engine/src/cmd/view.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Reading Pane"
 msgstr "Olvasóablak"
@@ -15963,6 +16389,18 @@ msgstr "Csatlakozás a Google-hoz"
 #, fuzzy
 msgid "Reconnect with Google if your sign-in expired or was revoked. Your downloaded mail and account settings stay in place."
 msgstr "Ha a bejelentkezése lejárt, vagy visszavonásra került, a Google-lal való kapcsolatfelvételt követően a letöltött levelezési és fiókbeállítások a helyén maradnak."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Recovery Key"
+msgstr "Helyreállítási kulcs"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Recovery key"
+msgstr "Helyreállítási kulcs"
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -16175,6 +16613,12 @@ msgstr "A MailCraft adatainak eltávolítása ebből a számítógépből"
 #. interface
 #: crates/ui-egui/src/data_removal.rs
 #, fuzzy
+msgid "Remove MailCraft's data from this browser…"
+msgstr "A MailCraft adatainak eltávolítása ebből a böngészőből…"
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
 msgid "Remove MailCraft's data from this computer…"
 msgstr "Távolítsa el MailCraft adatait erről a számítógépről…"
 
@@ -16231,6 +16675,18 @@ msgstr "Megosztott naptár eltávolítása"
 #, fuzzy
 msgid "Remove Shared Mailbox"
 msgstr "Megosztott postafiók eltávolítása"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Remove Sign-ins"
+msgstr "Bejelentkezések eltávolítása"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Remove Them"
+msgstr "Eltávolítás"
 
 #. command label
 #: crates/ui-egui/src/lib.rs
@@ -16313,6 +16769,12 @@ msgstr "Hivatkozás eltávolítása"
 #, fuzzy
 msgid "Remove local data"
 msgstr "Helyi adatok eltávolítása"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Remove or Move Them Aside…"
+msgstr "Eltávolítás vagy félretétel…"
 
 #. interface
 #: crates/ui-egui/src/compose.rs
@@ -16532,7 +16994,7 @@ msgid "Replies and forwards"
 msgstr "Válaszok és továbbítások"
 
 #. android, command label, interface, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/Reply.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt crates/engine/src/cmd/compose.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/ribbon.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/Reply.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt crates/engine/src/cmd/compose.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Reply"
 msgstr "Válasz"
@@ -17083,6 +17545,12 @@ msgstr "Minden melléklet mentése"
 msgid "Save All Attachments…"
 msgstr "Összes melléklet mentése…"
 
+#. interface
+#: crates/ui-egui/src/attached_files.rs
+#, fuzzy
+msgid "Save All Files in This Message…"
+msgstr "Az üzenet összes fájljának mentése…"
+
 #. ribbon, ribbon location
 #: crates/engine/src/cmd/file.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
@@ -17090,7 +17558,7 @@ msgid "Save As"
 msgstr "Mentés"
 
 #. interface
-#: crates/ui-egui/src/opened_message.rs crates/ui-egui/src/reading.rs
+#: crates/ui-egui/src/attached_files.rs crates/ui-egui/src/opened_message.rs crates/ui-egui/src/reading.rs
 #, fuzzy
 msgid "Save As…"
 msgstr "Mentés másként…"
@@ -17512,7 +17980,7 @@ msgid "Search contacts"
 msgstr "Kereső kapcsolatok"
 
 #. interface
-#: crates/ui-egui/src/move_items.rs crates/ui-egui/src/ribbon.rs
+#: crates/ui-egui/src/folder_tree.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Search folders"
 msgstr "Keresés a mappákban"
@@ -17566,7 +18034,7 @@ msgid "Searching the server…"
 msgstr "A szerver keresése…"
 
 #. interface
-#: crates/ui-egui/src/address_book.rs crates/ui-egui/src/dav_settings.rs
+#: crates/ui-egui/src/address_book.rs crates/ui-egui/src/dav_settings.rs crates/ui-egui/src/folder_tree.rs
 #, fuzzy
 msgid "Searching…"
 msgstr "Keresés…"
@@ -17582,6 +18050,12 @@ msgstr "Második időzóna"
 #, fuzzy
 msgid "Security"
 msgstr "Biztonság"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Seeing to the files beside the mailbox…"
+msgstr "A postafiók melletti fájlok kezelése…"
 
 #. what a command says
 #: crates/engine/src/sync_driver/free_busy.rs
@@ -18289,6 +18763,12 @@ msgstr "Külön beállítás"
 msgid "September"
 msgstr "szeptember"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Server"
+msgstr "Kiszolgáló"
+
 #. interface
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -18626,6 +19106,18 @@ msgstr "Képmellékletek megjelenítése képként"
 #, fuzzy
 msgid "Show Progress"
 msgstr "Előrelépések megjelenítése"
+
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Show Recovery Key"
+msgstr "Helyreállítási kulcs megjelenítése"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Show Recovery Key…"
+msgstr "Helyreállítási kulcs megjelenítése…"
 
 #. command label
 #: crates/ui-egui/src/lib.rs
@@ -18983,6 +19475,24 @@ msgstr "Újbóli bejelentkezés"
 msgid "Sign In Again for Automatic Replies"
 msgstr "Automatikus válaszlépések esetén ismét jelentkezzen be"
 
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Sign Out Everywhere"
+msgstr "Kijelentkezés mindenhol"
+
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Sign Out of Microsoft Everywhere"
+msgstr "Kijelentkezés a Microsoftból mindenhol"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Sign in"
+msgstr "Bejelentkezés"
+
 #. android, interface
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -19030,6 +19540,12 @@ msgstr "Írja be újra, amint az ügyvezető jóváhagyta"
 #, fuzzy
 msgid "Sign in again: Microsoft's page opens in your browser. Mail and your calendar work as they are meanwhile."
 msgstr "Újból jelentkezzen be: A Microsoft oldala megnyílik a böngészőjében. Eközben a posta és a naptár munkája is."
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Sign in on Microsoft's page in the browser to sign out everywhere"
+msgstr "A mindenhol történő kijelentkezéshez jelentkezzen be a Microsoft oldalán a böngészőben"
 
 #. interface
 #: crates/ui-egui/src/lib.rs
@@ -19132,6 +19648,18 @@ msgstr "Jelentkezz be a Küldés/Elfogadásnál, hogy mikor vannak mások elfogl
 #, fuzzy
 msgid "Sign in with your identity provider (OAuth 2.0) instead"
 msgstr "Bejelentkezés inkább az identitásszolgáltatóval (OAuth 2.0)"
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Sign out everywhere"
+msgstr "Kijelentkezés mindenhol"
+
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "Sign out everywhere…"
+msgstr "Kijelentkezés mindenhol…"
 
 #. interface
 #: crates/ui-egui/src/digital_signatures.rs
@@ -19252,6 +19780,12 @@ msgstr "A bejelentkezés az identitásszolgáltató oldalán, webböngészőben 
 #, fuzzy
 msgid "Signing in stopped unexpectedly"
 msgstr "A bejelentkezés váratlanul leállt."
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Signing in to your mail servers…"
+msgstr "Bejelentkezés a levelezőkiszolgálókra…"
 
 #. interface
 #: crates/ui-egui/src/account_setup.rs
@@ -19457,6 +19991,12 @@ msgstr "Néhány üzenetet nem lehetett kihúzni: az első 20 utániakat, és az
 msgid "Some of it is still there, as listed above. MailCraft quits when you close this."
 msgstr "Néhány még mindig ott van, ahogy fent is szerepel. MailCraft kilép, ha bezárod ezt."
 
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "Some of it is still there, as listed above. MailCraft starts again when you close this."
+msgstr "Az adatok egy része még megvan, a fenti felsorolás szerint. A MailCraft újraindul, amikor ezt bezárja."
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt
 #, fuzzy
@@ -19480,6 +20020,24 @@ msgstr "Ezek egy része azokban a naptárakban van, amelyek ott látszanak, ahol
 #, fuzzy
 msgid "Some of these invite the people to a new meeting and some tell them of a change: cut them one at a time, so that each is asked about on its own. Nothing was changed."
 msgstr "Ezek egy része új értekezletre hívja meg az embereket, más része változásról értesíti őket: vágja ki őket egyenként, hogy mindegyikre külön kérdezzünk rá. Semmi sem változott."
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Some of this message's pictures couldn't be downloaded over an encrypted connection. Without one, anyone on the network between you and the sender's server can see which pictures you download, and can change them."
+msgstr "Az üzenet néhány képét nem sikerült titkosított kapcsolaton letölteni. Titkosítás nélkül az Ön és a feladó kiszolgálója közötti hálózaton bárki láthatja, mely képeket tölti le, és meg is változtathatja őket."
+
+#. interface
+#: crates/ui-egui/src/private_settings.rs
+#, fuzzy
+msgid "Some of your settings (such as remembered senders and recent files) can't be read: their key isn't in this computer's credential store. MailCraft keeps them, and they come back when the key does."
+msgstr "Néhány beállítása (például a megjegyzett feladók és a legutóbbi fájlok) nem olvasható: a kulcsuk nincs a számítógép hitelesítőadat-tárolójában. A MailCraft megőrzi őket, és visszatérnek, amint a kulcs is visszakerül."
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Some remembered sign-ins may still be in the system's credential store. Unlock it if it is locked, then press Remove Sign-ins in File › Options."
+msgstr "Néhány megjegyzett bejelentkezés még a rendszer hitelesítőadat-tárolójában lehet. Ha zárolva van, oldja fel, majd kattintson a Bejelentkezések eltávolítása gombra itt: Fájl › Beállítások."
 
 #. interface
 #: crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/reading/invitation.rs
@@ -19702,6 +20260,30 @@ msgstr "Még mindig indexel: néhány régebbi levelet lassabban keresnek"
 #, fuzzy
 msgid "Stop"
 msgstr "Állj!"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Stop Encrypting"
+msgstr "Titkosítás megszüntetése"
+
+#. command label
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Stop Encrypting This Mailbox"
+msgstr "A postafiók titkosításának megszüntetése"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Stop Encrypting This Mailbox…"
+msgstr "A postafiók titkosításának megszüntetése…"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs crates/ui-egui/src/security.rs
+#, fuzzy
+msgid "Stop Tracking"
+msgstr "Követés leállítása"
 
 #. command label
 #: crates/engine/src/cmd/dav_account.rs
@@ -20062,6 +20644,12 @@ msgstr "Címkék"
 #, fuzzy
 msgid "Take back that you verified it"
 msgstr "Vedd vissza, hogy ellenőrizted."
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "Take everything MailCraft keeps here with you when you are done with a shared computer."
+msgstr "Ha befejezte egy megosztott számítógép használatát, távolítson el mindent, amit a MailCraft itt tárol."
 
 #. interface
 #: crates/ui-egui/src/data_removal.rs
@@ -20436,6 +21024,12 @@ msgid "That isn't a GitHub username: letters, digits and single hyphens, 39 at m
 msgstr "Ez nem egy GitHub felhasználónév: betűk, számjegyek és egyetlen kötőjelek, legfeljebb 39. Hagyja üresen a dobozt, ha nincs."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "That isn't it. Look at the key you kept; Cancel starts over with another key."
+msgstr "Ez nem az. Nézze meg az eltett kulcsot; a Mégse gombbal elölről kezdheti egy másik kulccsal."
+
+#. interface
 #: crates/ui-egui/src/import_pst.rs
 #, fuzzy
 msgid "That isn't the password of this file."
@@ -20550,7 +21144,7 @@ msgid "The UCS Labs name and logo are trademarks of UCS Care Group Limited; see 
 msgstr "Az UCS Labs név és logó a UCS Care Group Limited védjegye; lásd: TRADEMARKS.md."
 
 #. what a command says
-#: crates/mobile/src/sync_api.rs
+#: crates/mobile/src/mail_accounts.rs crates/mobile/src/sync_api.rs
 #, fuzzy
 msgid "The account can't be signed in now."
 msgstr "Most nem lehet bejelentkezni a fiókba."
@@ -20579,8 +21173,8 @@ msgstr "Nem sikerült hozzáadni a fiókot"
 msgid "The account couldn't be set up. Check the details, or type the server's address in Server settings."
 msgstr "A fiókot nem sikerült beállítani. Ellenőrizze a részleteket, vagy írja be a szerver címét a kiszolgáló beállításaiba."
 
-#. what a command says
-#: crates/mobile/src/fetch.rs
+#. interface, what a command says
+#: crates/mobile/src/fetch.rs crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "The account has to be signed in again."
 msgstr "A fiókba újra be kell jelentkezni."
@@ -20694,6 +21288,12 @@ msgid "The approval didn't go through."
 msgstr "A jóváhagyás nem ment át."
 
 #. interface
+#: crates/ui-egui/src/attached_files.rs
+#, fuzzy
+msgid "The attached message has no files"
+msgstr "A csatolt üzenetben nincsenek fájlok"
+
+#. interface
 #: crates/ui-egui/src/attachment_preview.rs
 #, fuzzy
 msgid "The attachment preview could not be opened."
@@ -20710,6 +21310,12 @@ msgstr "A csatoló előzetese időzített."
 #, fuzzy
 msgid "The browser can't read files by path"
 msgstr "A böngésző nem tud fájlokat olvasni útirányban"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption_none.rs
+#, fuzzy
+msgid "The browser keeps no mailbox file to encrypt"
+msgstr "A böngésző nem tárol titkosítható postafiókfájlt"
 
 #. interface
 #: crates/ui-egui/src/opened_message.rs
@@ -20905,6 +21511,12 @@ msgid_plural "The calendar server didn't take {n} new events: they are kept in a
 msgstr[0] "A naptárkiszolgáló nem fogadta el ezt: \"{title}\". Egy ezen a számítógépen lévő naptárban marad."
 msgstr[1] "A naptárkiszolgáló nem fogadott el {n} új eseményt: egy ezen a számítógépen lévő naptárban maradnak."
 
+#. what a command says
+#: crates/engine/src/cmd/remote.rs
+#, fuzzy
+msgid "The calendar server has more of this than MailCraft shows (a very long text, or very many categories), and changing it here would lose the rest: change it on the server."
+msgstr "A naptárkiszolgálón ebből több van, mint amennyit a MailCraft megjelenít (nagyon hosszú szöveg vagy nagyon sok kategória), és az itteni módosítással a többi elveszne: módosítsa a kiszolgálón."
+
 #. interface
 #: crates/ui-egui/src/dav_job.rs
 #, fuzzy
@@ -21042,6 +21654,18 @@ msgstr "A tanúsítványt nem egy tanúsító hatóság adta ki, hanem ez a szá
 #, fuzzy
 msgid "The certificates and keys couldn't be looked for."
 msgstr "A tanúsítványokat és kulcsokat nem sikerült megkeresni."
+
+#. what a command says
+#: crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "The check of the mail servers couldn't be started."
+msgstr "A levelezőkiszolgálók ellenőrzését nem sikerült elindítani."
+
+#. what a command says
+#: crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "The check of the mail servers stopped unexpectedly."
+msgstr "A levelezőkiszolgálók ellenőrzése váratlanul leállt."
 
 #. interface
 #: crates/ui-egui/src/digital_signatures.rs
@@ -21334,6 +21958,18 @@ msgid "The file's passphrase:"
 msgstr "Az akta jelszója:"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The files in the clear are removed afterwards. A solid-state drive, a snapshot or a backup may still hold what was in them."
+msgstr "A titkosítatlan fájlokat a program ezután eltávolítja. Egy SSD-meghajtó, egy pillanatkép vagy egy biztonsági másolat még őrizheti a tartalmukat."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The files the change of the mailbox's encryption left are gone."
+msgstr "A postafiók titkosításának módosításából maradt fájlok eltűntek."
+
+#. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "The folder \"{folder}\" and everything in it will be deleted."
@@ -21426,6 +22062,12 @@ msgid "The kept contact is always merged"
 msgstr "A kapcsolat mindig összeolvad"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The key couldn't be kept in the system's credential store: the recovery key is asked for again next time."
+msgstr "A kulcsot nem sikerült eltárolni a rendszer hitelesítőadat-tárolójában: a program legközelebb újra kérni fogja a helyreállítási kulcsot."
+
+#. interface
 #: crates/ui-egui/src/security.rs
 #, fuzzy
 msgid "The key couldn't be removed from the system's credential store."
@@ -21444,6 +22086,12 @@ msgid "The key is not marked as verified."
 msgstr "A kulcs nincs jelölve hitelesítve."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The key isn't in the system's credential store. The recovery key you wrote down is the only copy."
+msgstr "A kulcs nincs a rendszer hitelesítőadat-tárolójában. Az Ön által feljegyzett helyreállítási kulcs az egyetlen példány."
+
+#. interface
 #: crates/ui-egui/src/reading/signature.rs
 #, fuzzy
 msgid "The key that made it isn't one that may sign."
@@ -21454,6 +22102,12 @@ msgstr "A kulcs, ami ezt tette, nem lehet, hogy aláírja."
 #, fuzzy
 msgid "The key was removed from this computer."
 msgstr "A kulcsot eltávolították a számítógépről."
+
+#. ribbon location
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "The line above the status bar after a Microsoft work or school account is removed"
+msgstr "Az állapotsor feletti sor egy munkahelyi vagy iskolai Microsoft-fiók eltávolítása után"
 
 #. interface
 #: crates/ui-egui/src/favorites_sync.rs
@@ -21527,6 +22181,24 @@ msgstr "Az aláírás első képe lesz az embléma. A Kép beszúrása gombbal a
 msgid "The mail of this account is then downloaded again from Microsoft. The newest messages show within minutes; the rest follows in the background."
 msgstr "A fiók levele ezután ismét letölthető a Microsoft-tól. A legújabb üzenetek perceken belül megjelennek, a többi a háttérben következik."
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccounts.kt
+#, fuzzy
+msgid "The mail server didn't accept this user name and password. Check them and try again."
+msgstr "A levelezőkiszolgáló nem fogadta el ezt a felhasználónevet és jelszót. Ellenőrizze őket, majd próbálja újra."
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "The mail server of {address} didn't let MailCraft sign in, and didn't say that the password is wrong. If you changed it, type the new one."
+msgstr "A(z) {address} levelezőkiszolgálója nem engedte bejelentkezni a MailCraftot, és nem mondta, hogy a jelszó hibás. Ha megváltoztatta, írja be az újat."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mail, attachments, calendars and contacts MailCraft keeps on this computer are encrypted, with a key kept in the system's credential store. Whoever gets at the disk or a copy of the files can't read them without it."
+msgstr "A MailCraft által ezen a számítógépen tárolt levelek, mellékletek, naptárak és névjegyek titkosítva vannak, a kulcsuk pedig a rendszer hitelesítőadat-tárolójában van. Aki hozzájut a lemezhez vagy a fájlok másolatához, a kulcs nélkül nem tudja elolvasni őket."
+
 #. interface
 #: crates/ui-egui/src/backstage.rs
 #, fuzzy
@@ -21556,6 +22228,42 @@ msgstr "A postafiókát nem lehetett elolvasni."
 #, fuzzy
 msgid "The mailbox holds as much from this server as it may."
 msgstr "A postafiók annyit tárol ebből a kiszolgálóból, amennyit csak lehet."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox is encrypted on this computer now."
+msgstr "A postafiók mostantól titkosítva van ezen a számítógépen."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox is encrypted on this computer. Its key is in the system's credential store."
+msgstr "A postafiók titkosítva van ezen a számítógépen. A kulcsa a rendszer hitelesítőadat-tárolójában van."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox is no longer encrypted on this computer."
+msgstr "A postafiók már nincs titkosítva ezen a számítógépen."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox is written to this computer's disk in the clear again: whoever gets at the disk or a copy of the files can read it."
+msgstr "A postafiók ismét titkosítatlanul kerül a számítógép lemezére: aki hozzájut a lemezhez vagy a fájlok másolatához, el tudja olvasni."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox isn't encrypted on this computer: whoever can read its files can read your mail."
+msgstr "A postafiók nincs titkosítva ezen a számítógépen: aki el tudja olvasni a fájljait, el tudja olvasni az Ön leveleit."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox kept here was encrypted, but the mailbox file isn't, or is gone. Its encryption may not have finished changing when the computer stopped or the folder was copied, a cloud drive may not have brought the file here yet, or someone may have replaced it."
+msgstr "Az itt őrzött postafiók titkosítva volt, de a postafiókfájl nincs titkosítva, vagy hiányzik. Lehet, hogy a titkosítás módosítása nem fejeződött be, amikor a számítógép leállt vagy a mappát másolták, egy felhőmeghajtó még nem hozta ide a fájlt, vagy valaki kicserélte."
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -21588,6 +22296,30 @@ msgid "The mailbox kept in this browser is replaced by the other one as soon as 
 msgstr "Az ebben a böngészőben tárolt postafiókot végleg felváltja a másik, amint az mentésre kerül."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox's encryption can't be changed here: it isn't kept in a file of this computer"
+msgstr "A postafiók titkosítása itt nem módosítható: a postafiók nem ennek a számítógépnek egy fájljában van"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox's encryption can't be changed while they are there."
+msgstr "Amíg ott vannak, a postafiók titkosítása nem módosítható."
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "The mailbox's encryption is being changed"
+msgstr "A postafiók titkosításának módosítása folyamatban van"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The mailbox's encryption wasn't changed."
+msgstr "A postafiók titkosítása nem változott."
+
+#. interface
 #: crates/ui-egui/src/meeting_dialogs.rs
 #, fuzzy
 msgid "The meeting these proposals are for isn't on your calendar."
@@ -21604,6 +22336,12 @@ msgstr "Az egyesített kapcsolatnak több tanúsítványa és kulcsa lenne, mint
 #, fuzzy
 msgid "The merged contact's {field} would be too large ({now}, at most {max}), so the contacts aren't merged. Choose one contact's {field} for it, or shorten them first."
 msgstr "Az egyesített kapcsolat {field} túl nagy ({now}, a legtöbb {max}), így a kapcsolatok nem egyesülnek. Válassza ki az egyik kapcsolat {field} érte, vagy lerövidíti őket először."
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "The message above after Up, below after Down; below after a click"
+msgstr "A fenti üzenet Fel után, a lenti Le után; kattintás után a lenti"
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/SettingsScreen.kt
@@ -21634,6 +22372,12 @@ msgstr "Az üzenetet nem sikerült letölteni. Próbálja újra néhány perc m�
 #, fuzzy
 msgid "The message for your administrator could not be made."
 msgstr "Az üzenetet a rendszergazdának nem sikerült elkészíteni."
+
+#. interface, what a command says
+#: crates/engine/src/cmd/save_all.rs crates/ui-egui/src/attached_files.rs crates/ui-egui/src/files.rs
+#, fuzzy
+msgid "The message has more parts than MailCraft reads: some files may be missing."
+msgstr "Az üzenetnek több része van, mint amennyit a MailCraft beolvas: egyes fájlok hiányozhatnak."
 
 #. interface
 #: crates/ui-egui/src/attachment_open.rs
@@ -21927,7 +22671,7 @@ msgstr "A kulcsai tárolási helye (GnuPG, a rendszer tanúsítványai vagy egy 
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
 msgid "The port; leave it empty for the usual one"
-msgstr "A kikötő; hagyja üresen a szokásos"
+msgstr "A port; hagyja üresen a szokásoshoz"
 
 #. interface
 #: crates/ui-egui/src/printing.rs
@@ -21970,6 +22714,18 @@ msgstr "A tartományhoz kezdő nap szükséges"
 #, fuzzy
 msgid "The recipients changed while you were asked: it wasn't sent. Press Send again."
 msgstr "A címzettek megváltoztak, miközben kérdeztük: az üzenet nem lett elküldve. Nyomja meg újra a Küldés gombot."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The recovery key is on the clipboard: paste it into your password manager, then copy something else."
+msgstr "A helyreállítási kulcs a vágólapon van: illessze be a jelszókezelőjébe, majd másoljon valami mást."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The recovery key is shown here. Copy puts it on the clipboard."
+msgstr "Itt látható a helyreállítási kulcs. A Másolás gomb a vágólapra teszi."
 
 #. interface
 #: crates/ui-egui/src/account_setup/oauth_settings.rs
@@ -22184,6 +22940,12 @@ msgid "The sender's name shows {shown}, but the message came from {real}."
 msgstr "A feladó neve {shown}-t mutatja, de az üzenet {real}-tól jött."
 
 #. interface
+#: crates/ui-egui/src/reading/remote.rs
+#, fuzzy
+msgid "The sender's server doesn't seem to offer these pictures over an encrypted connection. It asks first."
+msgstr "Úgy tűnik, a feladó kiszolgálója nem kínálja ezeket a képeket titkosított kapcsolaton. A letöltés előtt megerősítést kér a program."
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "The series needs a day to end by"
@@ -22255,6 +23017,12 @@ msgstr "A szerver nem adott át 1 üzenetet a {name}-ról."
 msgid "The server didn't hand over {count} messages of \"{name}\""
 msgstr "A szerver nem adta át a {count} üzeneteit {name}-ról."
 
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "The server didn't say that the password is wrong, so MailCraft keeps it. If you changed it, type the new one. If not, try again."
+msgstr "A kiszolgáló nem mondta, hogy a jelszó hibás, ezért a MailCraft megtartja. Ha megváltoztatta, írja be az újat. Ha nem, próbálja újra."
+
 #. what a command says
 #: crates/engine/src/sync_driver/free_busy.rs
 #, fuzzy
@@ -22320,6 +23088,12 @@ msgstr "A szerver elfoglalt. Próbálja újra néhány perc múlva."
 #, fuzzy
 msgid "The server no longer has the online archive: changes made in it that hadn't reached the server are lost"
 msgstr "A kiszolgálón már nincs online archívum: a benne végzett, a kiszolgálóra még el nem jutott módosítások elvesztek"
+
+#. what a command says
+#: crates/mobile/src/fetch.rs
+#, fuzzy
+msgid "The server of this account can't be searched from the phone yet."
+msgstr "Ennek a fióknak a kiszolgálóján a telefonról még nem lehet keresni."
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -22778,6 +23552,18 @@ msgid "The system's credential store"
 msgstr "A rendszer hiteles boltja."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "The system's credential store couldn't keep the key and give it back, so the mailbox wasn't encrypted: without it MailCraft couldn't open the mailbox at the next start."
+msgstr "A rendszer hitelesítőadat-tárolója nem tudta eltárolni és visszaadni a kulcsot, ezért a postafiók nem lett titkosítva: a kulcs nélkül a MailCraft a következő indításkor nem tudná megnyitni a postafiókot."
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "The system's credential store didn't answer (on Linux, GNOME Keyring or KWallet provides one)"
+msgstr "A rendszer hitelesítőadat-tárolója nem válaszolt (Linuxon a GNOME Keyring vagy a KWallet biztosítja)"
+
+#. interface
 #: crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "The system's credential store is locked, or unlocking it was refused"
@@ -22934,6 +23720,12 @@ msgid "There is no picture on the clipboard."
 msgstr "Nincs kép a vágólapon."
 
 #. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "There is no removed Microsoft account to sign out"
+msgstr "Nincs olyan eltávolított Microsoft-fiók, amelyet ki lehetne jelentkeztetni"
+
+#. interface
 #: crates/ui-egui/src/opening.rs
 #, fuzzy
 msgid "There is no stored mailbox to download"
@@ -23008,6 +23800,24 @@ msgid "These are meetings somebody else organizes; you are invited to them. Dele
 msgstr "Ezek más által szervezett értekezletek; Ön meghívott rájuk. A törlésük csak az Ön naptárából veszi ki őket, és a szervező nem tudja meg, hogy Ön nem jön. Az elutasításuk értesíti a szervezőt, ha így választja."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These are still there, because they are in use, or hold something that couldn't be read or that an encrypted copy needs. You can move the folders aside in File › Info:"
+msgstr "Ezek még megvannak, mert használatban vannak, vagy olyasmit tartalmaznak, ami nem olvasható, vagy amire egy titkosított másolatnak szüksége van. A mappákat itt teheti félre: Fájl › Információ:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These are still there, because they couldn't be removed or hold something that couldn't be read or isn't MailCraft's. Remove them yourself once you don't need them:"
+msgstr "Ezek még megvannak, mert nem lehetett eltávolítani őket, vagy olyasmit tartalmaznak, ami nem olvasható, vagy nem a MailCrafté. Távolítsa el őket saját maga, ha már nincs rájuk szüksége:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These are still there: they couldn't be removed, hold something that couldn't be read or isn't MailCraft's, or may belong to another mailbox. They may hold mail that isn't encrypted. Remove them yourself once you don't need them:"
+msgstr "Ezek még megvannak: nem lehetett eltávolítani őket, olyasmit tartalmaznak, ami nem olvasható vagy nem a MailCrafté, vagy lehet, hogy egy másik postafiókhoz tartoznak. Titkosítatlan leveleket is tartalmazhatnak. Távolítsa el őket saját maga, ha már nincs rájuk szüksége:"
+
+#. interface
 #: crates/ui-egui/src/meeting_dialogs/share.rs
 #, fuzzy
 msgid "These are the answers this computer has been told of."
@@ -23026,16 +23836,40 @@ msgid "These contacts can't be merged here: fewer than two of them can be change
 msgstr "Ezek a kapcsolatok nem egyesíthetők itt: kevesebb mint kettő változhat."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These copies, kept when the mailbox file was damaged or changed, stay encrypted, and so does the folder with what they hold. Keep the recovery key for as long as you keep them:"
+msgstr "Ezek a másolatok, amelyek a postafiók fájljának sérülésekor vagy módosításakor készültek, titkosítva maradnak, és a tartalmukat tároló mappa is. Őrizze meg a helyreállítási kulcsot, amíg ezeket megtartja:"
+
+#. interface
 #: crates/ui-egui/src/data_removal.rs
 #, fuzzy
 msgid "These could not be removed. Remove them yourself:"
 msgstr "Ezeket nem lehetett eltávolítani."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These files and folders beside it aren't encrypted, and may hold your mail. Remove them yourself once you don't need them:"
+msgstr "Ezek a postafiók melletti fájlok és mappák nincsenek titkosítva, és a leveleit tartalmazhatják. Távolítsa el őket saját maga, ha már nincs rájuk szüksége:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These folders of the mailbox were moved aside. If mail is missing its text or attachments, close MailCraft and give the folder its old name again, without “.aside-” and what follows it. Delete them yourself once nothing is missing:"
+msgstr "A postafióknak ezeket a mappáit félretették. Ha az üzenetekből hiányzik a szöveg vagy a melléklet, zárja be a MailCraftot, és adja vissza a mappa régi nevét, a „.aside-” és az utána álló rész nélkül. Törölje őket saját maga, ha már semmi sem hiányzik:"
+
+#. interface
 #: crates/ui-egui/src/encryption.rs
 #, fuzzy
 msgid "These recipients have no Public key, so the message can't be Encrypted for them:"
 msgstr "Ezeknek a címzetteknek nincs nyilvános kulcsuk, ezért az üzenet nem titkosítható nekik:"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "These reports of imports don't say which mailbox they belong to, and there is another one in the folder. They stay as they are, not encrypted, and name messages and folders:"
+msgstr "Ezek az importálási jelentések nem mondják meg, melyik postafiókhoz tartoznak, és a mappában van egy másik is. Úgy maradnak, ahogy vannak, titkosítatlanul, és üzeneteket és mappákat neveznek meg:"
 
 #. interface
 #: crates/ui-egui/src/dav_settings.rs
@@ -23079,8 +23913,8 @@ msgstr "Ezeket egyedül hagyták:"
 msgid "They are on the web, and fetching them would tell the sender that you opened this message."
 msgstr "A neten vannak, és elhozzák őket, és azt mondják a feladónak, hogy te nyitottad meg ezt az üzenetet."
 
-#. interface
-#: crates/ui-egui/src/dialogs.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "They are removed from the mail server too, and that can't be undone."
 msgstr "Őket is eltávolítják a postaszerverből, és ezt nem lehet visszavonni."
@@ -23096,6 +23930,12 @@ msgstr "Őket is eltávolítják a postaszerverről."
 #, fuzzy
 msgid "They are saved to a file you choose, which you attach to the issue on GitHub. They are never put in the link."
 msgstr "A GitHub-on található fájlba mentjük őket, amit a GitHub-on lévő kérdéshez csatolunk."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "They don't fit the mailbox file there is now, or didn't once, and may hold the only copy of some mail, so they can only be moved aside."
+msgstr "Nem illenek a jelenlegi postafiókfájlhoz, vagy egyszer nem illettek hozzá, és egyes levelek egyetlen példányát tartalmazhatják, ezért csak félretenni lehet őket."
 
 #. interface
 #: crates/ui-egui/src/merge_contacts.rs
@@ -23133,6 +23973,12 @@ msgstr "Ez a fiók nem használja a Google-bejelentkezést."
 msgid "This account doesn't send mail from MailCraft, so it can't unsubscribe by mail."
 msgstr "Ez a fiók nem küld levelet a MailCraftból, ezért nem tud levélben leiratkozni."
 
+#. what a command says
+#: crates/mobile/src/sync_api.rs
+#, fuzzy
+msgid "This account doesn't sign in on a page of its provider."
+msgstr "Ez a fiók nem a szolgáltatója oldalán jelentkezik be."
+
 #. interface
 #: crates/ui-egui/src/approval.rs crates/ui-egui/src/calendar_sync.rs crates/ui-egui/src/favorites_sync.rs crates/ui-egui/src/lib.rs
 #, fuzzy
@@ -23150,6 +23996,12 @@ msgstr "Ez a fiók nincs levelező szerver, hogy küldje el a választ."
 #, fuzzy
 msgid "This account has no sign-in with Microsoft"
 msgstr "Ez a fiók nem jelent be a Microsoft-nál"
+
+#. what a command says
+#: crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "This account is already on the phone."
+msgstr "Ez a fiók már a telefonon van."
 
 #. interface
 #: crates/ui-egui/src/account_setup.rs
@@ -23580,6 +24432,14 @@ msgid "This event is kept by the server of {who}. It can be moved to another cal
 msgstr "Ezt az eseményt a {who} szervere tartja. Át lehet helyezni egy másik naptárba, nem pedig ki: ha kivennénk onnan, az ott törölné."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "This file (an older copy of the mailbox, or the report of an import) isn't encrypted, and is deleted too. Move it elsewhere first to keep it:"
+msgid_plural "These files (older copies of the mailbox and reports of imports) aren't encrypted, and are deleted too. Move them elsewhere first to keep them:"
+msgstr[0] "Ez a fájl (a postafiók egy régebbi másolata vagy egy importálás jelentése) nincs titkosítva, és szintén törlődik. Ha meg szeretné tartani, előbb helyezze át máshová:"
+msgstr[1] "Ezek a fájlok (a postafiók régebbi másolatai és importálások jelentései) nincsenek titkosítva, és szintén törlődnek. Ha meg szeretné tartani őket, előbb helyezze át őket máshová:"
+
+#. interface
 #: crates/ui-egui/src/import_pst.rs
 #, fuzzy
 msgid "This file can't be imported: {why}"
@@ -23740,6 +24600,12 @@ msgstr "Ez a kulcs nem tudja digitális aláírásokat készíteni: egyik kulcsa
 #, fuzzy
 msgid "This key has no passphrase, so MailCraft doesn't keep it. Add one in GnuPG (gpg --edit-key <key>, then passwd) and import it again."
 msgstr "Ez a kulcs nincs jelmondat, így a MailCraft nem tartja meg. Adj hozzá egyet a GnuPG-be (gpg --edit-key <key>, majd passwd), majd importáld újra."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "This key opens the mailbox when the system's credential store can't. Keep it somewhere other than this computer."
+msgstr "Ez a kulcs megnyitja a postafiókot, amikor a rendszer hitelesítőadat-tárolója nem tudja. Ne ezen a számítógépen tartsa, hanem máshol."
 
 #. what a command says
 #: crates/engine/src/private_keys.rs
@@ -23928,6 +24794,12 @@ msgid "This message has a warning about its sender: move it to Junk E-mail inste
 msgstr "Ez az üzenet figyelmeztetést kapott a feladójáról: leiratkozás helyett helyezze át a Levélszemét mappába."
 
 #. interface
+#: crates/ui-egui/src/reading.rs
+#, fuzzy
+msgid "This message has more parts than MailCraft reads. Some of its files or text may be missing here."
+msgstr "Ennek az üzenetnek több része van, mint amennyit a MailCraft beolvas. Egyes fájljai vagy szövegének egy része hiányozhat itt."
+
+#. interface
 #: crates/ui-egui/src/send_warnings.rs
 #, fuzzy
 msgid "This message has more recipients than MailCraft checks: only the first one was looked at."
@@ -24043,8 +24915,8 @@ msgstr "Ezt az üzenetet nem nagyon fontos üzenettel küldték."
 msgid "This message was sent with an older encryption that can't tell whether it was changed, so someone could have altered it to send what it says to a web address. Its pictures are never downloaded."
 msgstr "Ezt a levelet régebbi titkosítással küldték, amely nem tudja megállapítani, hogy útközben módosították-e, ezért valaki átírhatta úgy, hogy a tartalmát egy webcímre küldje. A képei soha nem töltődnek le."
 
-#. interface
-#: crates/ui-egui/src/dialogs.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "This message will be permanently deleted."
 msgstr "Ezt az üzenetet véglegesen törölni kell."
@@ -24054,6 +24926,12 @@ msgstr "Ezt az üzenetet véglegesen törölni kell."
 #, fuzzy
 msgid "This message's Digital signature can't be checked."
 msgstr "Ez az üzenet digitális aláírása nem ellenőrizhető."
+
+#. interface
+#: crates/ui-egui/src/reading/remote.rs
+#, fuzzy
+msgid "This message's pictures are downloaded over an encrypted connection only"
+msgstr "Az üzenet képei csak titkosított kapcsolaton töltődnek le"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -24089,6 +24967,18 @@ msgstr "Ezt a névjegyet nem sikerült beolvasni."
 msgid "This phone"
 msgstr "Ez a telefon"
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt
+#, fuzzy
+msgid "This phone keeps the newest mail. There is more on the mail server."
+msgstr "Ez a telefon a legújabb leveleket őrzi meg. A levelezőkiszolgálón több is van."
+
+#. what a command says
+#: crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "This phone's secure store couldn't keep the password, so nothing was kept."
+msgstr "A telefon biztonságos tárolója nem tudta megőrizni a jelszót, ezért semmi sem lett megőrizve."
+
 #. interface
 #: crates/ui-egui/src/reading/select.rs
 #, fuzzy
@@ -24100,6 +24990,12 @@ msgstr "Ez a kép nem másolható"
 #, fuzzy
 msgid "This picture couldn't be downloaded: {why}."
 msgstr "Ezt a képet nem lehet letölteni: {why}."
+
+#. interface
+#: crates/ui-egui/src/attachment_open.rs
+#, fuzzy
+msgid "This picture is in an Encrypted message. To open it, MailCraft leaves a decrypted copy of it on this computer, in its folder of opened files, until it can delete it, usually when MailCraft quits. Open it anyway?"
+msgstr "Ez a kép egy titkosított üzenetben van. A megnyitásához a MailCraft visszafejtett másolatot hagy róla ezen a számítógépen, a megnyitott fájlok mappájában, amíg törölni nem tudja, általában a MailCraft bezárásakor. Megnyitja mégis?"
 
 #. interface
 #: crates/ui-egui/src/reading/view.rs
@@ -24130,6 +25026,12 @@ msgstr "Ez a kép az interneten van, és nem tud letölteni képeket."
 #, fuzzy
 msgid "This picture was downloaded, but can't be shown."
 msgstr "Ezt a képet letöltötték, de nem lehet megmutatni."
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "This removes everything MailCraft keeps in this browser: the mailbox with its mail, contacts, calendar and tasks, and the settings. Changes that aren't saved are lost, and MailCraft starts again with nothing."
+msgstr "Ez mindent eltávolít, amit a MailCraft ebben a böngészőben tárol: a postafiókot a levelekkel, névjegyekkel, naptárral és feladatokkal, valamint a beállításokat. A nem mentett módosítások elvesznek, és a MailCraft üresen indul újra."
 
 #. interface
 #: crates/ui-egui/src/data_removal.rs
@@ -24179,6 +25081,12 @@ msgstr "A megosztott postafiókhoz tartozó fiók már nincs meg. Távolítsa el
 msgid "This signature has a picture or its own layout. Change it on the computer."
 msgstr "Ez az aláírás képet vagy saját elrendezést tartalmaz. Módosítsa a számítógépen."
 
+#. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "This signs {address} out of Microsoft everywhere: every program, phone and browser that uses this account, not only MailCraft, has to sign in again. Microsoft has no way to end MailCraft's sign-in alone."
+msgstr "Ez mindenhol kijelentkezteti a Microsoftból ezt a fiókot: {address}. Minden programnak, telefonnak és böngészőnek, amely ezt a fiókot használja, nem csak a MailCraftnak, újra be kell jelentkeznie. A Microsoft nem ad módot arra, hogy csak a MailCraft bejelentkezése szűnjön meg."
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AboutPages.kt
 #, fuzzy
@@ -24190,6 +25098,12 @@ msgstr "Ehhez a szinkronizáláshoz körülbelül {needed} kell. A telefonon {fr
 #, fuzzy
 msgid "This system has no place MailCraft knows for S/MIME certificates with a private key."
 msgstr "Ennek a rendszernek nincs helye, ahol MailCraft ismerné a S/MIME tanúsítványokat, magánkulcsokkal."
+
+#. interface
+#: crates/ui-egui/src/attachment_open.rs
+#, fuzzy
+msgid "This system has no window to pick the program a file opens with."
+msgstr "Ezen a rendszeren nincs ablak annak a programnak a kiválasztására, amellyel egy fájl megnyílik."
 
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskDraft.kt
@@ -24324,7 +25238,7 @@ msgid "Time scale"
 msgstr "Időskála"
 
 #. interface
-#: crates/ui-egui/src/backstage.rs
+#: crates/ui-egui/src/account_setup.rs crates/ui-egui/src/backstage.rs
 #, fuzzy
 msgid "Time zone"
 msgstr "Időzóna"
@@ -24618,7 +25532,7 @@ msgid "Trusted certificate (SHA-256 fingerprint):"
 msgstr "Megbízható tanúsítvány (SHA-256 ujjlenyomat):"
 
 #. interface
-#: crates/ui-egui/src/reading/encrypted.rs
+#: crates/ui-egui/src/dialogs.rs crates/ui-egui/src/reading/encrypted.rs
 #, fuzzy
 msgid "Try Again"
 msgstr "Próbálja újra"
@@ -24635,8 +25549,8 @@ msgstr "Próbálja meg újra letölteni a képeket"
 msgid "Try Signing In Again"
 msgstr "Próbáljon újra bejelentkezni!"
 
-#. interface
-#: crates/ui-egui/src/account_setup/help.rs crates/ui-egui/src/backstage.rs crates/ui-egui/src/nav.rs crates/ui-egui/src/reading/remote.rs crates/ui-egui/src/reading/unsubscribe.rs crates/ui-egui/src/report_problem.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup/help.rs crates/ui-egui/src/backstage.rs crates/ui-egui/src/nav.rs crates/ui-egui/src/reading/remote.rs crates/ui-egui/src/reading/unsubscribe.rs crates/ui-egui/src/report_problem.rs
 #, fuzzy
 msgid "Try again"
 msgstr "Próbáld újra."
@@ -24664,6 +25578,12 @@ msgstr "kedd"
 #, fuzzy
 msgid "Turn on attachment previews in File › Options."
 msgstr "Kapcsolja be a melléklet előnézetét a File-ban › Beállítások."
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "Turn remembering off first"
+msgstr "Először kapcsolja ki a megjegyzést"
 
 #. interface
 #: crates/ui-egui/src/updates.rs
@@ -24714,6 +25634,12 @@ msgid "Type a name in the search box to search the organisation's address list"
 msgstr "Írjon be egy nevet a keresőmezőbe a szervezet címlistájában való kereséshez"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Type group {n} of the recovery key, from where you kept it, to show that you have it."
+msgstr "Írja be a helyreállítási kulcs {n}. csoportját onnan, ahová eltette, hogy igazolja, megvan Önnek."
+
+#. interface
 #: crates/ui-egui/src/auto_replies.rs
 #, fuzzy
 msgid "Type the account's password with Send/Receive first, then change your automatic replies."
@@ -24730,6 +25656,24 @@ msgstr "Írja be a bejövő levelező kiszolgáló nevét"
 #, fuzzy
 msgid "Type the outgoing server's password"
 msgstr "Írja be a kimenő kiszolgáló jelszavát"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Type the password"
+msgstr "Jelszó beírása"
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Type the password again"
+msgstr "Írja be újra a jelszót"
+
+#. android, what a command says
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountSetup.kt crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "Type the password."
+msgstr "Írja be a jelszót."
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -24748,6 +25692,12 @@ msgstr "Írja be a címét, a MailCraft megtalálja a postaszervereket és hogya
 #, fuzzy
 msgid "Type your e-mail address and MailCraft finds the rest: Microsoft 365, Outlook.com, Google and other providers, or a mailbox on this device only"
 msgstr "Adja meg az e-mail-címét. A MailCraft megkeresi a Microsoft 365-, Outlook.com-, Google- vagy más szolgáltatói fiók beállításait. Helyi postafiókot is létrehozhat."
+
+#. android, what a command says
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountSetup.kt crates/mobile/src/mail_accounts.rs
+#, fuzzy
+msgid "Type your whole e-mail address."
+msgstr "Írja be a teljes e-mail-címét."
 
 #. interface
 #: crates/ui-egui/src/backstage.rs
@@ -24796,6 +25746,12 @@ msgstr "Visszavonás: {what}"
 #, fuzzy
 msgid "Unfolded"
 msgstr "Kinyitva"
+
+#. interface
+#: crates/ui-egui/src/security.rs
+#, fuzzy
+msgid "Unlock the store and try again, or let MailCraft stop keeping track of the key: it may then still be there."
+msgstr "Oldja fel a tárolót, és próbálja újra, vagy hagyja, hogy a MailCraft ne kövesse tovább a kulcsot: ekkor az még ott lehet."
 
 #. interface
 #: crates/ui-egui/src/mail_view.rs
@@ -25046,6 +26002,12 @@ msgid "Use Google sign-in instead"
 msgstr "A Google-bejelentkezés használata helyett"
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Use It without Encryption"
+msgstr "Használat titkosítás nélkül"
+
+#. interface
 #: crates/ui-egui/src/lib.rs crates/ui-egui/src/shared_mailboxes.rs
 #, fuzzy
 msgid "Use Send/Receive to sign in to {address}"
@@ -25153,8 +26115,8 @@ msgstr "Inkább saját identitásszolgáltató használata…"
 msgid "Use {address}"
 msgstr "{address} használata"
 
-#. interface
-#: crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/dav_settings.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/exchange.rs crates/ui-egui/src/dav_settings.rs
 #, fuzzy
 msgid "User name"
 msgstr "Felhasználónév"
@@ -25284,6 +26246,12 @@ msgstr "Várakozás küldés előtt"
 #, fuzzy
 msgid "Wait before sending"
 msgstr "Várakozás küldés előtt"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Wait for the import to finish first"
+msgstr "Előbb várja meg, amíg az importálás befejeződik"
 
 #. interface
 #: crates/ui-egui/src/attachment_preview.rs
@@ -25453,6 +26421,12 @@ msgstr "Miből készült?"
 msgid "What it opens to is larger than MailCraft keeps open at once."
 msgstr "Amivé megnyílik, az nagyobb, mint amennyit a MailCraft egyszerre nyitva tart."
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "What kind of account is it?"
+msgstr "Milyen fiókról van szó?"
+
 #. interface
 #: crates/ui-egui/src/sync_panel.rs
 #, fuzzy
@@ -25500,6 +26474,12 @@ msgstr "Ami ki lett vágva, azóta megváltozott; vágja ki újra a beillesztés
 #, fuzzy
 msgid "What was open when it was closed"
 msgstr "Ami bezáráskor nyitva volt"
+
+#. interface
+#: crates/ui-egui/src/lib.rs
+#, fuzzy
+msgid "What was remembered may still be in the system's credential store, in entries named MailCraft."
+msgstr "Amit a program megjegyzett, még a rendszer hitelesítőadat-tárolójában lehet, MailCraft nevű bejegyzésekben."
 
 #. interface
 #: crates/ui-egui/src/graph_fetch.rs
@@ -25586,6 +26566,12 @@ msgstr "Megnyitáskor"
 #, fuzzy
 msgid "When this account's sign-in lacks the permission, MailCraft asks for it. Turn off to stop being asked; File › Info › Ask again still asks."
 msgstr "Ha a fiók bejelentkezése nem rendelkezik az engedéllyel, a MailCraft elkéri azt. Kapcsolja ki, hogy ne kérdezzen többet; a Fájl › Információ › Újbóli engedélykérés ettől függetlenül kérdez."
+
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "When you continue, MailCraft looks up the mail servers of the part after the @. The rest of your address isn't sent."
+msgstr "Ha folytatja, a MailCraft megkeresi a @ utáni részhez tartozó levelezőkiszolgálókat. A cím többi részét nem küldi el."
 
 #. interface
 #: crates/ui-egui/src/graph_switch.rs
@@ -25700,6 +26686,12 @@ msgstr "A Windows a tanúsítvány-boltban tartja a tanúsítványt és a privá
 #, fuzzy
 msgid "With this off, nothing about pictures from the web is written to this computer's disk. They are held in memory only while MailCraft runs, and dropped when the window is hidden or you clear pictures. A picture is then downloaded again when it is next needed, so its server may see more openings. Pictures already kept stay until you clear them."
 msgstr "Kikapcsolva a webes képekből semmi nem kerül a számítógép lemezére. Csak a memóriában maradnak, amíg a MailCraft fut, és eldobódnak, ha az ablak el van rejtve vagy törli a képeket. A kép ezután újra letöltődik, amikor legközelebb szükség van rá, így a kiszolgálója több megnyitást láthat. A már elmentett képek megmaradnak, amíg nem törli őket."
+
+#. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Without it MailCraft starts with an empty mailbox that is kept nowhere, and leaves the encrypted one as it is."
+msgstr "Nélküle a MailCraft egy üres postafiókkal indul, amelyet sehol sem tárol, a titkosítottat pedig változatlanul hagyja."
 
 #. interface
 #: crates/ui-egui/src/calendar_view.rs
@@ -25853,6 +26845,12 @@ msgstr "Új levelek írása ebből a fiókból, ha nincs más fiók megjelenítv
 msgid "Write on a Light Background"
 msgstr "Írás világos háttéren"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Write this key down, or keep it in a password manager, somewhere other than this computer. It opens the mailbox when the system's credential store can't."
+msgstr "Írja fel ezt a kulcsot, vagy tartsa egy jelszókezelőben, ne ezen a számítógépen, hanem máshol. Megnyitja a postafiókot, amikor a rendszer hitelesítőadat-tárolója nem tudja."
+
 #. ribbon
 #: crates/ui-egui/src/ribbon.rs
 #, fuzzy
@@ -25876,6 +26874,12 @@ msgstr "Írja ide az üzenetet"
 #, fuzzy
 msgid "Write your signature"
 msgstr "Írja ide az aláírást"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "Writing the mailbox in the clear…"
+msgstr "A postafiók kiírása titkosítatlanul…"
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -26004,6 +27008,12 @@ msgid "You forwarded this message."
 msgstr "Továbbította ezt az üzenetet."
 
 #. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "You get a recovery key to write down. If the credential store loses the key and you have no recovery key, nobody can open the mailbox again: only mail that is still on a server comes back."
+msgstr "Kap egy helyreállítási kulcsot, amelyet fel kell írnia. Ha a hitelesítőadat-tároló elveszíti a kulcsot, és Önnek nincs helyreállítási kulcsa, a postafiókot többé senki sem tudja megnyitni: csak azok a levelek térnek vissza, amelyek még megvannak egy kiszolgálón."
+
+#. interface
 #: crates/ui-egui/src/reading/invitation.rs
 #, fuzzy
 msgid "You haven't answered this invitation yet."
@@ -26075,6 +27085,12 @@ msgstr "Feltételesen elfogadta ezt az értekezletet."
 msgid "You're working offline. Turn off Work Offline (Send / Receive) to connect."
 msgstr "Kapcsold ki a munka offline (Küld / Fogadja) kapcsolódni."
 
+#. android
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
+#, fuzzy
+msgid "Your address's domain names mail servers of another domain: {hosts}. Your password goes there. Sign in only if that is your provider."
+msgstr "A címe tartománya egy másik tartomány levelezőkiszolgálóit adja meg: {hosts}. A jelszava oda kerül. Csak akkor jelentkezzen be, ha ez a szolgáltatója."
+
 #. interface
 #: crates/ui-egui/src/auto_replies.rs
 #, fuzzy
@@ -26128,6 +27144,12 @@ msgstr "A domain DNS nevei nem szerver automatikus beállítás. MailCraft még 
 #, fuzzy
 msgid "Your domain's DNS points its autodiscover name at {host}, but doesn't name it in the record for Exchange's automatic setup. It may be a web host rather than your organisation's mail server."
 msgstr "A tartomány DNS-e a {host}-ra mutat, de nem adja meg a rekordot Exchange automatikus beállításához. Lehet, hogy webes fogadó, nem pedig a szervezet e-mail szervere."
+
+#. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Your encrypted mailbox's file isn't here"
+msgstr "A titkosított postafiók fájlja nincs itt"
 
 #. interface
 #: crates/ui-egui/src/account_setup/help.rs
@@ -26202,6 +27224,12 @@ msgid "Your mailbox has: {days} · {from} – {to}"
 msgstr "A postafiók tartalma: {days} · {from} – {to}"
 
 #. interface
+#: crates/ui-egui/src/opening.rs
+#, fuzzy
+msgid "Your mailbox is encrypted"
+msgstr "A postafiókja titkosítva van"
+
+#. interface
 #: crates/ui-egui/src/auto_replies.rs
 #, fuzzy
 msgid "Your mailbox is sending automatic replies. Click to change them."
@@ -26213,8 +27241,8 @@ msgstr "A postafiókod automatikusan válaszol. Kattints ide a változáshoz."
 msgid "Your mailbox was repaired"
 msgstr "A postafiókáját megjavították."
 
-#. interface
-#: crates/ui-egui/src/account_setup.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt crates/ui-egui/src/account_setup.rs
 #, fuzzy
 msgid "Your name"
 msgstr "Megjelenítendő név"
@@ -26495,7 +27523,7 @@ msgid "`notice` is installsItself or didntStart"
 msgstr "A `notice` értéke installsItself vagy didntStart lehet"
 
 #. interface
-#: crates/ui-egui/src/updates.rs
+#: crates/ui-egui/src/lib.rs crates/ui-egui/src/updates.rs
 #, fuzzy
 msgid "`value` is true or false"
 msgstr "A `value` értéke true vagy false"
@@ -26560,6 +27588,18 @@ msgstr "már létezik \"{name}\" nevű naptár."
 msgid "a category needs a name"
 msgstr "egy kategória neve szükséges"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "a cloud drive put away a copy of the mailbox that MailCraft kept beside it; nothing was changed: have the drive download the files beside the mailbox, and try again"
+msgstr "egy felhőmeghajtó eltette a postafióknak a MailCraft által mellette őrzött másolatát; semmi sem változott: töltesse le a meghajtóval a postafiók melletti fájlokat, és próbálja újra"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "a cloud drive put part of the mailbox's content away; nothing was changed: have the drive download the mailbox's folder, and try again"
+msgstr "egy felhőmeghajtó eltette a postafiók tartalmának egy részét; semmi sem változott: töltesse le a meghajtóval a postafiók mappáját, és próbálja újra"
+
 #. what a command says
 #: crates/model/src/rich.rs
 #, fuzzy
@@ -26584,6 +27624,12 @@ msgstr "Otthoni"
 #, fuzzy
 msgid "a contact's card keeps at most 32 keys"
 msgstr "a kapcsolati kártya legfeljebb 32 kulcsot tartalmaz"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "a copy of the mailbox, or the report of an import, that you weren't shown turned up beside it; nothing was changed: start again to see it"
+msgstr "a postafiók mellett megjelent egy másolat vagy egy importálás jelentése, amelyet nem láthatott; semmi sem változott: kezdje újra, hogy lássa"
 
 #. what a command says
 #: crates/engine/src/cmd/graph_drafts.rs
@@ -26861,12 +27907,6 @@ msgstr "az identitásszolgáltatóval történő bejelentkezés csak a fiók saj
 msgid "a sign-in with your own identity provider is for mail only, not Microsoft Graph"
 msgstr "a saját identitásszolgáltatóval történő bejelentkezés csak levelezésre szolgál, a Microsoft Graphhoz nem"
 
-#. why a mail server couldn't be used
-#: crates/net/src/oauth.rs
-#, fuzzy
-msgid "a sign-in with {provider} comes back through a loopback port only"
-msgstr "a(z) {provider} bejelentkezés csak visszacsatolási porton keresztül tér vissza"
-
 #. why a command can't run
 #: crates/engine/src/cmd/quote_edit.rs
 #, fuzzy
@@ -26987,6 +28027,12 @@ msgstr "a fiók nem helyezhető saját maga elé"
 msgid "an account has {max} sender addresses at most"
 msgstr "egy fióknak legfeljebb {max} feladócíme lehet"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "an encrypted mailbox was kept here, but the mailbox file isn't encrypted, or is gone; it may have been replaced, or a change of its encryption may not have finished: open it in MailCraft's window to say what to do"
+msgstr "itt egy titkosított postafiók volt, de a postafiókfájl nincs titkosítva, vagy hiányzik; lehet, hogy kicserélték, vagy a titkosításának módosítása nem fejeződött be: nyissa meg a MailCraft ablakában, és döntse el, mi legyen"
+
 #. what a command says
 #: crates/engine/src/cmd/calendar.rs
 #, fuzzy
@@ -27012,7 +28058,7 @@ msgid "and"
 msgstr "valamint"
 
 #. android, interface
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TodayScreen.kt crates/ui-egui/src/reading.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TodayScreen.kt crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/reading.rs
 #, fuzzy
 msgid "and {n} more"
 msgid_plural "and {n} more"
@@ -27054,6 +28100,12 @@ msgstr "megérkezett: {date}"
 #, fuzzy
 msgid "at most 200 messages can be forwarded together"
 msgstr "legfeljebb 200 üzenet küldhető együtt"
+
+#. what a command says
+#: crates/engine/src/cmd/attached.rs
+#, fuzzy
+msgid "attachment {index} isn't an attached message"
+msgstr "a(z) {index}. melléklet nem csatolt üzenet"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -27224,6 +28276,18 @@ msgstr "nap"
 msgid "delete it"
 msgstr "törlés"
 
+#. what a command says
+#: crates/engine/src/agent.rs
+msgid "delete the folder {folder} and the {n} message in it and request a recoverable deletion on Exchange"
+msgid_plural "delete the folder {folder} and the {n} messages in it and request a recoverable deletion on Exchange"
+msgstr[0] ""
+msgstr[1] ""
+
+#. interface
+#: crates/ui-egui/src/compose_window.rs
+msgid "discard"
+msgstr ""
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -27271,6 +28335,12 @@ msgstr "Mindenki a @{domain}-n"
 #, fuzzy
 msgid "expected and replacement must be on one line"
 msgstr "a keresett és a helyettesítő szövegnek egy sorban kell lennie"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "files from an earlier change of the mailbox's encryption are still beside it; nothing was changed: File › Info lists them, and can remove them or move them aside"
+msgstr "a titkosítás egy korábbi módosításából származó fájlok még a postafiók mellett vannak; semmi nem változott: a Fájl › Információ felsorolja őket, és el tudja távolítani vagy félre tudja tenni őket"
 
 #. what a command says
 #: crates/model/src/oauth.rs
@@ -27671,6 +28741,18 @@ msgid "it sets more than one importance"
 msgstr "több fontosságot is tulajdonít"
 
 #. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "it stopped before it was done"
+msgstr "leállt, mielőtt befejeződött volna"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "it stopped before it was done; the mailbox is whole, as it was or as it was to be"
+msgstr "leállt, mielőtt befejeződött volna; a postafiók ép, vagy a korábbi, vagy a tervezett állapotában"
+
+#. interface
 #: crates/ui-egui/src/graph_switch.rs crates/ui-egui/src/import_tree.rs
 #, fuzzy
 msgid "it stopped unexpectedly"
@@ -27687,6 +28769,18 @@ msgstr "leveszi az ablakot az üzenetről, amit a tulajdonos ír."
 #, fuzzy
 msgid "it took too long"
 msgstr "Túl sokáig tartott."
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "it was kept, because encrypted copies of the mailbox can't be opened without it"
+msgstr "megmaradt, mert nélküle a postafiók titkosított másolatai nem nyithatók meg"
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "it was kept, because the mailbox, which is still there, can't be opened without it"
+msgstr "megmaradt, mert a postafiók, amely még megvan, nem nyitható meg nélküle"
 
 #. why a mail server couldn't be used
 #: crates/net/src/send.rs
@@ -27819,6 +28913,13 @@ msgstr "áthelyezés ide: {folder}"
 #, fuzzy
 msgid "move it to {folder} - {who}"
 msgstr "áthelyezés ide: {folder} - {who}"
+
+#. what a command says
+#: crates/engine/src/agent.rs
+msgid "move the folder {folder} and the {n} message in it to Deleted Items"
+msgid_plural "move the folder {folder} and the {n} messages in it to Deleted Items"
+msgstr[0] ""
+msgstr[1] ""
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -28079,7 +29180,7 @@ msgid "no message is being written"
 msgstr "nincs megnyitva szerkesztésre üzenet"
 
 #. what a command says
-#: crates/engine/src/cmd/attach_item.rs crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/check_again.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/file.rs crates/engine/src/cmd/graph_send.rs crates/engine/src/cmd/item_from_message.rs crates/engine/src/cmd/mail.rs crates/engine/src/cmd/mail_source.rs crates/engine/src/cmd/mod.rs crates/engine/src/cmd/people.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/rules.rs crates/engine/src/cmd/save_all.rs crates/engine/src/cmd/save_picture.rs crates/engine/src/cmd/send_later.rs crates/engine/src/cmd/tasks.rs crates/engine/src/print.rs crates/engine/src/session.rs
+#: crates/engine/src/cmd/attach_item.rs crates/engine/src/cmd/attached.rs crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/check_again.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/file.rs crates/engine/src/cmd/graph_send.rs crates/engine/src/cmd/item_from_message.rs crates/engine/src/cmd/mail.rs crates/engine/src/cmd/mail_source.rs crates/engine/src/cmd/mod.rs crates/engine/src/cmd/people.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/rules.rs crates/engine/src/cmd/save_all.rs crates/engine/src/cmd/save_picture.rs crates/engine/src/cmd/send_later.rs crates/engine/src/cmd/tasks.rs crates/engine/src/print.rs crates/engine/src/session.rs
 #, fuzzy
 msgid "no message with id {id}"
 msgstr "nincs ilyen azonosítójú üzenet: {id}"
@@ -28420,6 +29521,13 @@ msgstr "tulajdonos"
 msgid "past"
 msgstr "múlt"
 
+#. what a command says
+#: crates/engine/src/agent.rs
+msgid "permanently delete the folder {folder} and the {n} message in it"
+msgid_plural "permanently delete the folder {folder} and the {n} messages in it"
+msgstr[0] ""
+msgstr[1] ""
+
 #. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
@@ -28522,6 +29630,11 @@ msgstr "visszavonási"
 msgid "safe"
 msgstr "biztonságos"
 
+#. interface
+#: crates/ui-egui/src/compose_window.rs
+msgid "save"
+msgstr ""
+
 #. what a command says
 #: crates/engine/src/cmd/signature.rs
 #, fuzzy
@@ -28575,6 +29688,11 @@ msgstr "először válasszon egy feladatot"
 #, fuzzy
 msgid "select an appointment first"
 msgstr "először kijelöl egy időpontot"
+
+#. interface
+#: crates/ui-egui/src/reading/invitation.rs
+msgid "send"
+msgstr ""
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -28719,6 +29837,12 @@ msgid "someone@example.org or @example.org"
 msgstr "someone@ example.org or @ example.org"
 
 #. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "something MailCraft kept there may still be there: unlock it if it is locked, look for entries named MailCraft and delete them, but keep those with “mailbox-key” in the name, unless this list says that they could not be removed: a mailbox may still need them"
+msgstr "valami, amit a MailCraft ott tárolt, még ott lehet: ha zárolva van, oldja fel, keresse meg a MailCraft nevű bejegyzéseket, és törölje őket, de tartsa meg azokat, amelyek nevében „mailbox-key” szerepel, hacsak ez a lista nem mondja, hogy nem sikerült eltávolítani őket: egy postafióknak még szüksége lehet rájuk"
+
+#. interface
 #: crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "subject contains {words}"
@@ -28772,6 +29896,12 @@ msgstr "Ez túl sok ahhoz, hogy egyetlen üzenetbe beleillessünk"
 msgid "that is too soon: pick a time at least a minute from now (or send it now)"
 msgstr "ez túl korai: válasszon legalább egy perc múlva lévő időpontot (vagy küldje el most)"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "that isn't a recovery key as MailCraft writes them: look for a mistyped letter or digit"
+msgstr "ez nem olyan helyreállítási kulcs, amilyet a MailCraft ír: keressen elgépelt betűt vagy számjegyet"
+
 #. what a command says
 #: crates/model/src/mailbox.rs
 #, fuzzy
@@ -28783,6 +29913,12 @@ msgstr "ez érvénytelen e-mail-cím"
 #, fuzzy
 msgid "that isn't on the list"
 msgstr "Ez nincs rajta a listán."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "that isn't the key of this mailbox (or the beginning of its file is damaged)"
+msgstr "ez nem ennek a postafióknak a kulcsa (vagy a fájljának az eleje sérült)"
 
 #. what a command says
 #: crates/engine/src/import_pst.rs
@@ -29005,6 +30141,24 @@ msgstr "a címjegyzék nem fogad el olyan verziójú kártyát, mint ezé a név
 #, fuzzy
 msgid "the app's own code failed"
 msgstr "az alkalmazás saját kódja nem sikerült"
+
+#. what a command says
+#: crates/engine/src/cmd/attached.rs crates/engine/src/cmd/save_all.rs
+#, fuzzy
+msgid "the attached message has no file {inner}"
+msgstr "a csatolt üzenetnek nincs {inner}. fájlja"
+
+#. what a command says
+#: crates/engine/src/cmd/save_all.rs
+#, fuzzy
+msgid "the attached message has no files to save"
+msgstr "a csatolt üzenetnek nincs mentendő fájlja"
+
+#. what a command says
+#: crates/engine/src/cmd/attached.rs
+#, fuzzy
+msgid "the attached message is larger than {mb} MB"
+msgstr "a csatolt üzenet nagyobb, mint {mb} MB"
 
 #. what a command says
 #: crates/mobile/src/attachments.rs
@@ -29239,6 +30393,12 @@ msgstr "a fájl üres"
 #, fuzzy
 msgid "the file is larger than a file of Public keys can be (1 MB)"
 msgstr "a fájl nagyobb, mint egy fájl nyilvános billentyűk lehet (1 MB)"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "the files from the earlier change don't fit the mailbox file there is now, and may hold the only copy of some mail; nothing was removed: move them aside instead"
+msgstr "a korábbi módosításból származó fájlok nem illenek a mostani postafiókfájlhoz, és egyes levelek egyetlen példányát tartalmazhatják; semmi nem lett eltávolítva: inkább tegye félre őket"
 
 #. why a command can't run
 #: crates/engine/src/cmd/folder.rs
@@ -29510,11 +30670,29 @@ msgstr "a levelezőkiszolgáló neve nem küldhető el bejelentkezéssel"
 msgid "the mailbox couldn't be saved first, so it stays open ({e})"
 msgstr "A postafiókát nem lehetett először megmenteni, így nyitva maradt ({e})"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "the mailbox file was replaced by another one meanwhile (a cloud drive or a backup may have put an earlier one back), so the files beside it that weren't gone yet were kept. Close MailCraft, make sure that the mailbox file you want is in place, and start again: File › Info lists what is left"
+msgstr "a postafiókfájlt időközben egy másik váltotta fel (lehet, hogy egy felhőmeghajtó vagy egy biztonsági mentés visszatett egy korábbit), ezért a mellette lévő, még el nem távolított fájlok megmaradtak. Zárja be a MailCraftot, gondoskodjon róla, hogy a kívánt postafiókfájl legyen a helyén, és indítsa el újra: a Fájl › Információ felsorolja, mi maradt"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "the mailbox file's name has characters that aren't text, so it can't be encrypted; nothing was changed: rename the file and its folders, and try again"
+msgstr "a postafiókfájl nevében olyan karakterek vannak, amelyek nem szövegek, ezért nem titkosítható; semmi sem változott: nevezze át a fájlt és a mappáit, majd próbálja újra"
+
 #. what a command says
 #: crates/engine/src/io.rs
 #, fuzzy
 msgid "the mailbox has no folders"
 msgstr "a postafiókának nincs mappája"
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "the mailbox is open in another MailCraft: close it there, and try again"
+msgstr "a postafiók egy másik MailCraftban van megnyitva: zárja be ott, és próbálja újra"
 
 #. what a command says
 #: crates/engine/src/session.rs
@@ -29559,7 +30737,7 @@ msgid "the message has no HTML signature"
 msgstr "az üzenetnek nincs HTML aláírása"
 
 #. what a command says
-#: crates/engine/src/cmd/compose.rs crates/engine/src/cmd/mail.rs crates/engine/src/session.rs
+#: crates/engine/src/cmd/attached.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/mail.rs crates/engine/src/session.rs
 #, fuzzy
 msgid "the message has no attachment {index}"
 msgstr "Az üzenetnek nincs mellékleta {index}"
@@ -29617,6 +30795,12 @@ msgstr "a továbbítandó üzenetek együttes mérete meghaladja a(z) {mb} MB-ot
 #, fuzzy
 msgid "the name couldn't be looked up"
 msgstr "A nevet nem lehetett felnézni."
+
+#. interface
+#: crates/ui-egui/src/data_removal.rs
+#, fuzzy
+msgid "the names of some sign-ins and private keys kept there couldn't be read, so they may still be there: look for entries named MailCraft, but keep those with “mailbox-key” in the name, unless this list says that they could not be removed: a mailbox may still need them"
+msgstr "néhány ott tárolt bejelentkezés és magánkulcs nevét nem lehetett elolvasni, ezért lehet, hogy még ott vannak: keressen MailCraft nevű bejegyzéseket, de tartsa meg azokat, amelyek nevében „mailbox-key” szerepel, hacsak ez a lista nem mondja, hogy nem sikerült eltávolítani őket: egy postafióknak még szüksége lehet rájuk"
 
 #. why a mail server couldn't be used
 #: crates/net/src/transport.rs
@@ -30061,6 +31245,12 @@ msgstr "a szerver csak régebbi titkosítást (CBC suites) kínál, amit a MailC
 #, fuzzy
 msgid "the server refused the connection"
 msgstr "a kiszolgáló elutasította a kapcsolatot"
+
+#. why a mail server couldn't be used
+#: crates/net/src/lib.rs
+#, fuzzy
+msgid "the server refused the {protocol} command {command}: {reason}"
+msgstr "A kiszolgáló elutasította a(z) {protocol} {command} parancsot: {reason}"
 
 #. why a mail server couldn't be used
 #: crates/proto/src/imap/mod.rs
@@ -30662,6 +31852,12 @@ msgstr "a postafiók nem érhető el a Microsoft Graphon keresztül (MailboxNotE
 msgid "this mailbox has no room left for another Encrypted message"
 msgstr "ebben a postafiókban nincs több hely újabb titkosított üzenet számára"
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "this mailbox is encrypted, and its key isn't available; enter its recovery key to open it"
+msgstr "ez a postafiók titkosítva van, és a kulcsa nem érhető el; a megnyitásához írja be a helyreállítási kulcsát"
+
 #. what a command says
 #: crates/engine/src/cmd/file.rs
 #, fuzzy
@@ -30721,6 +31917,11 @@ msgstr "Ez az üzenet nem tárgya, hogy keresse"
 #, fuzzy
 msgid "this message is in the Snoozed folder already"
 msgstr "Ez az üzenet már a Snoozed mappában van."
+
+#. what a command says
+#: crates/engine/src/cmd/calendar/invitation.rs
+msgid "this message isn't downloaded yet: open it once you're online, then answer its invitation"
+msgstr ""
 
 #. what a command says
 #: crates/engine/src/cmd/compose.rs
@@ -31207,6 +32408,12 @@ msgid "{address} looks like {like}, which you write to, but isn't the same addre
 msgstr "{address} hasonlít erre: {like}, akinek ír, de nem ugyanaz a cím."
 
 #. interface
+#: crates/ui-egui/src/microsoft_removed.rs
+#, fuzzy
+msgid "{address} wasn't signed out everywhere"
+msgstr "Nem sikerült mindenhol kijelentkeztetni ezt a fiókot: {address}"
+
+#. interface
 #: crates/ui-egui/src/shared_mailboxes.rs
 #, fuzzy
 msgid "{address}: {error}. It will try again at the next Send/Receive."
@@ -31634,6 +32841,12 @@ msgstr "{name} csatolva lett: nem lehet a szövegbe beszúrni ({why})"
 msgid "{name} is being sent and received now. Use Stop."
 msgstr "Küldés és fogadás folyamatban ennél a fióknál: {name}. A megszakításhoz válassza a Leállítás gombot."
 
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "{name} is encrypted, and this computer's credential store doesn't have its key. Type its recovery key to open it."
+msgstr "A(z) {name} titkosítva van, és ennek a számítógépnek a hitelesítőadat-tárolójában nincs meg a kulcsa. A megnyitásához írja be a helyreállítási kulcsát."
+
 #. what a command says
 #: crates/engine/src/cmd/contacts_remote.rs
 #, fuzzy
@@ -31953,6 +33166,22 @@ msgid "{n} body or attachment is missing from the mailbox's content folder, or d
 msgid_plural "{n} bodies or attachments are missing from the mailbox's content folder, or damaged."
 msgstr[0] "A postafiók tartalommappájában {n} üzenettörzs vagy melléklet hiányzik vagy sérült."
 msgstr[1] "A postafiók tartalommappájában {n} üzenettörzs vagy melléklet hiányzik vagy sérült."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "{n} body, attachment or header of your mail is missing from this computer or damaged. Nothing was changed yet."
+msgid_plural "{n} bodies, attachments or headers of your mail are missing from this computer or damaged. Nothing was changed yet."
+msgstr[0] "Leveleinek {n} törzse, melléklete vagy fejléce hiányzik erről a számítógépről, vagy sérült. Még semmi sem változott."
+msgstr[1] "Leveleinek összesen {n} törzse, melléklete vagy fejléce hiányzik erről a számítógépről, vagy sérült. Még semmi sem változott."
+
+#. interface
+#: crates/ui-egui/src/mailbox_encryption.rs
+#, fuzzy
+msgid "{n} body, attachment or header was missing or damaged already, and still is."
+msgid_plural "{n} bodies, attachments or headers were missing or damaged already, and still are."
+msgstr[0] "{n} törzs, melléklet vagy fejléc már korábban is hiányzott vagy sérült volt, és most is az."
+msgstr[1] "{n} törzs, melléklet vagy fejléc már korábban is hiányzott vagy sérült volt, és most is az."
 
 #. interface
 #: crates/ui-egui/src/reading/unsubscribe.rs
@@ -32385,7 +33614,7 @@ msgstr[0] "{n} üzenet"
 msgstr[1] "{n} üzenet"
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt
 #, fuzzy
 msgid "{n} message archived"
 msgid_plural "{n} messages archived"
@@ -32425,7 +33654,7 @@ msgstr[0] "{n} üzenetet nem sikerült áthelyezni a Gmail kategóriái között
 msgstr[1] "{n} üzenetet nem sikerült áthelyezni a Gmail kategóriái között. Ezek a következő szinkronizálásig várnak."
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt
 #, fuzzy
 msgid "{n} message deleted"
 msgid_plural "{n} messages deleted"
@@ -32497,7 +33726,7 @@ msgstr[0] "{n} üzenet átkerült a fiókba. A Küldés/fogadás feltölti őket
 msgstr[1] "{n} üzenet átkerült a fiókba. A Küldés/fogadás feltölti őket a Microsoft kiszolgálójára a legtöbb fejléc, például a Received nélkül."
 
 #. android
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeActions.kt
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListScreen.kt
 #, fuzzy
 msgid "{n} message moved to Junk"
 msgid_plural "{n} messages moved to Junk"
@@ -32576,8 +33805,8 @@ msgid_plural "{n} messages were left out because they failed to download."
 msgstr[0] "{n} üzenet ki lett hagyva, mert a letöltése nem sikerült."
 msgstr[1] "{n} üzenet ki lett hagyva, mert a letöltésük nem sikerült."
 
-#. interface
-#: crates/ui-egui/src/dialogs.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "{n} message will be permanently deleted."
 msgid_plural "{n} messages will be permanently deleted."
@@ -32861,14 +34090,6 @@ msgid "{n} problem"
 msgid_plural "{n} problems"
 msgstr[0] "{n} probléma"
 msgstr[1] "{n} probléma"
-
-#. interface
-#: crates/ui-egui/src/lib.rs
-#, fuzzy
-msgid "{n} remembered sign-in could not be removed from the credential store"
-msgid_plural "{n} remembered sign-ins could not be removed from the credential store"
-msgstr[0] "{n} mentett bejelentkezés nem törölhető a hitelesítő adatok tárolójából"
-msgstr[1] "{n} mentett bejelentkezés nem törölhető a hitelesítő adatok tárolójából"
 
 #. interface
 #: crates/ui-egui/src/alerts.rs
@@ -33415,6 +34636,80 @@ msgstr "−Bin"
 #, fuzzy
 msgid "−Lines"
 msgstr "−Sorok"
+
+#, fuzzy
+#~ msgid "Marked as read"
+#~ msgstr "Olvasottnak jelölve"
+
+#, fuzzy
+#~ msgid "a sign-in with {provider} comes back through a loopback port only"
+#~ msgstr "a(z) {provider} bejelentkezés csak visszacsatolási porton keresztül tér vissza"
+
+#, fuzzy
+#~ msgid "Its mail server didn't accept the password. Nothing is sent or received until you type it again."
+#~ msgstr "A fiók levelezőkiszolgálója nem fogadta el a jelszót. Amíg újra be nem írja, semmi sem érkezik és semmi sem megy el."
+
+#, fuzzy
+#~ msgid "The password of {address} has to be typed again: its mail server didn't accept the one MailCraft had."
+#~ msgstr "A(z) {address} jelszavát újra be kell írni: a levelezőkiszolgáló nem fogadta el azt, amelyet a MailCraft tárolt."
+
+#, fuzzy
+#~ msgid "Add a Microsoft account to read your mail here."
+#~ msgstr "Adjon hozzá egy Microsoft-fiókot, hogy itt olvashassa a leveleit."
+
+#, fuzzy
+#~ msgid "Its mail on this phone and its sign-in are removed. Nothing is deleted from Microsoft's servers, and you can add the account again later."
+#~ msgstr "A fiók levelei ezen a telefonon és a bejelentkezése eltávolításra kerülnek. A Microsoft szervereiről semmi sem törlődik, a fiókot később újra hozzáadhatja."
+
+#, fuzzy
+#~ msgid "Only a Microsoft account signs in on the phone for now."
+#~ msgstr "Csak egy Microsoft-fiókot hívunk."
+
+#, fuzzy
+#~ msgid "An encrypted mailbox was kept here, and its encrypted content is still beside it. But its file is gone, or another one that isn't encrypted is in its place. A cloud drive may not have brought it here yet, or someone may have replaced it."
+#~ msgstr "Itt egy titkosított postafiók volt, és a titkosított tartalma még mellette van. A fájlja viszont hiányzik, vagy egy másik, nem titkosított fájl van a helyén. Lehet, hogy egy felhőmeghajtó még nem hozta ide, vagy valaki kicserélte."
+
+#, fuzzy
+#~ msgid "Files from a change of its encryption are still beside it, and don't fit the mailbox file there is now: the file may have been replaced, or changed on another computer. MailCraft leaves them alone, because they may hold the only copy of some mail."
+#~ msgstr "A titkosítás módosításából származó fájlok még a postafiók mellett vannak, és nem illenek a mostani fájljához: lehet, hogy azt kicserélték, vagy egy másik számítógépen módosították. A MailCraft nem nyúl hozzájuk, mert egyes levelek egyetlen példányát tartalmazhatják."
+
+#, fuzzy
+#~ msgid "Files from a change of its encryption are still beside it, and may hold mail that isn't encrypted. MailCraft tries to remove them again when the mailbox is next opened."
+#~ msgstr "A postafiók mellett még ott vannak a titkosítás egy módosításából származó fájlok, és titkosítatlan leveleket tartalmazhatnak. A MailCraft a postafiók következő megnyitásakor újra megpróbálja eltávolítani őket."
+
+#, fuzzy
+#~ msgid "Files written for the change couldn't be removed again, and may hold mail that isn't encrypted. Close what may be using them (a backup, a virus scanner): MailCraft tries again when the mailbox is next opened."
+#~ msgstr "A módosításhoz írt fájlokat nem sikerült eltávolítani, és titkosítatlan leveleket tartalmazhatnak. Zárja be, ami használhatja őket (biztonsági mentés, víruskereső): a MailCraft a postafiók következő megnyitásakor újra megpróbálja."
+
+#, fuzzy
+#~ msgid "an encrypted mailbox was kept here, and the file in its place isn't encrypted; its encrypted content is still beside it: open it in MailCraft's window to say what to do"
+#~ msgstr "itt egy titkosított postafiók volt, és a helyén lévő fájl nincs titkosítva; a titkosított tartalma még mellette van: nyissa meg a MailCraft ablakában, és döntse el, mi legyen vele"
+
+#, fuzzy
+#~ msgid "files from an earlier change of the mailbox's encryption are beside it, and don't fit the mailbox file there is now; nothing was changed, and they are left alone"
+#~ msgstr "a postafiók mellett a titkosítás egy korábbi módosításából származó fájlok vannak, amelyek nem illenek a mostani fájljához; semmi sem változott, és érintetlenül maradnak"
+
+#, fuzzy
+#~ msgid "These are still there, because they couldn't be removed or hold something that couldn't be read or isn't MailCraft's. They may hold mail that isn't encrypted. Remove them yourself once you don't need them:"
+#~ msgstr "Ezek még megvannak, mert nem lehetett eltávolítani őket, vagy olyasmit tartalmaznak, ami nem olvasható, vagy nem a MailCrafté. Titkosítatlan leveleket is tartalmazhatnak. Távolítsa el őket saját maga, ha már nincs rájuk szüksége:"
+
+#, fuzzy
+#~ msgid "Files from before its encryption changed are still beside it. MailCraft tries to remove them again when the mailbox is next opened."
+#~ msgstr "A postafiók mellett még ott vannak a titkosítás megváltoztatása előtti fájlok. A MailCraft a postafiók következő megnyitásakor újra megpróbálja eltávolítani őket."
+
+#, fuzzy
+#~ msgid "part of the mailbox's content isn't on this computer just now (a cloud drive put it away, a disk or share isn't connected, or its folder is still being copied); nothing was changed: bring it back, and try again"
+#~ msgstr "a postafiók tartalmának egy része most nincs ezen a számítógépen (egy felhőmeghajtó eltette, egy lemez vagy megosztás nincs csatlakoztatva, vagy a mappája másolása még tart); semmi sem változott: állítsa vissza, és próbálja újra"
+
+#, fuzzy
+#~ msgid "No credential store answered (on Linux, GNOME Keyring or KWallet provides one)"
+#~ msgstr "Nem válaszolt hiteles bolt (a Linux, a GNOME Keyring vagy a KWallet biztosít egyet)"
+
+#, fuzzy
+#~ msgid "{n} remembered sign-in could not be removed from the credential store"
+#~ msgid_plural "{n} remembered sign-ins could not be removed from the credential store"
+#~ msgstr[0] "{n} mentett bejelentkezés nem törölhető a hitelesítő adatok tárolójából"
+#~ msgstr[1] "{n} mentett bejelentkezés nem törölhető a hitelesítő adatok tárolójából"
 
 #, fuzzy
 #~ msgid "Preview: calendars are read-only for now."

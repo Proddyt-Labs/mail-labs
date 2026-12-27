@@ -103,7 +103,7 @@ jobs:
           fi
           # Every latest `ci-ok` check on the commit, with the workflow run that made it. Only CI's
           # own run for main counts (.github/workflows/ci.yml, on a push to main or in the merge
-          # queue, which run the whole suite): not a pull request's run, which may run only the
+          # queue, one of which ran the whole suite on it): not a pull request's run, which may run only the
           # tests of what it changed, nor a job of that name in any other workflow.
           checks="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=ci-ok&filter=latest&per_page=100" \
             --jq '.check_runs[] | select(.app.slug == "github-actions") | "\(.check_suite.id) \(.conclusion == "success")"')"
@@ -229,7 +229,7 @@ jobs:
       - name: Checksums
         working-directory: artifacts
         run: |
-          rm -f SHA256SUMS.txt SHA256SUMS.txt.sig
+          rm -f SHA256SUMS.txt SHA256SUMS.txt.sig SHA256SUMS.txt.asc
           sha256sum -- * | tee SHA256SUMS.txt
       - name: Sign the checksums (no key here)
         run: packaging/sign-sums.sh artifacts
@@ -257,6 +257,10 @@ jobs:
           fi
           echo "OpenSSL and xtask make the same signature"
           rm -rf "$keys" "$scratch"
+      # The GPG signing of a release run (the .deb files and the checksums), with a throwaway key on
+      # copies of this run's files.
+      - name: The GPG signing works, with a throwaway key
+        run: packaging/ci/rehearse-gpg.sh artifacts
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dry-run-sums
@@ -435,10 +439,17 @@ jobs:
         env:
           NOTES: ${{ needs.notes.outputs.digest }}
         run: bash packaging/ci/handoff.sh check notes "draft-notes=$NOTES"
+      # A GPG signature in each .deb, and one over the checksums below, for whoever checks downloads
+      # with their system's tools (packaging/sign-gpg.sh). The runner's own gpg and ar; without the
+      # key neither is made, and that is said.
+      - name: Sign the .deb packages (GPG)
+        env:
+          MAILCRAFT_GPG_KEY: ${{ secrets.MAILCRAFT_GPG_KEY }}
+        run: packaging/sign-gpg.sh debs artifacts
       - name: Checksums
         working-directory: artifacts
         run: |
-          rm -f SHA256SUMS.txt SHA256SUMS.txt.sig
+          rm -f SHA256SUMS.txt SHA256SUMS.txt.sig SHA256SUMS.txt.asc
           sha256sum -- * | tee SHA256SUMS.txt
       # MailCraft's own release signature over the checksums (SHA256SUMS.txt.sig): what a copy of
       # MailCraft checks before it installs an update. Made by the runner's OpenSSL 3, checked
@@ -449,6 +460,10 @@ jobs:
         env:
           MAILCRAFT_RELEASE_KEY: ${{ secrets.MAILCRAFT_RELEASE_KEY }}
         run: packaging/sign-sums.sh artifacts
+      - name: Sign the checksums (GPG)
+        env:
+          MAILCRAFT_GPG_KEY: ${{ secrets.MAILCRAFT_GPG_KEY }}
+        run: packaging/sign-gpg.sh sums artifacts
       - name: Attest build provenance
         id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

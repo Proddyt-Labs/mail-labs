@@ -97,6 +97,13 @@ impl Opened {
         crate::file_launcher::open_detached(&path).map_err(|e| refusal(name, &e))
     }
 
+    /// [`open`](Self::open), with the program the owner picks in the system's own window (#288).
+    /// The file is written the same way and held to the same checks; only the last step differs.
+    pub fn open_with(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let path = self.write(name, bytes)?;
+        crate::file_launcher::open_with_detached(&path).map_err(|e| refusal(name, &e))
+    }
+
     /// Write the file where it is opened from (the work of [`open`](Self::open) before the
     /// system is asked), and say where.
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {

@@ -38,14 +38,23 @@
 //! the rest of the mailbox is read, and the items lost are reported (the host then fetches the
 //! mail again: `crate::store`).
 //!
+//! **An encrypted mailbox's file** (`crate::store::seal`, only where the owner turned that on) is the
+//! same log under another header (`MailCraft sealed`): the records have the same lengths and kinds,
+//! with the payload encrypted and the cipher's 16-byte tag in the checksum's place. One kind more,
+//! 5, begins each save appended: its payload is the random salt that save's key is made with. What
+//! is said above of damage and of saves cut short holds as it is.
+//!
 //! A file that begins `MailCraft ` but not as this form does, or has a higher format number, was
 //! written by a newer MailCraft and is said to be.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use mailcraft_model::Id;
 use mailcraft_model::load_limit::{self, Budget};
+
+use super::seal::{self, Chain, Segment, Vault};
 
 pub use crate::io::INDEX_MAGIC as MAGIC;
 
@@ -77,6 +86,8 @@ const REST: u8 = 1;
 const PUT: u8 = 2;
 const DELETE: u8 = 3;
 const COMMIT: u8 = 4;
+/// Begins a save appended to an encrypted mailbox's file: the salt its key is made with.
+const SEGMENT: u8 = 5;
 
 /// Which of the mailbox's collections an item is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -146,23 +157,112 @@ fn checksum(len: [u8; 4], kind: u8, payload: &[&[u8]]) -> Fp {
     out
 }
 
-/// Write one record whose payload is `parts` one after another. Returns its bytes on disk and
-/// its checksum.
-fn record(w: &mut impl Write, kind: u8, parts: &[&[u8]]) -> std::io::Result<(u64, Fp)> {
-    let (len, sum) = frame(kind, parts)?;
-    w.write_all(&len)?;
-    w.write_all(&[kind])?;
-    let mut n = 0u64;
-    for p in parts {
-        w.write_all(p)?;
-        n += p.len() as u64;
-    }
-    w.write_all(&sum)?;
-    Ok((FRAME + n, sum))
+/// Where records are written: whatever takes bytes, for a plain mailbox file, or a [`Log`], which
+/// encrypts them for an encrypted one.
+pub trait Sink {
+    /// Write one record whose payload is `parts` one after another. Returns its bytes on disk and
+    /// its checksum (in the clear: what is remembered of what it says).
+    fn record(&mut self, kind: u8, parts: &[&[u8]]) -> std::io::Result<(u64, Fp)>;
 }
 
-pub fn rest(w: &mut impl Write, json: &[u8]) -> std::io::Result<(u64, Fp)> {
-    record(w, REST, &[json])
+impl<W: Write> Sink for W {
+    fn record(&mut self, kind: u8, parts: &[&[u8]]) -> std::io::Result<(u64, Fp)> {
+        let (len, sum) = frame(kind, parts)?;
+        self.write_all(&len)?;
+        self.write_all(&[kind])?;
+        let mut n = 0u64;
+        for p in parts {
+            self.write_all(p)?;
+            n += p.len() as u64;
+        }
+        self.write_all(&sum)?;
+        Ok((FRAME + n, sum))
+    }
+}
+
+/// The records of one whole mailbox file, or of one save appended to it, on their way into `out`:
+/// as they are, or encrypted.
+pub struct Log<W> {
+    pub out: W,
+    seal: Sealing,
+}
+
+enum Sealing {
+    /// A plain mailbox file.
+    No,
+    /// An appended save of which nothing is written yet: its beginning (its salt) comes first.
+    Begins([u8; 32], Segment),
+    Going(Segment),
+}
+
+impl<W: Write> Log<W> {
+    pub fn plain(out: W) -> Log<W> {
+        Log { out, seal: Sealing::No }
+    }
+
+    /// A whole file, its header written; encrypted for `vault`. With what its next save follows.
+    pub fn whole(mut out: W, vault: Option<&Vault>) -> std::io::Result<(Log<W>, Option<Chain>)> {
+        match vault {
+            None => {
+                out.write_all(&header())?;
+                Ok((Log::plain(out), None))
+            }
+            Some(vault) => {
+                let (head, segment, chain) = vault.new_file(VERSION)?;
+                out.write_all(&head)?;
+                Ok((Log { out, seal: Sealing::Going(segment) }, Some(chain)))
+            }
+        }
+    }
+
+    /// A save to append: to an encrypted file, after what `chain` says is in it. With what the save
+    /// after it follows.
+    pub fn appended(out: W, sealed: Option<(&Vault, &Chain)>) -> std::io::Result<(Log<W>, Option<Chain>)> {
+        let Some((vault, chain)) = sealed else { return Ok((Log::plain(out), None)) };
+        let (salt, segment, chain) = vault.new_segment(chain)?;
+        Ok((Log { out, seal: Sealing::Begins(salt, segment) }, Some(chain)))
+    }
+}
+
+/// A record's length and kind as they stand before its payload.
+fn head_of(kind: u8, n: usize) -> std::io::Result<[u8; 5]> {
+    let len = u32::try_from(n).ok().filter(|n| *n <= MAX_RECORD).ok_or_else(|| std::io::Error::other("an item is too large to be saved"))?;
+    let [a, b, c, d] = len.to_le_bytes();
+    Ok([a, b, c, d, kind])
+}
+
+impl<W: Write> Sink for Log<W> {
+    fn record(&mut self, kind: u8, parts: &[&[u8]]) -> std::io::Result<(u64, Fp)> {
+        if let Sealing::Begins(salt, segment) = &mut self.seal {
+            let head = head_of(SEGMENT, salt.len())?;
+            let tag = segment.mark(&head, salt.as_slice())?;
+            self.out.write_all(&head)?;
+            self.out.write_all(salt.as_slice())?;
+            self.out.write_all(&tag)?;
+            self.seal = match std::mem::replace(&mut self.seal, Sealing::No) {
+                Sealing::Begins(_, segment) => Sealing::Going(segment),
+                other => other,
+            };
+        }
+        let Sealing::Going(segment) = &mut self.seal else { return self.out.record(kind, parts) };
+        let n: usize = parts.iter().map(|p| p.len()).sum();
+        let head = head_of(kind, n)?;
+        let (_, sum) = frame(kind, parts)?;
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(n).map_err(|_| std::io::Error::other("not enough memory to encrypt the mailbox"))?;
+        for p in parts {
+            payload.extend_from_slice(p);
+        }
+        let tag = segment.seal(&head, &mut payload)?;
+        self.out.write_all(&head)?;
+        self.out.write_all(&payload)?;
+        self.out.write_all(&tag)?;
+        Ok((FRAME + n as u64, sum))
+    }
+}
+
+pub fn rest(w: &mut impl Sink, json: &[u8]) -> std::io::Result<(u64, Fp)> {
+    w.record(REST, &[json])
 }
 
 /// The checksum the rest record of `json` has.
@@ -184,9 +284,9 @@ fn put_head(key: Key, json: &[u8]) -> std::io::Result<([u8; 9], [u8; 4])> {
     Ok((k, j.to_le_bytes()))
 }
 
-pub fn put(w: &mut impl Write, key: Key, json: &[u8], refs: &[u8]) -> std::io::Result<(u64, Fp)> {
+pub fn put(w: &mut impl Sink, key: Key, json: &[u8], refs: &[u8]) -> std::io::Result<(u64, Fp)> {
     let (k, j) = put_head(key, json)?;
-    record(w, PUT, &put_parts(&k, &j, json, refs))
+    w.record(PUT, &put_parts(&k, &j, json, refs))
 }
 
 /// The checksum the put record of this item has.
@@ -195,12 +295,12 @@ pub fn put_fp(key: Key, json: &[u8], refs: &[u8]) -> std::io::Result<Fp> {
     frame(PUT, &put_parts(&k, &j, json, refs)).map(|(_, sum)| sum)
 }
 
-pub fn delete(w: &mut impl Write, key: Key) -> std::io::Result<u64> {
-    record(w, DELETE, &[&[key.0.byte()], &key.1.to_le_bytes()]).map(|(size, _)| size)
+pub fn delete(w: &mut impl Sink, key: Key) -> std::io::Result<u64> {
+    w.record(DELETE, &[&[key.0.byte()], &key.1.to_le_bytes()]).map(|(size, _)| size)
 }
 
-pub fn commit(w: &mut impl Write, records: u32) -> std::io::Result<u64> {
-    record(w, COMMIT, &[&records.to_le_bytes()]).map(|(size, _)| size)
+pub fn commit(w: &mut impl Sink, records: u32) -> std::io::Result<u64> {
+    w.record(COMMIT, &[&records.to_le_bytes()]).map(|(size, _)| size)
 }
 
 // ---- reading ----
@@ -263,6 +363,8 @@ pub struct Replayed {
     pub lost_records: u32,
     /// The file's format number ([`OLDEST`] to [`VERSION`]).
     pub version: u32,
+    /// An encrypted mailbox's file: what the next save appended to it follows.
+    pub chain: Option<Chain>,
 }
 
 enum Op {
@@ -275,6 +377,54 @@ enum Rec {
     Op(Op),
     /// Closes this many records.
     Commit(u64),
+    /// A save appended to an encrypted mailbox's file begins.
+    Segment,
+}
+
+/// How the records of a file are read: as they are, or decrypted.
+struct Opening<'v> {
+    sealed: Option<(&'v Vault, Segment, Chain)>,
+    /// The last record was a commit: in an encrypted file only a new segment may follow.
+    closed: bool,
+}
+
+impl Opening<'_> {
+    /// Whether a record of `kind` may come now, and is one of this form's.
+    fn expects(&self, kind: u8) -> bool {
+        match kind {
+            REST | PUT | DELETE | COMMIT => self.sealed.is_none() || !self.closed,
+            SEGMENT => self.sealed.is_some() && self.closed,
+            _ => false,
+        }
+    }
+
+    /// The payload of the record read (its tag, or checksum, after it) in the clear; `None` when it
+    /// isn't the record that belongs here.
+    fn check(&mut self, head: &[u8; 5], mut payload: Vec<u8>, sum: [u8; 16]) -> Result<(Vec<u8>, Fp), ()> {
+        let [a, b, c, d, kind] = *head;
+        let len = [a, b, c, d];
+        let Some((vault, segment, chain)) = &mut self.sealed else {
+            return if sum == checksum(len, kind, &[&payload]) { Ok((payload, sum)) } else { Err(()) };
+        };
+        if kind == SEGMENT {
+            let salt: [u8; 32] = payload.as_slice().try_into().map_err(|_| ())?;
+            let (mut next, after) = vault.next_segment(chain, &salt).map_err(|_| ())?;
+            if !next.is_marked(head, &salt, sum) {
+                return Err(());
+            }
+            (*segment, *chain) = (next, after);
+            return Ok((payload, sum));
+        }
+        let n = payload.len();
+        payload.try_reserve_exact(sum.len()).map_err(|_| ())?;
+        payload.extend_from_slice(&sum);
+        if !segment.open(head, &mut payload) {
+            return Err(());
+        }
+        payload.truncate(n);
+        let sum = checksum(len, kind, &[&payload]);
+        Ok((payload, sum))
+    }
 }
 
 /// Why a record couldn't be read.
@@ -324,7 +474,7 @@ fn key_of(payload: &[u8]) -> Option<Key> {
 }
 
 /// The next record, `left` bytes before the end of the file.
-fn next(r: &mut impl Read, left: u64) -> std::io::Result<Result<(Rec, u64), Stop>> {
+fn next(r: &mut impl Read, left: u64, opening: &mut Opening<'_>) -> std::io::Result<Result<(Rec, u64), Stop>> {
     let mut head = [0u8; 5];
     let got = fill(r, &mut head)?;
     if got < head.len() {
@@ -333,7 +483,7 @@ fn next(r: &mut impl Read, left: u64) -> std::io::Result<Result<(Rec, u64), Stop
     let [a, b, c, d, kind] = head;
     let len = u32::from_le_bytes([a, b, c, d]);
     let zero = head == [0; 5];
-    if len > MAX_RECORD || !matches!(kind, REST | PUT | DELETE | COMMIT) {
+    if len > MAX_RECORD || !opening.expects(kind) {
         return Ok(Err(Stop::Bad { zero, framed: None, kind: None }));
     }
     let size = FRAME + u64::from(len);
@@ -353,10 +503,14 @@ fn next(r: &mut impl Read, left: u64) -> std::io::Result<Result<(Rec, u64), Stop
     }
     let zero = zero && payload.iter().all(|b| *b == 0) && sum == [0; 16];
     let framed = Some(size);
-    if sum != checksum([a, b, c, d], kind, &[&payload]) {
+    let Ok((payload, sum)) = opening.check(&head, payload, sum) else {
         return Ok(Err(Stop::Bad { zero, framed, kind: Some((kind, len)) }));
-    }
+    };
     let op = match kind {
+        SEGMENT => {
+            opening.closed = false;
+            return Ok(Ok((Rec::Segment, size)));
+        }
         REST => Op::Rest(payload, sum),
         PUT => {
             let json_len = payload.get(9..13).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
@@ -371,7 +525,10 @@ fn next(r: &mut impl Read, left: u64) -> std::io::Result<Result<(Rec, u64), Stop
             None => return Ok(Err(Stop::Bad { zero, framed, kind: Some((kind, len)) })),
         },
         _ => match payload.get(..4).and_then(|b| b.try_into().ok()).filter(|_| payload.len() == 4) {
-            Some(count) => return Ok(Ok((Rec::Commit(u64::from(u32::from_le_bytes(count))), size))),
+            Some(count) => {
+                opening.closed = true;
+                return Ok(Ok((Rec::Commit(u64::from(u32::from_le_bytes(count))), size)));
+            }
             None => return Ok(Err(Stop::Bad { zero, framed, kind: Some((kind, len)) })),
         },
     };
@@ -394,13 +551,13 @@ pub fn is_ours(head: &[u8]) -> bool {
 /// is a [`Tail`], not an error.
 #[cfg(test)]
 pub fn replay(r: impl Read, file_len: u64) -> Result<Replayed, String> {
-    replay_within(r, file_len, MAX_RECORDS, None)
+    replay_within(r, file_len, MAX_RECORDS, None, &|_| Err(seal::LOCKED.into()))
 }
 
 /// [`replay`], with at most `max_records` records held at once.
 #[cfg(test)]
 pub fn replay_capped(r: impl Read, file_len: u64, max_records: usize) -> Result<Replayed, String> {
-    replay_within(r, file_len, max_records, None)
+    replay_within(r, file_len, max_records, None, &|_| Err(seal::LOCKED.into()))
 }
 
 /// What a record held in memory costs over its bytes, at the least: its place in the list of a
@@ -421,10 +578,34 @@ fn cost(op: &Op) -> u64 {
 /// record held charged to `budget` (its bytes and [`RECORD_COST`]) as it
 /// is read, and given back when a later save replaces or removes it: a file of many small records
 /// is refused before it costs more memory than the budget, not read until memory runs out.
-pub fn replay_within(mut r: impl Read, file_len: u64, max_records: usize, budget: Option<&Budget>) -> Result<Replayed, String> {
-    let mut head = [0u8; HEADER_LEN as usize];
-    let got = fill(&mut r, &mut head).map_err(|e| e.to_string())?;
+/// `vault` gives what opens an encrypted mailbox's file, or why it can't be opened.
+pub fn replay_within(
+    mut r: impl Read,
+    file_len: u64,
+    max_records: usize,
+    budget: Option<&Budget>,
+    vault: &dyn Fn(&seal::MailboxId) -> Result<Arc<Vault>, String>,
+) -> Result<Replayed, String> {
+    let mut head = [0u8; seal::HEADER_LEN as usize];
+    let (first, more) = head.split_at_mut(HEADER_LEN as usize);
+    let mut got = fill(&mut r, first).map_err(|e| e.to_string())?;
+    if first.starts_with(seal::MAGIC) {
+        got += fill(&mut r, more).map_err(|e| e.to_string())?;
+    }
     let head = head.get(..got).unwrap_or(&[]);
+    if let Some(head) = seal::Header::read(head) {
+        let head = head?;
+        if head.inner > VERSION {
+            return Err(format!("this mailbox was written by a newer MailCraft (format {})", head.inner));
+        }
+        if head.inner < OLDEST {
+            return Err("this mailbox file is damaged (its header)".into());
+        }
+        let vault = vault(&head.id)?;
+        let (segment, chain) = vault.first_segment(&head)?;
+        let opening = Opening { sealed: Some((&vault, segment, chain)), closed: false };
+        return replay_records(r, file_len, max_records, budget, seal::HEADER_LEN, head.inner, opening);
+    }
     if !head.starts_with(&MAGIC[..]) {
         // Another form of ours (a newer program's) is said to be that, not something else.
         return Err(if is_ours(head) { "this mailbox was written by a newer MailCraft".into() } else { "this isn't a MailCraft mailbox".into() });
@@ -436,10 +617,24 @@ pub fn replay_within(mut r: impl Read, file_len: u64, max_records: usize, budget
     let Some(version) = version.filter(|v| (OLDEST..=VERSION).contains(v)).filter(|_| head.get(20..24) == Some(&[0u8; 4][..])) else {
         return Err("this mailbox file is damaged (its header)".into());
     };
+    replay_records(r, file_len, max_records, budget, HEADER_LEN, version, Opening { sealed: None, closed: false })
+}
+
+/// The records of [`replay_within`], after a header `begin` bytes long.
+fn replay_records(
+    r: impl Read,
+    file_len: u64,
+    max_records: usize,
+    budget: Option<&Budget>,
+    begin: u64,
+    version: u32,
+    mut opening: Opening<'_>,
+) -> Result<Replayed, String> {
     let too_many = || TOO_MANY.to_string();
     let no_memory = || NO_MEMORY.to_string();
-    let mut out = Replayed { rest: None, items: HashMap::new(), good_len: HEADER_LEN, tail: Tail::Clean, lost_saves: 0, lost_records: 0, version };
-    let mut at = HEADER_LEN;
+    let mut out =
+        Replayed { rest: None, items: HashMap::new(), good_len: begin, tail: Tail::Clean, lost_saves: 0, lost_records: 0, version, chain: None };
+    let mut at = begin;
     let mut pending: Vec<Op> = Vec::new();
     // Damaged records of the first save, and their bytes: the rest of it is kept (salvaged). Of
     // them, the items lost (puts: a damaged commit or rest record is no item).
@@ -448,16 +643,18 @@ pub fn replay_within(mut r: impl Read, file_len: u64, max_records: usize, budget
     let mut base_bad = false;
     // The first save was read with damage in it (its commit): the file is kept aside.
     let mut base_damaged = false;
-    let mut r = r.take(file_len.saturating_sub(HEADER_LEN));
+    let mut r = r.take(file_len.saturating_sub(begin));
     loop {
         let left = file_len.saturating_sub(at);
         if left == 0 {
-            if !pending.is_empty() || salvaged > 0 {
+            // (An encrypted save cut short right after its beginning has no record pending.)
+            if !pending.is_empty() || salvaged > 0 || at > out.good_len {
                 out.tail = Tail::Bytes(file_len.saturating_sub(out.good_len));
             }
             break;
         }
-        match next(&mut r, left).map_err(|e| e.to_string())? {
+        match next(&mut r, left, &mut opening).map_err(|e| e.to_string())? {
+            Ok((Rec::Segment, size)) => at = at.saturating_add(size),
             Ok((Rec::Commit(count), size)) => {
                 at = at.saturating_add(size);
                 let seen = (pending.len() as u64).saturating_add(salvaged);
@@ -489,7 +686,7 @@ pub fn replay_within(mut r: impl Read, file_len: u64, max_records: usize, budget
             // checksum. Nothing of the mailbox is lost, and what follows is read as later saves;
             // the file is kept aside before it is written again.
             Err(Stop::Bad { framed: Some(size), kind: Some((_, 4)), .. })
-                if out.good_len == HEADER_LEN && pending.iter().any(|op| matches!(op, Op::Rest(..))) =>
+                if out.good_len == begin && pending.iter().any(|op| matches!(op, Op::Rest(..))) =>
             {
                 at = at.saturating_add(size);
                 salvaged_bytes = salvaged_bytes.saturating_add(size);
@@ -497,11 +694,12 @@ pub fn replay_within(mut r: impl Read, file_len: u64, max_records: usize, budget
                 out.good_len = at;
                 out.lost_records = u32::try_from(lost_items).unwrap_or(u32::MAX);
                 (salvaged, lost_items) = (0, 0);
+                opening.closed = true;
                 base_damaged = true;
             }
             // In the first save (the whole mailbox, which nothing else stands in for), a damaged
             // record whose length leads on costs that item, not the mailbox.
-            Err(Stop::Bad { framed: Some(size), kind, .. }) if out.good_len == HEADER_LEN => {
+            Err(Stop::Bad { framed: Some(size), kind, .. }) if out.good_len == begin => {
                 at = at.saturating_add(size);
                 salvaged = salvaged.saturating_add(1);
                 salvaged_bytes = salvaged_bytes.saturating_add(size);
@@ -515,7 +713,8 @@ pub fn replay_within(mut r: impl Read, file_len: u64, max_records: usize, budget
             // are counted, not read, and the file is kept aside before it is written again.
             Err(Stop::Bad { framed: Some(_), .. }) => {
                 let left = file_len.saturating_sub(at);
-                out.lost_saves = count_lost(&mut r, left, (pending.len() as u64).saturating_add(1)).map_err(|e| e.to_string())?;
+                out.lost_saves =
+                    count_lost(&mut r, left, (pending.len() as u64).saturating_add(1), opening.sealed.is_some()).map_err(|e| e.to_string())?;
                 out.tail = Tail::Bytes(file_len.saturating_sub(out.good_len));
                 break;
             }
@@ -524,7 +723,7 @@ pub fn replay_within(mut r: impl Read, file_len: u64, max_records: usize, budget
                     Stop::Short => false,
                     Stop::Bad { zero, .. } => zero,
                 };
-                base_bad = matches!(stop, Stop::Bad { .. }) && out.good_len == HEADER_LEN;
+                base_bad = matches!(stop, Stop::Bad { .. }) && out.good_len == begin;
                 // Records closed by no commit count for nothing either way; zeros from there to
                 // the end are no save at all.
                 out.tail = if pending.is_empty() && salvaged == 0 && zero && zeros(&mut r).map_err(|e| e.to_string())? {
@@ -539,13 +738,13 @@ pub fn replay_within(mut r: impl Read, file_len: u64, max_records: usize, budget
     // A first save with damaged records that no commit closed, good or damaged: the file was
     // renamed into place only once all of it was written, so what it has of the mailbox is
     // taken, as far as it could be read (the host fetches the items lost again).
-    if out.good_len == HEADER_LEN && salvaged > 0 && pending.iter().any(|op| matches!(op, Op::Rest(..))) {
+    if out.good_len == begin && salvaged > 0 && pending.iter().any(|op| matches!(op, Op::Rest(..))) {
         take_in(&mut out, &mut pending, max_records, budget)?;
         out.lost_records = u32::try_from(lost_items).unwrap_or(u32::MAX);
         out.good_len = at.min(file_len);
         out.tail = Tail::Bytes(file_len.saturating_sub(out.good_len).max(salvaged_bytes).max(1));
     }
-    if out.good_len == HEADER_LEN {
+    if out.good_len == begin {
         return Err(if base_bad || salvaged > 0 {
             "this mailbox file is damaged where it begins, and the mailbox couldn't be read from it".into()
         } else {
@@ -561,7 +760,63 @@ pub fn replay_within(mut r: impl Read, file_len: u64, max_records: usize, budget
     if let Some(budget) = budget {
         budget.give_back(pending.iter().map(cost).fold(0u64, u64::saturating_add));
     }
+    out.chain = opening.sealed.map(|(_, _, chain)| chain);
     Ok(out)
+}
+
+/// Give `each` the payload of every record of an encrypted mailbox's file kept aside, in the clear
+/// (`r` stands after its header), whether a commit closes it or not. Whether all of it was read:
+/// one that doesn't decrypt says that something of the file isn't known, and so does one whose
+/// length was damaged, so that it goes past the end of the file with others after it. A save that
+/// was cut short also ends in a record that goes past the end, with nothing after it: nobody can
+/// decrypt that one any more, and it hides nothing that could be wanted back. The two are told apart
+/// by the commit that every finished save ends with ([`only_torn`]).
+pub fn each_payload(mut r: impl Read, file_len: u64, vault: &Arc<Vault>, head: &seal::Header, mut each: impl FnMut(&[u8])) -> std::io::Result<bool> {
+    let (segment, chain) = vault.first_segment(head).map_err(std::io::Error::other)?;
+    let mut opening = Opening { sealed: Some((vault, segment, chain)), closed: false };
+    let mut at = seal::HEADER_LEN;
+    loop {
+        let left = file_len.saturating_sub(at);
+        if left == 0 {
+            return Ok(true);
+        }
+        match next(&mut r, left, &mut opening)? {
+            Ok((rec, size)) => {
+                at = at.saturating_add(size);
+                match rec {
+                    Rec::Op(Op::Rest(json, _)) => each(&json),
+                    Rec::Op(Op::Put(_, item)) => each(&item.payload),
+                    Rec::Op(Op::Delete(_)) | Rec::Commit(_) | Rec::Segment => {}
+                }
+            }
+            Err(Stop::Short) => return only_torn(&mut r, left.saturating_sub(5)),
+            Err(Stop::Bad { zero, framed: None, .. }) => return Ok(zero && zeros(&mut r)?),
+            Err(Stop::Bad { .. }) => return Ok(false),
+        }
+    }
+}
+
+/// Whether the `left` bytes after the frame of a record that goes past the end of the file are the
+/// rest of that record alone: no frame of a commit is among them. (By chance one is, once in some
+/// 2^40 bytes, and then the record is taken for a damaged one, which only keeps more.)
+fn only_torn(r: &mut impl Read, left: u64) -> std::io::Result<bool> {
+    const FRAMED: [u8; 5] = [4, 0, 0, 0, COMMIT];
+    let mut buf: Vec<u8> = Vec::new();
+    let mut piece = vec![0u8; 1 << 16];
+    let mut seen = 0u64;
+    loop {
+        let n = fill(r, &mut piece)?;
+        seen = seen.saturating_add(n as u64);
+        buf.extend_from_slice(piece.get(..n).unwrap_or(&[]));
+        if buf.windows(FRAMED.len()).any(|w| w == FRAMED) {
+            return Ok(false);
+        }
+        if n < piece.len() {
+            // (Fewer than there were: the file changed meanwhile.)
+            return Ok(seen == left);
+        }
+        buf.drain(..buf.len().saturating_sub(FRAMED.len() - 1));
+    }
 }
 
 const TOO_MANY: &str = "this mailbox file holds more records than can be opened";
@@ -606,8 +861,9 @@ fn take_in(out: &mut Replayed, pending: &mut Vec<Op>, max_records: usize, budget
 /// How many saves follow, `left` bytes before the end, after a damaged record that came
 /// `since` records after the last save read (itself included): the save it is part of, and every
 /// finished save after it. Only the frames are followed; what isn't a commit is passed over
-/// unread.
-fn count_lost(r: &mut impl Read, mut left: u64, mut since: u64) -> std::io::Result<u32> {
+/// unread. In an encrypted file (`sealed`) every commit frame counts, for what is after a save left
+/// out can't be decrypted.
+fn count_lost(r: &mut impl Read, mut left: u64, mut since: u64, sealed: bool) -> std::io::Result<u32> {
     let mut lost = 0u32;
     // A record since the last good commit was damaged (maybe a commit).
     let mut damaged_since = true;
@@ -618,7 +874,7 @@ fn count_lost(r: &mut impl Read, mut left: u64, mut since: u64) -> std::io::Resu
         }
         let [a, b, c, d, kind] = head;
         let len = u32::from_le_bytes([a, b, c, d]);
-        if len > MAX_RECORD || !matches!(kind, REST | PUT | DELETE | COMMIT) {
+        if len > MAX_RECORD || !(matches!(kind, REST | PUT | DELETE | COMMIT) || (sealed && kind == SEGMENT)) {
             break;
         }
         let size = FRAME + u64::from(len);
@@ -630,6 +886,11 @@ fn count_lost(r: &mut impl Read, mut left: u64, mut since: u64) -> std::io::Resu
             let mut body = [0u8; 20];
             if fill(r, &mut body)? < body.len() {
                 break;
+            }
+            if sealed {
+                lost = lost.saturating_add(1);
+                (since, damaged_since) = (0, false);
+                continue;
             }
             let (count, sum) = body.split_at(4);
             if checksum([a, b, c, d], kind, &[count]) == sum {

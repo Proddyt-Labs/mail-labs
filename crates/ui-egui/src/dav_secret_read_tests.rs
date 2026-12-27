@@ -559,7 +559,7 @@ fn a_contacts_server_that_refuses_its_password_leaves_the_calendars_theirs() {
             let held = store.held.lock().unwrap().clone();
             assert_eq!((held.get(&home).map(String::as_str), held.get(&cards)), (Some("good"), None));
         } else {
-            assert_eq!(a.passwords.get(&id).map(String::as_str), Some("mail"));
+            assert_eq!(a.passwords.get(&id).map(|s| s.as_str()), Some("mail"));
         }
     }
 }

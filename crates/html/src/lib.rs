@@ -28,6 +28,7 @@
 mod bg;
 mod bidi;
 mod blocks;
+mod copied;
 #[doc(hidden)]
 pub mod corpus;
 mod data;
@@ -50,6 +51,7 @@ use std::sync::Arc;
 pub use bg::{BgOffset, BgPicture, BgRepeat, BgSize, MAX_BG_OFFSET_PX, MAX_BG_SIZE_PX};
 pub use bidi::{MAX_LTR_RUNS, has_right_to_left, ltr_runs};
 pub use blocks::{MAX_HIDDEN_TEXT, Read, parse, parse_in, parse_text, parse_text_own, parse_text_with_tables};
+pub use copied::{COPIED_CELL_MARK, CopiedCells, copied_cells};
 pub use data::{MAX_DATA_PICTURE_BYTES, MAX_DATA_PICTURES, MAX_DATA_PICTURES_BYTES, Picture, looks_like_svg};
 pub use entities::{escape, unescape};
 pub use grid::{Grid, Place, grid};
@@ -300,21 +302,6 @@ impl Span {
     /// Text that opens `url`.
     pub fn linked(text: impl Into<String>, url: impl Into<Arc<str>>) -> Span {
         Span { text: text.into(), link: Some(url.into()), ..Span::default() }
-    }
-
-    /// Whether two spans look the same, whatever their text.
-    pub fn same_format(&self, other: &Span) -> bool {
-        self.bold == other.bold
-            && self.weight == other.weight
-            && self.italic == other.italic
-            && self.underline == other.underline
-            && self.strike == other.strike
-            && self.code == other.code
-            && self.link == other.link
-            && self.bare == other.bare
-            && self.color == other.color
-            && self.background == other.background
-            && self.size == other.size
     }
 }
 
@@ -791,6 +778,8 @@ mod cid_sources_tests;
 #[cfg(test)]
 mod comment_tests;
 #[cfg(test)]
+mod copied_tests;
+#[cfg(test)]
 mod data_svg_tests;
 #[cfg(test)]
 mod data_tests;
@@ -898,10 +887,6 @@ mod tests {
             ..Block::new(BlockKind::ListItem { marker: Marker::Number(2), depth: 1 }, vec![Span::linked("x", "https://example.org")])
         };
         assert_eq!(b.text(), "x");
-        assert!(Span::plain("a").same_format(&Span::plain("b")));
-        assert!(!Span::plain("a").same_format(&Span::linked("a", "cid:x")));
-        assert!(!Span::plain("a").same_format(&Span { color: Some(Rgb(1, 2, 3)), ..Span::plain("a") }));
-        assert!(!Span::plain("a").same_format(&Span { size: Some(16), ..Span::plain("a") }));
     }
 
     #[test]

@@ -1052,6 +1052,8 @@ pub(crate) fn note_created(s: &mut Session, id: Id) -> Result<(), CmdError> {
     let mailbox = &mut s.mailbox;
     let made = mailbox.event_mut(id)?;
     made.origin = Origin { account, ..Default::default() };
+    // (Moved here from another server's calendar: this one gets all that is here.)
+    made.categories_cut = false;
     // (A calendar server names the event by its UID, and the resource by the token.)
     if dav && made.uid.is_empty() {
         made.uid = token.clone();
@@ -1075,6 +1077,13 @@ pub(crate) fn note_changed(mailbox: &mut Mailbox, before: &Event, offset_at: &dy
         dav_changeable(before, &now)?;
     }
     let waiting = |change: &EventChange| change.kind == EventChangeKind::Update && change.account == account && change.remote == now.origin.id;
+    // (Against what the server has, not a longer text typed here since.)
+    let theirs = mailbox.event_changes.iter().find(|change| waiting(change)).and_then(|change| change.base.as_deref()).unwrap_or(before);
+    if dav_addable(mailbox, before.calendar) && super::dav_sync::writes_over_cut(theirs, before, &now) {
+        return Err(fail(
+            "The calendar server has more of this than MailCraft shows (a very long text, or very many categories), and changing it here would lose the rest: change it on the server.",
+        ));
+    }
     match mailbox.event_changes.iter().position(waiting) {
         Some(at) => {
             let back = mailbox
@@ -1122,9 +1131,10 @@ pub(crate) fn note_deleted(mailbox: &mut Mailbox, before: &Event) -> Result<(), 
         let original = original.map(|change| (change.replaces.clone(), change.base.clone()));
         // A new appointment for a calendar server may be there already, the answer to its put lost
         // (#209 D6): what it would be called there is to be deleted once a read shows it as it went,
-        // and its calendar is read whole next, which settles that when it never got there.
+        // and its calendar is read whole next, which settles that when it never got there. (One that
+        // never went, [`EventChange::unsettled`], leaves nothing to delete.)
         let sent_to =
-            mailbox.event_changes.iter().find(making).filter(|change| change.replaces.is_empty() && !change.token.is_empty()).and_then(|change| {
+            mailbox.event_changes.iter().find(making).filter(|change| change.replaces.is_empty() && change.unsettled()).and_then(|change| {
                 let calendar = mailbox.calendar(before.calendar).filter(|c| dav_addable(mailbox, c.id))?;
                 Some((super::dav_sync::resource_at(&calendar.origin.id, &change.token), calendar.origin.id.clone(), change.tried.clone()))
             });

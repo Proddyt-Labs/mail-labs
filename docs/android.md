@@ -41,7 +41,9 @@ One instrumented test (`app/src/androidTest/.../EndToEndTest.kt`) runs the whole
 emulator against the Graph stand-in: it adds an account and signs in, asks for Send/Receive until it
 brings the Inbox, opens a message and finds its body, writes an answer and sends it, checks that the
 stand-in has it in Sent Items, and makes a meeting two minutes away whose reminder the system then
-raises as a notification. It takes a few minutes once the app is built. CI runs it every week, by
+raises as a notification. A second test adds a mail account with a password (IMAP and SMTP): its
+address, the servers found for it and the password, then the Inbox, an answer sent, and that answer
+arriving as new mail. It takes a few minutes once the app is built. CI runs it every week, by
 hand (Actions › Android end to end) and from the release workflow, never on a pull request
 (`.github/workflows/android-e2e.yml`).
 
@@ -51,7 +53,9 @@ x86_64 alone): that library sends the sign-in's token endpoint and every call to
 the stand-in on the device's own loopback address, `127.0.0.1:8780`, and names the sign-in page at
 `https://stand-in.invalid`, a name that is never found. The test plays that page: it takes the
 app's start of it before any browser sees it and hands the app the address the page would send it
-back to, as the system would. A build with that property refuses to make a release app, and
+back to, as the system would. The library looks up no domain's mail servers either: every address
+is found at the stand-in's IMAP and SMTP servers, `127.0.0.1:8781` and `8782`, the one address such
+a build signs in to without TLS. A build with that property refuses to make a release app, and
 without it the test is skipped and nothing of the seam is built.
 
 To run it on your own computer, on an emulator (not a phone of yours: the test adds an account and
@@ -66,8 +70,8 @@ echo no | avdmanager create avd -n mc-e2e -k "system-images;android-35;aosp_atd;
 emulator -avd mc-e2e -no-snapshot -no-audio
 cargo run -p mailcraft-net --features stand-in --example standin -- --port 8780 --e2e
 
-# The emulator's 127.0.0.1:8780 is this computer's; then the test, on the emulator alone.
-adb -s emulator-5554 reverse tcp:8780 tcp:8780
+# The emulator's 127.0.0.1:8780 to 8782 are this computer's; then the tests, on the emulator alone.
+for port in 8780 8781 8782; do adb -s emulator-5554 reverse tcp:$port tcp:$port; done
 cd apps/mailcraft-android
 ANDROID_SERIAL=emulator-5554 ./gradlew -Pmailcraft.e2e=true connectedDebugAndroidTest
 ```

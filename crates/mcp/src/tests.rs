@@ -126,6 +126,42 @@ fn save_attachment_is_a_tool_and_returns_the_files_bytes() {
     assert_eq!(mailcraft_engine::cmd::base64_decode(data).unwrap(), expected);
 }
 
+/// The files inside an attached message (#3026): read_message marks the attached message, lists
+/// its files when asked by `index` (benandez on #3078), each with its `inner` number, and
+/// save_attachment hands one over by it.
+#[test]
+fn a_file_inside_an_attached_message_is_listed_and_saved_by_its_inner_number() {
+    use mailcraft_engine::model::{Attachment, Mailbox, Message};
+    let forwarded = b"From: Bo Brandt <bo@example.org>\r\nSubject: The plans\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nAttached.\r\n--b\r\nContent-Type: text/plain; name=\"plans.txt\"\r\nContent-Disposition: attachment; filename=\"plans.txt\"\r\n\r\nThe plans.\r\n--b--\r\n";
+    let mut mb = Mailbox::with_local_account("Ada", "ada@example.org");
+    let inbox = mb.inbox().unwrap();
+    let attachments = vec![Attachment::new("The plans.eml", "message/rfc822", forwarded.to_vec())];
+    let id = mb.add_message(Message { folder: inbox, subject: "Fw: The plans".into(), attachments, ..Default::default() }).unwrap();
+    let mut s = Server::new(Box::new(Headless::new(mailcraft_engine::Session::new(mb), Vec::new())));
+    let read = tool(&mut s, "read_message", json!({"id": id}));
+    assert_eq!(read["attachments"][0]["attachedMessage"], true, "{read}");
+    assert!(read["attachments"][0].get("attachments").is_none(), "nothing inside it is read: {read}");
+    let read = tool(&mut s, "read_message", json!({"id": id, "index": 0}));
+    assert_eq!((&read["id"], &read["index"]), (&json!(id), &json!(0)), "{read}");
+    let inner = &read["attachments"][0];
+    assert_eq!(inner["inner"], 0, "{read}");
+    // The sender chose the name: it comes framed.
+    assert_eq!(plain(&inner["name"]), "plans.txt");
+    assert_ne!(inner["name"].as_str(), Some("plans.txt"));
+    let saved = tool(&mut s, "save_attachment", json!({"id": id, "index": 0, "inner": 0}));
+    assert_eq!(plain(&saved["name"]), "plans.txt");
+    assert_eq!(mailcraft_engine::cmd::base64_decode(saved["data"].as_str().unwrap()).unwrap(), b"The plans.");
+    // A null `inner` is refused, never read as the attached message itself.
+    let r = call(&mut s, 9, "tools/call", json!({"name": "save_attachment", "arguments": {"id": id, "index": 0, "inner": null}}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    // So is an `index` that isn't a whole number, never read as the message itself; `0.0` is 0.
+    for junk in [json!(null), json!(-1), json!(0.5), json!("0")] {
+        let r = call(&mut s, 10, "tools/call", json!({"name": "read_message", "arguments": {"id": id, "index": junk}}));
+        assert_eq!(r["result"]["isError"], true, "{junk}: {r}");
+    }
+    assert_eq!(tool(&mut s, "read_message", json!({"id": id, "index": 0.0}))["index"], 0);
+}
+
 #[test]
 fn a_null_message_id_is_refused_not_read_as_the_message_in_the_window() {
     let mut session = mailcraft_engine::Session::new(mailcraft_engine::sample::mailbox(1_791_993_600, 0));

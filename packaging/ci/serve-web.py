@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Serve the browser build on this computer with the headers its hosts are told to send
 (packaging/web/_headers), for the scan in .github/workflows/security-baseline.yml.
 

@@ -1,1 +1,0 @@
-| 2026-12-18 | #2594: a search of the folder in view finds its messages in the folders' own lists, counted once per change to the mailbox, rather than by two walks over every message at each letter typed (the word index's answers, and the bodies to read): 35 ms to 2.7 ms a letter with 100,000 messages in other folders |

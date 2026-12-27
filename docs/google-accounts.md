@@ -383,6 +383,8 @@ approval. See [release readiness](releasing.md#google-desktop-oauth-release-read
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-19 | patch | #984: the app no longer has a testers-only mode (`google_testers_only` removed): a new Gmail account starts on Google sign-in, and the sign-in and blocked-access help speak of a Workspace administrator, not test users |
+| 2026-12-19 | minor | #984: Google has verified MailCraft's registration (CASA AL1, December 2026): any Google address can sign in; test users only for development registrations |
 | 2026-12-10 | patch | #2633: removing a Google account revokes its access token too; removing a Microsoft account offers Microsoft's page to end MailCraft's access there |
 | 2026-12-07 | patch | #2427: removing a Google account signs MailCraft out of that Google account on every computer; a sign-in switching or reconnecting a removed account is revoked too |
 | 2026-12-01 | minor | #2196: removing an account revokes its Google sign-in at Google; what happens offline or when Google refuses |

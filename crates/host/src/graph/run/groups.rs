@@ -160,7 +160,7 @@ fn read(
         ask.signer.as_ref().is_some_and(|s| crate::job_sign_in::foreign_sign_in(s, tokens).is_some())
     };
     // (The newest refresh token there is: the job's own, when it got one.)
-    let refresh = out.tokens.as_ref().map(|t| t.refresh.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| ask.refresh.clone());
+    let refresh = out.tokens.as_ref().map(|t| t.refresh.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| ask.refresh.clone().into());
     let got = match refresh.is_empty() || foreign(out.tokens.as_ref()) {
         true => Err(NetError::Config("no sign-in of the account's own to renew".into())),
         false => renew(&ask.oauth, &refresh),

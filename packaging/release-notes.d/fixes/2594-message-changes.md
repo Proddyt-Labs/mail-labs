@@ -1,1 +1,0 @@
-- In a large mailbox, the window pauses less each time it counts the changes made here that are still to go to the server, which it does after every Send/Receive ([#2594](https://github.com/UCSLabs/mailcraft/issues/2594)).

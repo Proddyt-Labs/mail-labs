@@ -55,11 +55,14 @@ ring = { workspace = true }
 # `O_NONBLOCK` for opening a file named from outside (`io::regular_file`).
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+# The room left on the disk, before a mailbox is written again in its other form
+# (`store::convert`); already in the tree under the window's crates.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
-# The machine's physical memory (`store::physical_memory`), which Windows says only through a call
-# that needs `unsafe`.
+# The machine's physical memory (`store::physical_memory`) and the room left on the disk
+# (`store::convert`), which Windows says only through calls that need `unsafe`.
 [target.'cfg(windows)'.dependencies]
-sysinfo = { workspace = true }
+sysinfo = { workspace = true, features = ["disk"] }
 
 [features]
 # Small limits for the tests of opening a mailbox file (`test_support`): the engine's own
@@ -71,5 +74,9 @@ test-support = []
 mailcraft-engine = { workspace = true, features = ["test-support"] }
 # Synthetic .pst files for the import's tests (the writer is a dev-only feature).
 mailcraft-pst = { workspace = true, features = ["test-writer"] }
+# TNEF streams made for the tests of what a Digital signature covers (the writer is a dev-only feature).
+mailcraft-tnef = { workspace = true, features = ["test-writer"] }
 mailcraft-i18n = { workspace = true, features = ["test-support"] }
+# A strict in-process Exchange server, for whole runs taken in one after the other.
+mailcraft-ews = { workspace = true, features = ["stand-in"] }
 proptest = { workspace = true }

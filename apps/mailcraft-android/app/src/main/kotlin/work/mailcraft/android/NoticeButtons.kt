@@ -34,6 +34,13 @@ internal enum class NoticeButton(val code: String) {
         Flag -> Triage.Flag(on = true)
         Junk -> Triage.Junk
     }
+
+    /**
+     * Whether Android is to have the phone unlocked before the button is taken: only Reply, which
+     * opens the app. Android closes the shade after a button marked so, even on an unlocked phone,
+     * so the others are not marked, and [noticeTriage] refuses them while the phone is locked.
+     */
+    val unlocksFirst: Boolean get() = triage() == null
 }
 
 /** The buttons a new-mail notification shows, in their order: Android shows no more than [MOST]. */
@@ -50,7 +57,7 @@ internal data class NoticeButtons(val chosen: List<NoticeButton> = DEFAULT) {
 
     companion object {
         const val MOST = 3
-        val DEFAULT = listOf(NoticeButton.Delete, NoticeButton.Reply, NoticeButton.Archive)
+        val DEFAULT = listOf(NoticeButton.Reply, NoticeButton.Delete, NoticeButton.Archive)
 
         /**
          * The choice kept as [codes]: none kept is the default; unknown codes and repeats are left

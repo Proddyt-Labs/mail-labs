@@ -33,7 +33,7 @@ crates/engine/src/import_pst/item.rs 2  # import: hashing a copy, an empty body
 crates/engine/src/cmd/account.rs 2  # bytes in memory; the note an Encrypted Sent copy is given as its text (#30 part 7)
 crates/engine/src/cmd/file.rs 1  # bytes in memory
 crates/engine/src/cmd/offline.rs 1  # bytes in memory
-crates/engine/src/digital_signature.rs 3  # PGP armour and empty-body tests of a signed message
+crates/engine/src/digital_signature.rs 6  # PGP armour and empty-body tests of a signed message; the text part shown compared with the one that was signed (GHSA-fq73-px8r-vrp4)
 crates/engine/src/decrypt.rs 7  # an Encrypted message told and opened from its stored parts: the empty text part of S/MIME, the PGP armour of an inline block and the text around it, the opened body kept in memory and counted
 crates/engine/src/cmd/graph_down.rs 10  # a character that couldn't be read (repair); inline tests
 crates/engine/src/cmd/imap_again.rs 2  # a character that couldn't be read (repair)
@@ -123,6 +123,7 @@ crates/net/src/graph/mail/threads.rs 1  # a Graph request's or reply's body (JSO
 crates/net/src/graph/mail/up.rs 2  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/graph/people.rs 1  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/graph/recategorize.rs 3  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph/sessions.rs 1  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/graph/settings.rs 2  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/graph/standin/todo.rs 1  # a stand-in server's own bodies (a test server)
 crates/net/src/graph/tasks.rs 3  # a Graph request's or reply's body (JSON), not a message's

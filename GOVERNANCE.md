@@ -67,6 +67,9 @@ lost.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-22 | minor | The floor a pull request is held to is CASA and DASA, through the security baseline gate |
+| 2026-12-19 | minor | The CASA floor: the pull request says which controls it touches, checked by whoever raised it, and the reviewer checks again; erosion blocks the merge |
+| 2026-12-15 | minor | A change that touches security is checked against the CASA requirements it touches (`docs/casa-requirements.md`) and doesn't merge if it leaves one unmet |
 | 2026-11-04 | minor | A pull request's revision rows are fragments, `docs/log.d/`, joined in at release |
 | 2026-10-23 | minor | A bug fix comes with its report, no claim |
 | 2026-10-20 | minor | How changes are reviewed |

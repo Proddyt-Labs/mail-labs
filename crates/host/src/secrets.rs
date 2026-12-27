@@ -27,6 +27,30 @@ pub trait SecretStore: Send + Sync {
     fn take_trouble(&self) -> Option<StoreTrouble> {
         None
     }
+    /// `remove`, saying also whether anything was there: `Ok(false)` when the store finds nothing,
+    /// which shows it is gone only while the whole store is open ([`Self::state`]).
+    fn remove_found(&self, key: &str) -> Result<bool, SecretError> {
+        let there = self.get(key).is_some();
+        self.remove(key).map(|()| there)
+    }
+    /// What can be seen of the store now: asked without ever prompting the owner. A store that
+    /// can't tell says it is open (and answers a question with its trouble when it isn't).
+    fn state(&self) -> StoreState {
+        StoreState::Open
+    }
+}
+
+/// What can be seen of a credential store ([`SecretStore::state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreState {
+    /// All of it: what isn't found isn't there.
+    Open,
+    /// A part of it is locked, and may hold what isn't found.
+    PartlyShut,
+    /// Nothing: it is locked.
+    Shut,
+    /// There is no store, or it doesn't answer.
+    Unreachable,
 }
 
 /// Why a secret could not be kept. The text is ours and never carries the secret, a key or
@@ -77,7 +101,8 @@ pub enum StoreTrouble {
 
 /// The name of a Microsoft account's secret of this kind (`password` or `refresh`): such an
 /// account is kept in step through Graph, which goes to Microsoft alone, so its name holds the
-/// address and nothing about servers.
+/// address and nothing about servers. (A Microsoft-kind account that signs in with another
+/// provider is not named so: [`secret_key`] binds that provider's settings in.)
 pub fn microsoft_secret_key(kind: &str, address: &str) -> String {
     format!("{kind}:{}|graph", address.trim().to_ascii_lowercase())
 }
@@ -127,6 +152,19 @@ pub fn legacy_secret_key_for(kind: &str, account: &mailcraft_model::Account) -> 
         .then(|| legacy_secret_key(kind, &account.email))
 }
 
+/// The name a host with no window keeps an IMAP account's `password`, or its outgoing server's own
+/// (`smtp`), under: [`secret_key`], and the name the server knows the owner by, so that a password typed
+/// for one user is never sent for another (#2804). What the session holds is held to it too
+/// ([`crate::sync::SendReceive`]).
+pub fn mail_password_key(kind: &str, a: &mailcraft_model::Account) -> String {
+    let key = secret_key(kind, a);
+    if kind != "password" || a.kind != mailcraft_model::AccountKind::Imap {
+        // (An outgoing server's own names its user already.)
+        return key;
+    }
+    format!("{key}|user={}", a.login().replace('%', "%25").replace('|', "%7C"))
+}
+
 /// The name an account's secret of `kind` (`password`, `refresh` or `smtp`) is kept under in the
 /// credential store: bound to the address and to the server it is for, so that a secret remembered
 /// for one server is never handed to another. (`smtp` is the outgoing server's own password,
@@ -138,7 +176,15 @@ pub fn secret_key(kind: &str, a: &mailcraft_model::Account) -> String {
         None => "none".to_string(),
     };
     if a.kind == mailcraft_model::AccountKind::Microsoft {
-        microsoft_secret_key(kind, &address)
+        // (By its address alone only while it signs in with Microsoft. One that names another
+        // provider, as a mailbox file may, is bound to that provider's settings as an IMAP
+        // account's is: it never finds the owner's remembered Microsoft sign-in, which removing it
+        // would otherwise hand to the revocation address the file gives.)
+        let base = microsoft_secret_key(kind, &address);
+        match a.oauth.as_ref().filter(|o| o.provider != mailcraft_model::OAuthProvider::Microsoft) {
+            Some(oauth) => format!("{base}|oauth={}", oauth.binding()),
+            None => base,
+        }
     } else if a.kind == mailcraft_model::AccountKind::Jmap {
         // (Its whole session address: another one, on the same server or not, is another server;
         // and a bearer token is no password.)

@@ -540,6 +540,7 @@ fn the_report_is_written_beside_the_mailbox() {
     assert!(text.contains("Found 8 items: 8 brought in, 0 already here, 0 left out."), "{text}");
     assert!(text.contains("Inbox/Projects: 1 / 1 / 0 / 0"), "{text}");
     assert!(text.contains("Search Root"), "{text}");
+    assert_eq!(text.lines().last(), Some("Mailbox file: mail.mailcraft"));
 }
 
 #[test]

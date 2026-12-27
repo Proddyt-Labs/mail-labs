@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Looks for secrets with gitleaks: in the files here (`dir`) or in every commit (`git`).
 #
 #   packaging/ci/secret-scan.sh dir|git [<base>]

@@ -78,7 +78,7 @@ fn macros_and_web_pages_are_asked_about_first() {
     let (mut a, id, opened) = app(&["budget.xlsm", "page.html", "notes.md", "key.asc", "mail.p7m"]);
     // Markdown, keys, certificates and signatures: the program that opens them acts on them.
     for index in 2..5 {
-        let (_, text, _) = super::question(&a, &json!({"id": id, "index": index})).unwrap();
+        let text = super::question(&a, &json!({"id": id, "index": index})).unwrap().text;
         assert!(text.contains("act on what is in them"), "{text}");
     }
     for index in 0..5 {

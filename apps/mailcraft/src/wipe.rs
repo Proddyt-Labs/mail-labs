@@ -163,6 +163,8 @@ pub fn erase(roots: &Roots, mailbox: Option<&Path>) -> WipeReport {
 pub fn erase_reporting(roots: &Roots, mailbox: Option<&Path>, progress: &WipeProgress) -> WipeReport {
     let mut report = WipeReport::default();
     let mut budget = MAX_ENTRIES;
+    // (While it is there: once a link is gone, where it led can't be told.)
+    let led_to = mailbox.map(mailcraft_engine::store::convert::file_of);
     for root in &roots.list {
         clear(root, &mut report, &mut budget, progress);
     }
@@ -172,13 +174,13 @@ pub fn erase_reporting(roots: &Roots, mailbox: Option<&Path>, progress: &WipePro
             let _ = fs::remove_dir(&parent.path);
         }
     }
-    if let Some(file) = mailbox
+    if let Some(file) = led_to.as_deref()
         && !inside(file, roots.settings.as_deref())
     {
         // The file, and what sits beside it (its content folder and word index): all private
         // mail, all left, all said.
         report.left.push((file.display().to_string(), Why::KeptByOwner));
-        for beside in [mailcraft_engine::store::blob_dir(file), mailcraft_engine::store::words_file(file), mailcraft_engine::store::dav_dir(file)] {
+        for beside in mailcraft_engine::store::parts_beside(file) {
             if fs::symlink_metadata(&beside).is_ok() {
                 report.left.push((beside.display().to_string(), Why::KeptByOwner));
             }

@@ -1,1 +1,0 @@
-- In a large mailbox, typing in the search box no longer looks over all the mail at each key to bring the search index up to date ([#2594](https://github.com/UCSLabs/mailcraft/issues/2594)).

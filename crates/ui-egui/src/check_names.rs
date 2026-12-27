@@ -35,7 +35,7 @@ const MAX_ROWS: usize = 100;
 pub struct EwsResolveJob {
     pub request: EwsResolveRequest,
     /// As for a run ([`crate::ews_mail::EwsJob::secret`]).
-    pub secret: String,
+    pub secret: mailcraft_model::secret::Secret,
     /// Set when the answer is no longer wanted: it stops before its next request.
     pub cancel: Arc<AtomicBool>,
 }
@@ -135,7 +135,7 @@ impl MailApp {
         let account = request.account;
         let cancel = Arc::new(AtomicBool::new(false));
         let used = secret.clone();
-        let rx = resolve(EwsResolveJob { request, secret, cancel: cancel.clone() });
+        let rx = resolve(EwsResolveJob { request, secret: secret.into(), cancel: cancel.clone() });
         gathered.asked.extend(sent);
         self.resolving = Some(Resolving { compose, opening, account, rx, cancel, used, rest, gathered });
         Ok(())

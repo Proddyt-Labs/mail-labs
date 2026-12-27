@@ -1,0 +1,1 @@
+- In a large mailbox, counting what is still to go to the server after each change looks only at the mail that changed, so the window no longer pauses for it after every Send/Receive or read mark ([#2594](https://github.com/UCSLabs/mailcraft/issues/2594)).

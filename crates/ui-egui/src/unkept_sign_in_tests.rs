@@ -42,7 +42,7 @@ fn window(store: &Refusing) -> (MailApp, u64, String) {
     a.services.graph = Some(Box::new(|_| mpsc::channel().1));
     a.services.secrets = Some(Arc::new(store.clone()));
     let key = MailApp::secret_key("refresh", a.session.mailbox.account(id).unwrap());
-    a.secret_cache.insert(key.clone(), "remembered-at-start".to_string());
+    a.secret_cache.insert(key.clone(), "remembered-at-start".into());
     (a, id, key)
 }
 

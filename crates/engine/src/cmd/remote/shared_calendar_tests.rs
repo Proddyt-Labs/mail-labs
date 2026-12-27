@@ -431,3 +431,32 @@ fn an_account_added_by_an_alias_is_reminded_of_its_other_calendars_and_lists_the
         ]
     );
 }
+
+/// Exchange's GlobalObjectId for a third-party `uid` (MS-OXOCAL 2.2.1.27), without a terminator.
+fn wrapped(uid: &str) -> String {
+    let data: Vec<u8> = b"vCal-Uid\x01\0\0\0".iter().copied().chain(uid.bytes()).collect();
+    let size = u32::try_from(data.len()).unwrap().to_le_bytes();
+    let hex: String = size.iter().chain(&data).map(|b| format!("{b:02X}")).collect();
+    format!("{}{hex}", concat!("040000008200E00074C5B7101A82E008", "0000000000000000000000000000000000000000"))
+}
+
+/// #2807: a meeting Exchange keeps in a shared mailbox's own calendar under its wrapped ID is the
+/// one the invitation in the shared mailbox's Inbox answers: that calendar is the shared mailbox's
+/// own, not somebody else's.
+#[test]
+fn a_shared_mailboxs_meeting_under_the_exchange_uid_is_answered_in_its_calendar() {
+    let (mut s, _, shared) = editable();
+    let start = mailcraft_time::DateTime::new(mailcraft_time::Date::new(2026, 10, 15).unwrap(), 14, 0, 0).unwrap().to_timestamp(0);
+    let theirs = RemoteEvent {
+        organizer: Some(mailcraft_model::Address::new("Bo Marsh", "bo@example.org")),
+        attendees: vec![mailcraft_model::Attendee { address: mailcraft_model::Address::new("Support", SHARED), ..Default::default() }],
+        is_organizer: Some(false),
+        uid: wrapped("uid-plan"),
+        ..event("e-5", "Planning", start)
+    };
+    apply_events(&mut s, &download(shared, SHARED, "", vec![theirs])).unwrap();
+    let meeting = s.mailbox.events.values().find(|e| e.origin.id == "e-5").unwrap().id;
+    let request = request_in(&mut s, shared, "uid-plan");
+    let said = s.run("calendar.invitation", &json!({"message": request})).unwrap();
+    assert_eq!((said["event"].as_u64(), said["answerable"].as_bool()), (Some(meeting), Some(true)), "{said}");
+}

@@ -44,8 +44,9 @@ fn first_row(harness: &mut Window) -> (Row, Rect) {
     rows.iter().find_map(|row| harness.state().hit.rect("message", row.id).map(|rect| (row.clone(), rect))).unwrap_or_else(|| panic!("no rows drawn"))
 }
 
-/// Selected and under the pointer, a row's flag ends inside its card's edge (the card is drawn
-/// 4 points in from the list's right edge), with or without a floating scroll bar.
+/// Selected and under the pointer, a row's flag and Delete under it end inside its card's edge
+/// (the card is drawn 4 points in from the list's right edge), and neither covers the other, with
+/// or without a floating scroll bar.
 #[test]
 fn a_selected_rows_quick_actions_stay_inside_its_card() {
     for overlay in [false, true] {
@@ -61,7 +62,10 @@ fn a_selected_rows_quick_actions_stay_inside_its_card() {
         let flag = harness.state().hit.rect("messageFlag", row.id).unwrap_or_else(|| panic!("no flag on row {}", row.id));
         let delete = harness.state().hit.rect("messageDelete", row.id).unwrap_or_else(|| panic!("no delete on row {}", row.id));
         assert!(flag.max.x <= card_right - QUICK_CARD_GAP + 0.01, "overlay {overlay}: flag {flag:?} reaches the card's edge at {card_right}");
-        assert!(delete.max.x < flag.min.x, "overlay {overlay}: delete {delete:?} and flag {flag:?} overlap");
+        assert!(delete.max.x <= card_right - QUICK_CARD_GAP + 0.01, "overlay {overlay}: delete {delete:?} reaches the card's edge at {card_right}");
+        // They may meet along an edge (Delete is under the flag, in its column), never overlap.
+        let both = flag.intersect(delete);
+        assert!(both.width() <= 0.0 || both.height() <= 0.0, "overlay {overlay}: delete {delete:?} and flag {flag:?} overlap");
     }
 }
 

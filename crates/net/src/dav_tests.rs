@@ -1808,6 +1808,39 @@ fn a_change_the_server_fails_at_is_said() {
     }
 }
 
+/// A server that gave up waiting (408), an event locked just now (423), a request that came too
+/// early (425) or an answer from another origin refuses no change for good: it goes again, that is
+/// said, and what the server has is read all the same. Another 4xx does refuse it.
+#[test]
+fn a_change_the_server_takes_later_or_elsewhere_is_not_refused_and_stops_no_read() {
+    use mailcraft_model::{DavGone, DavPut, DavPutOver};
+    let work = format!("{ORIGIN}/cal/work/");
+    let href = format!("{work}a.ics");
+    for status in [408u16, 423, 425, 307, 303, 422] {
+        let x = Scripted::new(move |r| {
+            if r.url().ends_with(".ics") {
+                HttpResponse::new(status, Vec::new()).with_field("location", "https://evil.example.net/a.ics")
+            } else {
+                multistatus("")
+            }
+        });
+        let mut ask = collection_ask();
+        ask.creates = vec![create(1, work.clone(), "b")];
+        ask.updates = vec![mailcraft_model::DavUpdate { collection: work.clone(), href: href.clone(), etag: "\"1\"".into(), body: event_doc("a") }];
+        ask.deletes = vec![mailcraft_model::DavDelete { collection: work.clone(), href: format!("{work}c.ics"), etag: "\"1\"".into() }];
+        let out = run(&ask, &Held::new(Some(PASSWORD)).lookup(), &x, NOW, &Limits::default());
+        let came_of_it = (out.created[0].outcome, out.updated[0].outcome, out.deleted[0].outcome);
+        if status == 422 {
+            assert_eq!(came_of_it, (DavPut::Refused, DavPutOver::Refused, DavGone::Refused));
+            continue;
+        }
+        assert_eq!(came_of_it, (DavPut::NotNow, DavPutOver::NotNow, DavGone::NotNow), "{status}");
+        assert_eq!(out.problem, DavProblem::ServerErrors, "{status}");
+        assert_eq!(out.collections.len(), 1, "{status}: read all the same");
+        assert!(x.seen.borrow().iter().all(|(url, _)| url.starts_with(ORIGIN)), "{status}: nothing goes elsewhere");
+    }
+}
+
 /// A password one origin refused is said even when the read of another stops for something else
 /// (its limits, a server that is busy): unsaid, it would be sent again at every run.
 #[test]

@@ -20,5 +20,5 @@ concurrency:
 
 jobs:
   lint:
-    # Pinned to a full commit SHA of the shared workflow's main branch; Dependabot moves it in a pull request of its own, and a person reads the change before merging.
+    # Pinned to a full commit SHA of the shared workflow's main branch; it is moved by hand in a pull request of its own, and a person reads the change before merging.
     uses: storytold/craft-common-actions/.github/workflows/packaging-lint.yml@54bbff3c23ce7cdc47b9c1673e822427f4a49853 # main # zizmor: ignore[ref-version-mismatch]

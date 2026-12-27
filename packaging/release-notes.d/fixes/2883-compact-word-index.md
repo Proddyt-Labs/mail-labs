@@ -1,1 +1,0 @@
-- The mailbox word index stores words and postings in flat in-memory buffers instead of one allocation per word, substantially reducing memory usage for large mailboxes ([#2883](https://github.com/GITHUB_REPOSITORY/issues/2883)).

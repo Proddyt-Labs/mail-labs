@@ -1,1 +1,0 @@
-| 2026-12-22 | patch | 6.1.1: the crates taken from our own forks (winit, wgpu) are checked for advisories as the crates.io versions they start from (`xtask/forks`), since cargo-deny matches none to a crate from git |

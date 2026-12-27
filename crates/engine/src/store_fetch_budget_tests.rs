@@ -129,7 +129,7 @@ fn ews_download_within_budget(copies: bool) {
         assert_eq!(ids.len(), 1 + usize::from(copies), "message {n}");
         for id in ids {
             assert!(!s.mailbox.message(id).unwrap().unfetched);
-            s.load_message(id).unwrap();
+            s.load_where(id, |_| true).unwrap();
             assert!(s.mailbox.message(id).unwrap().body.text.starts_with(&format!("Line of message {n:04}")));
         }
     }
@@ -254,7 +254,7 @@ fn imap_download_within_budget(rules: impl Fn(&mut Session, Id, Id) -> Vec<serde
         let ids: Vec<Id> = s.mailbox.messages.values().filter(|m| m.subject == subject(uid)).map(|m| m.id).collect();
         assert_eq!(ids.len() as u64, 1 + copies, "message {uid}");
         for id in ids {
-            s.load_message(id).unwrap();
+            s.load_where(id, |_| true).unwrap();
             assert_eq!(s.mailbox.message(id).unwrap().body.text, text(uid), "message {uid}");
         }
     }

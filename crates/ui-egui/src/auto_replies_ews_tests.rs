@@ -36,7 +36,7 @@ fn window() -> (MailApp, Id, Answers, Jobs) {
     let (answers, jobs): (Answers, Jobs) = Default::default();
     let (to_answer, log) = (answers.clone(), jobs.clone());
     app.services.ews_auto_replies = Some(Box::new(move |job: EwsAutoRepliesJob| {
-        log.lock().unwrap().push((job.request.clone(), job.secret.clone()));
+        log.lock().unwrap().push((job.request.clone(), job.secret.to_string()));
         let (tx, rx) = mpsc::channel();
         tx.send(to_answer.lock().unwrap().pop_front().unwrap_or_default()).unwrap();
         rx

@@ -528,6 +528,7 @@ fn info(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
         };
         ui.label(egui::RichText::new(place).color(t.text_dim));
     }
+    crate::mailbox_encryption::section(app, ui, t);
     if app.enabled("ui.downloadStoredMailbox")
         && tile(ui, "export", tl!("Download the Stored Mailbox"), tl!("What is kept in this browser now, as it is"), t)
         && let Err(e) = app.run("ui.downloadStoredMailbox", json!({}))
@@ -1159,11 +1160,16 @@ fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
         let label = |w: AfterRemoval| match w {
             AfterRemoval::Below => tl!("Go to the message below"),
             AfterRemoval::Above => tl!("Go to the message above"),
+            AfterRemoval::Heading => tl!("Go on the way I was going"),
         };
         let current = prefs.after_removal;
         let combo = egui::ComboBox::from_id_salt("opt_after_removal").selected_text(label(current)).show_ui(ui, |ui| {
-            for (w, code) in [(AfterRemoval::Below, "below"), (AfterRemoval::Above, "above")] {
-                if ui.selectable_label(w == current, label(w)).clicked() {
+            for (w, code) in [(AfterRemoval::Heading, "heading"), (AfterRemoval::Below, "below"), (AfterRemoval::Above, "above")] {
+                let mut choice = ui.selectable_label(w == current, label(w));
+                if w == AfterRemoval::Heading {
+                    choice = choice.on_hover_text(tl!("The message above after Up, below after Down; below after a click"));
+                }
+                if choice.clicked() {
                     set(app, json!({"afterRemoval": code}));
                 }
             }
@@ -1298,6 +1304,17 @@ fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
     // Said in the status bar once; kept in sight here for as long as the session lasts.
     if remember && let Some(trouble) = app.secrets_trouble {
         ui.label(egui::RichText::new(crate::store_trouble_notice(trouble)).color(t.text_dim));
+    } else if let Some(said) = app.kept_notice() {
+        ui.label(egui::RichText::new(said).color(t.text_dim));
+        ui.horizontal(|ui| {
+            if ui.button(tl!("Remove Sign-ins")).clicked() {
+                let _ = app.run("ui.rememberSignIn", json!({"value": false}));
+            }
+            // (For entries that aren't there any more, or in a store that is gone.)
+            if ui.button(tl!("Stop Tracking")).on_hover_text(crate::names_forgotten()).clicked() {
+                let _ = app.run("ui.rememberSignIn", json!({"forgetNames": true}));
+            }
+        });
     }
     row(ui, tl!("Microsoft application ID"), |ui| {
         // What Microsoft knows this installation by when an account signs in on its page; an

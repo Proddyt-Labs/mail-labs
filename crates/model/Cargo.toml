@@ -18,6 +18,8 @@ serde = { workspace = true }
 # be written back so (`Account::as_written`).
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# Passwords and tokens are overwritten when they are let go of (`secret`).
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 mailcraft-charset = { workspace = true }
 # Which body the reading pane shows, for everything that reads a message's text (`shown`).
 mailcraft-html = { workspace = true }

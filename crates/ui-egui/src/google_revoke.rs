@@ -208,7 +208,7 @@ impl MailApp {
 /// The tokens of a sign-in to revoke: the refresh token and the access token (Google takes either,
 /// and one already over answers that it is gone, which is what was wanted).
 fn both(tokens: &Tokens) -> [String; 2] {
-    [tokens.refresh.clone(), tokens.access.clone()]
+    [tokens.refresh.to_string(), tokens.access.to_string()]
 }
 
 /// Whether `taken` holds an access token and no refresh token (see

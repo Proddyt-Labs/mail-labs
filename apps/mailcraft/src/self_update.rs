@@ -109,8 +109,8 @@ impl Folders {
     fn running(&self) -> PathBuf {
         self.root.join("running.lock")
     }
-    /// On Windows: the copy of the program that installs the `.msi`, and the installer's log.
-    fn helper(&self) -> PathBuf {
+    /// On Windows: the copy of the program that installs the `.msi`, its log and the installer's.
+    pub fn helper(&self) -> PathBuf {
         self.root.join("update-helper")
     }
     /// On macOS: where the disk image is attached.
@@ -425,7 +425,7 @@ impl Run {
         match self.command().status() {
             Ok(status) => status.code(),
             Err(e) => {
-                log::warn!("{} couldn't be started: {}", self.name(), e.kind());
+                log::warn!("{} couldn't be started: {}, OS error {}", self.name(), e.kind(), os_code(&e));
                 None
             }
         }
@@ -568,8 +568,10 @@ fn finish_with(job: &Job, folders: &Folders, run: &mut dyn FnMut(&Run) -> Option
     if installed {
         let _ = keep_installed_msi(folders, job);
     }
-    if let Some(start) = &job.start {
-        let _ = start_program(start).spawn_detached();
+    if let Some(start) = &job.start
+        && let Err(e) = start_program(start).spawn_detached()
+    {
+        log::error!("MailCraft couldn't be started again after the update: {}, OS error {}", e.kind(), os_code(&e));
     }
     drop(lock); // (The version started waits for it.)
     if installed { 0 } else { 1 }
@@ -1105,7 +1107,7 @@ fn relaunch(folders: &Folders, run: &Run) {
         log::warn!("the new version may start before this one has gone");
     }
     if let Err(e) = run.spawn_detached() {
-        log::error!("the new version couldn't be started: {}", e.kind());
+        log::error!("the new version couldn't be started: {}, OS error {}", e.kind(), os_code(&e));
     }
 }
 
@@ -1203,12 +1205,25 @@ fn windows_helper(folders: &Folders, job: &Job) -> Result<(), String> {
     let dir = folders.helper().join("program");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let copy = dir.join("mailcraft-update.exe");
-    fs::copy(&exe, &copy).map_err(|e| format!("the installer's helper couldn't be made: {}", e.kind()))?;
+    let copy = dir.join(HELPER_NAME);
+    fs::copy(&exe, &copy).map_err(|e| format!("the installer's helper couldn't be made: {}, OS error {}", e.kind(), os_code(&e)))?;
     if !hold_lock(folders) {
         log::warn!("the installer may start before MailCraft has gone");
     }
-    Run { program: copy, args: job.args() }.spawn_detached().map_err(|e| format!("the installer couldn't be started: {}", e.kind()))
+    Run { program: copy, args: job.args() }
+        .spawn_detached()
+        .map_err(|e| format!("the installer couldn't be started: {}, OS error {}", e.kind(), os_code(&e)))
+}
+
+/// The name of the helper's copy of this program. Windows reads a name with "update", "setup",
+/// "install" or "patch" in it as an installer and wants administrator rights before the program
+/// starts (error 740, #3045), so none of those words. (Since 0.19.0 the manifest's `asInvoker`
+/// says it needs none; the name doesn't depend on that.)
+const HELPER_NAME: &str = "mailcraft-handover.exe";
+
+/// The operating system's error number, for the log (a number, never a path of the owner's).
+fn os_code(e: &io::Error) -> String {
+    e.raw_os_error().map_or_else(|| "none".into(), |c| c.to_string())
 }
 
 #[cfg(test)]

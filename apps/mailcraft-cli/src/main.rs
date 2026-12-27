@@ -4,12 +4,14 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::fmt;
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::process::ExitCode;
 
 use mailcraft_engine::Session;
+use mailcraft_engine::store::seal::{MailboxId, MailboxKey, MailboxKeys};
 use mailcraft_model::Mailbox;
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 const USAGE: &str = "\
 mailcraft-cli — MailCraft from the command line
@@ -70,11 +72,68 @@ USAGE:
                                                 or changing is asked about in the app every time
                                                 (with input, the agent clicks as the owner does)
   mailcraft-cli --version
+
+An encrypted mailbox opens with its recovery key, read from a file (or from standard input, `-`):
+  --recovery-key-file FILE|-                    with any command that opens a mailbox; never the key
+                                                itself on the command line. What `export`, `convert`
+                                                and `--save` write to another file is not encrypted
 ";
+
+/// The recovery key `--recovery-key-file` gave this run, for whichever mailbox it opens.
+struct RecoveryKey(MailboxKey);
+
+impl MailboxKeys for RecoveryKey {
+    // (Whether it is this mailbox's is checked as it is unlocked.)
+    fn key(&self, _: &MailboxId) -> Result<Option<MailboxKey>, String> {
+        Ok(Some(self.0.clone()))
+    }
+}
+
+/// Said once, before the command runs.
+static RECOVERY_KEY: std::sync::OnceLock<std::sync::Arc<RecoveryKey>> = std::sync::OnceLock::new();
+
+/// The longest file read for a recovery key.
+const RECOVERY_KEY_BYTES: u64 = 4096;
+
+/// Take `--recovery-key-file` out of `args`, and read the key it names.
+fn take_recovery_key(args: &mut Vec<String>) -> Result<(), String> {
+    const OPTION: &str = "--recovery-key-file";
+    let Some(at) = args.iter().position(|a| a == OPTION) else { return Ok(()) };
+    let from = args.get(at + 1).cloned().ok_or_else(|| format!("{OPTION} needs a file, or - for standard input"))?;
+    if args.first().is_some_and(|c| c == "mcp") && from == "-" {
+        return Err(format!("mcp: {OPTION} needs a file: standard input is the agent's"));
+    }
+    args.drain(at..at + 2);
+    if args.iter().any(|a| a == OPTION) {
+        return Err(format!("{OPTION} is given twice"));
+    }
+    let mut text = Zeroizing::new(String::new());
+    let read = match from.as_str() {
+        "-" => std::io::stdin().lock().take(RECOVERY_KEY_BYTES).read_to_string(&mut text),
+        file => std::fs::File::open(file).and_then(|f| f.take(RECOVERY_KEY_BYTES).read_to_string(&mut text)),
+    };
+    // (Nothing of what was read is said: it may be most of a key.)
+    read.map_err(|e| format!("{OPTION} {from}: {e}"))?;
+    let key = MailboxKey::from_recovery(&text).map_err(|e| format!("{OPTION} {from}: {e}"))?;
+    let _ = RECOVERY_KEY.set(std::sync::Arc::new(RecoveryKey(key)));
+    Ok(())
+}
+
+/// Unlock the mailbox at `path`, when it is an encrypted one, with the recovery key given.
+fn unlock(path: &std::path::Path) -> Result<(), String> {
+    if !mailcraft_engine::store::is_locked(path) {
+        return Ok(());
+    }
+    let Some(key) = RECOVERY_KEY.get() else {
+        return Err(format!("{} is encrypted: give its recovery key with --recovery-key-file FILE (or - for standard input)", path.display()));
+    };
+    mailcraft_engine::store::unlock_with(path, key.as_ref()).map_err(|e| format!("{}: {e}", path.display()))
+}
 
 /// A session on the mailbox file at `path`: one self-contained file, or a mailbox as the app
 /// keeps it, with its messages' content in the folder `<file>.blobs` beside it.
 fn open(path: &str) -> Result<Session, String> {
+    unlock(std::path::Path::new(path))?;
     let opened = mailcraft_engine::store::open(std::path::Path::new(path))?;
     // Whatever of it couldn't be read: damaged saves left out, missing content.
     if let Some(notice) = opened.notice() {
@@ -93,6 +152,9 @@ fn open_or_new(path: &str) -> Result<Session, String> {
     if std::path::Path::new(path).exists() {
         return open(path);
     }
+    if mailcraft_engine::store::convert::in_sealed_place(std::path::Path::new(path)) {
+        return Err(format!("{path}: {}", mailcraft_engine::store::convert::PLAIN_HERE));
+    }
     let mut s = trusting(Session::new(Mailbox::with_local_account("", "")));
     s.path = Some(path.into());
     Ok(s)
@@ -100,7 +162,7 @@ fn open_or_new(path: &str) -> Result<Session, String> {
 
 /// The lock the window takes on a mailbox file (#517): held by what is returned, for as long as
 /// it lives. A file another MailCraft or MCP server holds is refused (#2184).
-fn hold(path: &str) -> Result<Option<std::fs::File>, String> {
+fn hold(path: &str) -> Result<Option<mailcraft_engine::mailbox_lock::Lock>, String> {
     mailcraft_engine::mailbox_lock::lock(std::path::Path::new(path)).map_err(|_| {
         format!("{path} is open in MailCraft or in another MCP server. To share it, start the app with `mailcraft --control <port>` and use `mailcraft-cli mcp --connect 127.0.0.1:<port>`")
     })
@@ -109,7 +171,7 @@ fn hold(path: &str) -> Result<Option<std::fs::File>, String> {
 /// The locks a command holds, one per mailbox file it writes (#2432): each taken before the first
 /// write, and two names of one file share one (a second lock of the same file would be refused).
 #[derive(Default)]
-struct Held(Vec<(std::path::PathBuf, Option<std::fs::File>)>);
+struct Held(Vec<(std::path::PathBuf, Option<mailcraft_engine::mailbox_lock::Lock>)>);
 
 impl Held {
     /// Hold the lock of the mailbox file `path`, unless it is held already.
@@ -178,6 +240,7 @@ fn sample() -> Session {
 fn trusting(mut s: Session) -> Session {
     s.set_trust_anchors(mailcraft_net::system_trust_anchors());
     s.zimbra = zimbra_switch();
+    s.mailbox_keys = RECOVERY_KEY.get().map(|key| key.clone() as _);
     s
 }
 
@@ -334,7 +397,7 @@ fn hold_before_sync(s: &mut Session, account: mailcraft_model::Id) {
 /// the owner signs in on Microsoft's page (for Graph, with `Mail.ReadWrite`).
 fn sync_graph(s: &mut Session, account: mailcraft_model::Id, path: &str) -> Result<(), Failure> {
     hold_before_sync(s, account);
-    let request = mailcraft_engine::cmd::graph_mail::graph_mail_request(s, account)?;
+    let request = mailcraft_engine::cmd::graph_mail::graph_mail_request_noted(s, account)?;
     // (The token for the contacts, #1917: the one given, or one of their own from the sign-in.)
     let (mut contacts_token, mut contacts_consent) = (None, false);
     let token = match std::env::var("MAILCRAFT_ACCESS_TOKEN") {
@@ -380,7 +443,7 @@ fn sync_graph(s: &mut Session, account: mailcraft_model::Id, path: &str) -> Resu
                     Ok(renewed) => {
                         // (A sign-in just now that may change them: what was held for it goes.)
                         mailcraft_engine::cmd::contacts_remote::retry_contact_changes(s, account);
-                        contacts_token = Some(renewed.tokens.access);
+                        contacts_token = Some(renewed.tokens.access.to_string());
                     }
                     Err(e) => {
                         contacts_consent = e.is_consent_needed();
@@ -389,7 +452,7 @@ fn sync_graph(s: &mut Session, account: mailcraft_model::Id, path: &str) -> Resu
                 }
                 signed
             };
-            tokens.access
+            tokens.access.to_string()
         }
     };
     let result = mailcraft_net::graph::sync_folders(&token, &request);
@@ -732,7 +795,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 // the sign-in itself, with the page's address printed for a browser.
                 Some(mut oauth) => {
                     request.access_token = match std::env::var("MAILCRAFT_ACCESS_TOKEN") {
-                        Ok(token) => token,
+                        Ok(token) => token.into(),
                         Err(_) => {
                             if oauth.client_id.is_empty() {
                                 // Never give a Google sign-in the Microsoft app registration.
@@ -792,7 +855,8 @@ fn run(args: &[String]) -> Result<(), Failure> {
                     };
                 }
                 None => {
-                    request.password = std::env::var("MAILCRAFT_PASSWORD").map_err(|_| "sync: set MAILCRAFT_PASSWORD to the account's password")?
+                    request.password =
+                        std::env::var("MAILCRAFT_PASSWORD").map_err(|_| "sync: set MAILCRAFT_PASSWORD to the account's password")?.into()
                 }
             }
             let result = mailcraft_net::sync(&request);
@@ -900,8 +964,8 @@ fn run(args: &[String]) -> Result<(), Failure> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    match take_recovery_key(&mut args).map_err(Failure::from).and_then(|()| run(&args)) {
         Ok(()) | Err(Failure::StdoutClosed) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

@@ -243,7 +243,7 @@ pub(crate) fn on_microsoft(url: &str) -> bool {
 
 /// The job, start to end; `emit` is told of the owner's questions as they come.
 fn decide(world: &dyn World, job: &EwsSetupJob, emit: &mut dyn FnMut(EwsSetupEvent)) -> EwsSetupEnd {
-    let who = Who { email: job.email.clone(), username: job.username.clone(), password: job.password.clone() };
+    let who = Who { email: job.email.clone(), username: job.username.clone(), password: job.password.to_string() };
     if job.certificate_only {
         if on_microsoft(&job.url) {
             return EwsSetupEnd::ExchangeOnline;

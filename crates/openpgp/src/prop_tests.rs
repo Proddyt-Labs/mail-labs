@@ -6,7 +6,8 @@ use proptest::prelude::*;
 
 use crate::armour::{Kind, blocks, cleartext};
 use crate::fixtures::{ALICE_FOR_PROPS, LATER};
-use crate::{KeyRing, PublicKey, keys_in_message, mime, parse_autocrypt, verify};
+use crate::message::verify;
+use crate::{KeyRing, PublicKey, keys_in_message, mime, parse_autocrypt};
 
 /// Bytes that look like the pieces of a signed message, shuffled and cut, so the readers go
 /// deeper than random bytes would take them.
@@ -55,6 +56,14 @@ proptest! {
         let keys: KeyRing = ALICE_FOR_PROPS.iter().cloned().collect();
         let _ = verify(&bytes, "a@example.org", &keys, LATER, |_, _| true);
         let _ = keys_in_message(&bytes);
+    }
+
+    /// The program's own way in (GHSA-pmw2-38rr-fqq9): halves and texts it is handed.
+    #[test]
+    fn the_halves_or_a_text_handed_in_never_panic(signed in mail_like(), signature in mail_like(), whole in any::<bool>()) {
+        let keys: KeyRing = ALICE_FOR_PROPS.iter().cloned().collect();
+        let _ = crate::verify_detached(&signed, &signature, "a@example.org", &keys, LATER, whole, |_, _| true);
+        let _ = crate::verify_cleartext(&signed, "a@example.org", &keys, LATER, whole, |_, _| true);
     }
 
     #[test]

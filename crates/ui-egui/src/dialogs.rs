@@ -19,8 +19,15 @@ use crate::{MailApp, UI_COMMANDS};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FolderMode {
-    New { parent: Option<Id> },
-    Rename { id: Id },
+    /// `account`: whose top level, when `parent` is `None` and an account's heading asked
+    /// (#3173); otherwise the folder in view's account's.
+    New {
+        parent: Option<Id>,
+        account: Option<Id>,
+    },
+    Rename {
+        id: Id,
+    },
 }
 
 pub enum Dialog {
@@ -122,7 +129,7 @@ pub enum Dialog {
     /// The password for a Send/Receive. Kept in memory only.
     Password {
         account: Id,
-        password: String,
+        password: mailcraft_model::secret::Secret,
         /// The owner clicked its eye: shown until the next click or the dialog's end (#438).
         shown: bool,
         /// The outgoing (SMTP) server's own password, not the account's (#1089).
@@ -435,7 +442,9 @@ impl Dialog {
                         Some(Value::Null) => None,
                         _ => id("parent").or(Some(app.session.view.folder)).filter(|p| app.session.mailbox.folder(*p).is_some()),
                     };
-                    Dialog::Folder { mode: FolderMode::New { parent }, name: String::new(), error: String::new() }
+                    // An account's heading names whose top level (#3173).
+                    let account = id("account").filter(|a| parent.is_none() && app.session.mailbox.account(*a).is_some());
+                    Dialog::Folder { mode: FolderMode::New { parent, account }, name: String::new(), error: String::new() }
                 }
             }
             "goToDate" => Dialog::GoToDate { text: app.session.view.date.iso(), error: String::new() },
@@ -504,7 +513,7 @@ impl Dialog {
             }
             "password" => Dialog::Password {
                 account: id("account")?,
-                password: String::new(),
+                password: Default::default(),
                 shown: false,
                 outgoing: params.get("outgoing").and_then(Value::as_bool).unwrap_or(false),
             },
@@ -620,13 +629,21 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
     let question = |title: &str, text: String, action: &str| Some(Question::new(title, text, action, Value::Null));
     match id {
         // Everything MailCraft keeps on this computer (#177).
-        "ui.removeAllData" if app.services.data_wipe.is_some() && !app.data_removed => Some(crate::data_removal::question()),
+        "ui.removeAllData" if !app.data_removed => app.services.data_wipe.as_ref().map(|host| crate::data_removal::question(host.in_browser())),
         // The mailbox kept in the browser, written over for good: a copy offered first.
         "ui.replaceStoredMailbox" => crate::opening::replace_question(app),
         // In the browser, another mailbox where the one kept there is: a copy offered first.
         "file.new" | "file.open" if crate::opening::replaces_kept(app, id, params) => Some(crate::opening::replace_kept_question(app)),
         // A mailbox from a file: where its accounts connect to.
         "ui.confirmServers" if app.unconfirmed => Some(app.confirm_servers_question()),
+        // Every sign-in of a removed Microsoft account: what else stops.
+        "ui.endMicrosoftSessions" => crate::microsoft_removed::question(app),
+        // Pictures that https didn't bring, by plain http: who can see it.
+        "ui.downloadPicturesUnencrypted" => question(
+            tl!("Download Without Encryption"),
+            tl!("Some of this message's pictures couldn't be downloaded over an encrypted connection. Without one, anyone on the network between you and the sender's server can see which pictures you download, and can change them.").to_string(),
+            tl!("Download without encryption"),
+        ),
         // Pictures in all mail, switched on from the bar above a message or File › Options (#910):
         // what it tells every sender. Turning it off asks nothing.
         "ui.downloadPicturesAutomatically" if !app.ui.download_pictures && params.get("value").and_then(Value::as_bool) != Some(false) => {
@@ -657,11 +674,11 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
         "ui.unsubscribe" => crate::reading::unsubscribe::question(app, params),
         // (Several messages' question asks the engine what goes: `MailApp::run` asks it.)
         // An Office file with macros, or a web page, from a message (#126).
-        "mail.openAttachment" => {
-            let (title, text, action) = crate::attachment_open::question(app, params)?;
-            question(&title, text, &action)
-        }
+        // The yes is bound to the file asked about: one removed before it meanwhile opens nothing.
+        "mail.openAttachment" | "mail.openAttachmentWith" => crate::attachment_open::question(app, params),
         crate::attachment_open::OPEN_DRAFT => crate::attachment_open::draft_question(app, params),
+        // A picture of an Encrypted message: opening it leaves a decrypted copy on disk (#288).
+        crate::attachment_open::OPEN_PICTURE => crate::attachment_open::picture_question(app, params),
         "mail.delete" | "mail.deletePermanently" => {
             // What the selection stands for: a conversation's row, every message of it the list
             // shows (#503); a collapsed group's row, nothing (#929). As the command takes it.
@@ -1130,6 +1147,11 @@ pub(crate) fn pin_targets(app: &MailApp, id: &str, mut params: Value) -> Value {
         // (#1207); `null` reads as the selection there too.
         // (Never a collapsed group's row, which stands for no message, #929.)
         "ui.unsubscribe" if params.get("message").is_none_or(Value::is_null) => app.session.reading().map(|m| ("message", json!(m))),
+        // The message whose file the question was about, not whatever is selected when the owner
+        // says yes.
+        "mail.openAttachment" | "mail.openAttachmentWith" | crate::attachment_open::OPEN_PICTURE if !named("id") && !named("ids") => {
+            app.session.reading().map(|m| ("id", json!(m)))
+        }
         "ui.unsubscribeMany" if params.get("ids").is_none_or(Value::is_null) => Some(("ids", json!(app.session.selected_alone_now()))),
         _ => counted_set,
     };
@@ -2638,8 +2660,12 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
             let title = if matches!(mode, FolderMode::New { .. }) { tl!("New Folder") } else { tl!("Rename Folder") };
             let mut submit = false;
             let open = window(ctx, title, 380.0, |ui| {
-                if let FolderMode::New { parent } = mode {
-                    let place = parent.map(|p| crate::nav::folder_path(&app.session.mailbox, p)).unwrap_or_else(|| tl!("the top level").to_string());
+                if let FolderMode::New { parent, account } = mode {
+                    let top = || match account.and_then(|a| app.session.mailbox.account(a)) {
+                        Some(a) => a.name.clone(),
+                        None => tl!("the top level").to_string(),
+                    };
+                    let place = parent.map(|p| crate::nav::folder_path(&app.session.mailbox, p)).unwrap_or_else(top);
                     ui.label(egui::RichText::new(crate::i18n::fmt(tl!("In {place}"), &[("place", &place)])).color(t.text_dim));
                 }
                 let (ok, cancel) = name_box(ui, name, error, tl!("Folder name"), tl!("OK"), enter);
@@ -2649,7 +2675,8 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
             close |= !open;
             if submit {
                 let r = match mode {
-                    FolderMode::New { parent } => app.execute("folder.new", json!({"name": name, "parent": parent})),
+                    FolderMode::New { parent, account: Some(a) } => app.execute("folder.new", json!({"name": name, "parent": parent, "account": a})),
+                    FolderMode::New { parent, account: None } => app.execute("folder.new", json!({"name": name, "parent": parent})),
                     FolderMode::Rename { id } => app.execute("folder.rename", json!({"id": id, "name": name})),
                 };
                 match r {
@@ -3040,6 +3067,8 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
             };
             // Asked again because the Exchange server turned the last one down (#971).
             let turned_down = app.ews_turned_down(*account);
+            // Asked because a mail server turned the sign-in away without saying why (#2804).
+            let unclear = app.session.password_question(*account).map(|(_, no)| no.said.clone());
             let mut submit = false;
             let open = window(ctx, tl!("Sign In"), 380.0, |ui| {
                 if turned_down {
@@ -3050,24 +3079,38 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
                         .color(t.orange),
                     );
                 }
+                if let Some(said) = &unclear {
+                    ui.add(egui::Label::new(egui::RichText::new(said).color(t.orange)).wrap());
+                    ui.label(tl!(
+                        "The server didn't say that the password is wrong, so MailCraft keeps it. If you changed it, type the new one. If not, try again."
+                    ));
+                }
                 ui.label(crate::i18n::fmt(asked, &[("account", &who)]));
                 // (The room round its text that a field has by default.)
                 let room = egui::Margin::from(ui.spacing().button_padding);
-                let resp = crate::secret_field::field(ui, password, shown, watch, room, |edit| edit);
+                let resp = crate::secret_field::field(ui, password.text_mut(), shown, watch, room, |edit| edit);
                 crate::text_menu::hold(&resp);
                 ui.label(
                     egui::RichText::new(tl!("MailCraft keeps it in memory until you close the app. It is never written to disk."))
                         .color(t.text_dim)
                         .size(11.0),
                 );
-                let (ok, cancel) = buttons(ui, tl!("Send/Receive"), !password.is_empty());
-                submit = ok || (enter && !password.is_empty());
+                let again = unclear.is_some() && password.is_empty();
+                let label = if again { tl!("Try Again") } else { tl!("Send/Receive") };
+                let ready = again || !password.is_empty();
+                let (ok, cancel) = buttons(ui, label, ready);
+                submit = ok || (enter && ready);
                 close |= cancel;
             });
             close |= !open;
             if submit {
-                let params =
-                    if *outgoing { json!({"account": account, "smtpPassword": password}) } else { json!({"account": account, "password": password}) };
+                let params = if password.is_empty() {
+                    json!({"account": account})
+                } else if *outgoing {
+                    json!({"account": account, "smtpPassword": password.as_str()})
+                } else {
+                    json!({"account": account, "password": password.as_str()})
+                };
                 let r = app.execute("ui.sync", params);
                 // The typed password doesn't linger in the dialog's memory.
                 password.clear();
@@ -3193,7 +3236,11 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
                     });
                 } else {
                     button_row(ui, |ui| {
-                        let cancel = ui.add(egui::Button::new(ask.cancel.as_deref().unwrap_or(tl!("Cancel"))).min_size(vec2(72.0, 26.0)));
+                        // (Giving a key up is asked right after its Remove was pressed: Cancel takes
+                        // the half of the row that button was in, so that a double click isn't a yes.)
+                        let after_remove = ask.with.get("stopTracking").is_some();
+                        let wide = if after_remove { ui.available_width() / 2.0 } else { 72.0 };
+                        let cancel = ui.add(egui::Button::new(ask.cancel.as_deref().unwrap_or(tl!("Cancel"))).min_size(vec2(wide, 26.0)));
                         app.hit.add("questionCancel", 0, cancel.rect);
                         if cancel.clicked() {
                             close = true;

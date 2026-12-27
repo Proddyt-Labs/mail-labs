@@ -53,7 +53,8 @@ fn a_token_refused_part_way_through_a_send_receive_is_renewed_once_and_kept() {
                 let mut said = said.lock().unwrap();
                 said.push(refresh.to_string());
                 let refresh = format!("ref-{}", said.len() + 1);
-                let tokens = Tokens { access: TOKEN.into(), refresh, expires_at: mailcraft_time::now() + 3_600, ..Default::default() };
+                let tokens =
+                    Tokens { access: TOKEN.into(), refresh: refresh.into(), expires_at: mailcraft_time::now() + 3_600, ..Default::default() };
                 Ok(GraphTokens { tokens, extras_missing: false, covers_favorites: false })
             });
             let _ = tx.send(result);

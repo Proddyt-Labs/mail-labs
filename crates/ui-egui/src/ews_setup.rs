@@ -28,7 +28,7 @@ pub struct EwsSetupJob {
     /// The name to sign in with; empty means the address.
     pub username: String,
     /// The password. Empty for a job that only looks at the server's certificate.
-    pub password: String,
+    pub password: mailcraft_model::secret::Secret,
     /// The server's Exchange Web Services address when the owner typed it (no search is made);
     /// empty to search for it.
     pub url: String,

@@ -9,7 +9,7 @@ use mailcraft_model::sync::GraphMailRequest;
 use mailcraft_model::{Account, Id, OAuth};
 
 use crate::Session;
-use crate::cmd::graph_mail::graph_mail_request;
+use crate::cmd::graph_mail::graph_mail_request_noted;
 
 /// Why a run can't start at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,7 +58,7 @@ impl std::fmt::Debug for MailPlan {
 
 /// Decide how `account`'s run starts, given the refresh token a front end or host found for it
 /// (empty: none). `quiet` is a run nobody asked for.
-pub fn plan_graph_mail(s: &Session, account: Id, quiet: bool, refresh: String) -> Result<MailStart, Refusal> {
+pub fn plan_graph_mail(s: &mut Session, account: Id, quiet: bool, refresh: String) -> Result<MailStart, Refusal> {
     let owner = s.mailbox.account(account).cloned().ok_or(Refusal::AccountGone)?;
     if owner.goa.is_some() {
         return Err(Refusal::NoSignIn);
@@ -68,6 +68,6 @@ pub fn plan_graph_mail(s: &Session, account: Id, quiet: bool, refresh: String) -
         let address = owner.email.clone();
         return Ok(if quiet { MailStart::Quiet { address } } else { MailStart::SignIn { oauth: Box::new(oauth), address } });
     }
-    let mail = graph_mail_request(s, account).map_err(|e| Refusal::NotGraph(e.to_string()))?;
+    let mail = graph_mail_request_noted(s, account).map_err(|e| Refusal::NotGraph(e.to_string()))?;
     Ok(MailStart::Run(Box::new(MailPlan { owner, oauth, refresh, mail })))
 }

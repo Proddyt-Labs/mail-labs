@@ -118,7 +118,7 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
     if app.session.view.folder_pane {
         side_pane(app, ui);
     }
-    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.surface)).show(ui, |ui| {
+    let main = egui::CentralPanel::default().frame(crate::nav::right_frame(&t, true)).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let mut frame = Frame::begin(ui);
         header(app, ui);
@@ -160,6 +160,7 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
             d.insert_temp(egui::Id::unique(KEYS_ID), free);
         });
     });
+    crate::nav::sheet_right(ui.painter(), main.response.rect, &t, true);
 }
 
 // ---- pure parts ----
@@ -1163,14 +1164,10 @@ impl Blocks {
 
 fn side_pane(app: &mut MailApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    let width = if app.ui.folder_pane_width.is_finite() { app.ui.folder_pane_width.clamp(200.0, 360.0) } else { 230.0 };
-    let panel = egui::Panel::left("calendar_side")
-        .default_size(width)
-        .size_range(200.0..=360.0)
-        .resizable(true)
-        .frame(egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.border)));
-    panel.show(ui, |ui| {
-        crate::nav::module_foot(app, ui);
+    crate::nav::restore_side_width(app, ui);
+    let panel = crate::nav::side_panel(app).show_separator_line(t.pane_rule).frame(egui::Frame::NONE.fill(t.canvas));
+    let shown = panel.show(ui, |ui| {
+        crate::nav::left_sheet(app, ui, &t, t.panel);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         // As many months as the pane has room for over the list of calendars; one at the least.
         let groups = calendar_groups(app);
@@ -1193,6 +1190,7 @@ fn side_pane(app: &mut MailApp, ui: &mut Ui) {
             ui.add_space(8.0);
         });
     });
+    crate::nav::keep_side_width(app, ui, shown.response.rect);
 }
 
 /// Days being dragged over in the date navigator: from the one the drag began on to the one
@@ -2562,14 +2560,16 @@ fn opens(resp: &Response) -> bool {
 
 /// Whether an event is a meeting somebody else organizes, to which the mailbox's owner is
 /// invited (its server says so, or its organizer is none of the owner's accounts); and what the
-/// owner has answered so far, when the owner is among the people invited.
+/// owner has answered so far, when the owner is among the people invited: for a meeting an
+/// account's server keeps, that account's answer, as an answer from here writes it (CodeRabbit on
+/// #2809).
 pub(crate) fn invitation(app: &MailApp, ev: &Event) -> (bool, Option<Reply>) {
     let own = |address: &mailcraft_model::Address| {
         let email = address.email.trim();
         !email.is_empty() && app.session.mailbox.accounts.iter().take(50).any(|account| account.email.trim().eq_ignore_ascii_case(email))
     };
     let invited = ev.is_meeting() && (ev.origin.guest || ev.organizer.as_ref().is_some_and(|who| !own(who)));
-    (invited, ev.attendees.iter().take(500).find(|a| own(&a.address)).map(|a| a.response))
+    (invited, mailcraft_engine::cmd::calendar::owners_answer(&app.session, ev))
 }
 
 /// Clicks on a drawn event: select (an ordinary click replaces the set, Command toggles one item,

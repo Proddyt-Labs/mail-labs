@@ -39,7 +39,7 @@ fn ews_jobs(app: &mut MailApp) -> Log<(String, String, String)> {
     let log = asked.clone();
     let running: Log<mpsc::Sender<EwsSetupEvent>> = Default::default();
     app.services.ews_setup = Some(Box::new(move |job: EwsSetupJob| {
-        log.lock().unwrap().push((job.email.clone(), job.url.clone(), job.password.clone()));
+        log.lock().unwrap().push((job.email.clone(), job.url.clone(), job.password.to_string()));
         let (tx, rx) = mpsc::channel();
         running.lock().unwrap().push(tx);
         rx

@@ -76,6 +76,7 @@ enum Over {
     Stopped,
     NoIdle,
     Refused,
+    Busy,
     /// The connection is gone or the server misbehaved; `idled` says it had been idling for a
     /// while (so a wait of its own is not a sign of trouble).
     Dropped {
@@ -110,6 +111,7 @@ pub fn watch_with(request: &SyncRequest, stop: &AtomicBool, timing: Timing, note
             Over::Stopped => break IdleEnd::Stopped,
             Over::NoIdle => break IdleEnd::NoIdle,
             Over::Refused => break IdleEnd::Refused,
+            Over::Busy => break IdleEnd::Busy,
             Over::Dropped { idled } => {
                 connected_before |= idled;
                 if idled {
@@ -142,8 +144,11 @@ fn sleep(how_long: Duration, stop: &AtomicBool) -> bool {
 fn session(request: &SyncRequest, stop: &AtomicBool, timing: Timing, reconnected: bool, note: &mut dyn FnMut(IdleNote)) -> Over {
     let mut imap = match open_imap_with(&request.account, request.secret(), &Patience::default(), Some(stop)) {
         Ok(imap) => imap,
+        // Not about what it was shown (too many connections, say, or cut off once it was): the watch
+        // alone waits.
+        Err(NetError::Proto(ProtoError::SignInBusy(_))) => return Over::Busy,
         // Nothing to show the server, or the server said no to it: the same again says no again.
-        Err(NetError::Proto(ProtoError::Auth(_)) | NetError::Config(_)) => return Over::Refused,
+        Err(NetError::Proto(ProtoError::Auth(_) | ProtoError::NotSignedIn(_)) | NetError::Config(_)) => return Over::Refused,
         Err(_) => return Over::Dropped { idled: false },
     };
     let over = idle_on(&mut imap, stop, timing, reconnected, note);

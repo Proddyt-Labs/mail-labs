@@ -24,16 +24,20 @@
 //!   it names when the one it has holds more than [`PACK_SLACK`] that nothing names, under a new
 //!   number, flushed before the file naming it is renamed over the old one; the old pack goes
 //!   after. A save that finds its pack mostly dead writes the mailbox file whole for this.
+//! - **In an encrypted mailbox** each block is sealed on its own ([`seal`]), for the pack and the
+//!   offset it is at: one moved, or taken from another pack, doesn't open. The lengths in a record
+//!   stay those of the block itself; on disk each takes [`seal::EXTRA`] bytes more.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mailcraft_model::headers::MAX_HEADER_BLOCK;
 
-use super::{Digest, MAX_ENTRIES, Ref, get_loose, lock, sync_dir_of};
+use super::seal::{self, Role, Vault};
+use super::{Digest, MAX_ENTRIES, Ref, get_loose, lock, stored_len, sync_dir_of};
 
 /// What a pack may hold that no mailbox file names before the next whole rewrite writes a fresh
 /// one (16 MB; less in tests, so that small mailboxes get there).
@@ -44,6 +48,15 @@ pub(super) const PACK_SLACK: u64 = if cfg!(test) { 16 << 10 } else { 16 << 20 };
 pub(super) struct Loc {
     pub(super) pack: u32,
     pub(super) at: u64,
+}
+
+/// What a sealed block is bound to: where it is, and what it is named.
+fn place_of(vault: &Vault, loc: Loc, hash: &Digest) -> Vec<u8> {
+    let mut place = Vec::with_capacity(44);
+    place.extend_from_slice(&loc.pack.to_le_bytes());
+    place.extend_from_slice(&loc.at.to_le_bytes());
+    place.extend_from_slice(&vault.name(Role::Block, &hash.0));
+    place
 }
 
 /// The name of pack `n` (numbers start at 1).
@@ -173,7 +186,16 @@ pub(super) fn read(dir: &Path, r: &Ref) -> Option<Vec<u8>> {
 /// number here came from a file anybody could have written.
 pub(super) fn read_at(dir: &Path, loc: Loc, r: &Ref) -> Option<Vec<u8>> {
     let mut file = name(loc.pack).and_then(|name| open_pack(&dir.join(name)).ok().flatten())?;
-    read_from(&mut file, loc, r).ok().flatten()
+    read_from(&mut file, loc, r, seal::of_dir(dir).ok()?.as_deref()).ok().flatten()
+}
+
+/// [`read_at`], telling a block that isn't there, or is damaged, from one that can't be read now.
+pub(super) fn read_at_or_why(dir: &Path, loc: Loc, r: &Ref) -> std::io::Result<Option<Vec<u8>>> {
+    let Some(name) = name(loc.pack) else { return Ok(None) };
+    match open_pack(&dir.join(name))? {
+        Some(mut file) => read_from(&mut file, loc, r, seal::of_dir(dir)?.as_deref()),
+        None => Ok(None),
+    }
 }
 
 /// A pack opened for reading, and its length: `None` when there is no plain file of that name
@@ -208,10 +230,14 @@ fn open_pack(file: &Path) -> std::io::Result<Option<(fs::File, u64)>> {
 
 /// The block `r` from `loc` in the open pack `file` (of that length): `None` when it isn't
 /// there or isn't what its name says, an error when it couldn't be read.
-fn read_from(file: &mut (fs::File, u64), loc: Loc, r: &Ref) -> std::io::Result<Option<Vec<u8>>> {
+fn read_from(file: &mut (fs::File, u64), loc: Loc, r: &Ref, vault: Option<&Vault>) -> std::io::Result<Option<Vec<u8>>> {
     let (file, on_disk) = file;
-    let Ok(len) = usize::try_from(r.len) else { return Ok(None) };
-    if r.len > MAX_HEADER_BLOCK as u64 || loc.at.checked_add(r.len).is_none_or(|end| end > *on_disk) {
+    if r.len > MAX_HEADER_BLOCK as u64 {
+        return Ok(None);
+    }
+    let stored = stored_len(vault, r.len);
+    let Ok(len) = usize::try_from(stored) else { return Ok(None) };
+    if loc.at.checked_add(stored).is_none_or(|end| end > *on_disk) {
         return Ok(None);
     }
     file.seek(SeekFrom::Start(loc.at))?;
@@ -219,8 +245,17 @@ fn read_from(file: &mut (fs::File, u64), loc: Loc, r: &Ref) -> std::io::Result<O
     if bytes.try_reserve_exact(len).is_err() {
         return Ok(None);
     }
-    std::io::Read::by_ref(file).take(r.len).read_to_end(&mut bytes)?;
-    Ok((bytes.len() == len && Digest::of(&bytes) == r.hash).then_some(bytes))
+    std::io::Read::by_ref(file).take(stored).read_to_end(&mut bytes)?;
+    if bytes.len() != len {
+        return Ok(None);
+    }
+    if let Some(vault) = vault {
+        match vault.open(Role::Block, &place_of(vault, loc, &r.hash), bytes) {
+            Some(open) => bytes = open,
+            None => return Ok(None),
+        }
+    }
+    Ok((bytes.len() as u64 == r.len && Digest::of(&bytes) == r.hash).then_some(bytes))
 }
 
 /// Write zeros over the block `r` where it is in the packs of `dir`, once the bytes there are
@@ -241,6 +276,7 @@ pub(super) fn wipe(dir: &Path, refs: &[Ref]) -> Vec<Ref> {
         }
     }
     let mut wiped = Vec::new();
+    let Ok(vault) = seal::of_dir(dir) else { return wiped };
     for (n, blocks) in by_pack {
         let Some(path) = name(n).map(|name| dir.join(name)) else { continue };
         // A plain file only, never a link; read and written through the one handle.
@@ -253,10 +289,10 @@ pub(super) fn wipe(dir: &Path, refs: &[Ref]) -> Vec<Ref> {
         let mut here = Vec::new();
         for (loc, r) in blocks {
             // Only bytes checked to be the block: a stale place never has something else zeroed.
-            if !matches!(read_from(&mut file, loc, &r), Ok(Some(_))) {
+            if !matches!(read_from(&mut file, loc, &r, vault.as_deref()), Ok(Some(_))) {
                 continue;
             }
-            let Ok(len) = usize::try_from(r.len) else { continue };
+            let Ok(len) = usize::try_from(stored_len(vault.as_deref(), r.len)) else { continue };
             let zeroed = file.0.seek(SeekFrom::Start(loc.at)).and_then(|_| file.0.write_all(&vec![0u8; len]));
             if zeroed.is_ok() {
                 here.push(r);
@@ -284,6 +320,9 @@ pub(super) fn remove(dir: &Path, n: u32) -> bool {
 /// pack of a content folder, and says where each went.
 pub(super) struct Writer {
     dir: PathBuf,
+    /// What the blocks are sealed with, in an encrypted mailbox; or why nothing can be written (its
+    /// key isn't here).
+    vault: Result<Option<Arc<Vault>>, String>,
     /// The pack written to: `None` until the first block when a new one is to be made.
     pack: Option<u32>,
     file: Option<fs::File>,
@@ -315,6 +354,7 @@ impl Writer {
     fn new(dir: &Path, pack: Option<u32>, fresh: bool, migrate: bool) -> Writer {
         Writer {
             dir: dir.to_path_buf(),
+            vault: seal::of_dir(dir).map_err(|e| e.to_string()),
             pack,
             file: None,
             created: false,
@@ -408,7 +448,8 @@ impl Writer {
     /// this writer first looked.
     fn holds(&mut self, loc: Loc, r: &Ref) -> bool {
         let on_disk = *self.lens.entry(loc.pack).or_insert_with(|| len(&self.dir, loc.pack));
-        loc.at.checked_add(r.len).is_some_and(|end| end <= on_disk)
+        let stored = stored_len(self.vault.as_ref().ok().and_then(Option::as_deref), r.len);
+        loc.at.checked_add(stored).is_some_and(|end| end <= on_disk)
     }
 
     /// The block `r` from `loc`, through a handle kept open for the next block of the same pack.
@@ -417,8 +458,9 @@ impl Writer {
             let Some(file) = name(loc.pack).map(|name| self.dir.join(name)) else { return Ok(None) };
             self.reader = open_pack(&file)?.map(|f| (loc.pack, f));
         }
+        let vault = self.vault.clone().map_err(std::io::Error::other)?;
         match &mut self.reader {
-            Some((_, file)) => read_from(file, loc, r),
+            Some((_, file)) => read_from(file, loc, r, vault.as_deref()),
             None => Ok(None),
         }
     }
@@ -487,6 +529,7 @@ impl Writer {
     /// line, an agent) appending to the same pack at the same moment makes this save fail, never a
     /// mailbox file name the wrong bytes.
     fn append(&mut self, bytes: &[u8]) -> std::io::Result<Loc> {
+        let vault = self.vault.clone().map_err(std::io::Error::other)?;
         let pack = self.open()?;
         // Opened before anything is written: a pack that can't be read back is written nothing.
         if self.check.as_ref().is_none_or(|(n, _)| *n != pack) {
@@ -494,17 +537,20 @@ impl Writer {
             let back = open_pack(&file)?.ok_or_else(|| std::io::Error::other("the pack isn't a plain file"))?;
             self.check = Some((pack, back));
         }
-        let len = bytes.len() as u64;
+        let r = Ref::of(bytes);
+        let len = stored_len(vault.as_deref(), r.len);
         let file = self.file.as_mut().ok_or_else(|| std::io::Error::other("the pack isn't open"))?;
         let at = file.seek(SeekFrom::End(0))?;
         at.checked_add(len).ok_or_else(|| std::io::Error::other("the pack is full"))?;
         // (What was written of a block that failed is named by nothing; the next goes after it.)
-        file.write_all(bytes)?;
+        match vault.as_deref() {
+            None => file.write_all(bytes)?,
+            Some(vault) => file.write_all(&vault.seal(Role::Block, &place_of(vault, Loc { pack, at }, &r.hash), bytes)?)?,
+        }
         let on_disk = file.metadata()?.len();
         let there = &mut self.check.as_mut().ok_or_else(|| std::io::Error::other("the pack isn't open"))?.1;
         there.1 = on_disk;
-        let r = Ref { hash: Digest::of(bytes), len };
-        if read_from(there, Loc { pack, at }, &r)?.is_none() {
+        if read_from(there, Loc { pack, at }, &r, vault.as_deref())?.is_none() {
             return Err(std::io::Error::other("the pack was written to by another program at the same time"));
         }
         self.wrote = self.wrote.saturating_add(len);

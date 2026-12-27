@@ -81,7 +81,10 @@ jobs:
             sleep 1
           done
           grep -q "Graph stand-in at" "$RUNNER_TEMP/standin.log"
-          "$ANDROID_HOME/platform-tools/adb" reverse tcp:8780 tcp:8780
+          # (The Graph stand-in, and the IMAP and SMTP servers beside it.)
+          for port in 8780 8781 8782; do
+            "$ANDROID_HOME/platform-tools/adb" reverse "tcp:$port" "tcp:$port"
+          done
       - name: The end-to-end test
         working-directory: apps/mailcraft-android
         run: |

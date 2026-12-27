@@ -26,6 +26,7 @@
 
 use std::cell::RefCell;
 
+use mailcraft_mime_model::rich::COPIED_CELL_MARK;
 use mailcraft_ui_egui::{RichClipboard, clipboard_picture_png as png};
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -291,24 +292,179 @@ fn finish_wayland_write(primary: Result<(), String>, text: &str, fallback: impl 
 /// than the engine takes.
 fn html_of(html: &str) -> Option<String> {
     let html = fragment(html);
-    (!html.trim().is_empty() && html.len() <= MAX_HTML).then(|| html.to_string())
+    if html.trim().is_empty() || html.len() > MAX_HTML {
+        return None;
+    }
+    // Windows' own reader (`clipboard-win`) already hands over the fragment alone: a spreadsheet's
+    // rows with no table around them, which would paste as loose lines of text. (One cell goes on
+    // as it came: the engine makes text in the line of it, #3249.)
+    // (Unless that alone would make it more than the engine takes: then as it came.)
+    const AROUND: usize = "<table></table>".len();
+    let wrap = loose_rows(&html) && !one_cell(&html) && html.len().saturating_add(AROUND) <= MAX_HTML;
+    Some(if wrap { format!("<table>{html}</table>") } else { html.into_owned() })
+}
+
+/// Rows or cells of a table, first thing (a table inside a cell is still a cell's, and a comment is
+/// nothing).
+fn loose_rows(html: &str) -> bool {
+    let mut html = html.trim_start();
+    while let Some(comment) = html.strip_prefix("<!--") {
+        html = comment.split_once("-->").map_or("", |(_, after)| after.trim_start());
+    }
+    let name = tag_name(html);
+    ["tr", "td", "th", "col", "colgroup", "tbody", "thead", "tfoot"].iter().any(|tag| name.eq_ignore_ascii_case(tag))
+}
+
+/// Whether the rows `html` hold one cell and no more, not counting those of a table inside it.
+fn one_cell(html: &str) -> bool {
+    let mut rest = html;
+    let (mut cells, mut inside) = (0usize, 0usize);
+    while let Some(tag) = next_tag(&mut rest) {
+        match tag_name(tag).to_ascii_lowercase().as_str() {
+            "table" => inside = inside.saturating_add(1),
+            "/table" => inside = inside.saturating_sub(1),
+            "td" | "th" if inside == 0 && cells == 1 => return false,
+            "td" | "th" if inside == 0 => cells = 1,
+            _ => {}
+        }
+    }
+    cells == 1
+}
+
+/// The whole name of the tag `tag` starts with (`/table` for an end tag): `tr-x` is not `tr`.
+/// Empty when it starts with no tag.
+fn tag_name(tag: &str) -> &str {
+    let Some(inside) = tag.strip_prefix('<') else { return "" };
+    let slash = usize::from(inside.starts_with('/'));
+    let end = inside.get(slash..).and_then(|name| name.find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>'));
+    end.and_then(|end| inside.get(..slash.saturating_add(end))).unwrap_or(inside)
+}
+
+/// What follows the text of `name`, an element whose text holds no tags (a script, a style sheet):
+/// from its end tag on. Nothing when it never ends. None for any other element.
+fn after_raw_text<'a>(name: &str, rest: &'a str) -> Option<&'a str> {
+    const RAW: [&str; 8] = ["script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes"];
+    let raw = RAW.iter().find(|raw| raw.eq_ignore_ascii_case(name))?;
+    let end = rest.match_indices("</").find_map(|(i, _)| {
+        let from = rest.get(i..)?;
+        tag_name(from).strip_prefix('/').is_some_and(|end| end.eq_ignore_ascii_case(raw)).then_some(from)
+    });
+    Some(end.unwrap_or_default())
 }
 
 /// The HTML itself out of what a clipboard hands over. Windows' "HTML Format" can come with its
 /// header (`Version:0.9 StartHTML:… <html>… <!--StartFragment-->…<!--EndFragment-->…`): then
 /// what was copied is the fragment between the markers, else everything from the first tag.
-fn fragment(html: &str) -> &str {
+/// A spreadsheet (Excel) puts the markers inside its `<table>`, around the rows alone: then the
+/// rows go back into that table's own start (its tag and columns), with none of its other rows.
+fn fragment(html: &str) -> std::borrow::Cow<'_, str> {
     if !html.starts_with("Version:") {
-        return html;
+        return html.into();
     }
     const START: &str = "<!--StartFragment-->";
     const END: &str = "<!--EndFragment-->";
-    if let Some(from) = html.find(START).map(|i| i + START.len())
+    if let Some((at, from)) = html.find(START).map(|i| (i, i + START.len()))
         && let Some(to) = html.get(from..).and_then(|rest| rest.find(END)).map(|i| from + i)
     {
-        return html.get(from..to).unwrap_or_default();
+        return in_its_table(html, at, from, to).map_or_else(|| html.get(from..to).unwrap_or_default().into(), Into::into);
     }
-    html.find('<').and_then(|i| html.get(i..)).unwrap_or_default()
+    html.find('<').and_then(|i| html.get(i..)).unwrap_or_default().into()
+}
+
+/// The rows `[from, to)` inside the start of the table still open before the marker at `at` (its
+/// `<table …>` tag and its columns, without its caption or its other rows), then `</table>`; none
+/// when what is there is not rows, no table is open there, or it would be more than the engine
+/// takes. One cell alone goes back into its table too, marked as a cell to be taken out of it once
+/// it has been read there: what the table hides, or how it looks, is the cell's as well.
+fn in_its_table(html: &str, at: usize, from: usize, to: usize) -> Option<String> {
+    let rows = html.get(from..to)?;
+    if !loose_rows(rows) {
+        return None;
+    }
+    let head = open_table(html.get(..at)?)?;
+    const CLOSE: &str = "</table>";
+    let size = head.len().saturating_add(rows.len()).saturating_add(CLOSE.len());
+    // (No room for the mark: the table all the same, never the cell without it.)
+    let marked = one_cell(rows) && size.saturating_add(COPIED_CELL_MARK.len()) <= MAX_HTML;
+    let mark = if marked { COPIED_CELL_MARK } else { "" };
+    (size <= MAX_HTML).then(|| format!("{mark}{head}{rows}{CLOSE}"))
+}
+
+/// The start of the innermost table `html` leaves open: its tag and the columns before its first
+/// row. A table in one of its cells that is closed again is not it, nor is anything inside a
+/// `<template>`, which is not part of the page.
+fn open_table(html: &str) -> Option<String> {
+    /// A table left open so far.
+    struct Open {
+        head: String,
+        /// Past its columns: a row or a cell has begun.
+        rows: bool,
+    }
+    let mut open: Vec<Open> = Vec::new();
+    let mut templates = 0usize;
+    // How deep in SVG or MathML, where a `<template>` is no template.
+    let mut foreign = 0usize;
+    let mut rest = html;
+    while let Some(tag) = next_tag(&mut rest) {
+        match tag_name(tag).to_ascii_lowercase().as_str() {
+            "template" if templates > 0 || foreign == 0 => templates = templates.saturating_add(1),
+            "/template" => templates = templates.saturating_sub(1),
+            _ if templates > 0 => {}
+            "svg" | "math" if !tag.ends_with("/>") => foreign = foreign.saturating_add(1),
+            "/svg" | "/math" => foreign = foreign.saturating_sub(1),
+            "table" => {
+                // (A table can't be in SVG or MathML: it ends them, as in a browser.)
+                foreign = 0;
+                open.push(Open { head: tag.to_owned(), rows: false });
+            }
+            "/table" => {
+                open.pop();
+            }
+            "col" | "colgroup" | "/colgroup" => {
+                if let Some(table) = open.last_mut().filter(|table| !table.rows) {
+                    table.head.push_str(tag);
+                }
+            }
+            "tr" | "td" | "th" | "tbody" | "thead" | "tfoot" => {
+                if let Some(table) = open.last_mut() {
+                    table.rows = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    open.pop().map(|table| table.head)
+}
+
+/// The next tag in `rest`, whole, which then goes on after it. Comments and the text of a script or
+/// a style sheet are passed over, and a `>` in a quoted attribute doesn't end a tag. None at the end, or when a tag or a comment never ends.
+fn next_tag<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    loop {
+        let from = rest.get(rest.find('<')?..)?;
+        if let Some(comment) = from.strip_prefix("<!--") {
+            *rest = comment.split_once("-->")?.1;
+            continue;
+        }
+        // (A `<` that starts no tag is text.)
+        if !from.get(1..).is_some_and(|after| after.starts_with(|c: char| c == '/' || c == '!' || c == '?' || c.is_ascii_alphabetic())) {
+            *rest = from.get(1..)?;
+            continue;
+        }
+        let mut quote = None;
+        let end = from.char_indices().find_map(|(i, c)| {
+            match quote {
+                Some(q) if q == c => quote = None,
+                Some(_) => {}
+                None if c == '"' || c == '\'' => quote = Some(c),
+                None if c == '>' => return Some(i.saturating_add(1)),
+                None => {}
+            }
+            None
+        })?;
+        let (tag, after) = from.split_at_checked(end)?;
+        *rest = after_raw_text(tag_name(tag), after).unwrap_or(after);
+        return Some(tag);
+    }
 }
 
 #[cfg(test)]

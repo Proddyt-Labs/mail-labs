@@ -57,7 +57,7 @@ fn a_password_is_held_only_while_no_forget_is_pending_for_its_name() {
     assert!(a.dav_passwords.is_empty());
     a.dav_forget_queue.clear();
     assert!(a.hold_dav_password(id, HOME, "pw"));
-    assert_eq!(a.dav_passwords.get(&(id, HOME.to_string())).map(String::as_str), Some("pw"));
+    assert_eq!(a.dav_passwords.get(&(id, HOME.to_string())).map(|s| s.as_str()), Some("pw"));
     assert!(!a.hold_dav_password(id, HOME, ""), "nothing empty");
     assert!(!a.hold_dav_password(id + 99, HOME, "pw"), "no account, no name");
 }
@@ -108,6 +108,37 @@ fn a_job_is_started_with_the_homes_passwords_and_its_answer_is_taken_in_once() {
     // The account's mail password is not held under the origin: it is looked up at every job, by
     // the rule as it stands.
     assert!(a.dav_passwords.is_empty());
+}
+
+/// While the mail server turns the mail password away, no calendar or contacts job shows it either
+/// (#2804); a password of these servers' own goes on.
+#[test]
+fn a_job_with_the_mail_password_waits_while_the_mail_server_turns_it_away() {
+    for separate in [false, true] {
+        let (mut a, id) = app(separate);
+        a.execute("account.davSet", json!({"id": id, "calendarHomes": [format!("{HOME}/cal/ada/")], "contactHomes": [format!("{HOME}/card/ada/")], "separatePassword": separate}))
+            .unwrap();
+        a.passwords.insert(id, "mail".into());
+        a.dav_passwords.extend(separate.then(|| ((id, HOME.to_string()), "own".into())));
+        let started = Arc::new(Mutex::new(0));
+        let jobs = started.clone();
+        a.services.dav = Some(Box::new(move |_: DavJob| {
+            *jobs.lock().unwrap() += 1;
+            std::sync::mpsc::channel().1
+        }));
+        a.session.note_sign_in_no(id, false, &mailcraft_model::sync::SignInNo { said: "LOGIN failed.".into(), ask: true });
+        a.dav_tick();
+        assert_eq!(*started.lock().unwrap(), usize::from(separate));
+        let said = crate::dav_settings::status(&a, a.session.mailbox.account(id).unwrap()).unwrap_or_default();
+        assert_eq!(said.contains("wait until the mail server accepts the password"), !separate, "{said}");
+        a.session.end_sign_in_wait(id, false);
+        a.dav.next = 0.0;
+        a.dav_tick();
+        assert_eq!(*started.lock().unwrap(), 1);
+        // A mail server that is only busy says nothing of the password: these go on.
+        a.session.note_sign_in_no(id, false, &mailcraft_model::sync::SignInNo { said: "[UNAVAILABLE]".into(), ask: false });
+        assert!(a.dav_sign_in_waits().is_empty());
+    }
 }
 
 /// On by default, and still the host is asked for no read and no search until the owner gives an
@@ -388,7 +419,7 @@ fn what_is_held_is_the_password_that_was_sent_unless_the_owner_gave_another_sinc
             assert!(a.hold_dav_password(id, HOME, since));
         }
         a.dav_tick();
-        assert_eq!(a.dav_passwords.get(&(id, HOME.to_string())).map(String::as_str), since.or(Some("own")));
+        assert_eq!(a.dav_passwords.get(&(id, HOME.to_string())).map(|s| s.as_str()), since.or(Some("own")));
     }
 }
 

@@ -257,6 +257,7 @@ fn a_new_accounts_first_round_asked_for_while_a_pull_runs_joins_its_line() {
     until("the run never started", || t.entered.load(Ordering::SeqCst));
     // The app's round for a new account (it keeps the holds): the round under way takes the account.
     assert!(block_on(t.core.sync_keeping_holds()).unwrap().started);
+    assert!(in_line(&t.core, (t.b, true)), "nobody asked for it: not as the owner's");
     *t.hold.lock().unwrap() = None;
     assert!(answered(&mine).started);
     until("the new account's first run never came", || t.calls.lock().unwrap().len() == 2);

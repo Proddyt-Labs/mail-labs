@@ -1,6 +1,18 @@
 # What the release artifact checks (packaging/ci/artifact-checks.sh) are known to find wrong, one
 # check a line, each a FAIL of docs/casa-requirements.md (> Gaps). A new failure is a regression and
 # isn't added (only a new check that finds an old gap adds a line), and a line goes when what it says is fixed.
+DASA-1.5.2 windows-arm64/mailcraft-cli.exe: importing from System32 alone
+DASA-1.5.2 windows-arm64/mailcraft-cli.exe: with a manifest that names System32
+DASA-1.5.2 windows-arm64/mailcraft.exe: importing from System32 alone
+DASA-1.5.2 windows-arm64/mailcraft.exe: with a manifest that names System32
+DASA-1.5.2 windows-x64/mailcraft-cli.exe: importing from System32 alone
+DASA-1.5.2 windows-x64/mailcraft-cli.exe: with a manifest that names System32
+DASA-1.5.2 windows-x64/mailcraft.exe: importing from System32 alone
+DASA-1.5.2 windows-x64/mailcraft.exe: with a manifest that names System32
+DASA-1.5.2 windows-x86/mailcraft-cli.exe: importing from System32 alone
+DASA-1.5.2 windows-x86/mailcraft-cli.exe: with a manifest that names System32
+DASA-1.5.2 windows-x86/mailcraft.exe: importing from System32 alone
+DASA-1.5.2 windows-x86/mailcraft.exe: with a manifest that names System32
 DASA-1.6.3 deb: signed
 DASA-1.6.3 dmg: signed by a known developer
 DASA-2.1.2 windows-arm64/mailcraft-cli.exe: Control Flow Guard

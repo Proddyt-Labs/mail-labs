@@ -152,12 +152,6 @@ pub fn ews_request(s: &Session, account: Id, change: Option<AutoReplies>) -> Res
     })
 }
 
-/// Whether any account's replies go out now: the status bar says so.
-pub fn any_on(s: &Session) -> bool {
-    let now = s.now();
-    s.auto_replies.iter().any(|(account, known)| s.mailbox.account(*account).is_some() && known.on_at(now))
-}
-
 /// `2026-11-02T08:00` in the zone the calendar is shown in.
 fn shown(s: &Session, at: Timestamp) -> String {
     let wall = s.wall_at(at);

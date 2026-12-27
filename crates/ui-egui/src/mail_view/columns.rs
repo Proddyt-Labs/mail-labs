@@ -197,12 +197,7 @@ pub(super) fn paint(
                 subject_at = own.then(|| start..start.saturating_add(subject.len()));
                 text
             }
-            Column::Date => crate::dates::list_label(
-                mailcraft_engine::list::when(m),
-                app.session.now(),
-                app.session.offset_at(mailcraft_engine::list::when(m)),
-                app.session.prefs.twelve_hour,
-            ),
+            Column::Date => crate::dates::mail_label(&app.session, m.account, mailcraft_engine::list::when(m)),
             // As the row says it (#273): the server's size for what isn't here, nothing when not known.
             Column::Size => m.list_size().map(|bytes| mailcraft_model::size_label_in(crate::i18n::current(), bytes.max(1024))).unwrap_or_default(),
             // Each category's colour, then the names.

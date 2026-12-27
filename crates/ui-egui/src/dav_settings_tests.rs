@@ -783,7 +783,7 @@ fn turned_on_again_the_store_is_read_again() {
     ticks(&mut a);
     a.execute("account.davSet", json!({"id": id, "separatePassword": true})).unwrap();
     ticks(&mut a);
-    assert_eq!(a.secret_cache.get(&key).map(String::as_str), Some("kept"));
+    assert_eq!(a.secret_cache.get(&key).map(|s| s.as_str()), Some("kept"));
 }
 
 /// A password of the servers' own typed before any address is for no host yet: the search asks

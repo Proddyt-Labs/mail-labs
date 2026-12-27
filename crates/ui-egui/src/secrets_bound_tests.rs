@@ -39,7 +39,7 @@ fn app(store: &Store, seen: &Seen) -> MailApp {
     let seen = seen.clone();
     a.services.sync = Some(Box::new(move |req: SyncRequest| {
         let host = req.account.incoming.as_ref().map(|s| s.host.clone()).unwrap_or_default();
-        seen.lock().unwrap().push((host, req.password.clone()));
+        seen.lock().unwrap().push((host, req.password.to_string()));
         let (tx, rx) = mpsc::channel();
         tx.send(SyncResult { account: req.account.id, ..Default::default() }).unwrap();
         rx
@@ -165,7 +165,7 @@ fn either_servers_host_or_port_invalidates_every_cached_sign_in() {
         assert!(!a.tokens.contains_key(&id));
         assert!(!a.graph_tokens.contains_key(&id));
         assert_eq!(store.get(&other_key).as_deref(), Some("unrelated"));
-        assert_eq!(a.passwords.get(&other).map(String::as_str), Some("unrelated"));
+        assert_eq!(a.passwords.get(&other).map(|s| s.as_str()), Some("unrelated"));
         assert!(a.tokens.contains_key(&other));
         assert!(a.graph_tokens.contains_key(&other));
         assert!(!a.can_sync_quietly(id));
@@ -195,7 +195,7 @@ fn an_edit_that_fails_validation_keeps_the_remembered_password() {
     assert!(a.tokens.contains_key(&id));
     assert!(a.graph_tokens.contains_key(&id));
     assert_eq!(store.get(OLD).as_deref(), Some("invented"));
-    assert_eq!(a.passwords.get(&id).map(String::as_str), Some("invented"));
+    assert_eq!(a.passwords.get(&id).map(|s| s.as_str()), Some("invented"));
 }
 
 #[test]

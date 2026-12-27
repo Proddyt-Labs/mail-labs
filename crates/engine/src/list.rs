@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mailcraft_model::search::Query;
 use mailcraft_model::shown::ShownBudget;
-use mailcraft_model::{FlagStatus, FolderKind, Id, Importance, Message, ThreadIndex, ThreadKey};
+use mailcraft_model::{FlagStatus, FolderKind, Id, Importance, Message, SearchFavorite, ThreadIndex, ThreadKey};
 use mailcraft_time::{Date, DateGroup, Timestamp};
 use serde::Serialize;
 
@@ -369,9 +369,16 @@ pub(crate) fn messages_in_view(s: &Session) -> Box<dyn Iterator<Item = &Message>
 /// The folders the list looks in ([`in_view`]), or, for a search of every mailbox (`true`),
 /// the folders it leaves out.
 fn view_folders(s: &Session) -> (bool, HashSet<Id>) {
-    let mb = &s.mailbox;
-    let folder = s.view.folder;
     let scope = if Query::parse(&s.view.search).is_empty() { Scope::Folder } else { s.view.scope };
+    // The folder in view, or while the list shows every account's of a kind, theirs (#625).
+    let here: Vec<Id> = crate::unified::in_view(s).unwrap_or_else(|| vec![s.view.folder]);
+    folders_of(s, here, scope)
+}
+
+/// The folders a search of `scope` from the folders `here` looks in, or, for a search of every
+/// mailbox (`true`), the folders it leaves out ([`view_folders`]).
+fn folders_of(s: &Session, here: Vec<Id>, scope: Scope) -> (bool, HashSet<Id>) {
+    let mb = &s.mailbox;
     // Deleted and junk mail stays out of a search of a whole mailbox (`account`) or of all.
     let hidden = |account: Option<Id>| -> HashSet<Id> {
         mb.folders
@@ -380,19 +387,14 @@ fn view_folders(s: &Session) -> (bool, HashSet<Id>) {
             .flat_map(|f| mb.subtree(f.id))
             .collect()
     };
-    // The folders looked in, or (for every mailbox) the folders left out. Here: the folder in
-    // view, or while the list shows every account's of a kind, theirs (#625).
-    let here: Vec<Id> = crate::unified::in_view(s).unwrap_or_else(|| vec![folder]);
+    // The folders looked in, or (for every mailbox) the folders left out.
     let (everywhere, folders): (bool, HashSet<Id>) = match scope {
         Scope::Folder => (false, here.into_iter().collect()),
         Scope::Subfolders => (false, here.into_iter().flat_map(|f| mb.subtree(f)).collect()),
         Scope::Mailbox => {
             // The mailbox in view: the folder's account's, or with every account's folder of a
             // kind in view (#625), each of theirs.
-            let accounts: HashSet<Id> = match crate::unified::in_view(s) {
-                Some(listed) => listed.iter().filter_map(|f| mb.folder(*f)).map(|f| f.account).collect(),
-                None => mb.folder(folder).map(|f| f.account).into_iter().collect(),
-            };
+            let accounts: HashSet<Id> = here.iter().filter_map(|f| mb.folder(*f)).map(|f| f.account).collect();
             let hidden: HashSet<Id> = accounts.iter().flat_map(|a| hidden(Some(*a))).collect();
             let of_accounts = mb.folders.iter().filter(|f| accounts.contains(&f.account) && !hidden.contains(&f.id));
             (false, of_accounts.map(|f| f.id).collect())
@@ -400,6 +402,61 @@ fn view_folders(s: &Session) -> (bool, HashSet<Id>) {
         Scope::Everywhere => (true, hidden(None)),
     };
     (everywhere, folders)
+}
+
+/// The unread mail a search saved in Favorites finds ([`saved_search_unread`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedSearchUnread {
+    /// Every unread message it looked at was decided: this many match, as a click on the search
+    /// lists them.
+    Found(usize),
+    /// An unread message it couldn't say of: whether it matches turns on a body it would have had
+    /// to bring in from disk, or one the session's search budget ran out on. The count stops there,
+    /// as any number would be one the list may show more than.
+    Undecided,
+}
+
+impl SavedSearchUnread {
+    /// The unread messages it found, when every one it looked at was decided.
+    pub fn found(self) -> Option<usize> {
+        match self {
+            SavedSearchUnread::Found(n) => Some(n),
+            SavedSearchUnread::Undecided => None,
+        }
+    }
+}
+
+/// How many unread messages a search saved in Favorites finds (#2626): its query searched with its
+/// scope from its folder, as a click on its row lists it, but for the filter in view, which a
+/// saved search doesn't keep. A message whose body it would have to bring in from disk to tell,
+/// or that the session's search budget runs out on, ends the count as undecided
+/// ([`SavedSearchUnread::Undecided`]), so a partial count is never taken for the whole one and no
+/// more bodies are searched for a number the row won't show.
+/// `None` for a search that needs a folder and has none (its folder was removed: a click searches
+/// the folder in view then), or that is empty.
+pub fn saved_search_unread(s: &Session, fav: &SearchFavorite) -> Option<SavedSearchUnread> {
+    let scope = crate::session::parse_enum::<Scope>(&fav.scope).unwrap_or(Scope::Folder);
+    let folder = fav.folder;
+    let query = Query::parse(&fav.query).on(s.today(), s.prefs.week_start);
+    if query.is_empty() || (folder == 0 && scope != Scope::Everywhere) {
+        return None;
+    }
+    let (everywhere, folders) = folders_of(s, vec![folder], scope);
+    let out_of_time = s.search_clock();
+    let _pass = mailcraft_model::shown::remembered::pass();
+    let mut budget = ShownBudget { work: s.search_work, out_of_time: &out_of_time };
+    let offset = |at| s.offset_at(at);
+    let unread = looked_at(s, everywhere, &folders).into_iter().filter(|m| !m.read);
+    let mut found = 0;
+    for m in unread {
+        let body = || (!m.body_is_kept()).then(|| m.shown_within(&mut budget).map(|shown| shown.text)).flatten();
+        match query.matches_within(m, offset, |_| None, body) {
+            Some(true) => found += 1,
+            Some(false) => {}
+            None => return Some(SavedSearchUnread::Undecided),
+        }
+    }
+    Some(SavedSearchUnread::Found(found))
 }
 
 /// The messages the list looks at ([`in_view`]): those of the folders looked in, from the

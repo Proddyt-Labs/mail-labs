@@ -3,9 +3,21 @@
   SPDX-FileCopyrightText: MailCraft contributors
   SPDX-License-Identifier: MIT OR Apache-2.0
 
-  No cleartext, and only the system's certificate authorities: no user-added ones, no pinned
-  exceptions. (The program's own connections are made in Rust, which asks the system's trust
-  manager; this file also covers anything the platform's HTTP stack is asked to do.)
+  Only the system's certificate authorities: no user-added ones, no pinned exceptions. (The
+  program's own connections are made in Rust, which asks the system's trust manager; this file also
+  covers anything the platform's HTTP stack is asked to do.)
+
+  No cleartext either, but for the signed revocation lists of the two authorities whose certificates
+  name nothing else to ask (no OCSP responder): Google Trust Services and Let's Encrypt. The
+  certificate check (rustls-platform-verifier) has Android fetch them, authorities publish them over
+  plain http alone, and a list that can't be had is told as "Revoked": Gmail and every server with a
+  Let's Encrypt certificate were refused. The list is signed, and nothing of the owner's is sent.
+
+  Not the library's own list of some 370 hosts, which this file takes the place of: it would also
+  have Android fetch lists of up to 10 MB for certificates that pass without them, and reading
+  Yahoo's and AOL's runs the app out of memory,
+  https://github.com/rustls/rustls-platform-verifier/issues/264. An authority that stops offering
+  OCSP is added here.
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
@@ -13,4 +25,8 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">c.pki.goog</domain>
+        <domain includeSubdomains="true">c.lencr.org</domain>
+    </domain-config>
 </network-security-config>

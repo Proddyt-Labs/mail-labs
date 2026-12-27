@@ -196,11 +196,12 @@ fn a_rule_puts_its_category_on_the_list_of_an_account_with_its_own() {
     mb.message_mut(m).unwrap().subject = "Weekly".into();
     mb.apply_rules(m, &clock);
     assert_eq!(mb.categories_of(a), [tagged("From a rule", RED), tagged("Unknown", GREY_CATEGORY)]);
-    // The shared list stays as it was, as it always did for a rule.
+    // Mail that uses the shared list has it take the name too, in grey (#2171).
+    assert!(mb.category("Unknown").is_none());
     let m = message_of(&mut mb, here, &[]);
     mb.message_mut(m).unwrap().subject = "Weekly".into();
     mb.apply_rules(m, &clock);
-    assert!(mb.category("Unknown").is_none());
+    assert_eq!(mb.category("Unknown"), Some(&tagged("Unknown", GREY_CATEGORY)));
 }
 
 #[test]

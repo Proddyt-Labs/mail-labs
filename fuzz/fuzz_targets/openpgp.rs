@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A message checked for its OpenPGP Digital signature, its Public keys read, and the same bytes
-//! read as key material (public and secret) and as an `Autocrypt:` header value.
+//! A message checked for its OpenPGP Digital signature (its parts found by `mailcraft-mime`), its
+//! Public keys read, and the same bytes read as key material (public and secret) and as an
+//! `Autocrypt:` header value.
 #![no_main]
 
 use std::sync::LazyLock;
@@ -26,7 +27,28 @@ I8kWVkXU6vFOi+HWvv/ira7ofJu16NnoUkhclkUrk0mXubZvyl4GBg==
 static KEYS: LazyLock<KeyRing> = LazyLock::new(|| PublicKey::parse(CERT.as_bytes()).unwrap_or_default().into_iter().collect());
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    let _ = mailcraft_openpgp::verify(data, "someone@example.org", &KEYS, 4_102_444_800, |_, _| true);
+    // As the engine checks a message: over the parts, or the text, the reader that shows it finds.
+    match mailcraft_mime::signed_parts(data) {
+        Some(parts) => {
+            let _ = mailcraft_openpgp::verify_detached(
+                &parts.content,
+                &parts.signature,
+                "someone@example.org",
+                &KEYS,
+                4_102_444_800,
+                parts.whole,
+                |_, _| true,
+            );
+        }
+        None => {
+            if let Some(text) = mailcraft_mime::signed_text(data) {
+                let _ = mailcraft_openpgp::verify_cleartext(&text.text, "someone@example.org", &KEYS, 4_102_444_800, text.whole, |_, _| true);
+            }
+        }
+    }
+    // And the bytes themselves as the halves, and as a text.
+    let _ = mailcraft_openpgp::verify_detached(data, data, "someone@example.org", &KEYS, 4_102_444_800, true, |_, _| true);
+    let _ = mailcraft_openpgp::verify_cleartext(data, "someone@example.org", &KEYS, 4_102_444_800, true, |_, _| true);
     let _ = mailcraft_openpgp::keys_in_message(data);
     let _ = PublicKey::parse(data);
     let _ = mailcraft_openpgp::parse_autocrypt(&String::from_utf8_lossy(data));

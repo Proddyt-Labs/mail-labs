@@ -63,7 +63,9 @@ const SCROLL_MARGIN: f32 = 5.0;
 const SCROLL_HANDLE: f32 = 9.0;
 /// The ends of the lane, each with an arrow in it: the handle travels between them.
 const SCROLL_END: f32 = 19.0;
-/// The time ends this far from a row's right end. What is right of it is the flag's column.
+/// The time ends this far from a row's right end (and further in by what a floating scroll bar
+/// takes). What is right of it is the flag's column: the flag at the end of the sender's line,
+/// and Delete under it, at the end of the time's line, while the pointer is over the row.
 const TIME_RIGHT: f32 = 24.0;
 /// Sender, subject and preview end this far from a row's right end, where the time's column
 /// starts: every row's text stops at the same place, whatever its time.
@@ -133,7 +135,8 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
     let pane = app.session.view.reading_pane;
     // The list takes the whole width when the reading pane is off, unless a message is being written.
     if pane == Pane::Off && !composing {
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.surface)).show(ui, |ui| list(app, ui));
+        let shown = egui::CentralPanel::default().frame(crate::nav::right_frame(&t, true)).show(ui, |ui| list(app, ui));
+        crate::nav::sheet_right(ui.painter(), shown.response.rect, &t, true);
         return;
     }
     let frame = egui::Frame::NONE.fill(t.surface).stroke(Stroke::new(1.0, t.border));
@@ -146,7 +149,9 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
             .default_size(h.min(max))
             .size_range(120.0..=max)
             .resizable(true)
-            .frame(frame)
+            // (The list is at the window's top right here, so its corner there is rounded; the
+            // reading pane under it has the bottom one.)
+            .frame(frame.corner_radius(egui::CornerRadius { nw: 0, ne: crate::nav::SHEET_CORNER, sw: 0, se: 0 }))
             .show(ui, |ui| list(app, ui));
         app.hit.add("messageList", 0, shown.response.rect);
         // Only the owner's resize of the splitter changes the height kept, by a drag (its last frame
@@ -168,7 +173,10 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
         app.hit.add("messageList", 0, shown.response.rect);
         keep_pane_width(ui, "message_list", &mut app.ui.list_width, shown.response.rect.width());
     }
-    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.surface)).show(ui, |ui| {
+    // The pane is the window's right edge: rounded at its corners, like the folder pane at the left
+    // (under the list it is the lower pane: its top corners stay square).
+    let top = pane != Pane::Bottom;
+    let shown = egui::CentralPanel::default().frame(crate::nav::right_frame(&t, top)).show(ui, |ui| {
         if composing {
             // Each message being written has fields of its own (#286): two never share a caret.
             let compose = app.session.compose_id();
@@ -177,6 +185,7 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
             crate::reading::show(app, ui);
         }
     });
+    crate::nav::sheet_right(ui.painter(), shown.response.rect, &t, top);
     // Enter on a selected draft goes on writing it (#651). Only a new press that is the main
     // window's, with nothing focused: not a text field's, nor a dialog's.
     if !composing && app.session.sel.messages.len() == 1 {
@@ -1278,19 +1287,16 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
             tip_text,
         )
     });
-    // Quick actions on the row under the pointer, at the right of the sender's line: flag (where
-    // a flagged message wears its flag) and delete. Like the read switch they sit on top of the
-    // row and leave the selection alone.
+    // Quick actions on the row under the pointer, in the flag's column at the row's end: the flag
+    // (where a flagged message wears its flag) at the end of the sender's line, and Delete under
+    // it at the end of the time's line (before it in a single line). Like the read switch they
+    // sit on top of the row and leave the selection alone.
     let over = ui.rect_contains_pointer(rect) && egui::DragAndDrop::payload::<MessageDrag>(ui.ctx()).is_none();
     // Wide enough to hit without aiming, a gap between them, and short enough to stay off the
     // time on the subject's line.
-    // In from a floating scroll bar's thumb, and inside a selected row's outlined card so that a
-    // hovered action's shade never crosses the card's edge (the card is drawn in from the list's
-    // edge; a selection drawn as a bar runs to the edge and needs no room).
-    let card_room = if t.row_bar { 0.0 } else { ROW_CARD_INSET + QUICK_CARD_GAP };
-    let quick_inset = (if app.overlay_scroll_bars { OVERLAY_SCROLL_INSET } else { 0.0 }).max(card_room);
-    let flag_target = Rect::from_center_size(pos2(rect.max.x - quick_inset - QUICK_TARGET.x / 2.0, line1), QUICK_TARGET);
-    let delete_rect = flag_target.translate(vec2(-(QUICK_TARGET.x + QUICK_GAP), 0.0));
+    let flag_target = Rect::from_center_size(pos2(rect.max.x - quick_inset(app, t.row_bar) - QUICK_TARGET.x / 2.0, line1), QUICK_TARGET);
+    let time_end = time_end(app, rect);
+    let (flag_target, delete_rect) = quick_targets(flag_target, one, line1, line2, time_end, rect.max.y);
     let flagged = m.flag == FlagStatus::Flagged;
     // A completed message keeps its check mark under the pointer, and a click clears it rather
     // than flagging it again (#2001).
@@ -1439,6 +1445,7 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
                 flag_target,
                 delete_rect,
                 quick: &quick,
+                time_end,
                 preview_lines: lines,
                 said,
                 nothing_said,
@@ -1487,6 +1494,61 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
     clicks(app, ui, &resp, row, &m, selected);
 }
 
+/// How far in from a row's right end the flag's column ends: in from a floating scroll bar's
+/// thumb, so that the quick actions stay clear of it.
+fn flag_inset(app: &MailApp) -> f32 {
+    if app.overlay_scroll_bars { OVERLAY_SCROLL_INSET } else { 0.0 }
+}
+
+/// How far in from a row's right end the quick actions (and the flag's column) end: in from a
+/// floating scroll bar's thumb, and inside a selected row's outlined card so that a hovered
+/// action's shade never crosses the card's edge (the card is drawn in from the list's edge; a
+/// selection drawn as a bar, `row_bar`, runs to the edge and needs no room).
+fn quick_inset(app: &MailApp, row_bar: bool) -> f32 {
+    let card_room = if row_bar { 0.0 } else { ROW_CARD_INSET + QUICK_CARD_GAP };
+    flag_inset(app).max(card_room)
+}
+
+/// Where a flag is in a row of two lines: in the middle of the flag's column, between where the
+/// time ends and where the quick actions do. The list's rows (through [`quick_targets`]) and the
+/// server's results alike, so that their flags line up.
+fn flag_column_centre(app: &MailApp, rect: Rect, row_bar: bool) -> f32 {
+    (time_end(app, rect) + rect.max.x - quick_inset(app, row_bar)) / 2.0
+}
+
+/// Where the time of a row ends, before the flag's column: the list's rows and the server's
+/// results alike, so that their times line up.
+fn time_end(app: &MailApp, rect: Rect) -> f32 {
+    rect.max.x - TIME_RIGHT - flag_inset(app)
+}
+
+/// Where the quick flag and Delete take a click, from where the flag's would be on its own and
+/// where the time ends. In two lines both are in the flag's column right of the time, the flag
+/// on the sender's line and Delete under it on the time's, meeting half way between the lines
+/// so that neither covers the other; in a single line (and in columns), where they take the
+/// time's place, Delete is before the flag. Delete ends no lower than the row's `bottom`, where
+/// the pointer leaves the row, in the shortest rows too.
+fn quick_targets(flag: Rect, one: bool, line1: f32, line2: f32, time_end: f32, bottom: f32) -> (Rect, Rect) {
+    if one {
+        return (flag, flag.translate(vec2(-(QUICK_TARGET.x + QUICK_GAP), 0.0)));
+    }
+    let middle = (line1 + line2) / 2.0;
+    let left = time_end.min(flag.max.x);
+    let delete = Rect::from_min_max(pos2(left, middle), pos2(flag.max.x, (line2 + QUICK_TARGET.y / 2.0).min(bottom)));
+    (Rect::from_min_max(pos2(left, flag.min.y), pos2(flag.max.x, middle)), delete)
+}
+
+/// The shade behind a hovered quick action: its target in a single line; in two, as tall as the
+/// lines are apart and level with the icon, so that it sits evenly round it, and a little in from
+/// the column's sides so that it doesn't touch the time.
+fn quick_shade(target: Rect, one: bool, icon_y: f32) -> Rect {
+    if one {
+        return target;
+    }
+    let width = (target.width() - 4.0).max(16.0).min(target.width());
+    Rect::from_center_size(pos2(target.center().x, icon_y), vec2(width, SUBJECT_Y - SENDER_Y))
+}
+
 /// Whether a row names who its message went to rather than who wrote it: sent, drafts and outbox;
 /// a message under its conversation only in a list of those, so a reply in Sent Items listed in
 /// the Inbox says who wrote it, and so does mail that came in, listed in Sent Items (#503).
@@ -1516,6 +1578,8 @@ struct LineLook<'a> {
     flag_target: Rect,
     delete_rect: Rect,
     quick: &'a Option<(egui::Response, egui::Response)>,
+    /// Where the time ends: the flag's column is right of it.
+    time_end: f32,
     /// How many lines of preview, the preview's text (none for a message that has none yet), and
     /// whether it was empty (#1657).
     preview_lines: u8,
@@ -1538,6 +1602,7 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
         flag_target,
         delete_rect,
         quick,
+        time_end,
         preview_lines,
         said,
         nothing_said,
@@ -1562,17 +1627,18 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
         crate::sender_images::avatar(app, ui, center, AVATAR_RADIUS, &m, pictured_who);
     }
     let left = rect.min.x + text_left + if pictured { 2.0 * AVATAR_RADIUS + AVATAR_GAP } else { 0.0 };
-    // Where the time ends, and where the text of every line does.
-    let time_end = rect.max.x - TIME_RIGHT;
+    // Where the time ends, before the flag's column (which a floating scroll bar moves in), and
+    // where the text of every line does.
+    let time_end = *time_end;
     let text_end = rect.max.x - TEXT_RIGHT;
 
     // The sender's line. On its right, the marks: the flag in its own column at the row's end
     // (the quick actions take that place while the pointer is over the row), the others before it.
-    let flag_mark = Rect::from_center_size(flag_target.center(), vec2(12.0, 12.0));
-    let sender_line_end = if m.flag == FlagStatus::None { time_end } else { time_end.min(flag_mark.min.x - 2.0) };
+    let flag_mark = Rect::from_center_size(pos2(flag_target.center().x, line1), vec2(12.0, 12.0));
+    // In a single line the time is on the mark's line, and ends clear of it.
+    let sender_line_end = if one && m.flag != FlagStatus::None { time_end.min(flag_mark.min.x - 2.0) } else { time_end };
     let mut x = sender_line_end;
-    let date =
-        crate::dates::list_label(mailcraft_engine::list::when(&m), app.session.now(), app.session.offset_at(m.date), app.session.prefs.twelve_hour);
+    let date = crate::dates::mail_label(&app.session, m.account, mailcraft_engine::list::when(&m));
     // With View › Highlight Unread Messages an unread message's subject and time are in the
     // accent's text colour too, not only its sender (#2817).
     let highlight = app.session.prefs.highlight_unread;
@@ -1583,17 +1649,22 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
         (false, _) => (regular(LIST_TEXT), if overdue { ink(t.overdue) } else { t.text }),
     };
     if let Some((delete, flag)) = &quick {
-        for (resp, at, icon, color) in [
-            (delete, delete_rect, "delete", t.text_dim),
-            (flag, flag_target, if complete { "complete" } else { "flag" }, if flagged || complete { t.icon } else { t.text_dim }),
+        for (resp, at, icon_y, icon, color) in [
+            (delete, delete_rect, line2, "delete", t.text_dim),
+            (flag, flag_target, line1, if complete { "complete" } else { "flag" }, if flagged || complete { t.icon } else { t.text_dim }),
         ] {
+            let shade = quick_shade(at, one, icon_y);
             if resp.hovered() {
-                p.rect_filled(at, 4.0, t.pressed);
+                p.rect_filled(shade, 4.0, t.pressed);
             }
-            icons::paint(p, Rect::from_center_size(at.center(), vec2(16.0, 16.0)), icon, color, t.accent);
+            icons::paint(p, Rect::from_center_size(shade.center(), vec2(16.0, 16.0)), icon, color, t.accent);
         }
-        // The marks keep clear of delete, so a click meant for the row doesn't land on it.
-        x = delete_rect.min.x - QUICK_GAP;
+        // In a single line the marks keep clear of Delete, so a click meant for the row doesn't
+        // land on it; in two lines the quick actions are in the flag's column, right of where the
+        // marks end at rest, so the marks stay where they are (#2988).
+        if one {
+            x = delete_rect.min.x - QUICK_GAP;
+        }
     } else {
         match m.flag {
             FlagStatus::Flagged => icons::paint(p, flag_mark, "flag", t.icon, t.accent),
@@ -1605,7 +1676,9 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
     // while the pointer is over the row.
     let mut one_date_w = 0.0;
     if one && quick.is_none() {
-        one_date_w = p.text(pos2(sender_line_end, line1), Align2::RIGHT_CENTER, &date, date_font.clone(), date_color).width();
+        let at = p.text(pos2(sender_line_end, line1), Align2::RIGHT_CENTER, &date, date_font.clone(), date_color);
+        app.hit.add("messageTime", row.id, at);
+        one_date_w = at.width();
         x = sender_line_end - one_date_w - 10.0;
     }
     // The server says its sender's checks failed, or its name hides another address (#508): the
@@ -1620,9 +1693,12 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
         let at = if warned { x - 15.0 } else { x };
         app.hit.add("messageSignature", row.id, Rect::from_center_size(pos2(at - 6.0, line1), vec2(12.0, 12.0)));
     }
+    // Each mark is painted at `x`, and the next one goes before it; it says where it went.
     let mut marker = |icon: &str, color: Color32| {
-        icons::paint(p, Rect::from_center_size(pos2(x - 6.0, line1), vec2(12.0, 12.0)), icon, color, t.accent);
+        let at = Rect::from_center_size(pos2(x - 6.0, line1), vec2(12.0, 12.0));
+        icons::paint(p, at, icon, color, t.accent);
         x -= 15.0;
+        at
     };
     if warned {
         marker("warning", t.icon);
@@ -1636,11 +1712,16 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
         marker(meeting, t.icon);
     }
     if files {
-        marker("attach", t.text_dim);
+        let at = marker("attach", t.text_dim);
+        app.hit.add("messageAttach", row.id, at);
     }
     match m.importance {
-        Importance::High => marker("highImportance", t.icon),
-        Importance::Low => marker("lowImportance", t.icon),
+        Importance::High => {
+            marker("highImportance", t.icon);
+        }
+        Importance::Low => {
+            marker("lowImportance", t.icon);
+        }
         Importance::Normal => {}
     }
     if m.pinned {
@@ -1689,7 +1770,13 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
     app.hit.add("messageSender", row.id, Rect::from_min_max(pos2(left, line1 - 7.0), pos2(who_x + w, line1 + 7.0)));
 
     // The subject's line, with the time at its end.
-    let date_w = if one { one_date_w } else { p.text(pos2(time_end, line2), Align2::RIGHT_CENTER, &date, date_font, date_color).width() };
+    let date_w = if one {
+        one_date_w
+    } else {
+        let at = p.text(pos2(time_end, line2), Align2::RIGHT_CENTER, &date, date_font, date_color);
+        app.hit.add("messageTime", row.id, at);
+        at.width()
+    };
     let mut subject_end = if one { time_end } else { text_end.min(time_end - date_w - 8.0) };
 
     // The size; in a search of every mailbox the folder it is in; then category marks and the
@@ -1931,6 +2018,8 @@ mod account_stripe_tests;
 #[cfg(test)]
 mod complete_quick_tests;
 #[cfg(test)]
+mod delete_on_date_line_tests;
+#[cfg(test)]
 mod density_tests;
 #[cfg(test)]
 mod focus_stays_tests;
@@ -1948,6 +2037,8 @@ mod list_height_tests;
 mod open_conversation_tests;
 #[cfg(test)]
 mod overlay_scroll_tests;
+#[cfg(test)]
+mod pane_edges_tests;
 #[cfg(test)]
 mod pane_width_tests;
 #[cfg(test)]
@@ -2147,7 +2238,8 @@ mod tests {
 
     /// The parts of a row a script (or a hand) can reach are where the row shows them: the row
     /// itself from the list's edge to the scroll bar's lane, the read switch down its left edge,
-    /// and flag and delete at the right of the sender's line while the pointer is over it.
+    /// and while the pointer is over it, the flag at the end of the sender's line with Delete
+    /// under it at the end of the time's.
     #[test]
     fn the_parts_of_a_row_are_where_it_shows_them() {
         let mut harness = window(app(), (1280.0, 800.0));
@@ -2166,16 +2258,18 @@ mod tests {
 
         hover(&mut harness, rect.center());
         let (flag, delete) = (at(&harness, "messageFlag", row.id), at(&harness, "messageDelete", row.id));
-        // The flag is in its own column at the row's end, delete before it, both on the sender's line.
-        assert!(flag.max.x <= rect.max.x && (flag.center().y - (rect.min.y + SENDER_Y)).abs() < 0.01);
-        assert_eq!(delete.center().y, flag.center().y);
-        assert!(delete.max.x <= flag.min.x && delete.min.x > rect.max.x - TEXT_RIGHT, "the buttons keep out of the text's column");
+        // The flag is in its own column at the row's end, on the sender's line; delete under it,
+        // on the subject's line, where the time is.
+        let (sender, subject) = (rect.min.y + SENDER_Y, rect.min.y + SUBJECT_Y);
+        assert!(flag.max.x <= rect.max.x && flag.min.y < sender && sender < flag.max.y);
+        assert!(delete.min.y < subject && subject < delete.max.y);
+        assert_eq!((delete.min.x, delete.max.x), (flag.min.x, flag.max.x));
+        assert!(delete.min.x > rect.max.x - TEXT_RIGHT, "the buttons keep out of the text's column");
         // Big enough to hit without aiming, and apart, so a click meant for one doesn't take the other.
         for b in [flag, delete] {
-            assert!(b.width() >= 28.0 && b.height() >= 22.0, "{b:?}");
+            assert!(b.width() >= 18.0 && b.height() >= 16.0, "{b:?}");
         }
-        assert!(flag.min.x - delete.max.x >= 6.0);
-        assert!(flag.max.y < rect.min.y + SUBJECT_Y - 4.0, "and off the subject's line, where the time is");
+        assert!(delete.min.y >= flag.max.y);
 
         // They do what they say, and the selection stays where it was.
         let selected = harness.state().session.sel.messages.clone();

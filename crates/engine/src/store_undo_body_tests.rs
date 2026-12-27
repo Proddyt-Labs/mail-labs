@@ -115,7 +115,7 @@ fn flag_then_load(s: &mut Session, v: &Value) -> crate::CmdResult {
     if let Ok(m) = s.mailbox.message_mut(id) {
         m.flag = FlagStatus::Flagged;
     }
-    s.load_message(id)?;
+    s.load_where(id, |_| true)?;
     Ok(Value::Null)
 }
 
@@ -190,7 +190,7 @@ fn a_body_brought_in_after_a_change_survives_undo_and_redo_for_a_local_account()
 /// A command that brings a message's body in and writes another text over it.
 fn rewrite(s: &mut Session, v: &Value) -> crate::CmdResult {
     let id = v["id"].as_u64().unwrap_or(0);
-    s.load_message(id)?;
+    s.load_where(id, |_| true)?;
     if let Ok(m) = s.mailbox.message_mut(id) {
         m.body.text = "Rewritten.".into();
         m.body.html = None;
@@ -289,7 +289,7 @@ fn a_file_removed_beside_a_picture_the_html_on_disk_does_not_show_leaves_the_pap
     let m = s.mailbox.message(old).unwrap();
     assert!(m.body_is_kept() && m.body.html.is_none(), "nothing brought in");
     assert_eq!((crate::columns::has_files(m), crate::columns::sorts_with_files(m), m.attachments_changed_here), (true, true, Some(true)));
-    assert!(s.load_message(old).unwrap());
+    assert!(s.load_where(old, |_| true).unwrap());
     assert_eq!(s.mailbox.message(old).unwrap().listed_attachments().count(), 1, "opened, the picture is listed");
 }
 

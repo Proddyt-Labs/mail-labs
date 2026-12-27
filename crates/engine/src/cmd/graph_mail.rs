@@ -99,6 +99,18 @@ pub fn graph_mail_request(s: &Session, account: Id) -> Result<GraphMailRequest, 
     })
 }
 
+/// [`graph_mail_request`] for a run that is to be handed to a host. What a personal Microsoft
+/// account sends over SMTP is kept in Sent Items once it has gone, as it went (#2952): whether
+/// each message goes neither Signed nor Encrypted is recorded now, as for an Exchange server
+/// account ([`super::graph_send::note_sends`]).
+pub fn graph_mail_request_noted(s: &mut Session, account: Id) -> Result<GraphMailRequest, CmdError> {
+    let request = graph_mail_request(s, account)?;
+    if request.send_by_smtp {
+        super::graph_send::note_sends(s, &request.sends);
+    }
+    Ok(request)
+}
+
 /// The Message-IDs of what waits in `account`'s Outbox: the messages whose Bcc copies' drafts are
 /// not to be taken away. `None` (no clean-up this time) when there are more than
 /// [`MAX_BCC_KEEP`]: a list that left one out would let its copy be taken away while it waits.
@@ -206,10 +218,10 @@ fn links(mb: &Mailbox, account: Id) -> Vec<GraphLink> {
 /// How many changes made in `account` its server hasn't heard of yet ([`super::account::unpushed`]
 /// for an account kept in step through Graph).
 pub fn unpushed(s: &Session, account: Id) -> usize {
-    folder_changes(&s.mailbox, account, 0).1
-        + graph_up::message_changes(s, account, 0).1
-        + super::graph_drafts::pending(&s.mailbox, account)
-        + super::graph_place::place_changes(s, account, 0).1
+    // (The messages' changes and the drafts' in one walk, which looks again only into the chunks
+    // of mail changed since the last: #2594.)
+    let (messages, drafts) = graph_up::counts(s, account);
+    folder_changes(&s.mailbox, account, 0).1 + messages + drafts + super::graph_place::place_changes(s, account, 0).1
 }
 
 /// The server id of the folder a folder of `account` lies in, as the server would have it:
@@ -279,7 +291,7 @@ fn request(s: &mut Session, v: &Value) -> CmdResult {
         .or_else(|| s.mailbox.accounts.iter().find(|a| a.kind == AccountKind::Microsoft).map(|a| a.id))
         .ok_or_else(|| fail("no account is kept in step through Microsoft Graph"))?;
     super::graph_send::hold_kept_encrypted(s, account);
-    serde_json::to_value(graph_mail_request(s, account)?).map_err(|e| fail(e.to_string()))
+    serde_json::to_value(graph_mail_request_noted(s, account)?).map_err(|e| fail(e.to_string()))
 }
 
 /// Which messages of `account` a host should fetch whole: `message` at once (the owner opened it,
@@ -300,7 +312,14 @@ pub fn graph_fetch_request(s: &Session, account: Id, message: Option<Id>, most: 
             let asked = graph_down::still_to_fetch(&s.mailbox, m) || s.asked_for_save(id);
             m.server.as_ref().filter(|_| asked).map(|server| vec![server.id.clone()]).unwrap_or_default()
         }
-        None => graph_down::fetch_queue_passing_over(&s.mailbox, account, most.clamp(1, 100), s.now(), &s.graph_unfetchable),
+        None => graph_down::fetch_queue_passing_over(
+            &s.mailbox,
+            account,
+            most.clamp(1, 100),
+            s.now(),
+            &s.graph_unfetchable,
+            super::device_limits::whole_after(s, account),
+        ),
     };
     let shared = shared_mailbox(s, account)?;
     Ok(GraphFetchRequest { account, email: a.email.clone(), shared, ids, background: message.is_none(), ..Default::default() })

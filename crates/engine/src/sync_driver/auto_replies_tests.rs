@@ -203,8 +203,7 @@ fn a_question_that_went_away_unanswered_drops_the_change_that_waited_for_it() {
     s.driver.auto_replies.hold(a, away());
     s.driver.auto_replies.answered_no(a, Permission::Refused("no".into()));
     assert!(s.driver.auto_replies.drop_held(a) && !s.driver.auto_replies.drop_held(a));
-    s.driver.auto_replies.allowed_for_rules(a);
-    assert!(s.driver.auto_replies.perm.is_empty(), "the rules' permission is the same one");
+    assert_eq!(s.driver.auto_replies.perm.get(&a), Some(&Permission::Refused("no".into())));
 }
 
 #[test]

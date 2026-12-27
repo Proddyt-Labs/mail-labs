@@ -92,7 +92,7 @@ fn the_answer_is_taken_in_and_the_newest_refresh_token_handed_back() {
             break answer;
         }
     };
-    assert_eq!(answer.tokens.map(|t| t.refresh), Some("newer".to_string()));
+    assert_eq!(answer.tokens.map(|t| t.refresh), Some("newer".into()));
     assert!(answer.errors.is_empty() && !answer.stopped_early && !jobs.busy());
     assert!(s.mailbox.tasks.values().any(|t| t.title == "Buy stamps"));
     assert_eq!(s.driver.tasks.perm.get(&a), Some(&Permission::Given));

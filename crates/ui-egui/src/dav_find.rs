@@ -27,7 +27,7 @@ pub struct DavFindJob {
     /// The name that signs in; empty means the address.
     pub username: String,
     /// The password: the servers' own, or the account's mail password.
-    pub password: String,
+    pub password: mailcraft_model::secret::Secret,
     /// The calendars' address the owner typed; empty to search.
     pub calendars: String,
     /// The contacts' address the owner typed; empty to search.

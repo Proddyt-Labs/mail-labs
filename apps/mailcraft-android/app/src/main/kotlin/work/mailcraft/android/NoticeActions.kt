@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 package work.mailcraft.android
 
+import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -92,7 +93,7 @@ internal const val NOTICE_CORE_WAIT_MS = 8_000L
 /** The longest a notification's button holds its broadcast open, whatever it waits for. */
 internal const val NOTICE_BUDGET_MS = 20_000L
 
-/** Takes away the new-mail notification about [message] (its Reply was taken up in the window). */
+/** Takes away the new-mail notification about [message]: its button did what it says, or its Reply was taken up. */
 internal fun cancelMailNotice(context: Context, message: ULong) {
     NotificationManagerCompat.from(context).cancel(MAIL_NOTIFICATION_TAG, notificationId(message))
 }
@@ -103,25 +104,26 @@ internal const val NOTICE_CONFIRM_MS = 4_000L
 /** What a notification's button came to. */
 internal enum class NoticeOutcome { Done, Moved, Failed }
 
-/** The word a notification's button leaves in its place: what it did, or why it did nothing; nothing of the message. */
-internal fun noticeConfirmation(button: NoticeButton, outcome: NoticeOutcome, texts: Texts): String = when (outcome) {
+/**
+ * The word a notification's button leaves in its place when it did nothing, and why; nothing of the
+ * message. Null when it did what it says: the notification is then taken away.
+ */
+internal fun noticeConfirmation(outcome: NoticeOutcome, texts: Texts): String? = when (outcome) {
     NoticeOutcome.Failed -> texts.t("That did not work.")
     NoticeOutcome.Moved -> texts.t("The message was moved or deleted already")
-    NoticeOutcome.Done -> when (button) {
-        NoticeButton.Delete -> texts.tn(1uL, "{n} message deleted", "{n} messages deleted")
-        NoticeButton.Archive -> texts.tn(1uL, "{n} message archived", "{n} messages archived")
-        NoticeButton.Junk -> texts.tn(1uL, "{n} message moved to Junk", "{n} messages moved to Junk")
-        NoticeButton.MarkRead -> texts.t("Marked as read")
-        NoticeButton.Flag -> texts.t("Flagged")
-        // (Reply opens the window and leaves no word.)
-        NoticeButton.Reply -> texts.t("Reply")
-    }
+    NoticeOutcome.Done -> null
 }
 
 /**
- * Puts [said] in the place of the notification about [message]: the same notification, so that the
- * shade stays open, quiet, saying nothing of the message, and gone by itself after
- * [NOTICE_CONFIRM_MS] (or swiped away).
+ * The change [ask] makes to its message, or null when it makes none: a Reply, or any button while
+ * the phone is locked ([deviceLocked]; not known counts as locked).
+ */
+internal fun noticeTriage(ask: NoticeAsk, deviceLocked: Boolean?): Triage? =
+    if (deviceLocked == false) ask.button.triage() else null
+
+/**
+ * Puts [said] in the place of the notification about [message]: the same notification, quiet, saying
+ * nothing of the message, and gone by itself after [NOTICE_CONFIRM_MS] (or swiped away).
  */
 internal fun confirmMailNotice(context: Context, message: ULong, said: String) {
     val notification = NotificationCompat.Builder(context, CHANNEL_MAIL)
@@ -143,14 +145,15 @@ internal fun confirmMailNotice(context: Context, message: ULong, said: String) {
 
 /**
  * The buttons of a new-mail notification that act without opening the app (Delete, Archive, Mark as
- * read, Flag, Junk). Not exported: only the app's own notifications reach it.
+ * read, Flag, Junk). Not exported: only the app's own notifications reach it. Nothing is done while
+ * the phone is locked ([noticeTriage]).
  */
 class NoticeActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val ask = noticeAskOf(intent) ?: return
-        val triage = ask.button.triage() ?: return
+        val triage = noticeTriage(ask, context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked) ?: return
         val app = context.applicationContext as? MailCraftApplication ?: return
         val pending = goAsync()
-        app.runNoticeButton(ask.button, triage, ask.message, ask.folder) { pending.finish() }
+        app.runNoticeButton(triage, ask.message, ask.folder) { pending.finish() }
     }
 }

@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 
 use mailcraft_mime_model::WriteOptions;
-use mailcraft_model::{Account, Message, Security};
+use mailcraft_model::{Account, Message, Security, Server};
 use mailcraft_proto::ProtoError;
 use mailcraft_proto::smtp::Smtp;
 
@@ -124,6 +124,19 @@ pub(crate) fn open_smtp_configured<'a>(
     cancel: Option<&'a AtomicBool>,
     require_password: bool,
 ) -> Result<Smtp<Stream<'a>>, NetError> {
+    open_smtp_noting(account, secret, patience, cancel, require_password, &mut None)
+}
+
+/// [`open_smtp_configured`], noting in `refused` the command the server refused; meaningful only
+/// with a [`ProtoError::Rejected`].
+pub(crate) fn open_smtp_noting<'a>(
+    account: &Account,
+    secret: &str,
+    patience: &Patience,
+    cancel: Option<&'a AtomicBool>,
+    require_password: bool,
+    refused: &mut Option<&'static str>,
+) -> Result<Smtp<Stream<'a>>, NetError> {
     let server = account.outgoing.as_ref().ok_or_else(|| NetError::Config(said!("the account has no outgoing server")))?;
     crate::sync::token_may_go_to(account, server, "smtp.gmail.com")?;
     // An account that signs in on the provider's page shows the token under the account's name;
@@ -146,15 +159,16 @@ pub(crate) fn open_smtp_configured<'a>(
     // literal, so the greeting itself names nothing of the owner's in the clear; RFC 3207 has the
     // client greet again after STARTTLS.
     let name = client_name(account);
-    let mut offered = greet(&mut smtp, if server.security == Security::Tls { name.as_str() } else { CLIENT_LITERAL })?;
+    let mut offered = greet(&mut smtp, if server.security == Security::Tls { name.as_str() } else { CLIENT_LITERAL }, refused)?;
     if server.security == Security::StartTls {
         // Never carry on in the clear when encryption was asked for.
         if !offered.starttls {
             return Err(NetError::Tls { host, reason: said!("the server doesn't offer STARTTLS") });
         }
-        let plain = smtp.starttls()?;
+        // (`starttls` takes the session with it, so its refusal is named here.)
+        let plain = smtp.starttls().inspect_err(|_| *refused = Some("STARTTLS"))?;
         smtp = Smtp::resume(transport::upgrade(plain, &host)?);
-        offered = greet(&mut smtp, &name)?;
+        offered = greet(&mut smtp, &name, refused)?;
     }
     if require_password {
         if secret.is_empty() || user.is_empty() {
@@ -166,6 +180,21 @@ pub(crate) fn open_smtp_configured<'a>(
             )));
         }
     }
+    let signed_in = sign_in_smtp(&mut smtp, account, server, user, secret, &offered);
+    *refused = smtp.refused_command();
+    signed_in?;
+    Ok(smtp)
+}
+
+/// Sign `smtp` in as `account`, the way `offered` and the settings say.
+fn sign_in_smtp(
+    smtp: &mut Smtp<Stream<'_>>,
+    account: &Account,
+    server: &Server,
+    user: &str,
+    secret: &str,
+    offered: &mailcraft_proto::smtp::Extensions,
+) -> Result<(), NetError> {
     if let Some(oauth) = account.oauth.as_ref().filter(|o| o.provider == mailcraft_model::OAuthProvider::Custom) {
         // An own identity provider's token, the way the server and the settings say.
         match crate::sync::token_mechanism(oauth.mechanism, offered.auth_oauthbearer, offered.auth_xoauth2)? {
@@ -176,9 +205,9 @@ pub(crate) fn open_smtp_configured<'a>(
         // A server that doesn't take tokens is an error, not a reason to go on unsigned.
         smtp.auth_xoauth2(user, secret)?;
     } else if !account.outgoing_without_sign_in && !user.is_empty() && !secret.is_empty() && (offered.auth_plain || offered.auth_login) {
-        smtp.auth(user, secret)?;
+        smtp.auth(user, secret).map_err(|e| crate::sync::after_password(e, smtp.password_was_sent()))?;
     }
-    Ok(smtp)
+    Ok(())
 }
 
 /// Greet the server as `name`. A server that refuses a name for the account's own domain
@@ -186,8 +215,15 @@ pub(crate) fn open_smtp_configured<'a>(
 /// instead, which names nothing; the refusal it gave first is what the owner sees if that fails too.
 /// Only a refusal for good (5xx): after a "later" (4xx) the mail waits, since a server that takes
 /// the literal may throw away what comes after it (#1885).
-fn greet<S: std::io::Read + std::io::Write>(smtp: &mut Smtp<S>, name: &str) -> Result<mailcraft_proto::smtp::Extensions, ProtoError> {
-    match smtp.hello(name) {
+pub(crate) fn greet<S: std::io::Read + std::io::Write>(
+    smtp: &mut Smtp<S>,
+    name: &str,
+    refused: &mut Option<&'static str>,
+) -> Result<mailcraft_proto::smtp::Extensions, ProtoError> {
+    let greeted = smtp.hello(name);
+    // Noted before any second try: it is the first refusal that is told.
+    *refused = smtp.refused_command();
+    match greeted {
         Err(first @ ProtoError::Rejected(_)) if name != CLIENT_LITERAL && smtp.refused_for_good() => smtp.hello(CLIENT_LITERAL).map_err(|_| first),
         other => other,
     }

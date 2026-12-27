@@ -58,7 +58,7 @@ pub(crate) struct InboxCheck {
     last: i64,
     /// Checks that gave way to a run: only their answer's sign-in is still waited for.
     /// (With the mailbox opening each was started under: one for another mailbox is let go of.)
-    gave_way: Vec<(Id, u64, Receiver<GraphResult>)>,
+    gave_way: Vec<(Id, u64, Option<crate::job_sign_in::StartedFor>, Receiver<GraphResult>)>,
     /// Accounts whose last check went wrong and said so: said once, until one gets through.
     failing: HashSet<Id>,
 }
@@ -150,7 +150,9 @@ impl MailApp {
             cancel.store(true, Ordering::Relaxed);
         }
         if let Some((account, _, _, opening, job)) = self.graph_rx.take() {
-            self.inbox_check.gave_way.push((account, opening, job));
+            // (With the sign-in it was started with: its answer's tokens are kept only for that.)
+            let started = self.take_job_sign_in(crate::jobs::JobKind::Graph, account);
+            self.inbox_check.gave_way.push((account, opening, started, job));
             self.take_in_given_way();
         }
         self.graph_pieces = None;
@@ -212,16 +214,16 @@ impl MailApp {
         let access = if check {
             self.graph_tokens.get(&account).filter(|t| t.fresh_for(mailcraft_time::now(), 60)).map(|t| t.access.clone()).unwrap_or_default()
         } else {
-            String::new()
+            String::new().into()
         };
         let cancel = if check { Arc::new(AtomicBool::new(false)) } else { self.services.sync_cancel.clone() };
         let (pieces, taken) = std::sync::mpsc::sync_channel(8);
         let ask = GraphRequest {
             account: mailbox,
             oauth: self.effective_oauth(oauth),
-            refresh,
+            refresh: refresh.to_string(),
             // (A round's is renewed for the job, as the run's own is.)
-            access,
+            access: access.to_string(),
             outbox: Vec::new(),
             directory: false,
             calendar: None,
@@ -252,12 +254,14 @@ impl MailApp {
             // Quiet: no row of Send/Receive Progress, no word in the status line.
             (self.inbox_check.running, self.inbox_check.cancel) = (Some(account), Some(cancel));
             self.graph_rx = Some((account, true, false, opening, job));
+            self.note_job_sign_in(crate::jobs::JobKind::Graph, account);
             return Some(json!({"started": true, "account": account, "graph": true, "inbox": true, "check": true}));
         }
         // (No run of its own to call off for something made here: the round's runs do that.)
         self.sync_run = None;
         self.session.sync_progress.phase(account, mailcraft_model::sync::SyncPhase::Inbox);
         self.graph_rx = Some((account, quiet, false, opening, job));
+        self.note_job_sign_in(crate::jobs::JobKind::Graph, account);
         self.session.sync_status = tl!("Sending and receiving…").to_string();
         Some(json!({"started": true, "account": account, "graph": true, "inbox": true}))
     }
@@ -265,14 +269,16 @@ impl MailApp {
     /// The answers of checks that gave way, as they come: their sign-in is kept, nothing else.
     fn take_in_given_way(&mut self) {
         let mut waiting = Vec::new();
-        for (account, opening, job) in std::mem::take(&mut self.inbox_check.gave_way) {
+        for (account, opening, started, job) in std::mem::take(&mut self.inbox_check.gave_way) {
             if opening != self.session.openings() {
                 log::info!("inbox check: its answer is for a mailbox that is no longer open; let go of");
                 continue;
             }
             match job.try_recv() {
-                Ok(result) => self.keep_inbox_tokens(account, &result),
-                Err(TryRecvError::Empty) => waiting.push((account, opening, job)),
+                // (Only for the sign-in it was started with, GHSA-m8gv-9w82-whgj.)
+                Ok(result) if self.sign_in_still(started.as_ref(), account) => self.keep_inbox_tokens(account, &result),
+                Ok(_) => log::info!("inbox check, account {account}: the sign-in changed while it ran; its tokens are let go of"),
+                Err(TryRecvError::Empty) => waiting.push((account, opening, started, job)),
                 Err(TryRecvError::Disconnected) => {}
             }
         }

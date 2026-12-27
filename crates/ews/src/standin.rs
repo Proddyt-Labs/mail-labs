@@ -186,6 +186,9 @@ pub struct State {
     /// Every sync state carries this: raising it makes the server not know any it gave before
     /// (`ErrorInvalidSyncStateData`).
     pub epoch: u32,
+    /// Every answer to a synchronisation gives a sync state that was never given before, also when
+    /// nothing changed, as Exchange 2019 does; the older ones are still answered.
+    pub fresh_states: bool,
     /// The server doesn't know the properties `item:Preview` and `item:Flag`
     /// (`ErrorInvalidPropertyRequest`).
     pub lacks_preview: bool,
@@ -342,6 +345,7 @@ impl Default for State {
             folder_log: Vec::new(),
             item_log: Vec::new(),
             epoch: 0,
+            fresh_states: false,
             lacks_preview: false,
             lacks_conversation: false,
             busy_get_item: false,
@@ -791,17 +795,23 @@ impl State {
             return Err(invalid("BaseShape is IdOnly, Default or AllProperties"));
         }
         let added = inside.get(1).copied().flatten();
+        // (The folder above comes only when it is asked for, as in the folder list.)
+        let mut with_parent = base == "AllProperties";
         if let Some(additional) = added {
             Check::is(additional, TYPES, "AdditionalProperties", &[])?;
             Check::no_text(additional)?;
             for field in &additional.children {
                 Check::is(field, TYPES, "FieldURI", &["FieldURI"])?;
                 Check::no_children(field)?;
-                if !matches!(Check::attribute(field, "FieldURI")?, "folder:FolderClass" | "folder:EffectiveRights") {
-                    return Err(Refusal {
-                        code: "ErrorInvalidPropertyRequest",
-                        why: "this stand-in answers the folder class and rights only".into(),
-                    });
+                match Check::attribute(field, "FieldURI")? {
+                    "folder:FolderClass" | "folder:EffectiveRights" => {}
+                    "folder:ParentFolderId" => with_parent = true,
+                    _ => {
+                        return Err(Refusal {
+                            code: "ErrorInvalidPropertyRequest",
+                            why: "this stand-in answers the folder class, rights and parent only".into(),
+                        });
+                    }
                 }
             }
         }
@@ -813,6 +823,9 @@ impl State {
                 Some(folder) => {
                     let id = if self.hostile == Some(Hostile::BadId) { "x".repeat(2_000) } else { folder.id.clone() };
                     let mut xml = format!("<t:Folder><t:FolderId Id=\"{}\" ChangeKey=\"AQAAAA==\"/>", escape(&id));
+                    if with_parent && !folder.parent.is_empty() {
+                        xml.push_str(&format!("<t:ParentFolderId Id=\"{}\" ChangeKey=\"AQAAAA==\"/>", escape(&folder.parent)));
+                    }
                     if base != "IdOnly" {
                         xml.push_str(&format!(
                             "<t:DisplayName>{}</t:DisplayName><t:TotalCount>{}</t:TotalCount><t:ChildFolderCount>0</t:ChildFolderCount><t:UnreadCount>{}</t:UnreadCount>\

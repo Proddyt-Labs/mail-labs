@@ -182,11 +182,6 @@ impl Endpoint {
     pub fn anonymous(origin: Origin) -> Self {
         Self { origin, auth: None }
     }
-    /// The same endpoint without a credential.
-    #[must_use]
-    pub fn without_credential(&self) -> Self {
-        Self { origin: self.origin.clone(), auth: None }
-    }
     /// The origin every request is held to.
     pub fn origin(&self) -> &Origin {
         &self.origin

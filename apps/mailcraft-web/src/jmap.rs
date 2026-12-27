@@ -198,7 +198,7 @@ async fn run(job: JmapJob, hook: Option<Rc<Hook>>, ctx: egui::Context, tx: Sende
     let held = typed.is_empty();
     let (mut turned_down, mut tried_again): (Option<(String, JmapMailResult)>, bool) = (None, false);
     loop {
-        let fresh = if held { asked(hook.as_deref(), &request.email, &request.session).await } else { Some(typed.clone()) };
+        let fresh = if held { asked(hook.as_deref(), &request.email, &request.session).await } else { Some(typed.to_string()) };
         let secret = match crate::jmap_rules::next(fresh, turned_down.take()) {
             Next::Go(secret) => secret,
             Next::End(last) => return send(*last),
@@ -304,7 +304,7 @@ fn said_in_a_browser(errors: &mut Vec<String>, error: &Error, downloading: bool)
 /// Messages of one account fetched whole, with the typed secret or the page's.
 async fn fetch_whole(job: JmapFetchJob, hook: Option<Rc<Hook>>, ctx: egui::Context, tx: Sender<GraphFetchResult>) {
     let JmapFetchJob { request, secret, cancel } = job;
-    let secret = if secret.is_empty() { asked(hook.as_deref(), &request.email, &request.session).await } else { Some(secret) };
+    let secret = if secret.is_empty() { asked(hook.as_deref(), &request.email, &request.session).await } else { Some(secret.to_string()) };
     let fetched = match secret.and_then(|secret| credentials(&request.email, request.bearer, &secret)) {
         // Called off while the page was asked: nothing is read.
         Some(_) if cancel.load(Ordering::Relaxed) => {

@@ -102,7 +102,7 @@ impl MailApp {
             return None;
         }
         let name = self.session.mailbox.calendar(id)?.subscription.as_ref()?.secret_name(id);
-        self.secret_cache.get(&name).cloned()
+        self.secret_cache.get(&name).map(|address| address.to_string())
     }
 
     /// Move the addresses the store gave this session into memory (before the cache is cleared).
@@ -110,7 +110,7 @@ impl MailApp {
         for c in &self.session.mailbox.calendars {
             let Some(name) = c.subscription.as_ref().map(|sub| sub.secret_name(c.id)) else { continue };
             if let Some(address) = self.secret_cache.get(&name) {
-                self.subscribed.addresses.entry(c.id).or_insert_with(|| address.clone());
+                self.subscribed.addresses.entry(c.id).or_insert_with(|| address.to_string());
             }
         }
     }
@@ -132,7 +132,7 @@ impl MailApp {
         let Some(store) = &self.services.secrets else { return };
         match store.set(&name, address) {
             Ok(()) => {
-                self.secret_cache.insert(name.clone(), address.to_string());
+                self.secret_cache.insert(name.clone(), address.into());
                 self.index_secret_key(name);
             }
             Err(_) => {
@@ -155,15 +155,7 @@ impl MailApp {
             return;
         }
         self.secret_cache.remove(name);
-        let Some(store) = &self.services.secrets else { return };
-        store.delete(name);
-        let gone = store.get(name).is_none();
-        // (As `forget_account_secrets` does: a name whose delete failed stays listed, and the owner is told.)
-        match store.take_trouble() {
-            Some(trouble) => self.note_secret_trouble(trouble),
-            None if gone => self.ui.remembered_keys.retain(|key| key != name),
-            None => {}
-        }
+        self.forget_entries(vec![name.to_string()]);
     }
 
     /// What the window does after a command of the subscribed calendars ran (`execute` calls this

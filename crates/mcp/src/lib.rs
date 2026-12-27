@@ -27,6 +27,12 @@ use serde_json::{Value, json};
 /// Methods that need the desktop app.
 pub const NEEDS_APP: &str = "needs the desktop app: start `mailcraft --control 7991` and run `mailcraft-cli mcp --connect 127.0.0.1:7991`";
 
+#[cfg(not(target_arch = "wasm32"))]
+use mailcraft_engine::mailbox_lock::Lock;
+/// (A page has no mailbox file, and so no lock of one.)
+#[cfg(target_arch = "wasm32")]
+type Lock = std::fs::File;
+
 /// An in-process session, driven by an agent: every command goes through the gate, and what
 /// needs the owner runs only when it is in `allow` (`--allow`).
 pub struct Headless {
@@ -34,7 +40,7 @@ pub struct Headless {
     pub allow: Vec<Class>,
     /// The lock of the mailbox file the session was opened from (`mcp --file`, #2184) and that
     /// file, held while the session is on it ([`Headless::holding`]).
-    held: Option<(std::path::PathBuf, std::fs::File)>,
+    held: Option<(std::path::PathBuf, Lock)>,
 }
 
 impl Default for Headless {
@@ -52,7 +58,7 @@ impl Headless {
     /// file. Once another mailbox or a new one is open the lock goes (#2432): an agent never names
     /// the mailbox file to open or save (`agent::FILE_PARAMS`), so the session never writes that
     /// file again, and the window may have it.
-    pub fn holding(mut self, lock: Option<std::fs::File>) -> Self {
+    pub fn holding(mut self, lock: Option<Lock>) -> Self {
         self.held = self.session.path.clone().zip(lock);
         self
     }

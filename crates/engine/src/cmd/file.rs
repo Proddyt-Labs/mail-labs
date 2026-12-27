@@ -17,11 +17,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("file.new", "New Mailbox", "File", new).pure().params(r#"{"sample"?: bool (start with the sample mailbox)}"#),
         CommandSpec::new("file.open", "Open Mailbox", "File › Open & Export", open).pure().key("Mod+O").params(r#"{"path": string} | {"name": string, "data": base64}"#),
         CommandSpec::new("file.save", "Save Mailbox", "File", save).pure().key("Mod+Shift+S").params(
-            r#"{"path"?: string} — the mailbox file, with its messages' content in the folder `<file>.blobs` beside it; without a path or an open file, answers one self-contained file's bytes as base64 `data`"#,
+            r#"{"path"?: string} — the mailbox file, with its messages' content in the folder `<file>.blobs` beside it, encrypted when the mailbox is (an encrypted mailbox isn't saved over another file that isn't encrypted); without a path or an open file, answers one self-contained file's bytes as base64 `data`"#,
         ),
         CommandSpec::new("file.saveAs", "Save Mailbox As", "File › Open & Export", save_as)
             .pure()
-            .params(r#"{"path": string} — everything in one self-contained file; a copy, unless the mailbox wasn't kept anywhere yet"#),
+            .params(r#"{"path": string} — everything in one self-contained file, which is not encrypted even when the mailbox is; a copy, unless the mailbox wasn't kept anywhere yet"#),
         CommandSpec::new("file.import", "Import", "File › Open & Export", import)
             .params(r#"{"path": string} | {"name": string, "data": base64}, "folder"?: number — .eml, .mbox, .ics, .vcf; messages meant for an account a server keeps (Microsoft, IMAP, JMAP, Exchange) go to the local folder Imported (`local`, `account` its kind), or into its Drafts to this computer's Drafts, as drafts (`drafts`); a message already whole in the folder it lands in, or the folder it was meant for (same Message-ID, date, sender, subject and To/Cc), is left out and counted (`already`); `"opened": true` (a message file the system asked to open) puts one .eml into the local folder Imported as a received message, or finds the one already there (`opened`, `already`), whatever `folder` says"#),
         CommandSpec::new("file.importFolderTree", "Import a Folder of Mailboxes", "File › Open & Export", import_tree).params(
@@ -41,8 +41,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("file.exportCalendar", "Save Calendar", "File › Save Calendar", export_calendar).pure().params(r#"{"calendar"?: number, "id"?: number (one event), "path"?: string} — .ics"#),
         CommandSpec::new("file.exportContacts", "Export Contacts", "File › Open & Export", export_contacts).pure().params(r#"{"ids"?: [number], "path"?: string} — .vcf"#),
         CommandSpec::new("file.info", "Info", "File › Info", info).pure(),
+        CommandSpec::new("file.encryption", "Mailbox Encryption", "File › Info", encryption).pure().params(
+            r#"{} — whether the mailbox file is encrypted (`encrypted`), how many files in the clear MailCraft kept beside it, older copies of it and reports of imports (`plainCopies`), and whether something of before its encryption changed is still there (`unfinished`), and doesn't fit the mailbox file (`leftAlone`), the paths of what isn't encrypted beside an encrypted one (`inTheClear`), and of what a change of its encryption left (`left`), which stays until the owner removes it or moves it aside, and the folders that were moved aside (`aside`), which may hold mail that is missing. Doing that, turning it on or off, and seeing the recovery key, are the owner's own clicks in the window (File › Info)"#,
+        ),
         CommandSpec::new("file.options", "Options", "File", options).pure().params(
-            r#"{"clock"?: "auto" (the interface language's) | "12" | "24" (independent of the language), "twelveHour"?: bool, "weekStart"?: "sun"|"mon"|…, "workDays"?: ["mon",…], "workStart"?: 0-23, "workEnd"?: 1-24, "markReadOnOpen"?: bool, "afterRemoval"?: "below" | "above" (which message is selected after the selected one is archived, deleted or moved), "readDelay"?: 0-999 (seconds a message stays in the reading pane before it is marked read; 0: at once), "defaultReminder"?: minutes | null, "quoteOnReply"?: bool, "autoLists"?: bool, "autoCapitalize"?: bool, "previewLines"?: 0-3, "syncLimit"?: number, "syncMinutes"?: 0-1440 (0: only when asked)}"#,
+            r#"{"clock"?: "auto" (the interface language's) | "12" | "24" (independent of the language), "twelveHour"?: bool, "weekStart"?: "sun"|"mon"|…, "workDays"?: ["mon",…], "workStart"?: 0-23, "workEnd"?: 1-24, "markReadOnOpen"?: bool, "afterRemoval"?: "below" | "above" | "heading" (which message is selected after the selected one is archived, deleted or moved; "heading": the way the arrow keys last went, below after a click), "readDelay"?: 0-999 (seconds a message stays in the reading pane before it is marked read; 0: at once), "defaultReminder"?: minutes | null, "quoteOnReply"?: bool, "autoLists"?: bool, "autoCapitalize"?: bool, "previewLines"?: 0-3, "syncLimit"?: number, "syncMinutes"?: 0-1440 (0: only when asked)}"#,
         ),
     ]
 }
@@ -95,7 +98,9 @@ struct Left {
 }
 
 /// The mailbox `file.open` is pointed at, and what of it couldn't be read back.
-fn read(v: &Value) -> Result<(Mailbox, Left), crate::CmdError> {
+fn read(s: Option<&Session>, v: &Value) -> Result<(Mailbox, Left), crate::CmdError> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = s;
     // A file on disk is opened where it is: it may keep its content in a folder beside it.
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -104,6 +109,10 @@ fn read(v: &Value) -> Result<(Mailbox, Left), crate::CmdError> {
         {
             if Format::from_extension(path).is_some_and(|f| f != Format::Mailbox) {
                 return Err(failed!("{path} isn't a mailbox; bring it in with File › Import", path));
+            }
+            // An encrypted one's key is the host's to find.
+            if let Some(keys) = s.and_then(|s| s.mailbox_keys.as_deref()) {
+                crate::store::unlock_with(std::path::Path::new(path), keys).map_err(fail)?;
             }
             let opened = crate::store::open(std::path::Path::new(path)).map_err(fail)?;
             let left = Left {
@@ -129,7 +138,7 @@ fn read(v: &Value) -> Result<(Mailbox, Left), crate::CmdError> {
 /// open it: each account's address and servers as the file has them, or that it can't be read.
 /// Nothing is kept of what is read.
 pub(crate) fn servers_in(v: &Value) -> String {
-    let Ok((mailbox, _)) = read(v) else { return "(the file can't be read)".to_string() };
+    let Ok((mailbox, _)) = read(None, v) else { return "(the file can't be read)".to_string() };
     let accounts: Vec<String> = mailbox
         .accounts
         .iter()
@@ -192,11 +201,16 @@ pub fn after_opening(s: &mut Session) -> AfterOpening {
 fn open(s: &mut Session, v: &Value) -> CmdResult {
     // First, so that opening the file the mailbox is kept in reads what was just written.
     settle(s)?;
-    let (mailbox, left) = read(v)?;
+    let (mailbox, left) = read(Some(s), v)?;
     // Only a real file is a place to save back to.
     let path: Option<std::path::PathBuf> = if v.get("data").is_some() { None } else { p::str(v, "path").map(Into::into) };
     s.replace_mailbox(mailbox, path.clone());
     s.path = path;
+    // (What a change of its encryption, cut short, left beside it goes now that it is open.)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = &s.path {
+        crate::store::convert::look_later(path);
+    }
     let after = after_opening(s);
     let (favorites_now_graph, fetched_again) = (after.favorites_now_graph, after.fetched_again());
     Ok(json!({
@@ -291,6 +305,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             // The content the mailbox keeps outside memory is copied (or linked) beside the new
             // file, one file at a time, rather than every part of every message read in at once.
             if let Some(from) = s.path.as_deref() {
+                crate::store::keep_sealed(from, std::path::Path::new(&path)).map_err(fail)?;
                 crate::store::copy_content(from, std::path::Path::new(&path), &s.mailbox).map_err(fail)?;
             }
             crate::store::save(std::path::Path::new(&path), &s.mailbox).map_err(fail)?
@@ -325,6 +340,30 @@ fn kept_at(s: &mut Session, path: std::path::PathBuf) {
         crate::dav_raw::settle();
         crate::dav_raw::move_refused(&was, &now);
     }
+}
+
+/// Whether the mailbox is encrypted on disk, for whoever asks; never anything of its key.
+fn encryption(s: &mut Session, _: &Value) -> CmdResult {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = &s.path {
+        let encrypted = crate::store::sealed_id(path).map_err(fail)?.is_some();
+        let copies = crate::store::convert::plain_copies(path).len();
+        let clear: Vec<String> = crate::store::convert::in_the_clear(path).iter().map(|p| p.display().to_string()).collect();
+        let left: Vec<String> = crate::store::convert::left_behind(path).iter().map(|p| p.display().to_string()).collect();
+        let aside: Vec<String> = crate::store::convert::folders_aside(path).iter().map(|p| p.display().to_string()).collect();
+        return Ok(json!({
+            "encrypted": encrypted,
+            "plainCopies": copies,
+            "unfinished": crate::store::convert::unfinished(path),
+            "leftAlone": crate::store::convert::left_alone(path),
+            "inTheClear": clear,
+            "left": left,
+            "aside": aside,
+        }));
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = s;
+    Ok(json!({"encrypted": false, "plainCopies": 0, "unfinished": false, "leftAlone": false, "inTheClear": [], "left": [], "aside": []}))
 }
 
 /// Everything in one self-contained file, to carry somewhere or keep as a copy. A mailbox that
@@ -669,7 +708,8 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         None => {}
         Some(Value::String(w)) if w == "below" => prefs.after_removal = crate::session::AfterRemoval::Below,
         Some(Value::String(w)) if w == "above" => prefs.after_removal = crate::session::AfterRemoval::Above,
-        Some(_) => return Err(bad("`afterRemoval` is \"below\" or \"above\"")),
+        Some(Value::String(w)) if w == "heading" => prefs.after_removal = crate::session::AfterRemoval::Heading,
+        Some(_) => return Err(bad("`afterRemoval` is \"below\", \"above\" or \"heading\"")),
     }
     if let Some(d) = v.get("readDelay") {
         let secs = d.as_u64().ok_or_else(|| bad("`readDelay` is a whole number of seconds"))?;

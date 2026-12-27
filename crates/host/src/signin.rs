@@ -377,7 +377,7 @@ pub struct Checked {
 
 /// The refresh token of an answer, when it is the account's own.
 pub(crate) fn renewed(email: &str, tokens: &Tokens, from: &str) -> Option<Renewed> {
-    (!tokens.refresh.is_empty() && !tokens.someone_else(email, "")).then(|| Renewed { token: tokens.refresh.clone(), from: from.to_string() })
+    (!tokens.refresh.is_empty() && !tokens.someone_else(email, "")).then(|| Renewed { token: tokens.refresh.to_string(), from: from.to_string() })
 }
 
 /// Whether the sign-in of `email` covers `permission`, asked of Microsoft with `refresh`, the

@@ -59,7 +59,7 @@ impl Host {
             host.jobs.lock().unwrap().push(Asked {
                 email: job.email,
                 username: job.username,
-                password: job.password,
+                password: job.password.to_string(),
                 url: job.url,
                 trusted: job.trusted,
                 certificate_only: job.certificate_only,
@@ -594,7 +594,7 @@ fn the_password_is_remembered_with_the_system_when_the_owner_lets_it_be_and_read
     let held: Arc<Mutex<Vec<mpsc::Sender<mailcraft_model::sync::EwsMailResult>>>> = Default::default();
     let keep = held.clone();
     a.services.ews = Some(Box::new(move |job| {
-        seen.lock().unwrap().push(job.secret.clone());
+        seen.lock().unwrap().push(job.secret.to_string());
         let (tx, rx) = mpsc::channel();
         keep.lock().unwrap().push(tx);
         rx
@@ -637,7 +637,7 @@ fn the_password_is_remembered_with_the_system_when_the_owner_lets_it_be_and_read
     host.end(works(URL, "basic"));
     h.run_steps(5);
     assert!(store.0.lock().unwrap().is_empty());
-    assert_eq!(h.state().passwords.get(&account(&h).id).map(String::as_str), Some(TYPED), "kept in memory for the session");
+    assert_eq!(h.state().passwords.get(&account(&h).id).map(|s| s.as_str()), Some(TYPED), "kept in memory for the session");
 }
 
 #[test]

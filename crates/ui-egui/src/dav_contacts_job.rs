@@ -51,6 +51,8 @@ impl MailApp {
     /// its is due. `skip` are the accounts whose calendars are passed over for now; `between` the
     /// turns, only what has more to come is asked, and what was changed here is sent.
     pub(crate) fn next_dav_ask(&mut self, skip: &[Id], now: f64, between: bool) -> Option<DavAsk> {
+        let waiting = self.dav_sign_in_waits();
+        let skip: Vec<Id> = skip.iter().chain(waiting.iter().filter(|id| !skip.contains(id))).copied().collect();
         // (Each once: the engine takes so many at most.)
         let mut held: HashSet<Id> = self.dav.contacts.trouble.keys().copied().filter(|id| self.dav_waits(*id, true, now)).collect();
         for id in self.dav.contacts.refused.keys().copied().collect::<Vec<Id>>() {
@@ -60,6 +62,7 @@ impl MailApp {
                 self.dav.contacts.refused.remove(&id);
             }
         }
+        held.extend(waiting);
         // (What has more to come, and what the owner changed: that waits for no other account.)
         if between {
             let changed: Vec<Id> = mailcraft_engine::cmd::dav_contacts_up::waiting(&self.session).collect();
@@ -71,7 +74,7 @@ impl MailApp {
         // (Nor for the calendars.)
         let first = !last || self.dav_contacts_due(&held);
         for contacts in [first, !first] {
-            let skip = if contacts { held.as_slice() } else { skip };
+            let skip = if contacts { held.as_slice() } else { skip.as_slice() };
             let Ok(asked) = self.session.run("sync.davRequest", &json!({"skip": skip, "contacts": contacts})) else { continue };
             self.say_dav_messages(&asked);
             if let Some(ask) = asked.get("ask").and_then(|ask| serde_json::from_value::<DavAsk>(ask.clone()).ok()) {

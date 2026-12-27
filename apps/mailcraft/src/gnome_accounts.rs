@@ -322,14 +322,14 @@ fn resolve(bus: &zbus::blocking::Connection, request: &SyncRequest, cancel: &Ato
     if password.is_empty() || password.len() > 65536 {
         return Err(said!("GNOME returned an invalid mail credential."));
     }
-    resolved.password = password;
+    resolved.password = password.into();
     if cancel.load(Ordering::Relaxed) {
         return Err(said!("GNOME account request cancelled."));
     }
     if !request.outbox.is_empty() {
         let password: Result<String, _> = proxy.call("GetPassword", &("smtp-password",));
         match password {
-            Ok(password) if !password.is_empty() && password.len() <= 65536 => resolved.smtp_password = Some(password),
+            Ok(password) if !password.is_empty() && password.len() <= 65536 => resolved.smtp_password = Some(password.into()),
             other => {
                 outgoing_error = Some(if other.is_err() {
                     said!("Repair this account's outgoing sign-in in GNOME Online Accounts.")

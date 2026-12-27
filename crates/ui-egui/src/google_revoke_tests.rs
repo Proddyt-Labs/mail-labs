@@ -73,7 +73,7 @@ fn add(app: &mut MailApp, email: &str, google: bool) -> Id {
 fn tokens(email: &str, refresh: &str) -> Tokens {
     Tokens {
         email: email.into(),
-        access: format!("{refresh}-access"),
+        access: format!("{refresh}-access").into(),
         refresh: refresh.into(),
         expires_at: mailcraft_time::now() + 3600,
         ..Default::default()
@@ -398,7 +398,7 @@ fn an_empty_access_token_sends_nothing_more() {
     let store = Store::default();
     let (mut a, sent) = app(&store, Some(true));
     let id = add(&mut a, "one@example.org", true);
-    a.adopt_tokens(id, Tokens { access: String::new(), ..tokens("one@example.org", "revoke-test-refresh-1") });
+    a.adopt_tokens(id, Tokens { access: String::new().into(), ..tokens("one@example.org", "revoke-test-refresh-1") });
     a.execute("account.remove", json!({"id": id})).unwrap();
     assert_eq!(*sent.lock().unwrap(), vec!["revoke-test-refresh-1".to_string()]);
 }
@@ -432,7 +432,7 @@ fn an_access_token_alone_is_no_proof_the_grant_is_gone() {
     let store = Store::default();
     let (mut a, sent) = app(&store, Some(true));
     let id = add(&mut a, "one@example.org", true);
-    a.adopt_tokens(id, Tokens { refresh: String::new(), ..tokens("one@example.org", "revoke-test-refresh-1") });
+    a.adopt_tokens(id, Tokens { refresh: String::new().into(), ..tokens("one@example.org", "revoke-test-refresh-1") });
     a.execute("account.remove", json!({"id": id})).unwrap();
     assert_eq!(*sent.lock().unwrap(), vec!["revoke-test-refresh-1-access".to_string()]);
     a.poll_revoking();
@@ -444,7 +444,7 @@ fn an_access_token_sent_with_the_refresh_token_the_cache_holds_needs_no_check() 
     let store = Store::default();
     let (mut a, sent) = app(&store, Some(true));
     let id = add(&mut a, "one@example.org", true);
-    a.tokens.insert(id, Tokens { refresh: String::new(), ..tokens("one@example.org", "revoke-test-mem") });
+    a.tokens.insert(id, Tokens { refresh: String::new().into(), ..tokens("one@example.org", "revoke-test-mem") });
     let key = MailApp::secret_key("refresh", a.session.mailbox.account(id).unwrap());
     a.secret_cache.insert(key, "revoke-test-cached".into());
     a.execute("account.remove", json!({"id": id})).unwrap();
@@ -460,7 +460,7 @@ fn a_late_answer_with_an_access_token_alone_tells_the_owner_to_check() {
     let id = add(&mut a, "one@example.org", true);
     let (tx, _) = pending(&mut a, id);
     a.execute("account.remove", json!({"id": id})).unwrap();
-    tx.send(Ok(Tokens { refresh: String::new(), ..tokens("one@example.org", "revoke-test-late-alone") })).unwrap();
+    tx.send(Ok(Tokens { refresh: String::new().into(), ..tokens("one@example.org", "revoke-test-late-alone") })).unwrap();
     a.poll_revoking();
     a.poll_revoking();
     assert_eq!(*sent.lock().unwrap(), vec!["revoke-test-late-alone-access".to_string()]);

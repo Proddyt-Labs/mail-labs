@@ -151,7 +151,7 @@ fn oauth_unavailable_google_app_password_fallback_completes_without_oauth_tokens
 
     let account = h.state().session.mailbox.accounts.iter().find(|a| a.email == "staff@example.org").unwrap();
     assert!(account.oauth.is_none());
-    assert_eq!(h.state().passwords.get(&account.id).map(String::as_str), Some(TYPED));
+    assert_eq!(h.state().passwords.get(&account.id).map(|s| s.as_str()), Some(TYPED));
     assert!(!h.state().tokens.contains_key(&account.id));
 }
 
@@ -223,7 +223,7 @@ fn configured_google_oauth_still_allows_an_explicit_successful_app_password_acco
     assert!(sign_ins.lock().unwrap().is_empty(), "explicit password fallback must not launch a Google browser");
     let account = h.state().session.mailbox.accounts.iter().find(|a| a.email == "staff@example.org").unwrap();
     assert!(account.oauth.is_none(), "explicitly selected password account must not silently migrate");
-    assert_eq!(h.state().passwords.get(&account.id).map(String::as_str), Some(TYPED));
+    assert_eq!(h.state().passwords.get(&account.id).map(|s| s.as_str()), Some(TYPED));
     assert!(!h.state().tokens.contains_key(&account.id));
 }
 

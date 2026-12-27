@@ -144,7 +144,10 @@ pub(crate) fn tell(answer: &mut CmdResult, said: Vec<String>) {
 /// Nothing is remembered between runs: mail that got its conversation id in a later piece of a
 /// run is found then.
 pub(crate) fn after(s: &mut Session) -> Vec<String> {
-    if !s.mailbox.has_snoozes() {
+    // (Only the chunks of the map changed since the last look: this is asked at every page of a
+    // download, and a walk through every message of a large mailbox at each one adds up.)
+    s.due_rules.update(&s.mailbox.messages);
+    if !s.due_rules.any_snoozed() {
         return Vec::new();
     }
     let lang = s.interface_language;

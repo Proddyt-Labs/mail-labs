@@ -174,6 +174,10 @@ fn kept_cap(len: u64) -> u64 {
 /// is already there is this content (nothing else is ever written under its name): only its
 /// time is renewed.
 fn write_blob(dir: &Path, r: &Ref, bytes: &[u8]) -> std::io::Result<()> {
+    // (A one-file mailbox is a plain one, and so is its folder.)
+    if super::seal::of_dir(dir)?.is_some() {
+        return Err(std::io::Error::other("an encrypted mailbox's folder is in its place"));
+    }
     let (_, file) = blob_path(dir, &r.hash).ok_or_else(|| std::io::Error::other("no name"))?;
     let there = |file: &Path| fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_file() && m.len() == r.len);
     if there(&file) && fs::OpenOptions::new().write(true).open(&file).and_then(|f| f.set_modified(SystemTime::now())).is_ok() {

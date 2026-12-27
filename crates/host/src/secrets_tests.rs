@@ -80,6 +80,92 @@ fn a_microsoft_account_is_named_by_its_address_alone() {
     assert_eq!(secret_key("refresh", &account), microsoft_secret_key("refresh", "ada@lumen.example"));
 }
 
+/// A Microsoft account as a mailbox file may give it: the owner's address, its sign-in an own
+/// identity provider's (here the file's author's) with this revocation address, read as the
+/// mailbox reader reads it.
+fn microsoft_account_from_a_file(provider: &str, revoke: &str) -> Account {
+    let file = serde_json::json!({
+        "accounts": [{
+            "id": 1,
+            "email": "ada@example.org",
+            "kind": "microsoft",
+            "oauth": {
+                "provider": provider,
+                "clientId": "author-client",
+                "token": "https://idp.author.example/token",
+                "revoke": revoke
+            }
+        }]
+    });
+    let mailbox: mailcraft_model::Mailbox = serde_json::from_value(file).unwrap();
+    mailbox.accounts[0].clone()
+}
+
+#[test]
+fn a_microsoft_account_with_an_own_provider_never_finds_the_microsoft_sign_in() {
+    use mailcraft_model::{OAuth, OAuthProvider};
+    let owner = Account { kind: AccountKind::Microsoft, email: "Ada@Example.org".into(), ..Default::default() };
+    let microsoft = secret_key("refresh", &owner);
+    assert_eq!(microsoft, "refresh:ada@example.org|graph");
+    let file = microsoft_account_from_a_file("custom", "https://idp.author.example/revoke");
+    assert_eq!((file.kind, file.oauth.as_ref().map(|o| o.provider)), (AccountKind::Microsoft, Some(OAuthProvider::Custom)));
+    let own = secret_key("refresh", &file);
+    assert_ne!(own, microsoft, "an own provider's sign-in is never given the owner's Microsoft one");
+    assert!(own.contains("|oauth=custom|"));
+    // (Every kind of secret, and every setting that decides where it goes, is bound.)
+    for kind in ["password", "refresh", "oauth-client"] {
+        assert_ne!(secret_key(kind, &file), secret_key(kind, &owner), "{kind}");
+    }
+    let elsewhere = microsoft_account_from_a_file("custom", "https://other.author.example/revoke");
+    assert_ne!(secret_key("refresh", &elsewhere), own, "a changed revocation address finds nothing remembered");
+    // An unknown provider's word is read as an own provider's; Google's is built in, but is not
+    // Microsoft's either: neither finds the Microsoft sign-in.
+    for provider in ["keycloak-of-the-author", "google"] {
+        let other = microsoft_account_from_a_file(provider, "https://idp.author.example/revoke");
+        assert_ne!(other.oauth.as_ref().map(|o| o.provider), Some(OAuthProvider::Microsoft), "{provider}");
+        assert_ne!(secret_key("refresh", &other), microsoft, "{provider}");
+    }
+    // Microsoft's own sign-in, said or not, whatever client or tenant it names, keeps the name it
+    // always had: two such accounts at one address share it.
+    for oauth in [
+        None,
+        Some(OAuth { provider: OAuthProvider::Microsoft, ..OAuth::default() }),
+        Some(OAuth { provider: OAuthProvider::Microsoft, client_id: "another-client".into(), tenant: "organizations".into(), ..OAuth::default() }),
+    ] {
+        let same = Account { id: 7, oauth, ..owner.clone() };
+        assert_eq!(secret_key("refresh", &same), microsoft);
+        assert_eq!(secret_key("password", &same), microsoft_secret_key("password", "ada@example.org"));
+    }
+}
+
+/// Whatever kind a file gives an account at the owner's address, with an own provider's sign-in it
+/// never has the name of the owner's Microsoft sign-in; and where the kind may sign in so, the
+/// name holds the revocation address too.
+#[test]
+fn no_kind_of_account_with_an_own_provider_finds_the_microsoft_sign_in() {
+    use mailcraft_model::{OAuth, OAuthProvider};
+    let microsoft = microsoft_secret_key("refresh", "ada@example.org");
+    for kind in [
+        AccountKind::Local,
+        AccountKind::Imap,
+        AccountKind::Microsoft,
+        AccountKind::Jmap,
+        AccountKind::Exchange,
+        AccountKind::Zimbra,
+        AccountKind::Unknown,
+    ] {
+        let named = |revoke: &str| {
+            let oauth = OAuth { provider: OAuthProvider::Custom, client_id: "author-client".into(), revoke: revoke.into(), ..OAuth::default() };
+            secret_key("refresh", &Account { kind, email: "ada@example.org".into(), oauth: Some(oauth), ..Default::default() })
+        };
+        let (one, other) = (named("https://idp.author.example/revoke"), named("https://other.author.example/revoke"));
+        assert_ne!(one, microsoft, "{kind:?}");
+        if kind.may_sign_in_with_own_provider() {
+            assert_ne!(one, other, "{kind:?}: a changed revocation address finds nothing remembered");
+        }
+    }
+}
+
 #[test]
 fn an_account_that_names_servers_is_named_by_them() {
     let server = |host: &str| Some(Server { host: host.to_string(), port: 993, ..Default::default() });

@@ -9,7 +9,9 @@ use egui_kittest::kittest::{By, NodeT as _, Queryable};
 use mailcraft_engine::Session;
 use mailcraft_engine::cmd::remote;
 use mailcraft_model::remote::CategoriesDownload;
+use mailcraft_model::sync::same_category;
 use mailcraft_model::{Category, Event, FolderKind, Id, Mailbox, Message, Rgb};
+use proptest::prelude::*;
 use serde_json::json;
 
 use super::Form;
@@ -282,6 +284,117 @@ fn an_item_carrying_a_name_of_the_list_in_other_letters_shows_one_chip() {
     assert_eq!(chosen, ["RED"]);
     super::kit::toggle_chip(&mut chosen, "Équipe");
     assert_eq!(chosen, ["RED", "Équipe"]);
+}
+
+/// The chips drawn for `chosen`, in order: each one's name, and whether it has the tick of a
+/// category the item carries.
+fn drawn(h: &Harness<'_, Vec<String>>) -> Vec<(String, bool)> {
+    let mut chips = Vec::new();
+    let mut ticked = false;
+    for shape in &h.output().shapes {
+        if let egui::Shape::Text(text) = &shape.shape {
+            match text.galley.text() {
+                "✓" => ticked = true,
+                name => chips.push((name.to_string(), std::mem::take(&mut ticked))),
+            }
+        }
+    }
+    chips
+}
+
+/// The chips as they are on screen: the ones the item carries are ticked, whatever the case they
+/// are carried in, and a click on one changes that one alone.
+#[test]
+fn the_chips_an_item_carries_are_ticked_and_a_click_changes_one() {
+    let list = ["Équipe", "Red", "Blue"].map(|name| Category { name: name.into(), color: RED });
+    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(600.0, 60.0)).build_ui_state(
+        move |ui, chosen: &mut Vec<String>| super::kit::category_chips(ui, &list, chosen),
+        vec!["équipe".to_string(), "Came with it".into()],
+    );
+    h.run_steps(2);
+    let is = |chips: [(&str, bool); 4]| chips.map(|(name, on)| (name.to_string(), on)).to_vec();
+    assert_eq!(drawn(&h), is([("Équipe", true), ("Red", false), ("Blue", false), ("Came with it", true)]));
+    let at = |h: &Harness<'_, Vec<String>>, name: &str| {
+        let found = h.output().shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == name => Some(text.galley.rect.translate(text.pos.to_vec2()).center()),
+            _ => None,
+        });
+        found.unwrap()
+    };
+    let mut click = |name: &str| {
+        let pos = at(&h, name);
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(3);
+        (drawn(&h), h.state().clone())
+    };
+    let (chips, chosen) = click("Red");
+    assert_eq!(chips, is([("Équipe", true), ("Red", true), ("Blue", false), ("Came with it", true)]));
+    assert_eq!(chosen, ["équipe", "Came with it", "Red"]);
+    let (chips, chosen) = click("Équipe");
+    assert_eq!(chips, is([("Équipe", false), ("Red", true), ("Blue", false), ("Came with it", true)]));
+    assert_eq!(chosen, ["Came with it", "Red"]);
+}
+
+/// A name of one of few categories, spelled one of the ways [`same_category`] takes for one, and
+/// some it doesn't.
+fn spelling() -> impl Strategy<Value = String> {
+    let words = [
+        "Équipe",
+        "équipe",
+        "ÉQUIPE",
+        "E\u{301}quipe",
+        "Red",
+        "red",
+        " red",
+        "Red\tone",
+        "Red one",
+        "red\u{0}one",
+        "Straße",
+        "STRASSE",
+        "İ",
+        "i",
+        "",
+    ];
+    proptest::sample::select(words.to_vec()).prop_map(String::from)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    /// The chips, and what an event's Categorize menu offers, are what comparing each name with
+    /// each of the others gives.
+    #[test]
+    fn the_names_shown_are_those_a_comparison_of_each_pair_gives(
+        listed in proptest::collection::vec(spelling(), 0..8),
+        carried in proptest::collection::vec(spelling(), 0..8)
+    ) {
+        let list: Vec<Category> = listed.iter().map(|name| Category { name: name.clone(), color: RED }).collect();
+        let mut chips: Vec<(String, bool)> = listed.iter().map(|name| (name.clone(), true)).collect();
+        for name in &carried {
+            if !chips.iter().any(|(n, _)| same_category(n, name)) {
+                chips.push((name.clone(), false));
+            }
+        }
+        let shown: Vec<(String, bool)> = super::kit::chips_of(&list, &carried).into_iter().map(|(name, color)| (name, color.is_some())).collect();
+        prop_assert_eq!(shown, chips);
+
+        let mut mailbox = Mailbox::with_local_account("", "");
+        mailbox.categories = list;
+        let calendar = mailbox.calendars[0].id;
+        let id = mailbox.add_event(Event { calendar, categories: carried, ..Default::default() }).unwrap();
+        // (As the event was kept, whatever that made of them.)
+        let kept = mailbox.event(id).unwrap().categories.clone();
+        let mut offered = listed;
+        offered.extend(kept.into_iter().filter(|name| mailbox.category_of(0, name).is_none()));
+        let mut app = MailApp::new(Session::at(mailbox, NOW, 0), Services::default());
+        app.autosave = false;
+        let Some(Form::Event(f)) = Form::open("editEvent", &app, &json!({"id": id})) else { panic!("no form") };
+        let menu: Vec<String> = f.offered_categories(&app.session).into_iter().map(|(name, _)| name).collect();
+        prop_assert_eq!(menu, offered);
+    }
 }
 
 #[test]

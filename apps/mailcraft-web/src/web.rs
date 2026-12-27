@@ -19,7 +19,7 @@ const IMPORT_EXTS: &[&str] = &["eml", "mbox", "mbx", "ics", "ical", "vcf", "vcar
 const CANVAS_ID: &str = "mailcraft_canvas";
 const LOADING_ID: &str = "mailcraft_loading";
 /// Where the interface settings live in the browser's storage (the mailbox: `keep.rs`).
-const UI_KEY: &str = "mailcraft.ui.v1";
+use crate::keep::UI_KEY;
 
 thread_local! {
     /// Whether a save may write the mailbox kept in this browser (`keep.rs`); nothing is written
@@ -32,6 +32,9 @@ thread_local! {
     /// Another mailbox came into the window while the keeper was out of reach: it is behind as
     /// soon as it is reached ([`with_keeper`], [`stored_state`]).
     static SWAP_MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// MailCraft's data was removed from the browser, here or in another tab: the interface settings
+    /// are kept no more either (I5 of `keep.rs`).
+    static DATA_GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn start() {
@@ -127,7 +130,7 @@ pub fn start() {
                     let locale = web_sys::window().and_then(|w| w.navigator().language());
                     let app = MailApp::opening(opening, first_prefs, locale);
                     let saved_ui = serde_json::to_string(&app.prefs()).unwrap_or_default();
-                    Ok(Box::new(WebShell { app, inbox, saved_ui, checked: 0.0 }))
+                    Ok(Box::new(WebShell { app, inbox, saved_ui, checked: 0.0, reloading: false }))
                 }),
             )
             .await;
@@ -172,6 +175,39 @@ impl Store for Web {
         store
             .set_item(key, value)
             .map_err(|_| "this browser's storage for the page is full; save the mailbox as a file (File › Open & Export)".to_string())
+    }
+    fn remove(&self, key: &str) -> Result<(), String> {
+        let store = storage().ok_or("this browser has no storage for the page (private window?)")?;
+        store.remove_item(key).map_err(|_| "the browser refused".to_string())
+    }
+    fn keys(&self) -> Result<Vec<String>, String> {
+        let store = storage().ok_or("this browser has no storage for the page (private window?)")?;
+        let count = store.length().map_err(|_| "the browser refused".to_string())?;
+        Ok((0..count).filter_map(|n| store.key(n).ok().flatten()).collect())
+    }
+}
+
+/// File › Info › Remove MailCraft's data from this browser: every key of MailCraft's, and nothing
+/// kept from then on. (The sign-ins are in memory only, and go with the page.)
+struct BrowserWipe;
+
+impl mailcraft_ui_egui::data_removal::DataWipe for BrowserWipe {
+    fn erase(&self, _: Option<&std::path::Path>) -> mailcraft_ui_egui::data_removal::WipeReport {
+        use mailcraft_ui_egui::data_removal::{Why, WipeReport};
+        let _ = DATA_GONE.try_with(|gone| gone.set(true));
+        // (What isn't saved is to go too: leaving doesn't ask about it.)
+        let _ = UNSAVED.try_with(|unsaved| unsaved.set(false));
+        // A keeper out of reach (never, in one thread) is made anew: the keys go all the same.
+        let wiped = KEEPER
+            .try_with(|k| k.try_borrow_mut().map(|mut k| crate::keep::wipe(&mut k, &Web)).ok())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| crate::keep::wipe(&mut Keeper::held(), &Web));
+        WipeReport { removed: wiped.removed, failed: wiped.failed.into_iter().map(|(key, why)| (key, Why::Io(why))).collect(), left: Vec::new() }
+    }
+
+    fn in_browser(&self) -> bool {
+        true
     }
 }
 
@@ -246,6 +282,8 @@ struct WebShell {
     /// The interface settings as last stored.
     saved_ui: String,
     checked: f64,
+    /// The data was removed and the page is on its way to a new start.
+    reloading: bool,
 }
 
 impl eframe::App for WebShell {
@@ -267,9 +305,19 @@ impl eframe::App for WebShell {
         }
         self.app.logic(ctx);
         open_links(ctx);
+        // The data is removed and the owner has read what couldn't be: a page can't quit, so it
+        // starts afresh, with nothing of the old one in memory.
+        if self.app.data_removed && self.app.quit_requested && !self.reloading {
+            self.reloading = true;
+            if let Some(window) = web_sys::window() {
+                window.set_onbeforeunload(None);
+                let _ = window.location().reload();
+            }
+        }
         // Interface settings: stored when they change, checked every couple of seconds.
         let now = mailcraft_ui_egui::now_ms();
-        if now - self.checked > 2000.0 {
+        let gone = self.app.data_removed || DATA_GONE.try_with(std::cell::Cell::get).unwrap_or(false);
+        if now - self.checked > 2000.0 && !gone {
             self.checked = now;
             if let Ok(text) = serde_json::to_string(&self.app.prefs())
                 && text != self.saved_ui
@@ -383,6 +431,7 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
         picked: Some(picked),
         inbox: Some(inbox),
         persist: Some(Box::new(|bytes: &[u8]| keep(bytes, None))),
+        data_wipe: Some(Box::new(BrowserWipe)),
         // A look around has nothing kept to replace.
         replace_stored: (!page::is_ephemeral(&query())).then(|| {
             Box::new(|bytes: &[u8], copy: Option<&[u8]>| keep(bytes, Some(copy))) as Box<dyn Fn(&[u8], Option<&[u8]>) -> Result<(), String>>
@@ -674,6 +723,9 @@ async fn writer_lease(ctx: egui::Context) -> Lease {
 /// behind from now on when what is stored really changed (`Keeper::heard`), and the window says so.
 fn hear_other_tabs(window: &web_sys::Window, ctx: egui::Context) {
     let heard = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::StorageEvent)>::new(move |event: web_sys::StorageEvent| {
+        if crate::keep::settings_gone(event.key().as_deref(), event.new_value().as_deref()) {
+            let _ = DATA_GONE.try_with(|gone| gone.set(true));
+        }
         // (No key: the whole storage was cleared.)
         if event.key().is_none_or(|key| key == crate::keep::MAILBOX_KEY) {
             let _ = KEEPER.try_with(|k| k.try_borrow_mut().map(|mut k| k.heard(&Web)));

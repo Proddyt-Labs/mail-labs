@@ -195,6 +195,35 @@ fn kept_by(s: &Session, e: &Event) -> Option<String> {
     remote::keeper(&s.mailbox, &e.origin).map(|a| remote::who(a).to_string())
 }
 
+/// The addresses, in lower case, under which the owner's answer to `event` is among its people:
+/// for a meeting an account's server keeps, that account's own address only (another of the
+/// owner's accounts invited too has an answer of its own there, which this copy neither reads nor
+/// changes: CodeRabbit on #2809), or, in somebody else's calendar that the account lists, the
+/// address of the calendar's owner, whom the server answers for there (benandez on #2809); for one
+/// on this computer, every account's.
+fn answering_as(s: &Session, event: &Event) -> Vec<String> {
+    match remote::keeper(&s.mailbox, &event.origin) {
+        Some(account) => {
+            let theirs =
+                s.mailbox.calendar(event.calendar).filter(|c| super::calendar_settings::is_shared_with(&s.mailbox, account, c)).and_then(|c| {
+                    // (One opened by address, #70, is named by it when the server said no owner.)
+                    let owner = c.owner.as_ref().map(|o| o.address.trim()).filter(|a| !a.is_empty()).map(str::to_string);
+                    owner.or_else(|| mailcraft_model::remote::opened_address(&c.origin.id))
+                });
+            vec![theirs.unwrap_or_else(|| account.email.trim().to_string()).to_lowercase()]
+        }
+        None => s.mailbox.accounts.iter().map(|a| a.email.trim().to_lowercase()).collect(),
+    }
+}
+
+/// What the owner has answered to `event`, as its list of people has it ([`answering_as`]); `None`
+/// when the owner isn't in it. What `calendar.list`, the invitation and the calendar's answer menu
+/// show, so that each reads the entry an answer writes (CodeRabbit on #2809).
+pub fn owners_answer(s: &Session, event: &Event) -> Option<Response> {
+    let answering = answering_as(s, event);
+    event.attendees.iter().find(|who| answering.contains(&who.address.email.trim().to_lowercase())).map(|who| who.response)
+}
+
 /// Whether the calendar can only be read here, so that every command that would change what is in it
 /// is refused: whoever asks the owner something first asks nothing about one.
 pub fn only_read(s: &Session, calendar: Id) -> bool {
@@ -1103,7 +1132,6 @@ fn list(s: &mut Session, v: &Value) -> CmdResult {
         return Err(bad("the range is longer than ten years"));
     }
     let named = named_calendars(s, v)?;
-    let mine: Vec<String> = s.mailbox.accounts.iter().map(|a| a.email.to_lowercase()).collect();
     let found = match &named {
         None => occurrences(s, from, to),
         Some(ids) => {
@@ -1118,7 +1146,7 @@ fn list(s: &mut Session, v: &Value) -> CmdResult {
         .into_iter()
         .filter_map(|o| {
             let e = s.mailbox.event(o.event)?;
-            let response = e.attendees.iter().find(|a| mine.contains(&a.address.email.to_lowercase())).map(|a| a.response);
+            let response = owners_answer(s, e);
             Some(json!({"id": e.id, "title": e.title, "start": o.start.iso(), "end": o.end.iso(), "allDay": e.all_day, "location": e.location, "repeats": e.recurrence.is_some(), "showAs": e.show_as, "categories": e.categories,
                 "calendar": e.calendar, "uid": e.uid, "private": e.private, "cancelled": e.cancelled, "response": response}))
         })
@@ -1175,8 +1203,9 @@ fn respond(s: &mut Session, v: &Value) -> CmdResult {
                 }
             }
             Part::Series => {
+                let answering = answering_as(s, &before);
                 let e = s.mailbox.event_mut(id)?;
-                for a in e.attendees.iter_mut().filter(|a| mine.contains(&a.address.email.to_lowercase())) {
+                for a in e.attendees.iter_mut().filter(|a| answering.contains(&a.address.email.trim().to_lowercase())) {
                     a.response = response;
                 }
                 e.show_as = if response == Response::Tentative { ShowAs::Tentative } else { ShowAs::Busy };

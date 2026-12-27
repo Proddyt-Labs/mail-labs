@@ -326,7 +326,7 @@ fn removing_the_shared_mailbox_takes_its_calendars_and_events_off_this_computer(
     assert!(app.session.mailbox.calendars.iter().all(|c| c.origin.account != shared));
     assert!(app.session.mailbox.events.values().all(|e| e.origin.account != shared));
     // And nothing more is asked for it.
-    app.session.driver.calendar.book.forget_all_checked();
+    app.session.driver.calendar.book.forget_checked(shared);
     assert!(app.session.shared_calendar_accounts().is_empty());
 }
 

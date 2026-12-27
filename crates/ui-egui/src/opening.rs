@@ -33,6 +33,7 @@ use mailcraft_engine::io::OpenProgress;
 use mailcraft_engine::{BodyRead, Missing};
 use mailcraft_model::Mailbox;
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::theme::{Tokens, regular, semibold};
 use crate::{MailApp, i18n};
@@ -64,6 +65,12 @@ pub enum Trouble {
         /// Its text is at hand to download (not when the storage itself couldn't be read).
         original: bool,
     },
+    /// The mailbox is encrypted and its key isn't here (why): nothing is read or written, and the
+    /// owner may type its recovery key.
+    Locked(String),
+    /// This file is in the clear, or gone, where an encrypted mailbox was: nothing is read, written or
+    /// begun until the owner says that it is to be used so.
+    PlainHere(PathBuf),
     /// Reading it stopped before it was done (the reading thread ended unexpectedly): as
     /// unreadable.
     Stopped,
@@ -116,6 +123,10 @@ impl Arrival {
 /// with the mailbox in hand.
 pub type Build = Box<dyn FnOnce(Arrival) -> MailApp>;
 
+/// How the host reads the mailbox again with the recovery key the owner typed (`None`: with what
+/// the credential store has now, which may have been unlocked since).
+pub type Unlock = Box<dyn Fn(Option<Zeroizing<String>>) -> Receiver<Arrival>>;
+
 /// A window waiting for the mailbox it starts with ([`MailApp::opening`]).
 pub struct Opening {
     rx: Receiver<Arrival>,
@@ -130,13 +141,33 @@ pub struct Opening {
     /// Where the page stands with the browser's storage now (the host's
     /// [`crate::Services::stored_state`]), for what the screen offers.
     stored_state: Option<Box<dyn Fn() -> StoredState>>,
+    unlock: Option<Unlock>,
+    /// The recovery key as it is being typed, and whether its eye is open.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    typed: (Zeroizing<String>, bool),
 }
 
 impl Opening {
     /// Wait for the mailbox the host reads and sends through `rx`, counting what it reads in
     /// `progress`; `build` makes the window once it has arrived.
     pub fn new(rx: Receiver<Arrival>, progress: Arc<OpenProgress>, build: Build) -> Opening {
-        Opening { rx, progress, build: Some(build), since: None, held: None, queued: Vec::new(), stored_state: None }
+        Opening {
+            rx,
+            progress,
+            build: Some(build),
+            since: None,
+            held: None,
+            queued: Vec::new(),
+            stored_state: None,
+            unlock: None,
+            typed: Default::default(),
+        }
+    }
+
+    /// How an encrypted mailbox whose key isn't here is opened with its recovery key.
+    pub fn with_unlock(mut self, unlock: Unlock) -> Opening {
+        self.unlock = Some(unlock);
+        self
     }
 
     /// Where the page stands with the browser's storage, asked each time the screen is drawn.
@@ -409,8 +440,11 @@ fn arrive(app: &mut MailApp, arrival: Arrival) {
 pub(crate) fn show(app: &mut MailApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let mut pressed = None;
+    let watch = app.secret_watch();
+    #[cfg(not(target_arch = "wasm32"))]
+    let owner = crate::mailbox_encryption::by_owner(app);
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
-        let Some(o) = &app.opening else { return };
+        let Some(o) = &mut app.opening else { return };
         let waited = crate::now_ms() - o.since.unwrap_or_else(crate::now_ms);
         if o.held.is_none() && waited < SHOW_AFTER_MS {
             return;
@@ -427,6 +461,58 @@ pub(crate) fn show(app: &mut MailApp, ui: &mut Ui) {
                     egui::Image::new(&logo).fit_to_exact_size(mark_rect.size()).paint_at(ui, mark_rect);
                 }
                 ui.add_space(22.0);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(Trouble::Locked(why)) = o.held.as_ref().and_then(|a| a.trouble.clone())
+                    && o.unlock.is_some()
+                {
+                    // (All of it can be reached in a window that is small, or zoomed.)
+                    let chosen = egui::ScrollArea::vertical()
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| ui.vertical_centered(|ui| locked(ui, &t, &why, &mut o.typed, watch)).inner)
+                        .inner;
+                    match chosen {
+                        Some(Locked::GoOn) => pressed = Some(None),
+                        // (Read again on the host's thread, from the start.)
+                        Some(with) => {
+                            let typed = std::mem::take(&mut o.typed).0;
+                            if let Some(unlock) = &o.unlock {
+                                o.rx = unlock(matches!(with, Locked::Typed).then_some(typed));
+                                o.held = None;
+                                o.since = Some(crate::now_ms());
+                            }
+                        }
+                        None => {}
+                    }
+                    return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(Trouble::PlainHere(path)) = o.held.as_ref().and_then(|a| a.trouble.clone())
+                    && o.unlock.is_some()
+                {
+                    let chosen = egui::ScrollArea::vertical()
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| ui.vertical_centered(|ui| plain_here(ui, &t)).inner)
+                        .inner;
+                    match chosen {
+                        Some(PlainHere::GoOn) => pressed = Some(None),
+                        // (To keep mail in the clear is the owner's own click, as turning it off is.)
+                        Some(PlainHere::Use) if !owner => {}
+                        Some(with) => {
+                            if matches!(with, PlainHere::Use) {
+                                mailcraft_engine::store::convert::accept_plain(&path);
+                            }
+                            if let Some(unlock) = &o.unlock {
+                                o.rx = unlock(None);
+                                o.held = None;
+                                o.since = Some(crate::now_ms());
+                            }
+                        }
+                        None => {}
+                    }
+                    return;
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = watch;
                 match &o.held {
                     Some(arrival) => {
                         // (Asked now: the lock can come after the page opened.)
@@ -495,7 +581,16 @@ fn problem(ui: &mut Ui, t: &Tokens, trouble: Option<&Trouble>, replaceable: bool
         ),
         Some(Trouble::Unreadable(why)) => (
             tl!("Your mailbox couldn't be opened"),
-            tl!(why).to_string(),
+            // (The log has the whole path, `launch.rs`.)
+            crate::file_names::names_only(tl!(why)),
+            tl!("MailCraft starts with an empty mailbox and leaves the file as it is."),
+        ),
+        Some(Trouble::Locked(why)) => {
+            (tl!("Your mailbox is encrypted"), tl!(why).to_string(), tl!("MailCraft starts with an empty mailbox and leaves the file as it is."))
+        }
+        Some(Trouble::PlainHere(_)) => (
+            tl!("Your encrypted mailbox's file isn't here"),
+            tl!("An encrypted mailbox was kept here, and the file in its place isn't encrypted, or is gone.").to_string(),
             tl!("MailCraft starts with an empty mailbox and leaves the file as it is."),
         ),
         Some(Trouble::Stopped) | None => (
@@ -537,6 +632,87 @@ fn problem(ui: &mut Ui, t: &Tokens, trouble: Option<&Trouble>, replaceable: bool
         }
     }
     None
+}
+
+/// What the owner does about an encrypted mailbox whose key isn't here.
+#[cfg(not(target_arch = "wasm32"))]
+enum Locked {
+    /// Open it with the recovery key typed.
+    Typed,
+    /// Ask the credential store again.
+    Again,
+    /// Start without it.
+    GoOn,
+}
+
+/// The opening screen of an encrypted mailbox whose key isn't here.
+#[cfg(not(target_arch = "wasm32"))]
+fn locked(ui: &mut Ui, t: &Tokens, why: &str, typed: &mut (Zeroizing<String>, bool), watch: crate::secret_field::Watch) -> Option<Locked> {
+    ui.label(egui::RichText::new(tl!("Your mailbox is encrypted")).font(semibold(18.0)).color(t.text));
+    ui.add_space(12.0);
+    ui.label(egui::RichText::new(tl!(why)).font(regular(13.0)).color(t.text));
+    ui.add_space(12.0);
+    let field = crate::mailbox_encryption::typed_key(ui, &mut typed.0, &mut typed.1, watch);
+    let enter = field.lost_focus() && crate::keys::enter(ui.ctx(), ui.layer_id());
+    let can = !typed.0.trim().is_empty();
+    ui.add_space(12.0);
+    let mut chosen = None;
+    if crate::widgets::primary_button(ui, tl!("Open with the Recovery Key"), can).clicked() || (enter && can) {
+        chosen = Some(Locked::Typed);
+    }
+    ui.add_space(8.0);
+    if crate::widgets::plain_button(ui, tl!("Ask the Credential Store Again")).clicked() {
+        chosen = Some(Locked::Again);
+    }
+    ui.add_space(20.0);
+    ui.label(
+        egui::RichText::new(tl!("Without it MailCraft starts with an empty mailbox that is kept nowhere, and leaves the encrypted one as it is."))
+            .font(regular(13.0))
+            .color(t.text_dim),
+    );
+    ui.add_space(8.0);
+    if crate::widgets::plain_button(ui, tl!("Continue Without It")).clicked() {
+        chosen = Some(Locked::GoOn);
+    }
+    chosen
+}
+
+/// What the owner does about a file in the clear where an encrypted mailbox was.
+#[cfg(not(target_arch = "wasm32"))]
+enum PlainHere {
+    Again,
+    Use,
+    GoOn,
+}
+
+/// The opening screen of one.
+#[cfg(not(target_arch = "wasm32"))]
+fn plain_here(ui: &mut Ui, t: &Tokens) -> Option<PlainHere> {
+    ui.label(egui::RichText::new(tl!("Your encrypted mailbox's file isn't here")).font(semibold(18.0)).color(t.text));
+    ui.add_space(12.0);
+    ui.label(egui::RichText::new(tl!(crate::mailbox_encryption::PLAIN_WHY)).font(regular(13.0)).color(t.text));
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(tl!(crate::mailbox_encryption::PLAIN_THEN)).font(regular(13.0)).color(t.text_dim));
+    ui.add_space(20.0);
+    let mut chosen = None;
+    if crate::widgets::primary_button(ui, tl!("Look Again"), true).clicked() {
+        chosen = Some(PlainHere::Again);
+    }
+    ui.add_space(8.0);
+    if crate::widgets::plain_button(ui, tl!("Use It without Encryption")).clicked() {
+        chosen = Some(PlainHere::Use);
+    }
+    ui.add_space(20.0);
+    ui.label(
+        egui::RichText::new(tl!("Without it MailCraft starts with an empty mailbox that is kept nowhere, and leaves the encrypted one as it is."))
+            .font(regular(13.0))
+            .color(t.text_dim),
+    );
+    ui.add_space(8.0);
+    if crate::widgets::plain_button(ui, tl!("Continue Without It")).clicked() {
+        chosen = Some(PlainHere::GoOn);
+    }
+    chosen
 }
 
 /// Where the window stands with the mailbox kept in the browser's storage
@@ -1049,6 +1225,11 @@ pub(crate) fn poll_ahead(app: &mut MailApp, ctx: &egui::Context) {
             }
         }
         Err(e) => {
+            // An encrypted one whose key isn't here: its recovery key is asked for.
+            #[cfg(not(target_arch = "wasm32"))]
+            if crate::mailbox_encryption::offer_unlock(app, &ahead.path) {
+                return;
+            }
             let said = i18n::fmt(tl!("Couldn't open {name}: {error}"), &[("name", &ahead.name), ("error", tl!(&e))]);
             app.status(said);
         }

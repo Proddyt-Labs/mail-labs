@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Making Digital signatures with a key holder that plays gpg-agent: keys made here from a seed,
 //! the holder signing the digest it is handed with the secret half, and every signature read
-//! back by the crate's own [`crate::verify`].
+//! back by the crate's own checking (`crate::message::verify`).
 
 use std::sync::LazyLock;
 
@@ -79,7 +79,7 @@ fn yes(_: &Fingerprint, _: &str) -> bool {
 
 fn checked(secret: &SignedSecretKey, part: &str, armour: &str) -> Outcome {
     let ring: KeyRing = [public(secret)].into_iter().collect();
-    crate::verify(&pgp_mime("alice@example.org", part, armour), ALICE, &ring, LATER, yes).unwrap().outcome
+    crate::message::verify(&pgp_mime("alice@example.org", part, armour), ALICE, &ring, LATER, yes).unwrap().outcome
 }
 
 fn round_trip(secret: &SignedSecretKey, hash: HashAlgorithm, algorithm: &str) -> SigningKey {

@@ -1,1 +1,0 @@
-- In a large mailbox, searching a folder no longer pauses the window at each letter typed while it looks through the messages of every other folder ([#2594](https://github.com/UCSLabs/mailcraft/issues/2594)).

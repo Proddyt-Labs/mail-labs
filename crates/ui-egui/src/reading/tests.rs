@@ -4376,6 +4376,7 @@ mod copy_html;
 mod inline_blocks;
 mod invitation;
 mod picture_lines;
+mod plain_http;
 mod primary;
 mod remote_bar_why;
 mod remote_server;

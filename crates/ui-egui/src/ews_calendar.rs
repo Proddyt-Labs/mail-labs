@@ -53,7 +53,7 @@ pub struct EwsCalendarJob {
     /// The calendars alone (`Part::Calendar`): nothing in it goes up.
     pub request: EwsDirectoryRequest,
     /// As for a run ([`crate::ews_mail::EwsJob::secret`]). Never logged.
-    pub secret: String,
+    pub secret: mailcraft_model::secret::Secret,
     /// Set when the job is called off: it stops before its next request.
     pub cancel: Arc<AtomicBool>,
 }
@@ -144,7 +144,7 @@ impl MailApp {
             let Some(run) = self.services.ews_calendar.as_ref() else { return false };
             let cancel = Arc::new(AtomicBool::new(false));
             let stretch = (request.from, request.to);
-            let rx = run(EwsCalendarJob { request, secret, cancel: cancel.clone() });
+            let rx = run(EwsCalendarJob { request, secret: secret.into(), cancel: cancel.clone() });
             self.ews_calendar.job = Some(Job { account, opening: self.session.openings(), stretch, cancel, rx });
             return true;
         }

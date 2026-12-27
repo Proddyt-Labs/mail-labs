@@ -90,3 +90,9 @@ fn a_picture_not_to_be_kept_leaves_no_trace_on_disk() {
     assert!(cache.get("https://img.example/b.png").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The window offers a picture without encryption when it reads these words, and only then.
+#[test]
+fn the_window_knows_the_words_for_a_server_without_https() {
+    assert_eq!(mailcraft_net::pictures::PictureError::NoHttps.to_string(), mailcraft_ui_egui::reading::NO_HTTPS);
+}

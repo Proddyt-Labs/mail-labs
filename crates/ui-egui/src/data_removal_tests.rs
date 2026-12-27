@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use mailcraft_engine::Session;
 
 use super::*;
-use crate::{SecretStore, Services};
+use crate::{SecretStore, Services, UiState};
 
 const NOW: i64 = 1_791_993_600;
 
@@ -146,6 +146,9 @@ fn the_remembered_sign_ins_of_every_account_go_and_nothing_is_remembered_again()
     // Someone else's entry in the same store is none of ours.
     store.set("password:other", "x").ok();
     a.passwords.insert(7, "in memory".into());
+    a.outgoing_passwords.insert(7, "in memory".into());
+    a.older_passwords.insert((7, false), crate::OlderPassword { key: Default::default(), password: "in memory".into(), waits: Vec::new() });
+    a.fetching.with.insert(mailcraft_engine::sync_driver::SignInFor::Owner, "in memory".into());
     a.ui.remember_sign_in = true;
 
     a.execute("ui.removeAllData", json!({})).unwrap();
@@ -153,6 +156,7 @@ fn the_remembered_sign_ins_of_every_account_go_and_nothing_is_remembered_again()
     let left: Vec<String> = store.0.lock().unwrap().keys().filter(|k| k.contains("mail.example")).cloned().collect();
     assert!(left.is_empty(), "{left:?}");
     assert!(a.passwords.is_empty() && a.tokens.is_empty());
+    assert!(a.outgoing_passwords.is_empty() && a.older_passwords.is_empty() && a.fetching.with.is_empty());
     // A Send/Receive that was still under way can't put one back.
     a.remember("password", a.account_at("avery@mail.example").map_or(0, |x| x.id), "late");
     assert!(store.get("password:avery@mail.example|imap=imap.mail.example:0|smtp=none").is_none());
@@ -325,9 +329,9 @@ fn sign_ins_go_after_the_files_and_not_before() {
 
 #[test]
 fn the_last_line_says_what_became_of_it() {
-    let gone = lines(&WipeReport { removed: 2, left: vec![("/usb/m".into(), Why::KeptByOwner)], ..Default::default() });
+    let gone = lines(&WipeReport { removed: 2, left: vec![("/usb/m".into(), Why::KeptByOwner)], ..Default::default() }, false);
     assert!(gone.last().unwrap().contains("Everything else is gone"), "{gone:?}");
-    let link = lines(&WipeReport { failed: vec![("/home/ada/.config/mailcraft".into(), Why::IsLink)], ..Default::default() });
+    let link = lines(&WipeReport { failed: vec![("/home/ada/.config/mailcraft".into(), Why::IsLink)], ..Default::default() }, false);
     let last = link.last().unwrap();
     assert!(last.contains("still there") && !last.contains("is gone"), "{last}");
 }
@@ -473,7 +477,8 @@ fn a_store_that_cannot_be_used_keeps_every_name() {
     a.execute("account.remove", json!({"id": id})).unwrap();
     assert_eq!(a.ui.remembered_keys, names);
     assert_eq!(a.secrets_trouble, Some(crate::StoreTrouble::Locked));
-    assert_eq!(a.status_msg.as_ref().map(|(text, _)| text.clone()), Some(crate::store_trouble_notice(crate::StoreTrouble::Locked)));
+    let said = a.status_msg.as_ref().map(|(text, _)| text.clone()).unwrap_or_default();
+    assert!(said.contains("may still be in the system's credential store"), "{said}");
 }
 
 /// Open MailCraft's data folder (#460): a host that opens nothing and notes which folder it was
@@ -623,4 +628,214 @@ fn the_addresses_of_subscribed_calendars_in_memory_go_too() {
     a.run("ui.removeAllData", json!({"confirmed": true})).unwrap();
     finish(&mut a);
     assert!(a.subscribed.addresses_are_empty());
+}
+
+/// The browser's own words (G3): the question names the browser, and the report says that MailCraft
+/// starts again, for a page can't quit.
+#[test]
+fn in_a_browser_it_says_so() {
+    let asked = super::question(true).text;
+    assert!(asked.contains("in this browser") && !asked.contains("credential store"), "{asked}");
+    assert!(super::question(false).text.contains("on this computer"));
+    let report = WipeReport { failed: vec![("mailcraft.ui.v1".into(), Why::Io("refused".into()))], ..WipeReport::default() };
+    assert!(super::lines(&report, true).last().unwrap().contains("starts again"));
+    assert!(super::lines(&report, false).last().unwrap().contains("quits"));
+}
+
+#[test]
+fn the_key_of_an_encrypted_mailbox_goes_only_with_the_mailbox() {
+    use mailcraft_engine::store::{self, convert, seal};
+    /// Removes the mailbox file, or leaves it (one the owner keeps elsewhere).
+    struct Removes(bool);
+    impl DataWipe for Removes {
+        fn erase(&self, mailbox: Option<&Path>) -> WipeReport {
+            if self.0 {
+                std::fs::remove_file(mailbox.unwrap()).unwrap();
+            }
+            WipeReport::default()
+        }
+    }
+    for (removes, by_hand) in [(true, true), (true, false), (false, true), (false, false)] {
+        let dir = std::env::temp_dir().join(format!("mailcraft-ui-removal-key-{}-{removes}-{by_hand}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mailbox.mailcraft");
+        store::save(&file, &mailcraft_model::Mailbox::with_local_account("", "")).unwrap();
+        let (id, key) = (seal::MailboxId::random().unwrap(), seal::MailboxKey::random().unwrap());
+        convert::encrypt(&file, id, &key, &Default::default(), &Default::default()).unwrap();
+        let entry = mailcraft_host::mailbox_keys::entry(&id);
+        let store = Store::default();
+        store.set(&entry, &key.recovery()).unwrap();
+        let mut a = app(&Host::default(), &store);
+        a.services.data_wipe = Some(Box::new(Removes(removes)));
+        a.session.path = Some(file);
+        if by_hand {
+            a.start_data_removal().unwrap();
+            finish(&mut a);
+        } else {
+            a.execute("ui.removeAllData", json!({})).unwrap();
+        }
+        assert_eq!(store.get(&entry).is_none(), removes, "{removes} {by_hand}");
+        // One that stays is said to, and why: the owner may look through the store.
+        let told = matches!(&a.dialog, Some(Dialog::Report { lines, .. }) if lines.iter().any(|l| l.contains(&entry) && l.contains("the mailbox, which is still there")));
+        assert_eq!(told, !removes, "{removes} {by_hand}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Settings whose names are still sealed when the data is removed: `None`, the key is there; else
+/// what became of it.
+fn sealed_names(store: &Store) -> UiState {
+    let mut a = app(&Host::default(), store);
+    a.seal_settings = true;
+    a.ui.remembered_keys = vec!["password:kit@elsewhere.example".into()];
+    a.ui.imported_keys =
+        vec![crate::own_keys::ImportedKey { store_key: IMPORTED.into(), ..serde_json::from_value(json!({"format": "openPgp"})).unwrap() }];
+    let waited = std::time::Instant::now();
+    while !a.settings_sealed() {
+        assert!(waited.elapsed() < std::time::Duration::from_secs(10), "the store never answered");
+        a.private_settings_tick();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    a.prefs_to_keep()
+}
+
+const IMPORTED: &str = "key:openpgp:0123456789abcdef0123456789abcdef01234567";
+
+#[test]
+fn entries_only_sealed_settings_name_go_too_or_the_owner_is_told() {
+    assert!(crate::own_keys::is_store_name(IMPORTED));
+    for (by_hand, key_there) in [(true, true), (false, true), (true, false), (false, false)] {
+        let store = Store::default();
+        let kept = sealed_names(&store);
+        assert!(kept.remembered_keys.is_empty() && kept.imported_keys.is_empty() && !kept.sealed.is_empty());
+        store.set("password:kit@elsewhere.example", "pw").unwrap();
+        store.set(IMPORTED, "private").unwrap();
+        if !key_there {
+            store.delete(crate::private_settings::STORE_KEY);
+        }
+        let mut a = app(&Host::default(), &store);
+        // (Not opened in this run: the store was locked when it was asked.)
+        a.apply_prefs(kept);
+        if by_hand {
+            a.start_data_removal().unwrap();
+            finish(&mut a);
+        } else {
+            a.execute("ui.removeAllData", json!({})).unwrap();
+        }
+        let left = store.0.lock().unwrap().len();
+        let told = matches!(&a.dialog, Some(Dialog::Report { lines, .. }) if lines.iter().any(|l| l.contains("look for entries named MailCraft")));
+        assert_eq!((left, told), if key_there { (0, false) } else { (2, true) }, "{by_hand} {key_there}");
+    }
+}
+
+/// The key a mailbox had before its encryption was turned off goes too; it stays, and is told, only
+/// while encrypted copies are beside a mailbox that stays.
+#[test]
+fn the_key_of_before_encryption_was_turned_off_goes_or_is_told() {
+    use mailcraft_engine::store::{self, convert, seal};
+    let dir = std::env::temp_dir().join(format!("mailcraft-removal-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mailbox.mailcraft");
+    store::save(&file, &mailcraft_model::Mailbox::with_local_account("Avery Quinn", "avery@example.org")).unwrap();
+    let id = seal::MailboxId::random().unwrap();
+    convert::encrypt(&file, id, &seal::MailboxKey::random().unwrap(), &Default::default(), &Default::default()).unwrap();
+    convert::decrypt(&file, &Default::default(), &Default::default()).unwrap();
+    let entry = mailcraft_host::mailbox_keys::entry(&id);
+    let store = Store::default();
+    let remove = || {
+        store.set(&entry, "key").unwrap();
+        let sorted = sort_sealed_keys(Some(&file), sealed_keys(Some(&file)));
+        forget_in_store(Some(&store), Vec::new(), Vec::new(), &[], sorted).kept.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
+    };
+    assert!(remove().is_empty() && store.get(&entry).is_none());
+    let copies = dir.join("mailbox.mailcraft.sealed");
+    std::fs::create_dir_all(&copies).unwrap();
+    assert_eq!(remove(), std::slice::from_ref(&entry));
+    assert!(store.get(&entry).is_some());
+    // Moved aside, or an encrypted copy of it alone.
+    std::fs::rename(&copies, dir.join("mailbox.mailcraft.sealed.aside-17")).unwrap();
+    assert_eq!(remove(), std::slice::from_ref(&entry));
+    std::fs::remove_dir(dir.join("mailbox.mailcraft.sealed.aside-17")).unwrap();
+    assert!(remove().is_empty());
+    let backup = dir.join("mailbox (backup 2026-10-16).mailcraft");
+    std::fs::write(&backup, [&seal::MAGIC[..], &[0; 40]].concat()).unwrap();
+    assert_eq!(remove(), std::slice::from_ref(&entry));
+    assert!(store.get(&entry).is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The settings folder has a link to an encrypted mailbox kept elsewhere: the link goes, the mailbox
+/// stays, and so does its key.
+#[cfg(unix)]
+#[test]
+fn the_key_of_a_mailbox_whose_link_alone_went_stays() {
+    use mailcraft_engine::store::{self, convert, seal};
+    let dir = std::env::temp_dir().join(format!("mailcraft-removal-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, link) = (dir.join("post.mailcraft"), dir.join("mailbox.mailcraft"));
+    store::save(&file, &mailcraft_model::Mailbox::with_local_account("", "")).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let id = seal::MailboxId::random().unwrap();
+    convert::encrypt(&link, id, &seal::MailboxKey::random().unwrap(), &Default::default(), &Default::default()).unwrap();
+    let entry = mailcraft_host::mailbox_keys::entry(&id);
+    let store = Store::default();
+    store.set(&entry, "key").unwrap();
+    let keys = sealed_keys(Some(&link));
+    std::fs::remove_file(&link).unwrap();
+    let sorted = sort_sealed_keys(Some(&link), keys);
+    forget_in_store(Some(&store), Vec::new(), Vec::new(), &[], sorted);
+    assert!(file.exists() && store.get(&entry).is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The keys that mailboxes and settings are sealed with are told of in the report, and never noted among
+/// the sign-ins: what removes those later would take them too. One kept on purpose is said to be.
+#[test]
+fn a_sealing_key_that_stays_is_told_and_is_no_sign_in() {
+    let mut a = app(&Host::default(), &Store::default());
+    let entries = Entries {
+        keys_left: crate::Stayed { names: vec!["password:a".into()], there: vec!["password:a".into()] },
+        sealing_left: vec![crate::private_settings::STORE_KEY.into()],
+        kept: vec![("mailbox-key:17".into(), Why::KeyNeeded)],
+        ..Entries::default()
+    };
+    let said = a.report_entries(WipeReport::default(), entries, false);
+    assert_eq!(a.ui.remembered_keys, ["password:a"]);
+    let failed = said["failed"].to_string();
+    assert!(failed.contains("password:a") && failed.contains(crate::private_settings::STORE_KEY) && !failed.contains("mailbox-key:17"), "{said}");
+    // What is said of the store as a whole doesn't have the owner delete a key that is needed.
+    assert!(failed.contains("delete them, but keep those with “mailbox-key” in the name"), "{said}");
+    let left = said["left"].to_string();
+    assert!(left.contains("mailbox-key") && left.contains("it was kept"), "{said}");
+}
+
+/// A name that only the sealed settings had was noted when its entry was put there: that the store says
+/// nothing of it, locked as it is, doesn't take it off the list of what may still be there.
+#[test]
+fn a_name_the_settings_noted_is_told_when_the_store_says_nothing() {
+    /// It gives the settings' key, and is locked for the rest.
+    struct HalfLocked(Store);
+    impl SecretStore for HalfLocked {
+        fn get(&self, key: &str) -> Option<String> {
+            self.0.get(key).filter(|_| key == crate::private_settings::STORE_KEY)
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), mailcraft_host::SecretError> {
+            Err(mailcraft_host::SecretError::Refused)
+        }
+        fn delete(&self, _: &str) {}
+        fn remove_found(&self, _: &str) -> Result<bool, mailcraft_host::SecretError> {
+            Err(mailcraft_host::SecretError::Refused)
+        }
+        fn take_trouble(&self) -> Option<crate::StoreTrouble> {
+            Some(crate::StoreTrouble::Locked)
+        }
+    }
+    let store = Store::default();
+    let sealed = sealed_names(&store).sealed;
+    let entries = forget_in_store(Some(&HalfLocked(store)), Vec::new(), Vec::new(), std::slice::from_ref(&sealed), MailboxKeys::default());
+    let name = "password:kit@elsewhere.example".to_string();
+    assert!(entries.keys_left.names.contains(&name) && entries.keys_left.there.contains(&name));
 }

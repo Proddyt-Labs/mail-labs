@@ -123,7 +123,7 @@ fn opening_saving_or_cancelling_existing_app_password_settings_preserves_mail_an
     assert_eq!(mail_before(&a), original);
     assert_eq!(serde_json::to_value(a.session.mailbox.account(id).unwrap()).unwrap(), before);
     assert_eq!(store.get(&key).as_deref(), Some("saved-old-app-password"));
-    assert_eq!(a.passwords.get(&id).map(String::as_str), Some("memory-old-app-password"));
+    assert_eq!(a.passwords.get(&id).map(|s| s.as_str()), Some("memory-old-app-password"));
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn wrong_google_identity_cannot_replace_existing_account_or_credentials() {
     assert_eq!(serde_json::to_value(a.session.mailbox.account(id).unwrap()).unwrap(), before);
     assert_eq!(mail_before(&a), original_mail);
     assert_eq!(store.get(&key).as_deref(), Some("saved-old-app-password"));
-    assert_eq!(a.passwords.get(&id).map(String::as_str), Some("memory-old-app-password"));
+    assert_eq!(a.passwords.get(&id).map(|s| s.as_str()), Some("memory-old-app-password"));
     assert!(!a.tokens.contains_key(&id));
 }
 
@@ -222,7 +222,7 @@ fn cancellation_and_denied_consent_preserve_existing_mail_and_passwords() {
         assert_eq!(serde_json::to_value(a.session.mailbox.account(id).unwrap()).unwrap(), before);
         assert_eq!(mail_before(&a), original_mail);
         assert_eq!(store.get(&key).as_deref(), Some("saved-old-app-password"));
-        assert_eq!(a.passwords.get(&id).map(String::as_str), Some("memory-old-app-password"));
+        assert_eq!(a.passwords.get(&id).map(|s| s.as_str()), Some("memory-old-app-password"));
     }
 }
 
@@ -401,7 +401,7 @@ fn existing_gmail_account_converts_only_after_explicit_same_identity_sign_in() {
     assert!(w.page == Page::SignIn && w.waiting);
     // No changes while Google's page is open, even if the owner has an app password.
     assert!(app.session.mailbox.account(id).unwrap().oauth.is_none());
-    assert_eq!(app.passwords.get(&id).map(String::as_str), Some("existing-app-password"));
+    assert_eq!(app.passwords.get(&id).map(|s| s.as_str()), Some("existing-app-password"));
     app.poll_sign_in();
     w.poll_sign_in(&mut app);
     assert!(w.done);
@@ -422,7 +422,7 @@ fn existing_gmail_account_converts_only_after_explicit_same_identity_sign_in() {
     w.poll_sign_in(&mut app);
     assert!(w.page == Page::Settings && w.error.contains("was not changed"));
     assert!(app.session.mailbox.account(id).unwrap().oauth.is_none());
-    assert_eq!(app.passwords.get(&id).map(String::as_str), Some("existing-app-password"));
+    assert_eq!(app.passwords.get(&id).map(|s| s.as_str()), Some("existing-app-password"));
     assert!(!app.tokens.contains_key(&id));
 
     // Cancellation leaves the old account and password untouched too.
@@ -435,7 +435,7 @@ fn existing_gmail_account_converts_only_after_explicit_same_identity_sign_in() {
     assert!(!w.act(&mut app, Action::Back));
     assert!(w.page == Page::Settings && w.oauth.is_none());
     assert!(app.session.mailbox.account(id).unwrap().oauth.is_none());
-    assert_eq!(app.passwords.get(&id).map(String::as_str), Some("existing-app-password"));
+    assert_eq!(app.passwords.get(&id).map(|s| s.as_str()), Some("existing-app-password"));
 }
 
 #[test]

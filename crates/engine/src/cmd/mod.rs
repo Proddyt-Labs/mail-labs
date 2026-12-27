@@ -10,6 +10,8 @@ mod account_name_tests;
 #[cfg(test)]
 mod account_order_tests;
 #[cfg(test)]
+mod account_zone_tests;
+#[cfg(test)]
 mod after_removal_read_tests;
 #[cfg(test)]
 mod after_removal_tests;
@@ -192,6 +194,8 @@ mod open_conversation_tests;
 mod opened_file_tests;
 #[cfg(test)]
 mod outgoing_own_sign_in_tests;
+#[cfg(test)]
+mod parts_cut_tests;
 mod pasted_pictures;
 #[cfg(test)]
 mod pasted_pictures_tests;
@@ -232,6 +236,8 @@ pub mod rules;
 mod rules_archive_tests;
 #[cfg(test)]
 mod rules_budget_tests;
+#[cfg(test)]
+mod rules_categories_tests;
 #[cfg(test)]
 mod rules_edit_agent_tests;
 #[cfg(test)]
@@ -284,6 +290,9 @@ mod thread_ids;
 pub mod todo;
 #[cfg(test)]
 mod todo_tests;
+mod unmarked_drafts;
+#[cfg(test)]
+mod unmarked_drafts_tests;
 pub mod unsubscribe;
 #[cfg(test)]
 mod unsubscribe_tests;
@@ -637,6 +646,13 @@ pub(crate) fn select_after_removal_unopened(s: &mut Session, before: &[Row], rem
     if !s.sel.messages.iter().any(|id| gone.contains(id)) {
         return false;
     }
+    // Which way: the one chosen, or the way the keyboard was going through the list, read while
+    // the focus is still on the row it came to; below when it had not moved since a click.
+    let heading = s.heading();
+    let way = match s.prefs.after_removal {
+        crate::session::AfterRemoval::Heading => heading.unwrap_or(crate::session::AfterRemoval::Below),
+        chosen => chosen,
+    };
     // Where each removed message is listed, in one pass for a whole folder selected: its first
     // row, its first row under an open conversation, the first row it is one of (#503).
     let mut at: HashMap<Id, [Option<usize>; 3]> = HashMap::new();
@@ -693,9 +709,9 @@ pub(crate) fn select_after_removal_unopened(s: &mut Session, before: &[Row], rem
         Some(_) => now.get(&(r.id, true)).copied(),
         None => r.members.iter().filter(|m| !gone.contains(m)).find_map(|m| copies.get(&(*m, r.copy)).or_else(|| now.get(&(*m, false))).copied()),
     };
-    let next = first.map(|i| match s.prefs.after_removal {
-        crate::session::AfterRemoval::Below => before.iter().skip(i).find_map(listed).and_then(|j| rows.get(j)).or_else(|| rows.last()),
+    let next = first.map(|i| match way {
         crate::session::AfterRemoval::Above => before.iter().take(i).rev().find_map(listed).and_then(|j| rows.get(j)).or_else(|| rows.first()),
+        _ => before.iter().skip(i).find_map(listed).and_then(|j| rows.get(j)).or_else(|| rows.last()),
     });
     if let Some(row) = next.flatten() {
         s.sel.messages = vec![row.id];
@@ -711,6 +727,11 @@ pub(crate) fn select_after_removal_unopened(s: &mut Session, before: &[Row], rem
             s.sel.anchor_row = Some((row.id, row.copy));
         }
         s.keep_selected(&rows);
+        // Delete, Delete goes on the way the keyboard was going; an agent's Delete takes the
+        // owner's heading, as its moves do.
+        if let Some(way) = heading {
+            s.went(way);
+        }
     }
     true
 }
@@ -794,9 +815,22 @@ pub fn message_json(s: &Session, m: &Message) -> Value {
             m.attachments
                 .iter()
                 .enumerate()
-                .map(|(i, a)| json!({"index": i, "name": a.name, "mime": a.mime, "size": a.size(), "inline": !listed.contains(&i)}))
+                .map(|(i, a)| {
+                    let mut v = json!({"index": i, "name": a.name, "mime": a.mime, "size": a.size(), "inline": !listed.contains(&i)});
+                    // An attached message (#3026) is marked, never opened here: `mail.get` with its
+                    // `index` lists its own files, so a read costs the same however many it carries.
+                    if let (Some(o), true) = (v.as_object_mut(), mail::attached::is_attached_message(a)) {
+                        o.insert("attachedMessage".into(), json!(true));
+                    }
+                    v
+                })
                 .collect(),
         );
+        // Parts past what the reader takes of one message (1,000 parts, 20 levels) weren't read:
+        // `attachments` and `body` are what was, not the whole message (#3139).
+        if m.parts_cut {
+            o.insert("partsCut".into(), json!(true));
+        }
         o.insert("conversation".into(), json!(s.mailbox.conversation(m.id)));
     }
     v

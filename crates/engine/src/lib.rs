@@ -66,6 +66,8 @@ mod opening_kind_tests;
 #[cfg(test)]
 mod opening_tests;
 #[cfg(test)]
+mod openpgp_reader_tests;
+#[cfg(test)]
 mod openpgp_signature_tests;
 mod picture_fit;
 pub mod print;
@@ -78,9 +80,17 @@ mod private_keys_fixtures_tests;
 mod private_keys_tests;
 mod rules_due;
 pub mod sample;
+#[cfg(test)]
+mod saved_search_unread_tests;
 pub mod send_warnings;
 pub mod sender_warnings;
 mod session;
+#[cfg(test)]
+mod signed_as_shown_tests;
+#[cfg(test)]
+mod signed_by_gnupg_tests;
+#[cfg(test)]
+mod signed_whole_tests;
 pub mod spelling;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod store;

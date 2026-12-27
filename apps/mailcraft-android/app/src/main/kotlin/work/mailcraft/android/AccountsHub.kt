@@ -93,6 +93,13 @@ internal class AccountsHub(
     /** The spinner is the owner's pull, which ends when its mail is in: no round's end stops it. */
     private val pulling = AtomicBoolean(false)
 
+    /** The owner asked for the round under way: what goes wrong in it is said at its end. */
+    private val askedFor = AtomicBoolean(false)
+
+    /** Whose mail they asked for (null: every account's): only what went wrong with that is said. */
+    @Volatile
+    private var askedAccount: ULong? = null
+
     /** True while a Send/Receive the owner asked for is under way (the pull-to-refresh spinner). */
     val syncing: StateFlow<Boolean> = syncingNow.asStateFlow()
 
@@ -124,11 +131,14 @@ internal class AccountsHub(
         copy = copy,
         retrySave = { saveNow() },
         signedIn = { account, keep, added -> firstSync(account, keep, added) },
+        tryAgain = { syncNow(it) },
     )
 
     /** The accounts as the window has them now. */
     fun showing(accounts: List<AccountItem>) {
+        if (accounts == shown) return
         shown = accounts
+        controller.accountsShown(accounts)
     }
 
     /**
@@ -148,6 +158,10 @@ internal class AccountsHub(
         if (!syncingNow.compareAndSet(expect = false, update = true)) return
         notice.value = null
         pulling.set(owner)
+        if (owner) {
+            askedAccount = account
+            askedFor.set(true)
+        }
         scope.launch {
             val answer = try {
                 // (The app's round waits for every hold kept to be said again, as the background's
@@ -171,7 +185,10 @@ internal class AccountsHub(
             }
             if (owner) {
                 pulling.set(false)
-                if (!answer.started) notice.value = answer.message.ifEmpty { null }
+                if (!answer.started) {
+                    askedFor.set(false)
+                    notice.value = answer.message.ifEmpty { null }
+                }
                 syncingNow.value = false
                 startFollowUp()
             } else if (!answer.started) {
@@ -206,6 +223,17 @@ internal class AccountsHub(
     /** Starts the first sync that waits, once no round the owner asked for is under way. */
     private fun startFollowUp() {
         if (!syncingNow.value && followUp.getAndSet(false)) start(owner = false)
+    }
+
+    /**
+     * A round is over: the accounts' page says what went wrong, and so does the list when the owner
+     * asked for it. One called off ([finished] is false) while the owner's pull is under way isn't
+     * that pull's: the core goes on with it, and it is the next round's end that says how it went.
+     */
+    private suspend fun roundOver(finished: Boolean) {
+        val asked = (finished || !pulling.get()) && askedFor.getAndSet(false)
+        val problem = controller.readSyncState(askedAccount.takeIf { asked })
+        if (asked && problem != null) notice.value = problem
     }
 
     /** The owner has read why Send/Receive didn't start. */
@@ -259,9 +287,12 @@ internal class AccountsHub(
             is Event.SignInNeeded -> controller.signInNeeded(event.account)
             // (Synchronisation and every other change: what the window shows is read again.)
             is Event.RevChanged -> reloads.update { it + 1 }
-            is Event.SyncFinished -> if (!pulling.get()) {
-                syncingNow.value = false
-                startFollowUp()
+            is Event.SyncFinished -> {
+                if (!pulling.get()) {
+                    syncingNow.value = false
+                    startFollowUp()
+                }
+                scope.launch { roundOver(event.finished) }
             }
             is Event.SaveFailed -> if (!savingOff) {
                 controller.setSaveFailed(true)

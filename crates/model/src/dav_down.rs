@@ -39,6 +39,21 @@ pub const MAX_KNOWN: usize = MAX_RESOURCES;
 /// Most bytes of event text (titles, places, notes, people, categories, addresses) an account's
 /// calendars from its server hold here, all together: what is over is not taken in, and said.
 pub const MAX_ACCOUNT_TEXT: usize = 64 * 1024 * 1024;
+/// Longest line (a title, a place, a name, a category) kept of a server's event, and most
+/// categories: as for a subscribed calendar.
+pub const MAX_LINE: usize = 500;
+pub const MAX_CATEGORIES: usize = 50;
+
+/// Whether `event`'s categories may be only the first of those its calendar server has.
+pub fn categories_cut(event: &crate::Event) -> bool {
+    event.categories_cut || event.categories.len() >= MAX_CATEGORIES || event.categories.iter().any(|c| line_cut(c))
+}
+
+/// Whether [`mailcraft_names::incoming`] may have cut `text` to [`MAX_LINE`]: it stops one
+/// character short rather than end with a space or a joiner.
+pub fn line_cut(text: &str) -> bool {
+    text.chars().count() >= MAX_LINE.saturating_sub(1)
+}
 
 /// Which collection to ask what, as the engine says it: the state kept at the last complete read,
 /// and what is here already (so that a read, or a read that goes on after one that stopped short,

@@ -266,5 +266,5 @@ fn an_outgoing_password_nobody_checked_is_not_remembered_yet() {
     let app = h.state();
     let account = app.session.mailbox.accounts.iter().find(|a| a.email == "noor@lumen.example").unwrap();
     assert_eq!(kept.get(&MailApp::secret_key("smtp", account)), None);
-    assert_eq!(app.outgoing_passwords.get(&account.id).map(String::as_str), Some("relay-secret"));
+    assert_eq!(app.outgoing_passwords.get(&account.id).map(|s| s.as_str()), Some("relay-secret"));
 }

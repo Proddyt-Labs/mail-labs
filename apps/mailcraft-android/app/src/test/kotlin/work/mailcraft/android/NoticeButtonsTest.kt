@@ -12,10 +12,28 @@ import uniffi.mailcraft_mobile.NotifiedMessage
 /** The buttons of a new-mail notification: the owner's choice, what each runs, and what an intent may ask. */
 class NoticeButtonsTest {
     @Test
-    fun deleteReplyAndArchiveByDefault() {
-        assertEquals(listOf(NoticeButton.Delete, NoticeButton.Reply, NoticeButton.Archive), NoticeButtons().chosen)
+    fun replyDeleteAndArchiveByDefault() {
+        assertEquals(listOf(NoticeButton.Reply, NoticeButton.Delete, NoticeButton.Archive), NoticeButtons().chosen)
         // Nothing kept yet, or a store that can't be read, is the default.
         assertEquals(NoticeButtons(), NoticeButtons.fromCodes(null))
+        // An order the owner chose is kept, the earlier default's too.
+        assertEquals("delete,reply,archive", NoticeButtons.fromCodes("delete,reply,archive").codes)
+    }
+
+    @Test
+    fun onlyReplyHasAndroidUnlockFirstAsThatClosesTheShade() {
+        assertEquals(listOf(NoticeButton.Reply), NoticeButton.entries.filter { it.unlocksFirst })
+    }
+
+    @Test
+    fun noButtonChangesTheMailWhileThePhoneIsLockedOrMayBe() {
+        NoticeButton.entries.map { NoticeAsk(it, 9uL, 3uL) }.forEach { ask ->
+            assertNull(noticeTriage(ask, deviceLocked = true))
+            assertNull(noticeTriage(ask, deviceLocked = null))
+            val done = noticeTriage(ask, deviceLocked = false)
+            assertEquals(ask.button.triage()?.command(), done?.command())
+            assertEquals(ask.button.triage()?.params(listOf(9uL)), done?.params(listOf(9uL)))
+        }
     }
 
     @Test
@@ -82,22 +100,16 @@ class NoticeButtonsTest {
     }
 }
 
-/** What a notification says once its button was pressed: a short word, nothing of the message. */
+/** What a notification says once its button was pressed: nothing when it worked, else a short word. */
 class NoticeConfirmationTest {
-    private fun said(button: NoticeButton, outcome: NoticeOutcome) = noticeConfirmation(button, outcome, EnglishTexts)
-
     @Test
-    fun eachButtonSaysWhatItDid() {
-        assertEquals("1 message deleted", said(NoticeButton.Delete, NoticeOutcome.Done))
-        assertEquals("1 message archived", said(NoticeButton.Archive, NoticeOutcome.Done))
-        assertEquals("1 message moved to Junk", said(NoticeButton.Junk, NoticeOutcome.Done))
-        assertEquals("Marked as read", said(NoticeButton.MarkRead, NoticeOutcome.Done))
-        assertEquals("Flagged", said(NoticeButton.Flag, NoticeOutcome.Done))
+    fun aButtonThatWorkedLeavesNoWordSoItsNotificationGoes() {
+        assertNull(noticeConfirmation(NoticeOutcome.Done, EnglishTexts))
     }
 
     @Test
     fun aMessageMovedOrAFailureIsSaidInstead() {
-        assertEquals("The message was moved or deleted already", said(NoticeButton.Delete, NoticeOutcome.Moved))
-        assertEquals("That did not work.", said(NoticeButton.Archive, NoticeOutcome.Failed))
+        assertEquals("The message was moved or deleted already", noticeConfirmation(NoticeOutcome.Moved, EnglishTexts))
+        assertEquals("That did not work.", noticeConfirmation(NoticeOutcome.Failed, EnglishTexts))
     }
 }

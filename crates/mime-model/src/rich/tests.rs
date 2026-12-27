@@ -196,13 +196,13 @@ fn white_space_is_kept_as_typed() {
 #[test]
 fn a_document_has_the_text_and_what_goes_below() {
     let t = RichText::from_plain("\n\nThanks!\n\n");
-    let doc = to_html_document(&t, Some("<div id=\"x\">quoted</div>"));
+    let doc = document(&to_html(&t), Some("<div id=\"x\">quoted</div>"));
     assert!(doc.starts_with("<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>\r\n<div><br></div>"));
     assert!(doc.ends_with("<div id=\"x\">quoted</div>\r\n</body></html>\r\n"));
     // Blank lines at the edges come back too.
-    let own = to_html_document(&t, None);
+    let own = document(&to_html(&t), None);
     assert_eq!(from_html(&own), t);
-    assert_eq!(from_html(&to_html_document(&RichText::from_plain("\n\n"), None)).text(), "\n\n");
+    assert_eq!(from_html(&document(&to_html(&RichText::from_plain("\n\n")), None)).text(), "\n\n");
     assert_eq!(from_html(""), RichText::new());
 }
 
@@ -321,7 +321,7 @@ fn an_empty_paragraph_is_written_bare_whatever_its_alignment_so_a_blank_lines_al
         "<div><br></div>\r\n<div style=\"text-align:center\">Avery</div>\r\n<div><br></div>\r\n<div style=\"text-align:right\">Lumen</div>\r\n<div><br></div>\r\n"
     );
     // The blank lines come back, left; the lines with text as they were.
-    let back = from_html(&to_html_document(&t, None));
+    let back = from_html(&document(&to_html(&t), None));
     assert_eq!(back.text(), "\nAvery\n\nLumen\n");
     assert_eq!(aligns(&back), [Align::Left, Align::Center, Align::Left, Align::Right, Align::Left]);
 }
@@ -352,7 +352,7 @@ fn nested_lists_are_lists_in_items_and_come_back_at_their_levels() {
     let ul = "<ul style=\"margin-top:0;margin-bottom:0\">";
     assert_eq!(html, format!("{ol}<li>a\r\n{ul}<li>a1\r\n{ul}{ul}<li>deep</li>\r\n</ul></ul></li></ul></li><li>b</li>\r\n</ol><div>end</div>\r\n"));
     assert_in_set(&html);
-    assert_eq!(from_html(&to_html_document(&t, None)), t);
+    assert_eq!(from_html(&document(&to_html(&t), None)), t);
     // What Outlook, Word and the web's editors paste: lists in items, a level per list, as deep
     // as the model goes.
     let pasted = from_html(
@@ -374,7 +374,7 @@ fn an_indented_paragraph_is_a_left_margin_and_comes_back_at_its_level() {
     assert!(html.starts_with(&format!("{step}<div>in</div></div>\r\n{step}{step}<div>further</div></div></div>\r\n")), "{html}");
     assert!(html.ends_with("<div>back</div>\r\n"), "{html}");
     assert_in_set(&html);
-    assert_eq!(from_html(&to_html_document(&t, None)), t);
+    assert_eq!(from_html(&document(&to_html(&t), None)), t);
     let levels = |html: &str| from_html(html).paragraphs().iter().map(|p| p.level).collect::<Vec<_>>();
     assert_eq!(levels("<div style=\"padding-left:12px\">a</div><div style=\"margin-left:.5in\">b</div>"), [0, 1]);
 }
@@ -397,7 +397,7 @@ fn an_indented_aligned_paragraph_keeps_its_indent_and_its_alignment() {
         "{html}"
     );
     assert_in_set(&html);
-    assert_eq!(from_html(&to_html_document(&t, None)), t);
+    assert_eq!(from_html(&document(&to_html(&t), None)), t);
     let back = from_html("<div style=\"margin-left:40px\"><div style=\"margin-left:40px;text-align:right\">a</div></div>");
     assert_eq!(back.paragraphs().iter().map(|p| (p.level, p.align)).collect::<Vec<_>>(), [(2, Align::Right)]);
 }
@@ -498,7 +498,7 @@ proptest! {
         let t = from_html(&html);
         assert_clean(&t);
         assert_in_set(&to_html(&t));
-        assert_in_set(&to_html_document(&t, None).replace("<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>", "").replace("</body></html>", ""));
+        assert_in_set(&document(&to_html(&t), None).replace("<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>", "").replace("</body></html>", ""));
     }
 
     /// Bytes that aren't HTML at all, too.
@@ -518,7 +518,7 @@ proptest! {
     /// What is written comes back as it was.
     #[test]
     fn the_set_survives_the_trip(t in arb_exact()) {
-        prop_assert_eq!(from_html(&to_html_document(&t, None)), t);
+        prop_assert_eq!(from_html(&document(&to_html(&t), None)), t);
     }
 
     /// However hostile the text and the subject, a message written from them has no header
@@ -529,7 +529,7 @@ proptest! {
             subject,
             from: mailcraft_model::Address::new("Ada", "ada@example.org"),
             to: vec![mailcraft_model::Address::new("Bob\r\nBcc: x@example.org", "bob@example.org")],
-            body: mailcraft_model::Body { text: t.to_plain(), html: Some(to_html_document(&t, None)) },
+            body: mailcraft_model::Body { text: t.to_plain(), html: Some(document(&to_html(&t), None)) },
             ..Default::default()
         };
         let bytes = crate::write(&m, &crate::WriteOptions::default());
@@ -548,7 +548,7 @@ proptest! {
         }
         // And the body comes back as it was sent.
         let back = crate::parse(&bytes);
-        prop_assert_eq!(back.body.html.as_deref().map(from_html), Some(from_html(&to_html_document(&t, None))));
+        prop_assert_eq!(back.body.html.as_deref().map(from_html), Some(from_html(&document(&to_html(&t), None))));
     }
 }
 

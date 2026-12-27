@@ -60,17 +60,19 @@ internal class MailListActions(
     val onOpen: (InboxRow) -> Unit = {},
     /** Reply to a message (continue it, in Drafts), from the row's actions. */
     val onReply: (InboxRow) -> Unit = {},
+    /** The owner answered whether to delete for good. */
+    val onAnswer: (DeleteQuestion, Boolean) -> Unit = { _, _ -> },
 ) {
     /** These actions with a tap on a row doing [open]. */
     fun withOpen(open: (InboxRow) -> Unit) = MailListActions(
         onSearch, onEverywhere, onFilter, onConversations, onSplit, onRefresh, onRange, onTriage, onUndo,
-        onNoticeShown, open, onReply,
+        onNoticeShown, open, onReply, onAnswer,
     )
 
     /** These actions with Reply on a row doing [reply]. */
     fun withReply(reply: (InboxRow) -> Unit) = MailListActions(
         onSearch, onEverywhere, onFilter, onConversations, onSplit, onRefresh, onRange, onTriage, onUndo,
-        onNoticeShown, onOpen, reply,
+        onNoticeShown, onOpen, reply, onAnswer,
     )
 
     companion object {
@@ -105,6 +107,7 @@ internal fun MailListScreen(
     val query = ui.query
     val snackbar = remember { SnackbarHostState() }
     NoticeEffect(texts, ui.notice, snackbar, actions)
+    ui.question?.let { asked -> DeleteForGood(texts, asked) { yes -> actions.onAnswer(asked, yes) } }
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
             if (query != null) {
@@ -145,7 +148,7 @@ private fun ListBody(context: MailListContext, ui: MailListUi, actions: MailList
         when {
             ui.load == LoadState.Failed -> PullableLine(texts.t("The mailbox could not be read."))
             ui.snapshot.total == 0 ->
-                PullableLine(if (ui.query?.narrowed == true) texts.t("No messages match.") else texts.t("No messages."))
+                PullableLine(emptyListText(texts, context.accounts, ui.query))
             else -> Rows(context, ui, actions)
         }
     }
@@ -188,6 +191,16 @@ private fun Rows(context: MailListContext, ui: MailListUi, actions: MailListActi
                 RowPlaceholder()
             } else {
                 ListedRow(context, row, actions, markers[row.account]) { menuFor = row }
+            }
+        }
+        if (visibleQuery?.moreOnServer(context.accounts) == true) {
+            item(key = "more-on-server") {
+                Text(
+                    moreOnServerText(context.texts),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(Gutter),
+                )
             }
         }
     }

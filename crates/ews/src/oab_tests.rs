@@ -6,15 +6,15 @@ use std::sync::atomic::AtomicBool;
 
 use mailcraft_model::sync::DirectoryKind;
 
-use crate::http::HttpResponse;
+use crate::http::{HttpExchange, HttpRequest, HttpResponse};
 use crate::oab::{
     FullFile, MAX_FILE, MAX_KEPT_BYTES, MAX_UNPACKED, MAX_VALUES, OabError, address_list, address_list_within, fetch, file_failure, full_file,
-    judged, oab_url, origin,
+    judged, oab_url, oab_url_here, origin,
 };
 use crate::standin::{AUTHORIZATION, StandIn, block_on};
 use crate::standin_directory::Person;
 use crate::standin_oab::{FILE, PATH};
-use crate::{Error, Secret};
+use crate::{Error, Secret, TransportError};
 
 const URL: &str = "https://exchange.example/EWS/Exchange.asmx";
 const ME: &str = "me@example.org";
@@ -101,20 +101,124 @@ fn an_answer_longer_than_its_cap_is_refused_whatever_the_transport_read() {
 #[test]
 fn a_file_found_too_large_after_the_request_is_too_large() {
     assert!(matches!(file_failure(Error::TooLarge), OabError::TooLarge));
-    assert!(matches!(file_failure(Error::Unauthorized), OabError::Ews(Error::Unauthorized)));
+    assert!(matches!(file_failure(Error::Forbidden), OabError::Ews(Error::Forbidden)));
     let answer = HttpResponse::new(200, vec![b' '; MAX_FILE + 1]);
     assert!(matches!(judged(&answer, MAX_FILE).map_err(file_failure), Err(OabError::TooLarge)));
 }
 
-#[test]
-fn an_address_book_published_elsewhere_is_not_asked_for() {
+/// The stand-in, which answers for any host, held to the account's own server.
+struct OwnServer<'a>(&'a StandIn);
+
+impl HttpExchange for OwnServer<'_> {
+    fn exchange(&self, request: &HttpRequest) -> impl Future<Output = Result<HttpResponse, TransportError>> {
+        assert_eq!(origin(request.url()), origin(URL), "only the account's own server is asked");
+        self.0.exchange(request)
+    }
+}
+
+/// An organisation whose answer names its address book under another host; it is on this one too
+/// when `here_too`.
+fn elsewhere(here_too: bool) -> StandIn {
     let standin = organisation();
-    standin.state().oab.elsewhere = Some("https://elsewhere.example".into());
+    standin.state().oab.elsewhere = Some("https://srv01.example".into());
+    standin.state().oab.here_too = here_too;
+    standin
+}
+
+#[test]
+fn an_address_book_published_under_another_name_is_asked_for_on_the_accounts_own_server() {
+    let standin = elsewhere(true);
+    let list = block_on(fetch(&OwnServer(&standin), URL, ME, &Secret::new(AUTHORIZATION), &AtomicBool::new(false), None)).unwrap().unwrap().unwrap();
+    assert!(!list.people.is_empty());
+    assert_eq!(operations(&standin), ["Autodiscover", "oab.xml", "OAB file"]);
+}
+
+/// It is asked for once, on the account's own server, where there is none.
+#[test]
+fn an_address_book_published_elsewhere_alone_is_none() {
+    let standin = elsewhere(false);
     assert!(matches!(
-        block_on(fetch(&standin, URL, ME, &Secret::new(AUTHORIZATION), &AtomicBool::new(false), None)).unwrap(),
+        block_on(fetch(&OwnServer(&standin), URL, ME, &Secret::new(AUTHORIZATION), &AtomicBool::new(false), None)).unwrap(),
         Err(OabError::NotPublished)
     ));
-    assert_eq!(operations(&standin), ["Autodiscover"]);
+    assert_eq!(operations(&standin), ["Autodiscover", "OAB"]);
+}
+
+/// Autodiscover has just taken the sign-in: a 401 after that, whether the address book was named
+/// here or under another host, is about the address book, never the password.
+#[test]
+fn a_refusal_after_the_sign_in_was_taken_is_not_the_passwords() {
+    for (standin, what) in [(elsewhere(true), "OAB file"), (organisation(), "OAB file"), (organisation(), "oab.xml")] {
+        standin.state().oab.refuse = Some((what, 401));
+        let result = block_on(fetch(&OwnServer(&standin), URL, ME, &Secret::new(AUTHORIZATION), &AtomicBool::new(false), None)).unwrap();
+        assert!(matches!(result, Err(OabError::Refused)), "{what}: {result:?}");
+    }
+}
+
+/// A server that has none at the path, or won't show it, publishes none; one that couldn't answer
+/// just then is asked again soon, as after any failure.
+#[test]
+fn a_passing_failure_at_the_path_does_not_say_there_is_none() {
+    for (status, none) in
+        [(400, true), (401, true), (403, true), (404, true), (410, true), (408, false), (425, false), (429, false), (500, false), (503, false)]
+    {
+        let standin = elsewhere(true);
+        standin.state().oab.refuse = Some(("oab.xml", status));
+        let result = block_on(fetch(&OwnServer(&standin), URL, ME, &Secret::new(AUTHORIZATION), &AtomicBool::new(false), None)).unwrap();
+        let expected = match result {
+            Err(OabError::NotPublished) => none,
+            Err(OabError::Ews(Error::Status(_) | Error::Busy { .. })) => !none,
+            _ => false,
+        };
+        assert!(expected, "{status}: {result:?}");
+    }
+}
+
+/// An address no request can go to is passed over for the next one, on either host.
+#[test]
+fn an_address_no_request_can_go_to_is_passed_over() {
+    let two = |host: &str, first: &str| {
+        format!(
+            "<Autodiscover xmlns=\"http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006\">\
+             <Response xmlns=\"http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a\"><Account>\
+             <Protocol><OABUrl>https://{host}/{first}/</OABUrl></Protocol>\
+             <Protocol><OABUrl>https://{host}/OAB/b/</OABUrl></Protocol></Account></Response></Autodiscover>"
+        )
+    };
+    // (The second is short enough itself, and too long with the account's host and `oab.xml`.)
+    for first in ["OAB/\u{f6}".to_owned(), format!("{}a", "a/".repeat(1008))] {
+        assert_eq!(oab_url_here(two("srv01.example", &first).as_bytes(), URL).unwrap().as_deref(), Some("https://exchange.example/OAB/b/"));
+        assert_eq!(oab_url(two("exchange.example", &first).as_bytes(), URL).unwrap().as_deref(), Some("https://exchange.example/OAB/b/"));
+    }
+}
+
+/// Whatever name the answer gives, only its path is used, on the account's own server.
+#[test]
+fn another_name_gives_its_path_alone() {
+    let answer = |url: &str| {
+        format!(
+            "<Autodiscover xmlns=\"http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006\">\
+             <Response xmlns=\"http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a\"><Account>\
+             <Protocol><OABUrl>{url}</OABUrl></Protocol></Account></Response></Autodiscover>"
+        )
+    };
+    let here = |url: &str| oab_url_here(answer(url).as_bytes(), URL).unwrap();
+    assert_eq!(here("https://srv01.example/OAB/x").as_deref(), Some("https://exchange.example/OAB/x/"));
+    assert_eq!(here("HTTPS://srv01.example/OAB/x/").as_deref(), Some("https://exchange.example/OAB/x/"));
+    assert_eq!(here("https://srv01.example:444/OAB/x/").as_deref(), Some("https://exchange.example/OAB/x/"));
+    for none in [
+        "http://srv01.example/OAB/x/",
+        "https://user@srv01.example/OAB/x/",
+        "https://srv01.example/OAB/?x=1",
+        "https://srv01.example",
+        "https://srv01.example//other.example/x/",
+        "https://srv01.example/OAB/../EWS/",
+        "https://srv01.example/OAB/%2e%2e/EWS/",
+        "/OAB/x/",
+        "",
+    ] {
+        assert_eq!(here(none), None, "{none}");
+    }
 }
 
 #[test]

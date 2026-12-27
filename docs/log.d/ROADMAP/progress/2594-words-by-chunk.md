@@ -1,1 +1,0 @@
-| 2026-12-18 | #2594: bringing the word index in step before a search looks only into the chunks of mail changed since the index last held all of theirs: 31 ms to 0.15 ms after one change in 212,000 messages, the index left as a look at every message leaves it |

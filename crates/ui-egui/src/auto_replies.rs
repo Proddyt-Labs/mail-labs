@@ -78,7 +78,7 @@ pub struct EwsAutoRepliesJob {
     pub request: EwsAutoRepliesRequest,
     /// The account's password, as for a run ([`crate::ews_mail::EwsJob::secret`]): it goes only
     /// to the request's server.
-    pub secret: String,
+    pub secret: mailcraft_model::secret::Secret,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -208,7 +208,7 @@ impl MailApp {
     /// The refresh token a job for `account` is given.
     fn auto_replies_refresh(&self, account: &Account) -> String {
         let kept = self.tokens.get(&account.id).map(|t| t.refresh.clone()).filter(|r| !r.is_empty());
-        kept.or_else(|| self.remembered("refresh", account.id)).unwrap_or_default()
+        kept.or_else(|| self.remembered("refresh", account.id)).unwrap_or_default().to_string()
     }
 
     /// Read every account's automatic replies when they are due, and start a change the owner
@@ -219,7 +219,7 @@ impl MailApp {
         self.auto_replies_ask_tick();
         let facts = RepliesFacts { reachable: self.auto_replies_hosted(), running: self.auto_replies.rx.is_some(), busy: self.job_busy() };
         let tokens = &self.tokens;
-        let look = self.session.auto_replies_due(&facts, |account| tokens.get(&account).map(|t| t.refresh.clone()), now);
+        let look = self.session.auto_replies_due(&facts, |account| tokens.get(&account).map(|t| t.refresh.to_string()), now);
         if look.dropped {
             // Nothing goes up later that the owner asked for before working offline.
             self.status(Unchanged::Offline.said());
@@ -259,6 +259,7 @@ impl MailApp {
         let job = AutoRepliesJob { account: owner, oauth: self.effective_oauth(oauth), refresh, change: change.clone(), cancel: Default::default() };
         let Some(host) = self.services.graph_auto_replies.as_ref() else { return false };
         self.auto_replies.rx = Some((account, change, given, host(job)));
+        self.note_job_sign_in(crate::jobs::JobKind::AutoReplies, account);
         self.session.auto_replies_started(account, now);
         if changing {
             self.session.sync_status = tl!("Changing your automatic replies…").to_string();
@@ -286,9 +287,10 @@ impl MailApp {
             }
         };
         let changing = change.is_some();
-        let job = EwsAutoRepliesJob { request, secret: secret.clone(), cancel: Default::default() };
+        let job = EwsAutoRepliesJob { request, secret: secret.clone().into(), cancel: Default::default() };
         let Some(host) = self.services.ews_auto_replies.as_ref() else { return false };
         self.auto_replies.rx = Some((account, change, 0, host(job)));
+        self.note_job_sign_in(crate::jobs::JobKind::AutoReplies, account);
         self.auto_replies.used = Some(secret);
         self.session.auto_replies_started(account, now);
         if changing {
@@ -357,7 +359,7 @@ impl MailApp {
         self.auto_replies_forget_if_replaced();
         let Some((account, change, given, rx)) = &self.auto_replies.rx else { return };
         let (account, given) = (*account, *given);
-        let result = match rx.try_recv() {
+        let mut result = match rx.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -375,6 +377,11 @@ impl MailApp {
         }
         if change.is_some() {
             self.session.sync_status.clear();
+        }
+        // Only for the sign-in the job was started with (GHSA-m8gv-9w82-whgj): else the tokens go
+        // before anything looks at them, so that no renewal is counted that wasn't kept.
+        if !self.job_sign_in_held(crate::jobs::JobKind::AutoReplies, account) {
+            result.tokens = None;
         }
         if let Some(tokens) = &result.tokens
             && !tokens.refresh.is_empty()

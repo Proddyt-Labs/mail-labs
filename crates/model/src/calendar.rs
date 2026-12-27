@@ -773,6 +773,11 @@ pub struct Event {
     pub show_as: ShowAs,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<String>,
+    /// It had only the first of its calendar server's categories
+    /// ([`crate::dav_down::categories_cut`]) when the list was changed here: how many it has
+    /// no longer tells that the server has more.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub categories_cut: bool,
     pub private: bool,
     pub cancelled: bool,
     /// Set for an event that an account's server keeps: it is a copy of the server's, and what

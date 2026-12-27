@@ -1,27 +1,30 @@
+# Only GitHub Actions get update pull requests, all in one group: Dependabot sends no alerts for
+# actions pinned by SHA. Cargo's are off (limit 0): alerts cover crates, and updates are made by hand.
+#
 # Dependabot keeps the pinned GitHub Actions current: every third-party `uses:` in
 # .github/workflows is a full commit SHA with its tag as a comment, and Dependabot moves both.
-# It also proposes updates to the Rust crates (the workspace lock and the fuzz targets' own lock),
-# so a fix for an advisory arrives as a pull request that CI (cargo-deny included) and a reviewer
-# see; CODEOWNERS asks the owners to review every Cargo.lock change.
 version: 2
 updates:
   - package-ecosystem: github-actions
+    open-pull-requests-limit: 1
     directory: /
     schedule:
       interval: weekly
     # A new release waits a week before it is proposed, so a compromised one has time to be noticed.
     cooldown:
       default-days: 7
-    # The shared craft-common-actions workflows (windows-arm64, freebsd, packaging-lint) get a pull
-    # request of their own: they run with this repository's token, so a person reads what changed
-    # upstream before it is merged, not inside a grouped bump.
+    # The shared craft-common-actions workflows (windows-arm64, freebsd, packaging-lint) are moved by
+    # hand, in a pull request of their own: they run with this repository's token, so a person reads
+    # what changed upstream before it is merged, not inside a grouped bump.
+    ignore:
+      - dependency-name: "storytold/craft-common-actions*"
     groups:
       actions:
         patterns: ["*"]
-        exclude-patterns: ["storytold/craft-common-actions"]
     commit-message:
       prefix: "ci"
   - package-ecosystem: cargo
+    open-pull-requests-limit: 0
     directory: /
     schedule:
       interval: weekly
@@ -49,6 +52,7 @@ updates:
     commit-message:
       prefix: "deps"
   - package-ecosystem: cargo
+    open-pull-requests-limit: 0
     directory: /fuzz
     schedule:
       interval: weekly

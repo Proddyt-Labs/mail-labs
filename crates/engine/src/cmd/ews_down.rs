@@ -22,7 +22,7 @@
 //! sync state that goes on from it, so that the mailbox file never holds a page without its state
 //! nor a state past what it has. The folder list is a delta: the folders created or updated, and
 //! those deleted; read afresh it is every folder, and a folder it lacks is gone, as a complete
-//! listing says ([`super::graph_mail::take_listing`]).
+//! listing says ([`super::graph_mail::take_listing`]), but for one that it has another folder in.
 
 use std::collections::{HashMap, HashSet};
 
@@ -219,6 +219,30 @@ fn parents_first(folders: &mut [GraphFolder]) {
     folders.sort_by_key(|f| depths.get(&f.id).copied().unwrap_or(0));
 }
 
+/// No folder may lie in itself by way of others: taken in so, one of them would go up as moved, which nobody asked
+/// for (#3189). Of those that do, one goes to the top: a standard folder, such as the Inbox, as in another one it is an
+/// ordinary folder once the mailbox is opened again (`standard`: the server's ids of those here); else the first that
+/// the list didn't bring (from `brought` on: its place is only what was known here), else the first.
+fn none_in_itself(folders: &mut [GraphFolder], brought: usize, standard: &HashSet<&str>) {
+    let at: HashMap<&str, usize> = folders.iter().enumerate().map(|(n, f)| (f.id.as_str(), n)).collect();
+    let up: Vec<Option<usize>> = folders.iter().map(|f| at.get(f.parent.as_str()).copied()).collect();
+    // (From which folder the way up first came by each: none is gone over twice, however deep they lie.)
+    let mut passed: Vec<Option<usize>> = vec![None; folders.len()];
+    let ordinary = |f: &GraphFolder| f.kind == FolderKind::Custom && !standard.contains(f.id.as_str());
+    for start in 0..folders.len() {
+        let mut next = Some(start);
+        while let Some(n) = next.filter(|n| passed[*n].is_none()) {
+            (passed[n], next) = (Some(start), up[n]);
+        }
+        // (Back at one on this same way.)
+        let Some(met) = next.filter(|n| passed[*n] == Some(start)) else { continue };
+        let round = std::iter::successors(Some(met), |n| up[*n].filter(|n| *n != met));
+        if let Some(top) = round.min_by_key(|n| (ordinary(&folders[*n]), *n < brought, *n)) {
+            folders[top].parent.clear();
+        }
+    }
+}
+
 /// What taking in a run's folder list did, beyond the folders themselves.
 pub(crate) struct FoldersTaken {
     /// How many folders went.
@@ -262,23 +286,43 @@ pub(crate) fn take_folders(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDelt
     let missing = !deltas.afresh && own.iter().any(|id| !have(id) && !deltas.deleted.contains(id));
     let lost = queued || missing;
     super::graph_mail::drop_own_deletes(mb, account, &own);
-    let mut folders: Vec<GraphFolder> = deltas.changed.clone();
+    // (Of a folder brought twice, as one moved while the list was read, the last counts. One said to be deleted
+    // too stays: a delta may say that it was deleted and then made again, and a read afresh has only the server's
+    // Outbox in both, while it holds mail.)
+    let mut named: HashSet<&str> = HashSet::new();
+    let mut folders: Vec<GraphFolder> = deltas.changed.iter().rev().filter(|f| named.insert(&f.id)).cloned().collect();
+    folders.reverse();
+    let brought = folders.len();
+    named.extend(deltas.deleted.iter().map(String::as_str));
     // What isn't in the list stays as it is: all of it after a delta, or after a read afresh past
-    // a mail folder that couldn't be read nor where it lies; after one past folders that lie in
+    // a mail folder that couldn't be read nor where it lies, or whose list wasn't whole (#3189);
+    // after one past folders that lie in
     // known places, what lies directly in those places, for it may be one of them (#1108). (A
     // place this account doesn't have is the top here, where such a folder is kept.)
     let keep_all = !deltas.afresh || deltas.unreadable_anywhere;
     let places: HashSet<&str> =
         deltas.unreadable_in.iter().map(|p| if mb.folder_by_server(account, p).is_some() { p.as_str() } else { "" }).collect();
-    if keep_all || !places.is_empty() {
-        let named: HashSet<&str> = deltas.changed.iter().map(|f| f.id.as_str()).chain(deltas.deleted.iter().map(String::as_str)).collect();
+    // So does one that the list leaves out but names as the place of another, or has as a mail folder that
+    // couldn't be read, for the server has it then, and so do those that it lies in here (#3189).
+    let above: HashMap<&str, &str> =
+        mb.folders.iter().filter(|f| f.account == account).filter_map(|f| f.server.as_ref()).map(|s| (s.id.as_str(), s.parent.as_str())).collect();
+    let mut held: HashSet<&str> = HashSet::new();
+    for mut at in deltas.named_only.iter().map(String::as_str) {
+        while !named.contains(at)
+            && let Some(up) = above.get(at)
+            && held.insert(at)
+        {
+            at = up;
+        }
+    }
+    if keep_all || !places.is_empty() || !held.is_empty() {
         let stubs: Vec<GraphFolder> = mb
             .folders
             .iter()
             .filter(|f| f.account == account)
             .filter_map(|f| f.server.as_ref().map(|server| (f.kind, server)))
             .filter(|(_, server)| !named.contains(server.id.as_str()))
-            .filter(|(_, server)| keep_all || places.contains(server.parent.as_str()))
+            .filter(|(_, server)| keep_all || places.contains(server.parent.as_str()) || held.contains(server.id.as_str()))
             .map(|(kind, server)| GraphFolder {
                 id: server.id.clone(),
                 parent: server.parent.clone(),
@@ -289,9 +333,17 @@ pub(crate) fn take_folders(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDelt
             .collect();
         folders.extend(stubs);
     }
+    // (A folder in one that goes is at the top here; still said to lie in that one, it would go up as moved.)
+    let listed: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
     for f in &mut folders {
         f.well_known |= own.contains(&f.id);
+        if !listed.contains(&f.parent) {
+            f.parent.clear();
+        }
     }
+    // (What is one here counts too: a list has the Archive as an ordinary folder.)
+    let standard = mb.folders.iter().filter(|f| f.account == account && f.kind != FolderKind::Custom).filter_map(|f| f.server.as_ref());
+    none_in_itself(&mut folders, brought, &standard.map(|server| server.id.as_str()).collect());
     parents_first(&mut folders);
     let listing = FolderListing { folders, complete: true };
     let removed = super::jmap_down::keep_what_is_only_here(mb, account, &listing);
@@ -502,6 +554,32 @@ pub(crate) fn take_page(mb: &mut Mailbox, index: &mut ServerIndex, account: Id, 
         s.counts = None;
     }
     true
+}
+
+/// Whether `page` can bring no more than a newer sync state for a folder that has been read to its
+/// end: it carries nothing, and nothing comes after it. An Exchange server gives a new state with
+/// every answer, also when nothing changed, and goes on answering for the older ones. So the new
+/// one is no reason to write the mailbox: it is kept here and saved with the next change there is,
+/// and going on from the older one after a restart reads again what was passed over, no more.
+/// Never for a page with more to come, nor the one that ends a read: how far a folder has been
+/// read is saved.
+pub(crate) fn only_moves_on(mb: &Mailbox, account: Id, page: &EwsMessagePage) -> bool {
+    let empty = page.messages.is_empty() && page.removed.is_empty() && page.read.is_empty();
+    empty
+        && page.last
+        && !page.afresh
+        && mb
+            .folder_by_server(account, &page.folder)
+            .and_then(|folder| mb.folder(folder))
+            .and_then(|f| f.server.as_ref())
+            .is_some_and(|s| s.caught_up && s.round_ended && s.counts.is_none())
+}
+
+/// Whether `deltas` brought no change of the folder list: neither all of it, nor a folder, but for
+/// the server's empty Outbox, which every run says is left out. What it goes on from is then as a
+/// folder's is ([`only_moves_on`]).
+pub(crate) fn same_folders(deltas: &EwsFolderDeltas) -> bool {
+    !deltas.afresh && deltas.changed.is_empty() && deltas.deleted.iter().all(|id| deltas.left_out.contains(id))
 }
 
 /// How many bytes of sync state the account would keep once `result` is taken in: the folders'

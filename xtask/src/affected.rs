@@ -9,9 +9,10 @@
 //! manifest, the toolchain, Cargo or nextest configuration, xtask, the workflows, a file outside
 //! any package), when the pull request carries the `full-ci` label, when the diff can't be read,
 //! and for anything that isn't a pull request (a push to main, the merge queue, a schedule, a run
-//! by hand). The rules err towards running everything; main runs the whole suite on every merge.
-//! macOS runs in the merge queue alone (its runners are scarce and shared across the
-//! organisation); every other run is Linux and Windows.
+//! by hand). The rules err towards running everything; the merge queue runs the whole suite on every
+//! merge, and a push to main of a commit it passed runs it again only on a system whose build cache is
+//! missing (`tested` in `ci.yml`). But for that, macOS runs in the merge queue alone (its runners are
+//! scarce and shared across the organisation); every other run is Linux and Windows.
 //!
 //! Two classes of pull request skip the Rust matrix's other legs or the matrix itself: a
 //! translation (only `crates/i18n/po/` and documentation) runs on Linux alone, and a change to the
@@ -22,14 +23,14 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::test_parts;
+
 /// The label that runs the whole suite on a pull request.
 pub const FULL_CI_LABEL: &str = "full-ci";
 
-/// The three systems of the full matrix (the merge queue), Linux and Windows (every other run),
-/// and Linux alone.
-pub const ALL_OS: &str = r#"["ubuntu-24.04","macos-latest","windows-latest"]"#;
-pub const NO_MACOS: &str = r#"["ubuntu-24.04","windows-latest"]"#;
-pub const LINUX_ONLY: &str = r#"["ubuntu-24.04"]"#;
+const LINUX: &str = "ubuntu-24.04";
+const MACOS: &str = "macos-latest";
+const WINDOWS: &str = "windows-latest";
 
 /// Files and folders whose change can reach every package: the whole suite runs.
 const GLOBAL: &[&str] =
@@ -101,6 +102,9 @@ pub struct Plan {
     pub linux_only: bool,
     /// The matrix includes macOS (the merge queue alone).
     pub macos: bool,
+    /// Windows and macOS test the workspace in parts, a machine each (`test_parts.rs`). Not on a
+    /// push to main or a run by hand: main saves the build cache, which has to be a whole build's.
+    pub in_parts: bool,
     /// Run the Android app's job.
     pub android_app: bool,
     /// Run the check of the phone binding for Android.
@@ -118,15 +122,20 @@ impl Plan {
         terms.join(" | ")
     }
 
-    /// The matrix's systems, as JSON.
-    pub fn matrix(&self) -> &'static str {
-        if self.linux_only {
-            LINUX_ONLY
-        } else if self.macos {
-            ALL_OS
-        } else {
-            NO_MACOS
+    /// The matrix's jobs, as JSON: a system and the part of the tests it runs. Linux runs them
+    /// all together.
+    pub fn matrix(&self) -> String {
+        let mut jobs = vec![(LINUX, test_parts::ALL)];
+        for os in [(self.macos, MACOS), (true, WINDOWS)].into_iter().filter(|(on, _)| *on && !self.linux_only).map(|(_, os)| os) {
+            if self.in_parts {
+                jobs.extend(test_parts::NAMED.iter().map(|(part, _)| (os, *part)));
+                jobs.push((os, test_parts::REST));
+            } else {
+                jobs.push((os, test_parts::ALL));
+            }
         }
+        let jobs: Vec<_> = jobs.into_iter().map(|(os, part)| serde_json::json!({ "os": os, "part": part })).collect();
+        serde_json::Value::Array(jobs).to_string()
     }
 
     /// One line for the log and the job's outputs.
@@ -185,6 +194,7 @@ pub fn plan(event: &str, label: bool, changed: Option<&[String]>, packages: &[Pa
         rust: true,
         linux_only: false,
         macos: false,
+        in_parts: matches!(event, "merge_group" | "pull_request"),
         android_app,
         android_rust: true,
     };
@@ -259,6 +269,7 @@ pub fn plan(event: &str, label: bool, changed: Option<&[String]>, packages: &[Pa
             rust: false,
             linux_only: false,
             macos: false,
+            in_parts: true,
             android_app: any_app,
             android_rust: any_app,
         };
@@ -271,6 +282,7 @@ pub fn plan(event: &str, label: bool, changed: Option<&[String]>, packages: &[Pa
         rust: true,
         linux_only: docs_or_po,
         macos: false,
+        in_parts: true,
         android_app,
         android_rust: android_app || mobile_reached,
     }

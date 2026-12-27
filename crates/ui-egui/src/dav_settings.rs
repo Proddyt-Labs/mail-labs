@@ -46,7 +46,7 @@ pub struct DavSettings {
     /// ([`mailcraft_model::Account::mail_secret_never_to_dav`]).
     pub(crate) forced: bool,
     /// The password for [`DavSettings::password_origin`], when the servers have their own.
-    pub(crate) password: String,
+    pub(crate) password: mailcraft_model::secret::Secret,
     /// The origin the field named when the password was typed (`None` before an address was), or
     /// the one Find filled in after the owner said yes to sending the password there.
     pub(crate) typed_for: Option<String>,
@@ -134,7 +134,7 @@ impl DavSettings {
             // (Another server than the account's own has another password, unless the owner says not.)
             separate: a.dav_own_password() || (server.is_none() && own_calendars_elsewhere(a).is_some()),
             forced: a.mail_secret_never_to_dav(),
-            password: String::new(),
+            password: Default::default(),
             typed_for: None,
             shown: false,
             error: String::new(),
@@ -183,7 +183,7 @@ impl DavSettings {
             if !self.password.is_empty() {
                 // (Typed for another server: not this one's.)
                 let theirs = self.typed_for.is_none() || self.typed_for == self.password_origin();
-                return theirs.then(|| self.password.clone());
+                return theirs.then(|| self.password.to_string());
             }
             return self.password_origin().and_then(|origin| app.dav_own_password_at_hand(self.account, &origin));
         }
@@ -224,7 +224,7 @@ impl DavSettings {
             email: a.email.trim().to_string(),
             mail_host: a.incoming.as_ref().map(|s| s.host.trim().to_string()).unwrap_or_default(),
             username: self.username.trim().to_string(),
-            password,
+            password: password.into(),
             calendars: self.calendars.trim().to_string(),
             contacts: self.contacts.trim().to_string(),
             trusted: a.dav.as_ref().map(|s| s.trusted.clone()).unwrap_or_default(),
@@ -551,6 +551,9 @@ pub(crate) fn status(app: &MailApp, a: &Account) -> Option<String> {
     });
     let contacts_missing = contacts == Some(&DavProblem::NotCalendarServer);
     let said = match trouble {
+        _ if app.dav_sign_in_waits().contains(&a.id) => {
+            tl!("Calendars and contacts wait until the mail server accepts the password they share with it.")
+        }
         None if contacts_missing => {
             tl!("No contacts were found at the contacts address: it may not be the address books' folder. Check it in Change….")
         }
@@ -641,7 +644,7 @@ pub fn show(ctx: &egui::Context, d: &mut DavSettings, app: &mut MailApp, t: &Tok
                 Some(origin) => ui.label(crate::i18n::fmt(tl!("Password for {server}"), &[("server", &host_shown(&origin))])),
                 None => ui.label(tl!("Password")),
             };
-            if crate::secret_field::field(ui, &mut d.password, &mut d.shown, watch, room, |edit| edit).changed() {
+            if crate::secret_field::field(ui, d.password.text_mut(), &mut d.shown, watch, room, |edit| edit).changed() {
                 d.password_typed();
             }
             if reads_contacts && d.contacts_elsewhere() {

@@ -7,7 +7,7 @@ exclude = ["apps/mailcraft-android"]
 default-members = ["crates/*", "apps/mailcraft", "apps/mailcraft-cli", "xtask"]
 
 [workspace.package]
-version = "0.19.0"
+version = "0.20.0-rc.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -205,11 +205,14 @@ codegen-units = 16
 debug = 0
 
 [patch.crates-io]
-# winit 0.30.13 with two patches, each dropped when winit itself has it: an activation token that
-# names the latest click, which KWin needs before it brings the browser forward (#144); and
+# winit 0.30.13 with four patches, each dropped when winit itself has it: an activation token that
+# names the latest click, which KWin needs before it brings the browser forward (#144);
 # Wayland file drops plus the clipboard on winit's one data device (rust-windowing/winit#4729),
-# so that files dropped on a window are attached (#523); and reading HTML and pictures from it (#1217).
-winit = { git = "https://github.com/UCSLabs/winit", rev = "1477b126a8c3d3d2add446c93492454ba833074d" }
+# so that files dropped on a window are attached (#523), and reading HTML and pictures from it (#1217);
+# every monitor a window is on under Wayland, and a redraw when that changes (for #2918, not used
+# yet); and a window that exists brought forward with a token it was given, as a click on a desktop
+# alert gives one (#959).
+winit = { git = "https://github.com/UCSLabs/winit", rev = "56160e8212de82ed4e30a4418235f786d75c27a7" }
 # wgpu 30.0.1 with one line changed (wgpu-hal's dx12/pipeline_desc.rs): the parts of a DirectX 12
 # pipeline's description are aligned to a pointer, not to 8 bytes, without which Windows refuses
 # every pipeline of a 32-bit program. wgpu brings its own crates (naga among them) from there.

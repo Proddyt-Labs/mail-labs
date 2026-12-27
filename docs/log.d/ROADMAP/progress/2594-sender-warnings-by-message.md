@@ -1,1 +1,0 @@
-| 2026-12-19 | #2594: who the owner wrote to (for the sender warnings) is brought up to date by reading, in a chunk of the mailbox that changed, only the sent messages that changed, not every one in it: 5.2 ms to 1.6 ms for one message changed in each of 20 chunks, the same people |

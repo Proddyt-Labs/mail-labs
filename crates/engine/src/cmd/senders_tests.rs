@@ -424,3 +424,58 @@ fn mail_the_owner_sent_as_a_send_as_address_is_still_the_owners() {
     assert_eq!((from.as_str(), to.as_str()), ("", "Team <team@company.example>"));
     assert!(s.run("mail.resend", &json!({"id": inbox})).is_err());
 }
+
+/// A message from `from` to `to` (and `cc`) in the account's folder of `kind`.
+fn message_in(s: &mut Session, account: Id, kind: FolderKind, from: &str, to: &[&str], cc: &[&str]) -> Id {
+    let m = message(s, account, to, cc, &[]);
+    let folder = s.mailbox.folder_of_kind(account, kind).unwrap();
+    let m = s.mailbox.message_mut(m).unwrap();
+    m.from = Address::new("", from);
+    m.folder = folder;
+    m.id
+}
+
+/// #2888: mail one of the owner's aliases wrote to another of them, or to the account's own
+/// address, and that is in the Inbox, was taken for mail the owner sent, so the reply went to its
+/// recipient (the owner) and not to its sender.
+#[test]
+fn mail_the_owner_wrote_to_his_own_mailbox_is_answered_to_its_sender() {
+    let (mut s, id) = session();
+    // From one alias to another: answered from the one it came to, to the one it came from.
+    let m = message_in(&mut s, id, FolderKind::Inbox, SUPPORT, &[PRODUCT], &[]);
+    assert_eq!(respond(&mut s, "mail.reply", m), (PRODUCT.into(), SUPPORT.into(), String::new()));
+    let (_, to, cc) = respond(&mut s, "mail.replyAll", m);
+    assert_eq!((to.as_str(), cc.as_str()), (SUPPORT, ""));
+    // From an alias to the account's own address, and the other way round.
+    let m = message_in(&mut s, id, FolderKind::Inbox, SUPPORT, &[OWN], &[]);
+    assert_eq!(respond(&mut s, "mail.reply", m).1, SUPPORT);
+    let m = message_in(&mut s, id, FolderKind::Inbox, OWN, &[SUPPORT], &[]);
+    assert_eq!(respond(&mut s, "mail.reply", m).1, OWN);
+    // Moved to another folder, it is no more the owner's own Sent copy than it was.
+    let m = message_in(&mut s, id, FolderKind::Archive, SUPPORT, &[PRODUCT], &[]);
+    assert_eq!(respond(&mut s, "mail.reply", m).1, SUPPORT);
+    // The owner's own Sent copy of the same message goes to whom it was sent to (#1727, #1313).
+    let m = message_in(&mut s, id, FolderKind::Sent, SUPPORT, &[PRODUCT], &[]);
+    assert_eq!(respond(&mut s, "mail.reply", m), (SUPPORT.into(), PRODUCT.into(), String::new()));
+    // Mail from an alias to others too is still taken for the owner's own (#797), in the Inbox.
+    let m = message_in(&mut s, id, FolderKind::Inbox, SUPPORT, &[PRODUCT, "partner@example.net"], &[]);
+    assert!(respond(&mut s, "mail.reply", m).1.contains("partner@example.net"));
+    // Mail from outside to an alias is answered to its sender.
+    let m = message_in(&mut s, id, FolderKind::Inbox, "sender@example.net", &[PRODUCT], &[]);
+    assert_eq!(respond(&mut s, "mail.reply", m), (PRODUCT.into(), "sender@example.net".into(), String::new()));
+}
+
+/// Mail the owner wrote to a shared mailbox opened through the account, and that is in his own Inbox,
+/// is still answered to that mailbox: the account can't send from its address, so an answer to the
+/// sender would go from the owner to himself (#2888, CodeRabbit on #3310).
+#[test]
+fn mail_the_owner_wrote_to_his_shared_mailbox_is_answered_to_it() {
+    let mut s = Session::empty();
+    let id = s.run("account.add", &json!({"email": OWN, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
+    s.run("account.addSharedMailbox", &json!({"account": id, "address": SUPPORT})).unwrap();
+    let m = message_in(&mut s, id, FolderKind::Inbox, OWN, &[SUPPORT], &[]);
+    assert_eq!(respond(&mut s, "mail.reply", m), (String::new(), SUPPORT.into(), String::new()));
+    // To the account's own address: to its sender, the owner, as ever.
+    let m = message_in(&mut s, id, FolderKind::Inbox, OWN, &[OWN], &[]);
+    assert_eq!(respond(&mut s, "mail.reply", m).1, OWN);
+}

@@ -128,9 +128,23 @@ pub fn medium_time(t: DateTime, twelve_hour: bool) -> String {
 /// The date column of a message list: the time today, `Sat 3:05 PM` within the last week,
 /// `Oct 3` this year, `10/3/2025` before that.
 pub fn list_label(ts: Timestamp, now: Timestamp, offset_minutes: i32, twelve_hour: bool) -> String {
-    let (t, n) = (DateTime::from_timestamp(ts, offset_minutes), DateTime::from_timestamp(now, offset_minutes));
+    list_label_in(ts, now, offset_minutes, offset_minutes, twelve_hour)
+}
+
+/// [`list_label`] with the offset at `ts` and the offset at `now` each its own: across a change
+/// of the clocks between them, the days between are counted by the clock at each.
+pub fn list_label_in(ts: Timestamp, now: Timestamp, offset_minutes: i32, offset_now: i32, twelve_hour: bool) -> String {
+    let (t, n) = (DateTime::from_timestamp(ts, offset_minutes), DateTime::from_timestamp(now, offset_now));
     let days_ago = t.date.days_until(n.date);
     date::list_label(&dated(), day(t.date), t.hour, t.minute, days_ago, t.date.year == n.date.year, twelve_hour)
+}
+
+/// When mail of `account` came, as a list says it (#1903): by that account's clock, its own zone's
+/// when it has one ([`mailcraft_engine::Session::mail_offset_at`]), with today counted by the same
+/// clock now.
+pub fn mail_label(s: &mailcraft_engine::Session, account: mailcraft_model::Id, ts: Timestamp) -> String {
+    let now = s.now();
+    list_label_in(ts, now, s.mail_offset_at(account, ts), s.mail_offset_at(account, now), s.prefs.twelve_hour)
 }
 
 /// The date line of an open message: `Sun 10/11/2026 9:30 AM`.
@@ -143,6 +157,9 @@ pub fn header_label(ts: Timestamp, offset_minutes: i32, twelve_hour: bool) -> St
 pub fn duration(minutes: i64) -> String {
     date::duration(&dated(), minutes)
 }
+
+#[cfg(test)]
+mod list_label_tests;
 
 #[cfg(test)]
 mod tests {

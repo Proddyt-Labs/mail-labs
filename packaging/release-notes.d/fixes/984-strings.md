@@ -1,1 +1,0 @@
-- A new Gmail or Google Workspace account starts on Google sign-in, recommended, and the setup no longer says Google sign-in is only for invited testers or that MailCraft is in Google's testing mode: Google has verified it ([#984](https://github.com/UCSLabs/mailcraft/issues/984)).

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Gives the runner's apt more than one Ubuntu mirror, so one that is down (or whose name doesn't
 # resolve) is skipped instead of failing the job. GitHub's Ubuntu images read
 # /etc/apt/apt-mirrors.txt through apt's `mirror+file:` method, which tries the next line when one

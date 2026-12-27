@@ -30,6 +30,12 @@ internal interface MailSource {
      */
     suspend fun members(query: MailQuery, id: ULong): List<ULong>?
 
+    /**
+     * Deletes [ids]: 0 when done, null when it failed. When more than [agreed] of them would go for
+     * good, nothing is done and their number is the answer: the owner is asked first.
+     */
+    suspend fun delete(ids: List<ULong>, agreed: Int): Int?
+
     suspend fun categories(): List<CategoryItem>
 
     /** Whether the device is online. */
@@ -75,6 +81,14 @@ internal class CoreMailSource(
         try {
             query.unified?.let { core.unifiedRowMembers(it.code, query.toCore(), id) }
                 ?: core.rowMembers(query.toCore(), id)
+        } catch (_: CoreException) {
+            null
+        }
+    }
+
+    override suspend fun delete(ids: List<ULong>, agreed: Int): Int? = withContext(dispatcher) {
+        try {
+            core.deleteMail(ids, agreed.toUInt()).toInt()
         } catch (_: CoreException) {
             null
         }

@@ -123,6 +123,10 @@ pub struct Message {
     /// Some of its header fields, recipients (To, Cc) or categories were left out as it was
     /// read, past what is kept of one message: what they said can't be told from it.
     pub headers_cut: bool,
+    /// Some of its parts weren't read: it has more than 1,000 of them, or
+    /// a multipart nested more than 20 levels (#3139). Files and text past the limit
+    /// are missing, whatever the message listed.
+    pub parts_cut: bool,
     /// An Exchange `AuthAs` stamp ([`crate::AUTH_AS`]) was read from it.
     pub fresh_stamps: bool,
     /// A field not kept in `headers` (read into the message, like `Subject`, `From`, `Content-Type`…,

@@ -222,7 +222,7 @@ fn each_send_the_answer_accounts_for_loses_its_mark() {
         send_done(
             &mut s.mailbox,
             account,
-            &SendDone { message, outcome, draft: None, draft_left: String::new(), blind_sent: Vec::new() },
+            &SendDone { message, outcome, draft: None, draft_left: String::new(), blind_sent: Vec::new(), filed_as: String::new() },
             lang,
             &mut said,
         );
@@ -243,6 +243,7 @@ fn a_lost_answer_says_to_look_in_sent_items() {
         draft: None,
         draft_left: String::new(),
         blind_sent: Vec::new(),
+        filed_as: String::new(),
     };
     let mut said = Vec::new();
     assert!(send_done(&mut s.mailbox, account, &done, mailcraft_i18n::Lang::default(), &mut said));
@@ -275,6 +276,7 @@ fn a_held_answer_for_the_servers_own_mail_doesnt_make_it_the_owners() {
         draft: None,
         draft_left: String::new(),
         blind_sent: Vec::new(),
+        filed_as: String::new(),
     };
     let mut said = Vec::new();
     send_done(&mut s.mailbox, account, &done, mailcraft_i18n::Lang::default(), &mut said);

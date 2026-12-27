@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 <#
 .SYNOPSIS
   Build, sign and package MailCraft for Windows.
@@ -64,9 +66,9 @@ Write-Output "MailCraft $Version for Windows $Arch ($Target)"
 
 if (-not $SkipBuild) {
   # Static CRT: no VC++ redistributable needed. Scoped to the target so host build scripts and
-  # proc-macros are unaffected.
+  # proc-macros are unaffected. Control Flow Guard: an indirect call goes only where a function starts.
   $flagVar = 'CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
-  [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
+  [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static -C control-flow-guard')
   # Fail the build (rather than warn) if the icon/VERSIONINFO can't be embedded.
   $env:MAILCRAFT_REQUIRE_WINRES = '1'
   Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p mailcraft -p mailcraft-cli --target $Target }

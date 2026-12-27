@@ -145,8 +145,8 @@ pub trait AlertHost {
     /// settings (macOS, #2859). Returns at once; the answer comes later. Never called by what only
     /// reads (`ui.alerts`).
     fn refresh(&self) {}
-    /// The alerts clicked since the last call, by their [`DesktopAlert::key`]. Returns at once.
-    fn clicked(&self) -> Vec<u64> {
+    /// The alerts clicked since the last call. Returns at once.
+    fn clicked(&self) -> Vec<Click> {
         Vec::new()
     }
     /// The alerts [`AlertHost::show`] said yes to and the system then dropped without showing,
@@ -163,6 +163,17 @@ pub trait AlertHost {
     fn ask(&self) {}
 }
 
+/// A click on an alert, as the system hands it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Click {
+    /// The alert's [`DesktopAlert::key`].
+    pub key: u64,
+    /// What the desktop gave with the click for the window to come in front with (an
+    /// xdg-activation token on Wayland), when it gave one: without it a window there may not
+    /// raise itself (#959).
+    pub token: Option<String>,
+}
+
 /// The window's part.
 #[derive(Default)]
 pub struct State {
@@ -174,6 +185,9 @@ pub struct State {
     idle_rev: u64,
     /// The mark a Send/Receive under way started from.
     run: Option<(InboxMark, Option<std::path::PathBuf>)>,
+    /// The token of the last click that came with one, for the host to bring the window in front
+    /// with ([`take_activation`]).
+    activation: Option<String>,
     /// Messages fetched whole after the run that brought them, which a rule showing a desktop
     /// alert acted on then (#566), with the opening of the mailbox they are of
     /// ([`mailcraft_engine::Session::openings`]); at most [`arrivals::MOST`].
@@ -297,8 +311,26 @@ pub(crate) fn plan_follow_ups(due: &[crate::reminders::MailRow], on: bool) -> Ve
         .collect()
 }
 
+/// `planned` with nothing in it of the message or the appointment: that there is one, and no more
+/// ([`crate::UiState::private_titles`]). What a click opens is the same.
+pub fn without_names(planned: Planned) -> Planned {
+    let (title, body) = match planned.kind {
+        AlertKind::Mail => (tl!("New mail"), tln!(1u64, "{n} new message", "{n} new messages")),
+        AlertKind::Reminder => (tl!("Reminders"), tln!(1u64, "{n} reminder is due", "{n} reminders are due")),
+    };
+    // (One that counts several says nothing else as it is.)
+    let counts = match planned.opens {
+        Opens::Message { .. } => false,
+        Opens::Folder { .. } => true,
+        Opens::Reminders => planned.title == title,
+    };
+    if counts { planned } else { Planned { title: title.to_string(), body, ..planned } }
+}
+
 /// Show what was planned, through the host when there is one; what was shown is remembered.
 fn show(app: &mut MailApp, planned: Vec<Planned>) {
+    let private = app.ui.private_titles;
+    let planned: Vec<Planned> = planned.into_iter().map(|p| if private { without_names(p) } else { p }).collect();
     let Some(host) = &app.services.alert else { return };
     for p in planned {
         app.alerts.next_key = app.alerts.next_key.wrapping_add(1);
@@ -488,11 +520,20 @@ fn tell(app: &mut MailApp, ctx: &egui::Context, mut found: Vec<Arrival>, opening
 /// Clicks on alerts: the window comes in front, and what the alert was about is opened.
 fn clicks(app: &mut MailApp, ctx: &egui::Context) {
     let Some(host) = &app.services.alert else { return };
-    let keys = host.clicked();
-    for key in keys.into_iter().take(20) {
-        let Some(opens) = app.alerts.shown.iter().find(|a| a.key == key).map(|a| a.opens) else { continue };
+    let clicks = host.clicked();
+    for click in clicks.into_iter().take(20) {
+        let Some(opens) = app.alerts.shown.iter().find(|a| a.key == click.key).map(|a| a.opens) else { continue };
+        if click.token.is_some() {
+            app.alerts.activation = click.token;
+        }
         open(app, ctx, opens);
     }
+}
+
+/// The token the last click on an alert came with, once: the host brings the window in front with
+/// it, where asking for the focus alone isn't enough (Wayland, #959).
+pub fn take_activation(app: &mut MailApp) -> Option<String> {
+    app.alerts.activation.take()
 }
 
 /// Alerts the system dropped after the host said yes to them come off what `ui.alerts` says was
@@ -571,6 +612,16 @@ pub(crate) fn options(app: &mut MailApp, ui: &mut egui::Ui, t: &crate::theme::To
     let mut reminders = app.ui.alert_reminders;
     if ui.checkbox(&mut reminders, tl!("Show a desktop alert for reminders")).changed() {
         let _ = app.run("ui.desktopAlerts", json!({"reminders": reminders}));
+    }
+    let mut private = app.ui.private_titles;
+    if ui
+        .checkbox(&mut private, tl!("Hide names and subjects in desktop alerts and window titles"))
+        .on_hover_text(tl!(
+            "Alerts say only that mail arrived or a reminder is due. For a shared screen, or alerts shown while the computer is locked."
+        ))
+        .changed()
+    {
+        let _ = app.run("ui.privateTitles", json!({"value": private}));
     }
     if let Some(host) = app.services.alert.as_ref() {
         host.refresh();

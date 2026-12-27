@@ -196,15 +196,6 @@ impl AutoRepliesDriver {
         }
     }
 
-    /// The owner allowed changing the mailbox's settings on the provider's page for the rules
-    /// (#566): the automatic replies are changed with the same permission, so they no longer wait
-    /// for it.
-    pub fn allowed_for_rules(&mut self, account: Id) {
-        if matches!(self.perm.get(&account), Some(Permission::Needed | Permission::Declined | Permission::Refused(_))) {
-            self.perm.remove(&account);
-        }
-    }
-
     /// The owner allowed changing them on the provider's page: the change that waited goes at the
     /// next look. Whether there was one.
     pub fn allowed(&mut self, account: Id) -> bool {

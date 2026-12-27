@@ -48,7 +48,7 @@ pub struct EwsJob {
     pub request: EwsMailRequest,
     /// The account's password, with the request's user name (or the account's address) the
     /// credential of a Basic sign-in over TLS. Never logged.
-    pub secret: String,
+    pub secret: mailcraft_model::secret::Secret,
     /// Set when the owner stops the run (Cancel): it stops before its next request.
     pub cancel: Arc<AtomicBool>,
     /// The server id of the mail folder on screen now (empty for none), kept up to date by the
@@ -87,7 +87,7 @@ pub(crate) fn says_what_went_up(piece: &EwsMailResult) -> bool {
 pub struct EwsFetchJob {
     pub request: EwsFetchRequest,
     /// As for a run ([`EwsJob::secret`]).
-    pub secret: String,
+    pub secret: mailcraft_model::secret::Secret,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -121,9 +121,9 @@ impl MailApp {
     pub(crate) fn ews_secret(&self, account: Id) -> Option<String> {
         let account = self.ews_credential_account(account);
         if let Some(typed) = self.passwords.get(&account) {
-            return Some(typed.clone());
+            return Some(typed.to_string());
         }
-        self.remembered("password", account)
+        self.remembered("password", account).map(|p| p.to_string())
     }
 
     /// Whether the server of the Exchange server account `account` turned its password down and no
@@ -294,7 +294,7 @@ impl MailApp {
         // (An online archive signs in as its owner, #1818: the password asked for is the owner's.)
         let holder = self.ews_credential_account(account);
         if let Some(typed) = p.get("password").and_then(Value::as_str).filter(|typed| !typed.is_empty()) {
-            self.passwords.insert(holder, typed.to_string());
+            self.passwords.insert(holder, typed.into());
             // The password dialog that a read of an online archive asks with is its owner's, and
             // runs the owner's Send/Receive: the archives it holds are read again with it (the
             // folder on screen once this run is through), not only after another Refresh (#2156
@@ -339,13 +339,14 @@ impl MailApp {
         // A read of the calendar alone may have been asked for before what this run sends: it is
         // called off, and the run reads the calendar itself (#1274).
         self.ews_calendar_stop();
-        let sent = Some(secret.clone());
+        let sent = Some(secret.as_str().into());
         // (Only a run of every folder reads the folder on screen next, `crate::ews_folder_look`.)
         let follows = request.scope == EwsScope::All && !request.inbox_pass && !request.push_only;
         // What it sends is marked so, on disk, before it leaves (AU3-26).
-        let job = EwsJob { request, secret, cancel: self.services.sync_cancel.clone(), on_screen: self.ews_on_screen.clone() };
+        let job = EwsJob { request, secret: secret.into(), cancel: self.services.sync_cancel.clone(), on_screen: self.ews_on_screen.clone() };
         let pieces = self.hand_ews(account, job)?;
         (self.sync_refused, self.sync_password, self.ews_run_trouble, self.ews_run_stopped) = (false, sent, false, false);
+        self.sync_password_kept = false;
         self.ews_run_said = false;
         self.ews_run_follows = follows;
         // (Something made here while the run is under way calls it off to go up first, as a Microsoft account's does.)

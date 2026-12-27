@@ -236,6 +236,7 @@ pub fn inspect(app: &mut MailApp, ctx: &egui::Context) -> Value {
         "saving": app.saving_inspect(),
         // A mailbox being read in the background (File › Open).
         "opening": crate::opening::ahead_inspect(app),
+        "mailboxEncryption": app.mailbox_encryption.inspect(),
         "status": app.status_msg.as_ref().map(|(m, _)| m.clone()),
         "textSelection": crate::reading::selection_inspect(app, ctx),
         "perf": {"frameMs": app.frame_ms},

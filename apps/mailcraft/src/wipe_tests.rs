@@ -333,3 +333,23 @@ fn each_part_of_the_settings_folder_is_named() {
     assert_eq!(area(2, "updates"), Area::Updates);
     assert_eq!(area(2, "ui.json"), Area::Settings);
 }
+
+/// The mailbox in the settings folder is a link to one kept elsewhere: that one stays, and is told.
+#[cfg(unix)]
+#[test]
+fn a_mailbox_a_link_led_to_is_left_and_told() {
+    let scratch = Scratch::new("mailbox-link");
+    fill(&scratch);
+    let real = scratch.file("Documents/post.mailcraft", "mail");
+    let content = scratch.file("Documents/post.mailcraft.sealed/3f/3f2a", "body");
+    let link = scratch.join("config/mailcraft/mailbox.mailcraft");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let report = erase(&roots(&scratch), Some(&link));
+    assert!(real.exists() && content.exists() && fs::symlink_metadata(&link).is_err());
+    let told: Vec<_> = report.left.iter().map(|(file, _)| file.clone()).collect();
+    // (Told by where it really is: macOS's temporary folder is itself reached through a link.)
+    let documents = fs::canonicalize(scratch.join("Documents")).unwrap();
+    let there = |name: &str| documents.join(name).display().to_string();
+    assert_eq!(told, [there("post.mailcraft"), there("post.mailcraft.sealed")]);
+}

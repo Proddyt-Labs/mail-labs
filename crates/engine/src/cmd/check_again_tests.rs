@@ -68,7 +68,7 @@ fn a_microsoft_message_is_fetched_whole_again_keeping_what_it_has_meanwhile() {
         let account = m.account;
         assert!(graph_down::fetch_queue(&s.mailbox, account, 10, m.received).contains(&"AAkA1".to_string()), "{kind:?}");
         let mut index = Default::default();
-        assert!(graph_down::take_fetched(&mut s.mailbox, &mut index, account, "AAkA1", SIGNED), "{kind:?}");
+        assert!(graph_down::take_fetched_as(&mut s.mailbox, &mut index, account, "AAkA1", SIGNED).is_some(), "{kind:?}");
         let m = s.mailbox.message(id).unwrap();
         assert_eq!(m.original_bytes(), Some(SIGNED), "{kind:?}");
         assert!(!m.unfetched);
@@ -139,7 +139,7 @@ fn what_check_again_brings_is_taken_for_the_original_alone() {
             imap_again::take_again(&mut s.mailbox, id, mailcraft_mime_model::parse_fetched(&other));
         } else {
             let mut index = Default::default();
-            assert!(graph_down::take_fetched(&mut s.mailbox, &mut index, before.account, "AAkA1", &other), "{kind:?}");
+            assert!(graph_down::take_fetched_as(&mut s.mailbox, &mut index, before.account, "AAkA1", &other).is_some(), "{kind:?}");
         }
         let m = s.mailbox.message(id).unwrap();
         assert_eq!(m.original_bytes(), Some(other.as_slice()), "{kind:?}");
@@ -175,7 +175,7 @@ fn what_check_again_brings_after_the_message_changed_elsewhere_is_taken_whole() 
     let m = s.mailbox.message(id).unwrap();
     assert!(m.draft && m.stale && m.unfetched && m.original_wanted, "{m:?}");
     let new: Vec<u8> = String::from_utf8_lossy(SIGNED).replace("Signed text.", "Changed on the phone.").into_bytes();
-    assert!(graph_down::take_fetched(&mut s.mailbox, &mut index, account, "AAkA1", &new));
+    assert!(graph_down::take_fetched_as(&mut s.mailbox, &mut index, account, "AAkA1", &new).is_some());
     let m = s.mailbox.message(id).unwrap();
     assert!(!m.stale && !m.unfetched && !m.original_wanted, "{m:?}");
     assert!(m.body.text.contains("Changed on the phone."), "{:?}", m.body);
@@ -211,7 +211,7 @@ fn a_file_is_not_removed_while_a_message_changed_elsewhere_waits_to_be_downloade
     let m = s.mailbox.message(id).unwrap();
     assert_eq!((m.attachments.len(), m.parts_removed, m.attachments_changed_here), (had, false, None));
     // Come, it can be.
-    assert!(graph_down::take_fetched(&mut s.mailbox, &mut index, account, "AAkA1", SIGNED));
+    assert!(graph_down::take_fetched_as(&mut s.mailbox, &mut index, account, "AAkA1", SIGNED).is_some());
     assert!(!s.mailbox.message(id).unwrap().unfetched);
     s.run("mail.removeAttachment", &json!({"id": id, "index": 0})).unwrap();
     assert!(s.mailbox.message(id).unwrap().parts_removed);
@@ -288,7 +288,7 @@ fn a_message_not_downloaded_yet_isnt_checked_again() {
     s.mailbox.message_mut(id).unwrap().body.text = "-----BEGIN PGP SIGNED MESSAGE-----".into();
     let account = s.mailbox.message(id).unwrap().account;
     let mut index = Default::default();
-    assert!(graph_down::take_fetched(&mut s.mailbox, &mut index, account, "AAkA1", INLINE));
+    assert!(graph_down::take_fetched_as(&mut s.mailbox, &mut index, account, "AAkA1", INLINE).is_some());
     let m = s.mailbox.message(id).unwrap();
     assert_eq!(m.original_bytes(), Some(INLINE));
     assert!(m.body.text.contains("Hi."));
@@ -328,7 +328,7 @@ fn a_whole_download_again_takes_the_files_and_the_original_together() {
     let account = s.mailbox.message(id).unwrap().account;
     graph_down::thin_message(s.mailbox.message_mut(id).unwrap(), "preview".into());
     let mut index = Default::default();
-    assert!(graph_down::take_fetched(&mut s.mailbox, &mut index, account, "AAkA1", SIGNED));
+    assert!(graph_down::take_fetched_as(&mut s.mailbox, &mut index, account, "AAkA1", SIGNED).is_some());
     let m = s.mailbox.message(id).unwrap();
     assert_eq!(m.original_bytes(), Some(SIGNED));
     assert_eq!(m.attachments.len(), 1);
@@ -363,7 +363,7 @@ fn a_download_without_an_original_keeps_the_one_here() {
         graph_down::thin_message(m, "preview".into());
         m.original_wanted = wanted;
         let mut index = Default::default();
-        assert!(graph_down::take_fetched(&mut s.mailbox, &mut index, account, "AAkA1", UNPROTECTED));
+        assert!(graph_down::take_fetched_as(&mut s.mailbox, &mut index, account, "AAkA1", UNPROTECTED).is_some());
         assert_eq!(s.mailbox.message(id).unwrap().original_bytes(), Some(SIGNED), "Graph, wanted {wanted}");
     }
 }
@@ -377,7 +377,7 @@ fn a_message_whose_server_copy_isnt_protected_keeps_its_original() {
     let account = s.mailbox.message(id).unwrap().account;
     graph_down::thin_message(s.mailbox.message_mut(id).unwrap(), "preview".into());
     let mut index = Default::default();
-    assert!(graph_down::take_fetched(&mut s.mailbox, &mut index, account, "AAkA1", UNPROTECTED));
+    assert!(graph_down::take_fetched_as(&mut s.mailbox, &mut index, account, "AAkA1", UNPROTECTED).is_some());
     let saved = s.run("file.exportMessage", &json!({"id": id})).unwrap();
     let data = mailcraft_charset::base64::STANDARD.decode(saved["data"].as_str().unwrap()).unwrap();
     let body = |b: &[u8]| b.windows(4).position(|w| w == b"\r\n\r\n").map(|at| b[at + 4..].to_vec()).unwrap();
@@ -428,4 +428,36 @@ fn check_again_on_text_read_wrongly_on_disk_takes_the_text_too() {
     assert_eq!(m.original_bytes(), Some(SIGNED));
     assert_eq!(m.body.text.trim(), "Signed text.");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3139: a message read before the mark was kept has it once it is read again from its server, and
+/// one that has it keeps it (its files stay those of the first reading).
+#[test]
+fn a_message_read_again_says_its_parts_were_cut() {
+    let mut many = String::from("From: Ada <ada@example.org>\r\nSubject: Many\r\nContent-Type: multipart/mixed; boundary=w\r\n\r\n");
+    for i in 0..1100 {
+        many.push_str(&format!("--w\r\nContent-Type: text/plain; name=p{i}.txt\r\nContent-Disposition: attachment\r\n\r\nx\r\n"));
+    }
+    many.push_str("--w--\r\n");
+    let few = b"From: Ada <ada@example.org>\r\nSubject: Many\r\n\r\nHello.\r\n";
+    for (before, again, cut) in [(false, many.as_bytes(), true), (true, few, true), (false, few, false)] {
+        let (mut s, id) = read_before(AccountKind::Imap, few);
+        s.mailbox.message_mut(id).unwrap().parts_cut = before;
+        imap_again::take_again(&mut s.mailbox, id, mailcraft_mime_model::parse_fetched(again));
+        assert_eq!(s.mailbox.message(id).unwrap().parts_cut, cut);
+    }
+    // Asked for the bytes it came as alone: its text stays, and it has the mark. Not a draft.
+    for (draft, graph) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut s, id) = read_before(AccountKind::Imap, few);
+        let m = s.mailbox.message_mut(id).unwrap();
+        (m.original_wanted, m.draft) = (true, draft);
+        let account = m.account;
+        if graph {
+            assert_eq!(crate::cmd::graph_down::take_mime(&mut s.mailbox, id, account, many.as_bytes(), true), Some(false));
+        } else {
+            imap_again::take_again(&mut s.mailbox, id, mailcraft_mime_model::parse_fetched(many.as_bytes()));
+        }
+        let m = s.mailbox.message(id).unwrap();
+        assert_eq!((m.parts_cut, m.body.text.trim(), m.attachments.len()), (!draft, "Hello.", 0), "draft {draft}, graph {graph}");
+    }
 }

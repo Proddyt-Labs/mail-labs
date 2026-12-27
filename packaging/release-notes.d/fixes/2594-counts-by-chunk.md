@@ -1,1 +1,0 @@
-- In a large mailbox, the folder counts no longer count all the mail again each time Send/Receive or the background download brings something in ([#2594](https://github.com/UCSLabs/mailcraft/issues/2594)).

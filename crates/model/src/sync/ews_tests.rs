@@ -162,6 +162,9 @@ fn a_result_beyond_the_caps_is_refused() {
         ("a long folder id", Box::new(|r| r.folders.as_mut().unwrap().changed[0].id = long_id.clone())),
         ("too many of the server's own folders", Box::new(|r| r.folders.as_mut().unwrap().well_known = vec!["F".into(); MAX_LISTED_FOLDERS + 1])),
         ("a long id of the server's own folder", Box::new(|r| r.folders.as_mut().unwrap().well_known = vec![long_id.clone()])),
+        ("too many folders only named", Box::new(|r| r.folders.as_mut().unwrap().named_only = vec!["F".into(); MAX_LISTED_FOLDERS + 1])),
+        ("a long id of a folder only named", Box::new(|r| r.folders.as_mut().unwrap().named_only = vec![long_id.clone()])),
+        ("an empty id of a folder only named", Box::new(|r| r.folders.as_mut().unwrap().named_only = vec![String::new()])),
         ("a long folder name", Box::new(|r| r.folders.as_mut().unwrap().changed[0].name = "x".repeat(5000))),
         ("too many problems", Box::new(|r| r.errors = vec!["e".into(); MAX_EWS_ERRORS + 1])),
         ("a long problem", Box::new(|r| r.errors[0] = "e".repeat(MAX_EWS_ERROR + 1))),
@@ -174,9 +177,10 @@ fn a_result_beyond_the_caps_is_refused() {
         ("a long id of a copy taken", Box::new(|r| r.cleared[0].taken = vec![long_id.clone()])),
         ("too many sends held unsigned", Box::new(|r| r.unsigned = vec![crate::signing::Unsigned::default(); MAX_EWS_PAGE_MESSAGES + 1])),
     ];
-    // (A sound look is taken in.)
+    // (A sound look is taken in, and as many folders only named as may be.)
     let mut sound = whole_result();
     sound.cleared = vec![cleared()];
+    sound.folders.as_mut().unwrap().named_only = vec!["F2".into(); MAX_LISTED_FOLDERS];
     assert_eq!(sound.check(), Ok(()));
     for (what, change) in refused {
         let mut r = whole_result();

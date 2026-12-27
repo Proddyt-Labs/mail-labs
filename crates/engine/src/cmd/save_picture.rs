@@ -93,6 +93,14 @@ fn picture(s: &Session, v: &Value) -> Result<(Vec<u8>, &'static str, String), cr
     Ok((bytes, kind, name))
 }
 
+/// The picture these parameters name, as its bytes and the safe name it is written under, for the
+/// window to open it (Open and Open With on a picture, #288): read and checked exactly as Save
+/// Picture As reads it.
+pub fn picture_file(s: &Session, v: &Value) -> Result<(Vec<u8>, String), crate::CmdError> {
+    let (bytes, kind, name) = picture(s, v)?;
+    Ok((bytes, picture_name(&name, kind)))
+}
+
 /// `mail.savePicture`.
 pub(super) fn save_picture(s: &mut Session, v: &Value) -> CmdResult {
     let (bytes, kind, name) = picture(s, v)?;

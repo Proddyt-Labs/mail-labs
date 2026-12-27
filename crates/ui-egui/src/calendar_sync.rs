@@ -196,7 +196,7 @@ impl MailApp {
         // (A token that is known not to be good for them is not handed on when one that is can
         // be had; without a way of getting another, the one there is has to do.)
         let access = if shared || refresh.is_empty() { held } else { self.graph_access_for(account, favorites) };
-        let auth = CalendarAuth { oauth: self.effective_oauth(oauth), refresh, access, favorites };
+        let auth = CalendarAuth { oauth: self.effective_oauth(oauth), refresh: refresh.to_string(), access, favorites };
         let offline = self.offline();
         let graph = self.services.graph.as_ref().filter(|_| !offline);
         // The request the plan makes, and the engine told, are the host's.
@@ -426,7 +426,12 @@ impl MailApp {
         if self.offline() {
             return Err(crate::send_receive::said());
         }
-        let request = CalendarCheckRequest { account: owner.clone(), oauth: self.effective_oauth(oauth), refresh, access };
+        let request = CalendarCheckRequest {
+            account: owner.clone(),
+            oauth: self.effective_oauth(oauth),
+            refresh: refresh.to_string(),
+            access: access.to_string(),
+        };
         let Some(check) = &self.services.check_calendar else { return Err(tl!("This build can't reach the account's calendar.").to_string()) };
         self.calendar.check_rx = Some((account, self.session.openings(), check(request)));
         self.calendar.check_signer = Some(owner);

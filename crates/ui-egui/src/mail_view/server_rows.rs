@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use mailcraft_model::{FlagStatus, Id, Importance};
 
-use super::{GROUP_H, GROUP_TEXT, LIST_TEXT, PREVIEW_TOP, ROW_INSET, SENDER_TEXT, SENDER_Y, SUBJECT_Y, TEXT_LEFT, TEXT_RIGHT, TIME_RIGHT};
+use super::{GROUP_H, GROUP_TEXT, LIST_TEXT, PREVIEW_TOP, ROW_INSET, SENDER_TEXT, SENDER_Y, SUBJECT_Y, TEXT_LEFT, TEXT_RIGHT};
 use crate::server_search::Link;
 use crate::theme::{Tokens, paint_clipped, regular, semibold};
 use crate::{MailApp, icons};
@@ -198,15 +198,20 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
         super::columns::paint(app, ui, &m, rect, unread, 1, false, true, under);
     } else {
         let left = rect.min.x + TEXT_LEFT;
-        let (time_end, text_end) = (rect.max.x - TIME_RIGHT, rect.max.x - TEXT_RIGHT);
+        // The time ends where a message row's does, in from a floating scroll bar as that is, so
+        // the two lists' times line up.
+        let (time_end, text_end) = (super::time_end(app, rect), rect.max.x - TEXT_RIGHT);
         let (line1, line2) = (rect.min.y + SENDER_Y, rect.min.y + SUBJECT_Y);
         // The marks at the right of the sender's line: the flag in its column, the rest before it.
         let mut x = time_end;
-        let flag = Rect::from_center_size(pos2(rect.max.x - 14.0, line1), vec2(12.0, 12.0));
+        let flag = Rect::from_center_size(pos2(super::flag_column_centre(app, rect, t.row_bar), line1), vec2(12.0, 12.0));
         match m.flag {
             FlagStatus::Flagged => icons::paint(p, flag, "flag", t.icon, t.accent),
             FlagStatus::Complete => icons::paint(p, flag, "complete", t.icon, t.accent),
             FlagStatus::None => {}
+        }
+        if m.flag != FlagStatus::None {
+            app.hit.add("serverResultFlag", index as u64, flag);
         }
         let mut marker = |icon: &str, color| {
             icons::paint(p, Rect::from_center_size(pos2(x - 6.0, line1), vec2(12.0, 12.0)), icon, color, t.accent);
@@ -223,14 +228,11 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
         let who = m.from.display().to_string();
         let who_font = if unread { semibold(SENDER_TEXT) } else { regular(SENDER_TEXT) };
         paint_clipped(p, pos2(left, line1), (text_end.min(x - 4.0) - left).max(0.0), &who, who_font, t.text);
-        let date = crate::dates::list_label(
-            mailcraft_engine::list::when(&m),
-            app.session.now(),
-            app.session.offset_at(m.date),
-            app.session.prefs.twelve_hour,
-        );
+        let date = crate::dates::mail_label(&app.session, m.account, mailcraft_engine::list::when(&m));
         let (font, color) = if unread { (semibold(LIST_TEXT), t.text_ink_on(t.accent_text, under)) } else { (regular(LIST_TEXT), t.text) };
-        let date_w = p.text(pos2(time_end, line2), Align2::RIGHT_CENTER, &date, font.clone(), color).width();
+        let at = p.text(pos2(time_end, line2), Align2::RIGHT_CENTER, &date, font.clone(), color);
+        app.hit.add("serverResultTime", index as u64, at);
+        let date_w = at.width();
         // In a search of every mailbox the folder it is in, under the time (or before it, with no
         // preview), then its categories; its preview before them.
         let lines = app.session.prefs.preview_lines;

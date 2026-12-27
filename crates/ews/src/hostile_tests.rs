@@ -75,6 +75,9 @@ fn read_everything(bytes: &[u8], status: u16) {
             }
         }
         let _ = GetFolder::new(&[DistinguishedFolder::Inbox, DistinguishedFolder::Drafts]).answer(&reply);
+        for ids in [&[][..], &["AAMk".to_owned()]] {
+            let _ = crate::folder::FolderPlaces { store: Store::Primary, ids }.answer(&reply);
+        }
         read_mail(&reply);
         crate::oof_tests::read_oof(&reply);
     }

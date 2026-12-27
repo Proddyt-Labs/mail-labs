@@ -190,7 +190,7 @@ fn ask(url: &Url) -> Result<Got, NetError> {
 pub(super) fn ask_public(url: &Url, reach: &Reach<'_>) -> Result<Got, NetError> {
     let limits = Limits { max_bytes: http::MAX_BODY, patience: PATIENCE, ..Limits::default() };
     let deadline = Instant::now() + PATIENCE;
-    let sent = Sent { accept: "application/json", extra: "" };
+    let sent = Sent { accept: "application/json", extra: "", upgraded: false };
     let answer = pictures::ask_with(url, reach, &limits, http::MAX_BODY, deadline, None, &sent, &pictures::Cancel::new()).map_err(refused)?;
     let body = match &answer.said.coding {
         Some(coding) => pictures::unpack(answer.body, coding, http::MAX_BODY).map_err(refused)?,

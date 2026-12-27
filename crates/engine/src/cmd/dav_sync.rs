@@ -45,7 +45,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mailcraft_model::dav_down::{MAX_ACCOUNT_RESOURCES, MAX_ACCOUNT_TEXT, MAX_CHANGES, MAX_KNOWN, MAX_READ, MAX_RESOURCES};
+use mailcraft_model::dav_down::{
+    MAX_ACCOUNT_RESOURCES, MAX_ACCOUNT_TEXT, MAX_CATEGORIES, MAX_CHANGES, MAX_KNOWN, MAX_LINE, MAX_READ, MAX_RESOURCES, categories_cut, line_cut,
+};
 use mailcraft_model::remote::MAX_KEY;
 use mailcraft_model::remote::{EventChange, EventChangeKind, MAX_EVENT_CHANGES, MAX_EVENT_OPS, MAX_TRIED};
 use mailcraft_model::{
@@ -85,11 +87,9 @@ pub struct Seen {
 pub(super) const MAX_PER_RESOURCE: usize = 1_000;
 /// Most calendars a mailbox has (as for those made elsewhere).
 pub(crate) const MAX_CALENDARS: usize = 200;
-/// Longest line (a title, a place, a name, a category) and note kept of a server's event, and
-/// most categories, attendees and skipped days: as for a subscribed calendar.
-const MAX_LINE: usize = 500;
+/// Longest note kept of a server's event, and most attendees and skipped days: as for a subscribed
+/// calendar.
 const MAX_NOTE: usize = 100_000;
-const MAX_CATEGORIES: usize = 50;
 const MAX_ATTENDEES: usize = 500;
 const MAX_EXCEPTIONS: usize = 5_000;
 
@@ -348,7 +348,7 @@ fn anew(s: &mut Session, account: Id, href: &str, took: &mut Took) {
         let title = e.title.clone();
         if single && e.recurrence.is_none() && e.attendees.is_empty() && super::remote::dav_addable(&s.mailbox, e.calendar) {
             if let Ok(e) = s.mailbox.event_mut(id) {
-                e.origin = Origin { account, ..Default::default() };
+                (e.origin, e.categories_cut) = (Origin { account, ..Default::default() }, false);
             }
             // (The mark is new: the resource the server had under the old one is gone.)
             let token = super::remote::new_token(id, s.now().unsigned_abs());
@@ -444,7 +444,8 @@ fn properties_changed(base: Option<&Event>, now: &Event) -> Vec<&'static str> {
     if when(base) != when(now) || (&base.start_zone, &base.end_zone) != (&now.start_zone, &now.end_zone) {
         out.extend(mailcraft_ical::TIMES);
     }
-    if base.categories != now.categories {
+    // (A list that may have been cut is renamed in here only: [`super::category::told`].)
+    if base.categories != now.categories && !categories_cut(base) {
         out.push("CATEGORIES");
     }
     if base.private != now.private {
@@ -570,12 +571,14 @@ fn without_document(s: &mut Session, account: Id, server: &DavServer, file: Opti
     !lost.is_empty()
 }
 
-/// The appointments waiting to be made in a calendar the server lets the account only read by now:
-/// refused, as if it had said so when asked.
+/// The appointments waiting to be made in a calendar the server lets the account only read by now,
+/// or that may not go up as they are (people in it, by a mailbox file from elsewhere): refused, as
+/// if it had said so when asked.
 fn shut_out(s: &Session, account: Id, server: &DavServer) -> Vec<DavCreated> {
     let shut = |e: &Event| {
         let home = s.mailbox.calendar(e.calendar).map(|c| c.origin.id.as_str()).unwrap_or_default();
-        server.collections.iter().any(|c| c.href == home) && !super::remote::dav_addable(&s.mailbox, e.calendar)
+        server.collections.iter().any(|c| c.href == home)
+            && (!super::remote::dav_addable(&s.mailbox, e.calendar) || super::remote::dav_new_fits(e).is_err())
     };
     let waiting = s.mailbox.event_changes.iter().filter(|c| c.account == account && c.kind == EventChangeKind::Create);
     waiting
@@ -834,7 +837,9 @@ fn creates(s: &Session, account: Id, collections: &[DavAskCollection]) -> Vec<Da
         if out.len() >= MAX_EVENT_OPS {
             break;
         }
-        let Some(event) = mb.event(change.event).filter(|e| e.origin.id.is_empty()) else { continue };
+        // (Nobody is invited by it, whatever the mailbox file says: [`shut_out`].)
+        let fits = |e: &&Event| e.origin.id.is_empty() && super::remote::dav_new_fits(e).is_ok();
+        let Some(event) = mb.event(change.event).filter(fits) else { continue };
         let Some(calendar) = mb.calendar(event.calendar) else { continue };
         if !collections.iter().any(|c| c.href == calendar.origin.id) || !super::remote::dav_addable(mb, calendar.id) {
             continue;
@@ -1670,6 +1675,14 @@ fn take_listing(
                 c.origin = Origin::default();
                 c.rights = Rights::default();
             }
+            // (What was made here and never sent is the mailbox's own with it.)
+            let unsent = |e: &&std::sync::Arc<Event>| in_use.contains(&e.calendar) && e.origin.account == account && e.origin.id.is_empty();
+            let unsent: Vec<Id> = s.mailbox.events.values().filter(unsent).map(|e| e.id).collect();
+            for id in unsent {
+                if let Ok(e) = s.mailbox.event_mut(id) {
+                    e.origin = Origin::default();
+                }
+            }
             s.mailbox.calendars.retain(|c| !ids.contains(&c.id) || in_use.contains(&c.id));
             if let Ok(a) = s.mailbox.account_mut(account)
                 && let Some(d) = a.dav.as_mut()
@@ -2101,8 +2114,7 @@ fn tidy(event: &mut Event) {
     event.uid = plain(&event.uid, MAX_KEY);
     event.start_zone = plain(&event.start_zone, MAX_LINE);
     event.end_zone = plain(&event.end_zone, MAX_LINE);
-    event.categories.truncate(MAX_CATEGORIES);
-    event.categories = event.categories.iter().filter_map(|c| mailcraft_names::incoming(c, MAX_LINE)).collect();
+    event.categories = event.categories.iter().filter_map(|c| mailcraft_names::incoming(c, MAX_LINE)).take(MAX_CATEGORIES).collect();
     event.attendees.truncate(MAX_ATTENDEES);
     for person in event.organizer.iter_mut().chain(event.attendees.iter_mut().map(|a| &mut a.address)) {
         person.name = line(&person.name);
@@ -2112,6 +2124,17 @@ fn tidy(event: &mut Event) {
         online.join_url = plain(&online.join_url, MAX_KEY);
     }
     event.exceptions.truncate(MAX_EXCEPTIONS);
+}
+
+/// Whether a change from `before` to `after` writes a text over one of the server's (`theirs`: the
+/// event as it has it) that [`tidy`] may have cut on the way in: the rest of it would be lost
+/// there. (One exactly as long as what is kept counts too: nothing here tells the two apart.)
+pub(crate) fn writes_over_cut(theirs: &Event, before: &Event, after: &Event) -> bool {
+    let writes = |text: fn(&Event) -> &str| text(before) != text(after) && text(theirs) != text(after);
+    (writes(|e| &e.title) && line_cut(&theirs.title))
+        || (writes(|e| &e.location) && line_cut(&theirs.location))
+        || (writes(|e| &e.description) && theirs.description.chars().count() >= MAX_NOTE)
+        || (before.categories != after.categories && theirs.categories != after.categories && categories_cut(theirs))
 }
 
 /// `event` as it comes back from the server ([`tidy`]): what was made here may hold what is cut

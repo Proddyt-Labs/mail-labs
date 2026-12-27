@@ -1,6 +1,6 @@
 # MailCraft architecture
 
-> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-12-10 · **Change:** minor · **Target:** Microsoft Outlook (Microsoft 365)
+> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-12-23 · **Change:** minor · **Target:** Microsoft Outlook (Microsoft 365)
 
 How MailCraft is built today. Rules for working in the code are in [`AGENTS.md`](../AGENTS.md). The
 shape — layers, "everything is a command", the swappable egui front end, the control channel, MCP,
@@ -48,7 +48,7 @@ egui, eframe, winit or rfd.
 | L3 | `zimbra` | A Zimbra Collaboration server's own web service (Zimbra's public SOAP and REST references only) without sockets or browser APIs: the SOAP request in JSON with the sign-in token in its header (never in an address), the reading of an answer as hostile JSON (a fault by its code alone, nothing a server wrote kept), `AuthRequest`, `GetFolderRequest` (the folders of mail as a complete listing), `SyncRequest` (what changed since a token), `SearchRequest` (headers and a preview by folder or by id), a message whole from its REST address with the token in a cookie, and `sync_mail`/`fetch_messages`, which run them over any `HttpExchange` and hand the run back in pieces; a strict in-process stand-in of a Zimbra server for tests (`stand-in` feature). Behind `MAILCRAFT_ZIMBRA=1`; nothing drives it yet |
 | L3 | `jmap` | JMAP (RFC 8620, 8621) without sockets or browser APIs: builds each HTTP request and judges the answer, the program does the exchange (`HttpExchange`); an in-process server for tests (`stand-in` feature). The browser build runs it over `fetch`, the desktop app over `mailcraft_net::https` (M6, [jmap.md](jmap.md)); the browser build and the desktop app also listen to the session's event source through it for push (`push`: the event stream format read without I/O, #1522, #2405) |
 | L4 | `engine` | `Session` (mailbox, selection, view, the message being written, undo), the **command registry** (`cmd/*.rs`), the message list (`list.rs`), the Outlook feature catalog (`catalog.rs`), the sample mailbox, file dispatch (`io.rs`) |
-| L5 | `host` | What a platform gives the program, below the window and without egui: the `Platform` trait (credential store, opening the sign-in page and files, notifications, a bounded connection, a memory budget), `init`, and `run_job`, which runs a background job on a thread of its own with the platform in hand; the Microsoft To Do, Graph, message-fetch and calendar runs, which build for wasm only as their plain request and result types; the calendar's and the to-dos' jobs in flight between Send/Receive runs (`calendar_job`, `tasks_job`: the request a plan of the engine's makes, and the answer taken in through the engine), which the desktop and the phone both drive. The desktop's platform is `crates/ui-egui/src/platform.rs` |
+| L5 | `host` | What a platform gives the program, below the window and without egui: the `Platform` trait (credential store, opening the sign-in page and files, notifications, a bounded connection, a memory budget), `init`, and `run_job`, which runs a background job on a thread of its own with the platform in hand; the Microsoft To Do, Graph, IMAP and SMTP, message-fetch and calendar runs (an IMAP run signs in with a password or with its provider's access token, renewed on the job's thread: `imap`), which build for wasm only as their plain request and result types; the calendar's and the to-dos' jobs in flight between Send/Receive runs (`calendar_job`, `tasks_job`: the request a plan of the engine's makes, and the answer taken in through the engine), which the desktop and the phone both drive. The desktop's platform is `crates/ui-egui/src/platform.rs` |
 | L5 | `mcp` | MCP server: tools over the command registry; headless or bridged to the running app |
 | L6 | `ui-egui` | The front end: title bar with search, ribbon, module bar, folder pane, message list, reading pane, composer, calendar, people, tasks, Backstage, dialogs, themes, control channel, headless `ui_shot` example |
 | L6 | `mobile` | The binding for the phone apps (ADR 0023): the Rust core as one object that Kotlin and Swift hold, exported through UniFFI; commands run by id through `Session::run`, typed queries read windows of the mailbox, an event stream the app pulls; no UI toolkit; not part of the browser build |
@@ -181,6 +181,64 @@ can be avoided, no `TODO`); each file carries the SPDX lines (`cargo xtask spdx`
   which account it is is read, the rest is kept as the file has it (`Account::as_written`) and
   written back so in every form, and nothing here sends, receives or changes its settings: going
   back to the version before, after an update that didn't start, loses nothing of it.
+- **A mailbox can be kept encrypted on disk** (off unless its owner turns it on in File › Info;
+  `crates/engine/src/store_seal.rs`). The file then begins `MailCraft sealed`, which every
+  MailCraft before calls one from a newer version, and holds the same records, each sealed with
+  AES-256-GCM. The mailbox has a random 256-bit key and a random id; the clear header holds the id,
+  a random file id and a random salt. **No nonce comes twice**: each save that appends begins a
+  segment with a fresh random salt, from which (with a mark of every segment before it) its own key
+  is derived by HKDF, and within a segment records are counted; each content file, header block and
+  calendar document has a random salt and key of its own. What a piece is, where it belongs and its
+  turn are authenticated with it, so one changed, moved, swapped or left out isn't read; a tail cut
+  short is handled as in the plain form. Content is in `<file>.sealed/` and documents in
+  `<file>.sealed-dav/`, under names that are a keyed hash, so a name doesn't tell what is in it.
+  There is no `.words` file: the index is built in memory at each start. Files kept aside are sealed
+  as they were. Not hidden: how many pieces there are, their sizes and their times. Not detected: the
+  whole mailbox, or its file cut back to the end of a save, put back as it was at an earlier time.
+  - **The key is the host's.** The engine asks for it by the mailbox's id (`seal::MailboxKeys`,
+    `Session::mailbox_keys`) and stores none; the desktop keeps it in the system's credential store
+    (`crates/host/src/mailbox_keys.rs`), written and read back before anything is converted, and its
+    owner has it as a recovery key. `mailcraft-cli` reads one with `--recovery-key-file`.
+  - **Without the key nothing is opened, written, swept or begun anew**, whoever asks: each writer
+    looks at the header of the file that is there (`store::vault_of`).
+  - **Turned on or off by writing the mailbox again** (`store_convert.rs`): all of it in the other
+    form beside itself, flushed, read back and compared, and then one rename; `<file>.converting`
+    says that a conversion began: which files it is between (an encrypted one by its id, one in the
+    clear by its length and hash), on which computer, and, once the rename is made, that it was. **Only the run that has just
+    written and checked the new form removes the old one by itself**, and of it only what it copied,
+    and only for as long as the mailbox file is the one it wrote: that is looked at before and while the
+    old form goes, as a cloud drive may put the earlier file back at any moment, and what is left then stays.
+    What a later opening finds stays where it is: a file put back or begun anew at that path, or a
+    folder kept in step with another computer, can make any guess at what is spare wrong. File › Info
+    lists it, and its owner has it removed (still only when the marker and the mailbox file agree on
+    which form is the mailbox's, and all that the file names is in its own folder; once the marker didn't
+    fit a mailbox that was opened it says so, and nothing is removed by it any more) or moved aside,
+    which renames the folders to `….aside-<time>`, listed in File › Info for as long as they are there;
+    until then the encryption isn't changed again. A mailbox whose file name isn't text isn't encrypted. The
+    marker is read a line at a time, within limits. `<file>.encryption` remembers what doesn't fit, that a
+    mailbox is encrypted (one with little mail has no folder to tell by) or in the clear by its owner's
+    choice, the ids it was encrypted by, and the links it was opened through. A file in the clear, or
+    none, where an encrypted mailbox was isn't opened or begun anew until its owner says so; that yes
+    ends when an encrypted one is opened there again, or, where it can't be written down (a full disk),
+    with the program.
+    Turning it on also removes the older plain copies MailCraft kept beside it
+    (`.format*`, `.before-*`, `.damaged-*`, `(backup …)`) and the reports of imports, which its owner
+    is shown first, looked for again just before the rename: one that they weren't shown stops it. With
+    another mailbox in the folder only the reports that name this one go, and File › Info lists those
+    that don't say, or name a mailbox that isn't there (it may have been renamed). Documents, backups and reports are kept beside the file itself, whatever link it is
+    opened through; those that earlier versions left beside the link are found too, also
+    when the file is opened by its own name later. File › Info lists
+    whatever is in the clear beside an encrypted mailbox, looked for anew, for as long as it is there. **Mail is never lost to it**: only who holds the mailbox's lock converts it
+    or tidies up beside it; it doesn't begin while a cloud drive has content, or a copy kept beside
+    the mailbox, put away; a folder or pack that isn't there is asked about twice, first whether it is
+    gone for good; it goes on without missing or damaged parts only on the owner's say-so, for the
+    very parts they were told of; and what wasn't copied, a part that comes back later, a stand-in,
+    and what isn't MailCraft's stay where they are when the old form is removed. When it fails and
+    what it wrote can't be removed, the owner is told and `<file>.converting` stays, for them to see
+    to in File › Info. What stays when the old form goes includes
+    the encrypted `.damaged-*` and `.changed-*` files when it is turned off, with the content they
+    name. (A sweep of an encrypted mailbox removes nothing while such a file can't be read through;
+    one that only ends in a save cut short can.)
 - **A Send/Receive arrives in pieces.** `mailcraft_net::sync_with` emits what was sent, what the
   server was told, then mail folder by folder (the Inbox first, newest first, fifty at a time),
   each piece safe to apply by itself (`apply_sync_part`), so mail shows while the rest is on its
@@ -326,7 +384,7 @@ a made-up mailbox of 64,000 messages (ignored by `cargo test`).
 - `cargo xtask ci`: fmt, clippy `-D warnings`, tests, asset attribution, layering, wasm build,
   `cargo deny check` ([`deny.toml`](../deny.toml): RustSec advisories, licences, sources; skipped
   with a hint when cargo-deny isn't installed, required in CI).
-- Workflows pin every third-party action to a commit SHA (Dependabot keeps them current); zizmor
+- Workflows pin every third-party action to a commit SHA (Dependabot keeps them current, in one grouped pull request); zizmor
   checks them, OpenSSF Scorecard scores the repository. What all this defends against:
   [`threat-model.md`](threat-model.md).
 - `cargo xtask parity` regenerates [`parity-checklist.md`](parity-checklist.md); a test keeps the
@@ -338,7 +396,16 @@ a made-up mailbox of 64,000 messages (ignored by `cargo test`).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | minor | Dependabot opens one grouped pull request for actions and none for crates |
+| 2026-12-23 | patch | Encryption: only the run that has just written the new form removes the old one; what a later start finds is listed, and removed or moved aside when the owner says so |
+| 2026-12-23 | patch | Encryption: the note beside a mailbox also says that it is encrypted and which links it was opened through; reports of a mailbox renamed since are listed |
+| 2026-12-23 | patch | the mailbox file is looked at while the old form is removed; a marker that didn't fit once removes nothing; folders moved aside stay listed; a yes to a file in the clear counts while the program runs |
+| 2026-12-22 | minor | A mailbox kept encrypted on disk when its owner turns it on: the sealed form, its keys, and how a mailbox is converted |
+| 2026-12-22 | patch | Turning encryption on or off: what is left is removed only when the marker, the file and its content agree; a file in the clear in an encrypted mailbox's place is asked about; what stays in the clear is listed |
+| 2026-12-22 | patch | Turning encryption on or off: only under the mailbox's lock, for the very parts and copies its owner was told of, and a failure that leaves files is told |
+| 2026-12-22 | patch | Turning encryption on or off never removes content that is away, missing, damaged or not MailCraft's |
 | 2026-12-10 | minor | #2336: `keylock`, a crate of its own (no workspace crate): the `p1` post-quantum key profile (SLH-DSA-SHAKE-256s and ML-KEM-1024+X448), its size limits, messages to it, both Key Lock formats and the SLH-DSA recovery verifier; a `keylock` fuzz target |
+| 2026-12-09 | patch | #2405: the desktop app listens to a JMAP account's event source for push, as the browser build does |
 | 2026-12-07 | minor | #2424: the mailbox file in format 5, which only adds how a message is to be sent; a build that reads format 4 refuses it rather than send in the clear what was to go Encrypted |
 | 2026-12-01 | patch | #2223: an identity token that comes with a sign-in or renewal is checked for its issuer, audience and expiry, or the tokens are refused |
 | 2026-11-30 | minor | #454 part 4: the `names` row says which names coming in take `incoming`, that a category keeps its server's spelling, and which places still show a name as it is kept |

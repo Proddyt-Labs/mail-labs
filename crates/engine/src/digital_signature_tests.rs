@@ -466,6 +466,51 @@ fn an_opaque_message_read_before_is_read_again_once() {
     assert_eq!(s.mailbox.messages.get(&id).unwrap().attachments.len(), 2);
 }
 
+/// A DER element of `tag` holding `content`, of less than 64 KB.
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let n = content.len() as u16;
+    [&[tag, 0x82, (n >> 8) as u8, n as u8][..], content].concat()
+}
+
+/// One cut short so early that nothing is read of what it holds (multiparts nested past the
+/// limit) says so, once, and keeps what it has (#3139); one read in part says so too.
+#[test]
+fn an_old_opaque_message_cut_short_says_so() {
+    let mut nested = String::new();
+    for i in 0..30 {
+        nested.push_str(&format!("Content-Type: multipart/mixed; boundary=b{i}\r\n\r\n--b{i}\r\n"));
+    }
+    nested.push_str("Content-Type: text/plain\r\n\r\nDeep.\r\n");
+    let many = format!("Content-Type: multipart/mixed; boundary=w\r\n\r\n{}--w--\r\n", "--w\r\nContent-Type: text/plain\r\n\r\nx\r\n".repeat(1100));
+    for (content, reads) in [(nested, false), (many, true)] {
+        // Signed data with no signer: nothing here checks it.
+        let oid = |last: u8| [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, last];
+        let encap = der(0x30, &[&oid(1)[..], &der(0xa0, &der(0x04, content.as_bytes()))].concat());
+        let signed = der(0x30, &[&[0x02, 0x01, 0x01, 0x31, 0x00][..], &encap, &[0x31, 0x00]].concat());
+        let cms = der(0x30, &[&oid(2)[..], &der(0xa0, &signed)].concat());
+        let mut bytes = b"From: Ada <ada@example.org>\r\nSubject: Deep\r\nContent-Type: application/pkcs7-mime; smime-type=signed-data; name=smime.p7m\r\nContent-Transfer-Encoding: binary\r\n\r\n".to_vec();
+        bytes.extend(cms);
+        let mut old = mailcraft_mime_model::parse_fetched(&bytes);
+        assert!(old.parts_cut && old.has_original());
+        (old.body, old.parts_cut) = (Default::default(), false);
+        old.hidden_text = "kept".into();
+        old.attachments.truncate(1);
+        let mut mb = Mailbox::with_local_account("Bob", "bob@smime.example");
+        old.folder = mb.inbox().unwrap();
+        let id = mb.add_message(old).unwrap();
+        let mut s = Session::new(mb);
+        s.run("mail.get", &json!({"id": id})).unwrap();
+        let m = s.mailbox.message(id).unwrap();
+        assert_eq!((m.parts_cut, is_bare(&s, id), s.dirty), (true, !reads, true));
+        assert_eq!((m.attachments.len(), m.hidden_text == "kept"), (1, !reads));
+        // Opened again, it is not a change each time.
+        s.dirty = false;
+        s.find_opaque_to_read_again();
+        s.run("mail.get", &json!({"id": id})).unwrap();
+        assert!(!s.dirty);
+    }
+}
+
 /// Checking such a message changes nothing of it: the commands that give the owner or an agent
 /// its Digital signature only read (#30 review 4).
 #[test]
@@ -607,5 +652,55 @@ fn no_kind_of_signature_is_said_of_words_the_pane_does_not_show() {
                 }
             }
         }
+    }
+}
+
+/// #3106: a signed message sent from here is kept under the header it went with, though the run
+/// hands back its signed body alone: it is checked for its sender, and saved whole.
+#[test]
+fn a_signed_message_sent_from_here_is_kept_with_its_header() {
+    use mailcraft_model::sync::{SENT_SIGNED_COPY_MARKER, SignedFiling, SyncResult};
+    let whole = String::from_utf8(DETACHED.to_vec()).unwrap();
+    let body = &whole[whole.find("MIME-Version").unwrap()..];
+    let alice = "alice@smime.example";
+    // (The last is one that came with a header, sent again: that header stays.)
+    for (from, went, verdict) in
+        [(alice, body, Verdict::Verified), ("mallory@example.org", body, Verdict::NotVerified), (alice, whole.as_str(), Verdict::Verified)]
+    {
+        let mut s = Session::empty();
+        s.clock.now = Some(NOW);
+        s.set_trust_anchors([CA]);
+        let a = s.run("account.add", &json!({"email": from, "incoming": {"host": "imap.example.org"}})).unwrap()["id"].as_u64().unwrap();
+        let mut m = mailcraft_mime_model::parse(DETACHED);
+        (m.account, m.from.email) = (a, from.into());
+        m.folder = s.mailbox.folder_of_kind(a, mailcraft_model::FolderKind::Outbox).unwrap();
+        m.bcc = vec![mailcraft_model::Address::new("", "hidden@example.org")];
+        let id = s.mailbox.add_message(m).unwrap();
+        let signed = SignedFiling {
+            message: id,
+            original: mailcraft_model::Original::new(went.as_bytes().to_vec()).unwrap(),
+            attachments: s.mailbox.message(id).unwrap().attachments.len(),
+        };
+        let result = SyncResult {
+            account: a,
+            email: from.into(),
+            sent: vec![id],
+            filed: vec![id],
+            filing: vec![(id, format!("{SENT_SIGNED_COPY_MARKER}{}", "0".repeat(32)))],
+            signed_filing: vec![signed],
+            ..Default::default()
+        };
+        s.run("sync.apply", &json!({"result": result})).unwrap();
+        assert_eq!(s.digital_signature(id).unwrap().verdict, verdict, "{from}");
+        if went == whole {
+            assert_eq!(s.mailbox.message(id).unwrap().original_bytes(), Some(DETACHED));
+            continue;
+        }
+        let said = s.run("file.exportMessage", &json!({"id": id})).unwrap();
+        let file = mailcraft_charset::base64::STANDARD.decode(said["data"].as_str().unwrap()).unwrap();
+        let file = String::from_utf8(file).unwrap();
+        assert!(file.contains(&format!("{from}\r\n")) && file.contains("\r\nSubject: Signed minutes\r\n"), "{file}");
+        assert!(file.ends_with(body.split_once("\r\n\r\n").unwrap().1), "{file}");
+        assert!(!file.contains("hidden@example.org") && !file.contains("X-Status") && !file.contains("mailcraft-sent"), "{file}");
     }
 }

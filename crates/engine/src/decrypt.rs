@@ -36,6 +36,7 @@ use mailcraft_model::{Address, Id, Message};
 use zeroize::Zeroizing;
 
 use crate::cmd::compose;
+use crate::digital_signature::Pane;
 use crate::{Part, Session};
 
 /// How many opened messages are kept at once.
@@ -154,6 +155,8 @@ pub struct Decrypted {
     body: mailcraft_model::Body,
     attachments: Vec<mailcraft_model::Attachment>,
     hidden_text: String,
+    /// Parts of what was encrypted weren't read ([`Message::parts_cut`], #3139).
+    parts_cut: bool,
     /// The people named inside the encryption alone, for a message whose server lists no Cc.
     cc: Vec<mailcraft_model::Address>,
     bcc: Vec<mailcraft_model::Address>,
@@ -544,6 +547,7 @@ impl Session {
         view.kept = None;
         view.unfetched = false;
         view.hidden_text = d.hidden_text.clone();
+        view.parts_cut |= d.parts_cut;
         view.attachments = d.outside_files.iter().chain(d.attachments.iter()).cloned().collect();
         view.body = d.body.clone();
         if stored.parts_sealed {
@@ -671,23 +675,25 @@ impl Session {
     /// read. What is beside what was encrypted is not kept, only said.
     fn open_plain(&mut self, stored: &Message, format: SignatureFormat, plain: &Plain) -> Option<Decrypted> {
         // (A message that is MIME is read from the bytes as they are: no second copy of them.)
-        let inline_entity: Option<Zeroizing<Vec<u8>>> = plain.inline.then(|| {
-            // (The character set the text part the block was in names in its own header.)
-            let charset = self
-                .content(stored.id, Part::Original)
+        // (The character set the text part the block was in names in its own header.)
+        let charset = plain.inline.then(|| {
+            self.content(stored.id, Part::Original)
                 .ok()
                 .and_then(|o| mailcraft_openpgp::encrypted_message(&o))
                 .and_then(|m| m.charset)
-                .unwrap_or_else(|| "utf-8".to_string());
+                .unwrap_or_else(|| "utf-8".to_string())
+        });
+        let inline_entity: Option<Zeroizing<Vec<u8>>> = charset.as_ref().map(|charset| {
             let mut entity = format!("Content-Type: text/plain; charset={charset}\r\n\r\n").into_bytes();
             entity.extend_from_slice(&plain.data);
             Zeroizing::new(entity)
         });
         let entity: &[u8] = inline_entity.as_ref().map_or(plain.data.as_slice(), |e| e.as_slice());
         let read = mailcraft_mime_model::parse(entity);
+        // (What an inline text is shown as is made in a character set nobody signed.)
+        let inline = charset.as_deref().map(|charset| (&read, charset));
         let outside_files = outside_files(stored, plain.inline);
         let mut outside = outside_of(stored, plain.inline);
-        let body = read.body;
         // What is signed inside the encryption. (With text around an inline block, which nobody
         // signed, the signature is never all of the message.)
         // (Certificates and keys other checks found are kept first, so that this check rests on
@@ -695,7 +701,8 @@ impl Session {
         self.keep_found_certificates();
         // (The whole message is what was signed only when nothing is beside it: text or files in
         // the clear, which the view lists too, are outside the signature, CodeRabbit on #1116.)
-        let signature = self.signature_inside(stored, format, entity, plain, !outside.any());
+        let signature = self.signature_inside(stored, format, entity, plain, inline, !outside.any());
+        let body = read.body;
         // The signature file isn't one of the files, as in a message that was not encrypted.
         let mut attachments = read.attachments;
         attachments.retain(|a| {
@@ -725,6 +732,7 @@ impl Session {
             body,
             attachments,
             hidden_text: read.hidden_text,
+            parts_cut: read.parts_cut,
             cc: read.cc,
             bcc: read.bcc,
             reply_to: read.reply_to,
@@ -745,6 +753,7 @@ impl Session {
         format: SignatureFormat,
         entity: &[u8],
         plain: &Plain,
+        inline: Option<(&Message, &str)>,
         whole: bool,
     ) -> Option<Arc<DigitalSignature>> {
         // The signature is for the sender the stored message names, as one outside an encryption
@@ -755,7 +764,8 @@ impl Session {
         let found = match format {
             SignatureFormat::OpenPgp if !plain.signatures.is_empty() => {
                 let outer = outer?;
-                self.check_openpgp(stored, &outer, &sender, None, Some((&plain.data, &plain.signatures, whole))).result
+                self.check_openpgp(stored, &outer, &sender, None, Pane::Inside { data: &plain.data, signatures: &plain.signatures, whole, inline })
+                    .result
             }
             _ => self.check_signed_inside(stored, entity, &sender).result,
         };

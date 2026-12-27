@@ -2,18 +2,32 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The reader of `SyncFolderItems`' answer, over answers made by hand: which changes make a page
 //! and which make it no page (#252, E6). A page is whole or it is an error; what an item lacks is
-//! read as nothing said.
+//! read as nothing said. And the flag that says a page is the last (#3141), in an answer and in a
+//! run.
 
-use crate::standin::response;
+use std::sync::atomic::AtomicBool;
+
+use mailcraft_model::sync::{EwsMailRequest, EwsMailResult, EwsScope};
+
+use crate::standin::{AUTHORIZATION, StandIn, block_on, response};
 use crate::standin_mail::ok_message;
 use crate::*;
 
 fn page(changes: &str, max: u32) -> Result<ItemsPage, Error> {
-    let inner =
-        format!("<m:SyncState>S-NEW</m:SyncState><m:IncludesLastItemInRange>true</m:IncludesLastItemInRange><m:Changes>{changes}</m:Changes>");
+    page_with(Some("true"), changes, max)
+}
+
+/// An answer whose `IncludesLastItemInRange` says `flag` (`None`: it has no such element).
+fn page_with(flag: Option<&str>, changes: &str, max: u32) -> Result<ItemsPage, Error> {
+    let flag = flag.map(last_item).unwrap_or_default();
+    let inner = format!("<m:SyncState>S-NEW</m:SyncState>{flag}<m:Changes>{changes}</m:Changes>");
     let body = response("SyncFolderItems", &ok_message("SyncFolderItems", &inner));
     let reply = Reply::parse(body.as_bytes()).unwrap();
     SyncFolderItems::new("FOLDER", "S-OLD", max, Shape::Full).answer(&reply)
+}
+
+fn last_item(flag: &str) -> String {
+    format!("<m:IncludesLastItemInRange>{flag}</m:IncludesLastItemInRange>")
 }
 
 fn bare(id: &str) -> String {
@@ -41,9 +55,15 @@ fn an_item_that_lacks_what_is_not_essential_is_read_with_nothing_said() {
     // A read-state change that doesn't say which state carries nothing to lose: passed over.
     let none = page("<t:ReadFlagChange><t:ItemId Id=\"ID1\" ChangeKey=\"CK\"/></t:ReadFlagChange>", 10).unwrap();
     assert!(none.read.is_empty() && none.messages.is_empty() && none.read_unsaid == 1);
-    // A kind of change this program doesn't know is passed over as well.
-    let unknown = page("<t:Frobnicate><t:ItemId Id=\"ID1\"/></t:Frobnicate>", 10).unwrap();
-    assert!(unknown.messages.is_empty() && unknown.removed.is_empty() && unknown.read.is_empty());
+    // A kind of change this program doesn't know is passed over as well, and so is one of another
+    // namespace.
+    for change in ["<t:Frobnicate><t:ItemId Id=\"ID1\"/></t:Frobnicate>", "<m:Create><t:Message><t:ItemId Id=\"ID1\"/></t:Message></m:Create>"] {
+        let unknown = page(change, 10).unwrap();
+        assert!(unknown.messages.is_empty() && unknown.removed.is_empty() && unknown.read.is_empty(), "{change}");
+        assert_eq!((unknown.reach, unknown.last), (Reach::Unread, true), "{change}");
+    }
+    // The page says what was passed over, for the check before a folder is deleted for good (#3189).
+    assert_eq!((got.reach, none.reach), (Reach::End, Reach::Unread));
 }
 
 #[test]
@@ -185,4 +205,135 @@ fn every_shape_names_the_read_state_exactly_once() {
         let xml = SyncFolderItems::new("an-item-id", "", 100, shape).element().write();
         assert_eq!(xml.matches("message:IsRead").count(), 1, "{label} asked the read state otherwise than once");
     }
+}
+
+/// `IncludesLastItemInRange` is an `xs:boolean`, read as the folder list's `IncludesLastFolderInRange`
+/// is (#3001): only `true` or `1` ends the list, with spaces around it and in any case. Any other text
+/// says more pages follow; before, any but the exact `false` was the end (#3141). An answer without
+/// the flag is the last page of a run's read, as before.
+#[test]
+fn the_last_page_flag_of_a_folders_items_is_read_as_an_xs_boolean() {
+    for flag in ["false", "0", " 0 ", "FALSE", "\n\tfalse ", "", " ", "yes", "00", "-1"] {
+        assert!(!page_with(Some(flag), "", 10).unwrap().last, "{flag:?}");
+    }
+    for flag in [Some("true"), Some("1"), Some(" 1 "), Some("TRUE"), None] {
+        assert!(page_with(flag, "", 10).unwrap().last, "{flag:?}");
+    }
+}
+
+/// The server `.0`, with the last-page flag of a folder's items written otherwise, as a server that
+/// speaks EWS other than Exchange may write it: `.1` for `false` and `.2` for `true` (`None`: the
+/// answer has no such element).
+pub(crate) struct ItemFlags<'a, E>(pub(crate) &'a E, pub(crate) Option<&'a str>, pub(crate) Option<&'a str>);
+
+impl<E: HttpExchange> HttpExchange for ItemFlags<'_, E> {
+    async fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let reply = self.0.exchange(request).await?;
+        let text = String::from_utf8_lossy(reply.body()).into_owned();
+        let (from, to) = if text.contains(&last_item("false")) { ("false", self.1) } else { ("true", self.2) };
+        let text = text.replace(&last_item(from), &to.map(last_item).unwrap_or_default());
+        Ok(HttpResponse::new(reply.status(), text.into_bytes()))
+    }
+}
+
+/// The server `.0`, beginning each list again from its start, whatever state it is asked from.
+pub(crate) struct StartsOver<'a, E>(pub(crate) &'a E);
+
+impl<E: HttpExchange> HttpExchange for StartsOver<'_, E> {
+    async fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let body = String::from_utf8_lossy(request.body()).into_owned();
+        let without = match (body.find("<m:SyncState>"), body.split_once("</m:SyncState>")) {
+            (Some(at), Some((_, after))) => format!("{}{after}", &body[..at]),
+            _ => body,
+        };
+        self.0.exchange(&HttpRequest::soap(URL, &Secret::new(AUTHORIZATION), without).unwrap()).await
+    }
+}
+
+const URL: &str = "https://mail.example.org/EWS/Exchange.asmx";
+
+/// A run that reads the Inbox alone, from its start, of `server` in front of `standin`; and how many
+/// pages of it were asked for.
+fn read_inbox(standin: &StandIn, server: &impl HttpExchange) -> (EwsMailResult, usize) {
+    let scope = EwsScope::Light { also: Vec::new() };
+    let request = EwsMailRequest { email: "ada@example.org".into(), url: URL.into(), scope, ..Default::default() };
+    let client = Client::new(URL, Secret::new(AUTHORIZATION)).unwrap();
+    let mut all = EwsMailResult::default();
+    block_on(sync_mail(&client, server, &request, &AtomicBool::new(false), &mut |_| true, &mut |piece| all.absorb(piece))).unwrap();
+    let asked = standin.state().requests.iter().filter(|r| r.operation == "SyncFolderItems").count();
+    (all, asked)
+}
+
+/// A folder of two pages whose first says `0`, or anything but `true` or `1`, is read to its end in
+/// the same run (#3141); before, the run ended the folder at the first page. A server that doesn't
+/// say the flag is asked for no more than before: the next run goes on from the first page's state.
+#[test]
+fn a_folder_whose_first_page_says_0_is_read_to_its_end() {
+    let page = crate::run::PAGE as usize;
+    for (more, last, pages) in [
+        (Some("0"), Some("1"), 2),
+        (Some(" 0 "), Some(" 1 "), 2),
+        (Some("FALSE"), Some("TRUE"), 2),
+        (Some("yes"), Some("1"), 2),
+        (Some(""), Some("1"), 2),
+        (None, None, 1),
+    ] {
+        let standin = StandIn::new();
+        (0..=page).for_each(|n| drop(standin.state().deliver("inbox", &format!("Plan {n}"), true)));
+        let (all, asked) = read_inbox(&standin, &ItemFlags(&standin, more, last));
+        let read: usize = all.pages.iter().map(|p| p.messages.len()).sum();
+        assert_eq!((asked, read), (pages, if pages == 2 { page + 1 } else { page }), "{more:?}: {:?}", all.errors);
+        assert!(all.errors.is_empty() && all.pages.last().is_some_and(|p| p.last), "{more:?}: {:?}", all.errors);
+    }
+}
+
+/// An empty page that doesn't say it is the last, with the state it was asked from, is no answer that
+/// can be read on from: the next would be the same (#3141). One that brings something, has a new
+/// state, says it is the last or doesn't say is a page. For the check before a folder is deleted for good
+/// more may follow one that doesn't say, unless it brings nothing and has the state it was asked from.
+#[test]
+fn an_empty_page_that_goes_nowhere_is_no_page() {
+    let ask = |state: &str, flag: Option<&str>, changes: &str| {
+        let inner = format!("<m:SyncState>{state}</m:SyncState>{}{changes}", flag.map(last_item).unwrap_or_default());
+        let body = response("SyncFolderItems", &ok_message("SyncFolderItems", &inner));
+        SyncFolderItems::new("FOLDER", "S-OLD", 10, Shape::Full).answer(&Reply::parse(body.as_bytes()).unwrap())
+    };
+    let one = format!("<m:Changes><t:Create>{}</t:Create></m:Changes>", bare("ID1"));
+    for flag in ["false", "0", "yes", ""] {
+        for empty in ["", "<m:Changes/>"] {
+            assert_eq!(ask("S-OLD", Some(flag), empty), Err(Error::Unexpected), "{flag:?}, {empty}");
+            assert!(!ask("S-NEW", Some(flag), empty).unwrap().last, "{flag:?}, {empty}");
+        }
+        assert!(!ask("S-OLD", Some(flag), &one).unwrap().last, "{flag:?}");
+    }
+    for empty in ["", "<m:Changes/>"] {
+        for (state, flag, reach) in
+            [("S-OLD", None, Reach::Still), ("S-NEW", None, Reach::More), ("S-OLD", Some("true"), Reach::End), ("S-NEW", Some("1"), Reach::End)]
+        {
+            let page = ask(state, flag, empty).unwrap();
+            assert_eq!((page.last, page.reach), (true, reach), "{state}, {flag:?}, {empty}");
+        }
+    }
+    for (flag, reach) in [(None, Reach::More), (Some("1"), Reach::End), (Some("0"), Reach::More)] {
+        assert!(["S-OLD", "S-NEW"].iter().all(|state| ask(state, flag, &one).unwrap().reach == reach), "{flag:?}");
+    }
+}
+
+/// A server that says `0` on every page isn't read for ever (#3141). Once an empty page has the state
+/// it was asked from, the run asks no more; where that never comes, it stops at the 5,000 pages it
+/// read at most of a server that always says `false`. It then says that the folder couldn't be read,
+/// and the mail it brought is taken in.
+#[test]
+fn a_folder_that_always_says_0_is_not_read_for_ever() {
+    let standin = StandIn::new();
+    standin.state().deliver("inbox", "Plans for May", false);
+    let server = ItemFlags(&standin, Some("0"), Some("0"));
+    let stopped = |(all, asked): (EwsMailResult, usize), pages: (usize, usize)| {
+        assert_eq!((asked, all.pages.iter().map(|p| p.messages.len()).sum()), pages);
+        assert!(!all.whole && all.pages.iter().all(|p| !p.last));
+        assert_eq!(all.errors, ["Some folders couldn't be read from the server"]);
+        standin.state().requests.clear();
+    };
+    stopped(read_inbox(&standin, &server), (2, 1));
+    stopped(read_inbox(&standin, &StartsOver(&server)), (5_000, 5_000));
 }

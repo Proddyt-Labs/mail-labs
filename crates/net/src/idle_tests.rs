@@ -326,6 +326,18 @@ fn a_server_without_idle_or_a_refused_sign_in_ends_the_watch() {
     assert!(imap.world().connections == 1);
     watch.stop();
 
+    // Turned away for another reason, or cut off once the password was shown: said as such, and not
+    // tried again at once (#2804).
+    for reply in ["NO [LIMIT] too many connections", "DROP"] {
+        let mut w = world();
+        w.password_replies = vec![reply.into()];
+        let imap = Fake::imap(w);
+        let watch = Running::start(request(&imap, PASSWORD), quick());
+        assert_eq!(watch.next(Duration::from_secs(5)), Some(IdleNote::Ended(IdleEnd::Busy)), "{reply}");
+        assert_eq!(imap.world().connections, 1);
+        watch.stop();
+    }
+
     // Nothing to sign in with: not even a connection is made.
     let imap = Fake::imap(world());
     let watch = Running::start(request(&imap, ""), quick());

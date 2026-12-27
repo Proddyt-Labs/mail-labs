@@ -861,9 +861,9 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "bytes"
-version = "1.12.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cairo-rs"
@@ -1129,7 +1129,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
 dependencies = [
  "lazy_static",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1776,7 +1776,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/UCSLabs/winit?rev=1477b126a8c3d3d2add446c93492454ba833074d#1477b126a8c3d3d2add446c93492454ba833074d"
+source = "git+https://github.com/UCSLabs/winit?rev=56160e8212de82ed4e30a4418235f786d75c27a7#56160e8212de82ed4e30a4418235f786d75c27a7"
 
 [[package]]
 name = "dpi"
@@ -3222,9 +3222,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jiff"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
@@ -3240,18 +3240,18 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "jiff-static"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
 dependencies = [
  "jiff-core",
  "proc-macro2",
@@ -3425,9 +3425,9 @@ dependencies = [
 
 [[package]]
 name = "ksni"
-version = "0.3.8"
+version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d49a7ac89853917f01d75f6bac3e7c8e282ae621dd63fbbfc50fe331304fa580"
+checksum = "5a8d7f1e0780c380123b30566c46f273a42612eb54b607724ed99a6f7dedb332"
 dependencies = [
  "arc-swap",
  "async-executor",
@@ -3550,7 +3550,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mailcraft"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "apple-native-keyring-store",
  "arboard",
@@ -3625,7 +3625,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-assuan"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3633,11 +3633,11 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-ber"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 
 [[package]]
 name = "mailcraft-charset"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "base64 0.23.1",
  "encoding_rs",
@@ -3646,7 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-cli"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-charset",
  "mailcraft-dav",
@@ -3658,18 +3658,20 @@ dependencies = [
  "mailcraft-pst",
  "mailcraft-time",
  "serde_json",
+ "winresource",
+ "zeroize",
 ]
 
 [[package]]
 name = "mailcraft-control-key"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "mailcraft-dav"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-ical",
  "mailcraft-link",
@@ -3683,7 +3685,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-engine"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "flate2",
  "image",
@@ -3692,6 +3694,7 @@ dependencies = [
  "mailcraft-ber",
  "mailcraft-charset",
  "mailcraft-engine",
+ "mailcraft-ews",
  "mailcraft-html",
  "mailcraft-i18n",
  "mailcraft-ical",
@@ -3705,10 +3708,12 @@ dependencies = [
  "mailcraft-smime",
  "mailcraft-spell",
  "mailcraft-time",
+ "mailcraft-tnef",
  "mailcraft-vcard",
  "proptest",
  "quick-xml 0.42.0",
  "ring",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sysinfo",
@@ -3720,7 +3725,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-ews"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "hmac 0.13.0",
  "log",
@@ -3738,7 +3743,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-host"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "log",
  "mailcraft-engine",
@@ -3747,11 +3752,12 @@ dependencies = [
  "mailcraft-net",
  "mailcraft-time",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
 name = "mailcraft-html"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-link",
  "mailcraft-names",
@@ -3762,14 +3768,14 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-i18n"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "mailcraft-ical"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-model",
  "mailcraft-time",
@@ -3778,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-jmap"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "log",
  "mailcraft-charset",
@@ -3794,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-jmap-types"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "proptest",
  "serde",
@@ -3803,7 +3809,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-keylock"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -3827,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-link"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-names",
  "proptest",
@@ -3835,7 +3841,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-mcp"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "log",
  "mailcraft-control-key",
@@ -3848,7 +3854,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-mime"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-ber",
  "mailcraft-charset",
@@ -3862,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-mime-model"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-html",
  "mailcraft-mime",
@@ -3874,7 +3880,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-mobile"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "jni",
  "log",
@@ -3897,7 +3903,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-model"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-charset",
  "mailcraft-html",
@@ -3909,18 +3915,19 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
 name = "mailcraft-names"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "mailcraft-net"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "cryptoki",
  "flate2",
@@ -3948,18 +3955,19 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-oab"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "mailcraft-openpgp"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "aes-kw",
  "ed25519-dalek",
  "hkdf 0.12.4",
+ "mailcraft-charset",
  "mailcraft-names",
  "pgp",
  "proptest",
@@ -3976,7 +3984,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-print"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "flate2",
  "image",
@@ -3989,7 +3997,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-proto"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "log",
  "mailcraft-charset",
@@ -4000,7 +4008,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-pst"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-charset",
  "proptest",
@@ -4008,7 +4016,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-smime"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -4040,14 +4048,14 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-spell"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "mailcraft-time"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "jiff",
  "js-sys",
@@ -4057,7 +4065,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-tnef"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-charset",
  "mailcraft-pst",
@@ -4066,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-ui-egui"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "egui",
  "egui_kittest",
@@ -4088,7 +4096,9 @@ dependencies = [
  "mailcraft-pst",
  "mailcraft-spell",
  "mailcraft-time",
+ "proptest",
  "resvg 0.45.1",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -4101,7 +4111,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-vcard"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-charset",
  "mailcraft-model",
@@ -4112,7 +4122,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-web"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "eframe",
  "egui",
@@ -4135,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "mailcraft-zimbra"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "mailcraft-ews",
  "mailcraft-model",
@@ -4263,10 +4273,11 @@ dependencies = [
 
 [[package]]
 name = "muda"
-version = "0.22.0"
+version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a775675be5389020a44c56efbdf3bbea8b97f47dfdd325e6c5c5213797a7e0aa"
+checksum = "3e7609cfd65ff44fcff6158e8213370778297a978c1bc0633be63a79b8900a73"
 dependencies = [
+ "block2 0.6.2",
  "crossbeam-channel",
  "dpi 0.1.2",
  "keyboard-types",
@@ -4274,6 +4285,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
+ "objc2-ui-kit 0.3.2",
  "png 0.18.1",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -4497,7 +4509,7 @@ version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
 dependencies = [
- "proc-macro-crate 3.5.0",
+ "proc-macro-crate 1.3.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4861,6 +4873,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d87d638e33c06f577498cbcc50491496a3ed4246998a7fbba7ccb98b1e7eab22"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
@@ -5836,9 +5849,9 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
-version = "0.14.10"
+version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -6145,7 +6158,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6270,12 +6283,9 @@ dependencies = [
 
 [[package]]
 name = "schannel"
-version = "0.1.30"
+version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
-dependencies = [
- "windows-sys 0.61.2",
-]
+checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "scoped-tls"
@@ -6400,9 +6410,9 @@ checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -6410,18 +6420,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7413,9 +7423,9 @@ checksum = "7df058c713841ad818f1dc5d3fd88063241cc61f49f5fbea4b951e8cf5a8d71d"
 
 [[package]]
 name = "unicode-segmentation"
-version = "1.13.3"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-width"
@@ -8427,15 +8437,6 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
@@ -8537,7 +8538,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/UCSLabs/winit?rev=1477b126a8c3d3d2add446c93492454ba833074d#1477b126a8c3d3d2add446c93492454ba833074d"
+source = "git+https://github.com/UCSLabs/winit?rev=56160e8212de82ed4e30a4418235f786d75c27a7#56160e8212de82ed4e30a4418235f786d75c27a7"
 dependencies = [
  "ahash",
  "android-activity",
@@ -8610,7 +8611,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8808,7 +8809,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.19.0"
+version = "0.20.0-rc.1"
 dependencies = [
  "image",
  "mailcraft-charset",

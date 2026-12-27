@@ -42,8 +42,14 @@ use crate::http::{self, Reply};
 /// anything was asked to go).
 pub(super) fn sends(graph: &Graph<'_>, sends: &[SendUp], out: &mut Vec<SendDone>) -> Result<(), NetError> {
     for send in sends.iter().take(MAX_SENDS) {
-        let mut done =
-            SendDone { message: send.message, outcome: SendOutcome::Waits, draft: None, draft_left: String::new(), blind_sent: Vec::new() };
+        let mut done = SendDone {
+            message: send.message,
+            outcome: SendOutcome::Waits,
+            draft: None,
+            draft_left: String::new(),
+            blind_sent: Vec::new(),
+            filed_as: String::new(),
+        };
         let result = one(graph, send, &mut done);
         // (A message cut off after some of its Bcc recipients had theirs is told, so that a retry
         // sends only the rest.)

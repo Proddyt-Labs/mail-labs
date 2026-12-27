@@ -850,3 +850,49 @@ fn an_agent_is_told_truly_why_it_has_no_screenshot_of_what_a_message_opened_to()
     let why = answer["error"].as_str().unwrap();
     assert!(answer["ok"] == false && why.contains("Encrypted message") && !why.contains("was opened"), "{why}");
 }
+
+/// A picture of the original quoted below a reply to an Encrypted message is asked about before it
+/// is opened, also once that original is deleted and whatever is in view: the quote keeps where
+/// its pictures came from (#288). One whose quote doesn't say is asked about too; one of a quote
+/// of any other message is not.
+#[test]
+fn a_quoted_picture_of_a_deleted_encrypted_original_is_asked_about_first() {
+    let (mut app, ids, _) = app_with(1);
+    let shown = super::layout::PictureItem {
+        data: Arc::new(vec![1, 2, 3]),
+        alt: String::new(),
+        link: None,
+        paper: super::colors::Paper::window(&crate::theme::Tokens::light()),
+        cid: None,
+    };
+    // The original is gone: the quote is shown as a message of its own, numbered 0.
+    let params = super::select::Pick::new(0, &shown).open_params(&app.session, super::Place::Quote, false);
+    assert_eq!(params["quote"], json!(true));
+    assert!(params.get("id").is_none(), "{params}");
+    let asked = |app: &MailApp| crate::dialogs::confirmation(app, crate::attachment_open::OPEN_PICTURE, &params).is_some();
+    // Nothing being written says where the picture came from.
+    assert!(asked(&app));
+    // A reply whose original, 999 999, is gone.
+    let written = |quote| {
+        let mut c = mailcraft_engine::Compose::default();
+        (c.source, c.quote) = (Some(999_999), Some(quote));
+        c
+    };
+    let quote = |encrypted| mailcraft_engine::Quote { html: "<img src=\"cid:x\">".into(), encrypted, ..Default::default() };
+    app.session.compose = Some(written(quote(true)));
+    assert!(app.session.reading().is_none_or(|id| !app.session.mailbox.message(id).is_some_and(|m| app.session.stored_encrypted(m))));
+    assert!(asked(&app));
+    let why = app.execute(crate::attachment_open::OPEN_PICTURE, params.clone()).unwrap_err();
+    assert!(why.contains("asked about first"), "{why}");
+    app.session.compose = Some(written(quote(false)));
+    assert!(!asked(&app));
+    // Only the quote says: an Encrypted message in view, or named, changes nothing.
+    let sealed = ids[0];
+    app.execute("mail.select", json!({"id": sealed})).unwrap();
+    assert_eq!(app.session.reading(), Some(sealed));
+    let named = json!({"quote": true, "id": sealed, "data": params["data"].clone()});
+    assert!(!asked(&app));
+    assert!(crate::dialogs::confirmation(&app, crate::attachment_open::OPEN_PICTURE, &named).is_none());
+    // In the reading pane the same picture says nothing of a quote.
+    assert!(super::select::Pick::new(0, &shown).open_params(&app.session, super::Place::Pane, true).get("quote").is_none());
+}

@@ -619,9 +619,13 @@ pub fn show(app: &mut MailApp, ui: &mut Ui, message: &Arc<Message>, place: Place
         (entry.key, entry.laid) = (Some(key), next);
     }
     drop(pictures);
+    let can_open_with = app.services.open_file_with.is_some();
     // The words of the search in view, tinted in the message being read from its list (#2086).
     let found = (place == Place::Pane).then(|| crate::search_marks::Found::in_view(app, &ctx, mailcraft_model::words::BODY)).flatten();
     let mut state = app.text_selection.state(place);
+    if let Some(state) = state.as_deref_mut() {
+        state.set_can_open_with(can_open_with);
+    }
     // A copy that waited for the layout to be whole is due now.
     let due = state.as_deref_mut().and_then(|state| state.bind(&entry.doc, entry.laid.done));
     let found = found.map(|found| found_in_texts(&ctx, &entry.message, entry.key, &entry.laid, &found));
@@ -937,7 +941,17 @@ pub fn paint(
             }
         }
         let (on_link, on_picture) = (state.menu_link(), state.menu_picture());
-        response.context_menu(|ui| asked = select::menu(ui, selected.is_some(), true, on_link.as_ref(), on_picture.as_ref()));
+        let can_open_with = state.can_open_with();
+        response.context_menu(|ui| asked = select::menu(ui, selected.is_some(), true, on_link.as_ref(), on_picture.as_ref(), can_open_with));
+        // A double-click on a picture opens it with the computer's program for pictures, as one
+        // on an attachment does (#288). A picture that is a link is followed by one click instead.
+        if asked.is_none()
+            && link.is_none()
+            && response.double_clicked()
+            && let Some(pick) = picture_hit.and_then(|picture| state.pick(picture))
+        {
+            asked = Some(Action::OpenPicture(pick, false));
+        }
     }
     // While a drag selects, nothing pops up under it; nor over a menu, which opens right where
     // the pointer is.

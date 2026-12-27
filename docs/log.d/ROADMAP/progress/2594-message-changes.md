@@ -1,1 +1,0 @@
-| 2026-12-18 | #2594: the count of what waits to go to an account's server works out where each folder's mail goes on the server once per folder rather than once per message (a walk over the folders and a copy of its server id): 53 ms to 30 ms for 212,000 messages, the same changes found |

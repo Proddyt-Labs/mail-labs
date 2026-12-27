@@ -1,1 +1,0 @@
-- In a large mailbox, the check of who you have written to (for the sender warnings) no longer reads again all the sent mail near a message that changed ([#2594](https://github.com/UCSLabs/mailcraft/issues/2594)).

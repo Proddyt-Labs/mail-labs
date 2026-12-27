@@ -88,7 +88,7 @@ fn arranged_by_attachments_a_message_stays_where_its_server_puts_it_fetched_or_n
     as_outlook_has_it(&mb, &mut index, account, "before it is fetched");
 
     for (id, mime, _) in MAIL {
-        assert!(take_fetched(&mut mb, &mut index, account, id, mime));
+        assert!(take_fetched_as(&mut mb, &mut index, account, id, mime).is_some());
     }
     // The parts as they come: the attached file and the invitation's own part look the same.
     let ics = |mb: &Mailbox, index: &mut ServerIndex, id| {
@@ -122,7 +122,7 @@ fn arranged_by_attachments_a_message_stays_where_its_server_puts_it_fetched_or_n
     take_page(&mut mb, &mut index, account, &page(true), &mut Down::default());
     as_outlook_has_it(&mb, &mut index, account, "thinned, described again");
     for (id, mime, _) in MAIL {
-        assert!(take_fetched(&mut mb, &mut index, account, id, mime));
+        assert!(take_fetched_as(&mut mb, &mut index, account, id, mime).is_some());
     }
     as_outlook_has_it(&mb, &mut index, account, "fetched again");
 }
@@ -135,7 +135,7 @@ fn a_message_from_before_goes_by_its_parts_until_its_server_says() {
     let mut index = ServerIndex::default();
     take_page(&mut mb, &mut index, account, &page(true), &mut Down::default());
     for (id, mime, _) in MAIL {
-        assert!(take_fetched(&mut mb, &mut index, account, id, mime));
+        assert!(take_fetched_as(&mut mb, &mut index, account, id, mime).is_some());
         let here = index.find(&mb, account, id).unwrap();
         mb.message_mut(here).unwrap().server_attachments = None;
     }
@@ -157,7 +157,7 @@ fn a_message_from_before_goes_by_its_parts_until_its_server_says() {
     assert_eq!(keys(&mb), before);
     // (Only the three let go of are fetched again: one already whole is not asked for.)
     for (id, mime, _) in MAIL.into_iter().filter(|(id, ..)| *id != "AAkI4") {
-        assert!(take_fetched(&mut mb, &mut index, account, id, mime));
+        assert!(take_fetched_as(&mut mb, &mut index, account, id, mime).is_some());
     }
     assert_eq!(keys(&mb), before);
     assert_eq!(mb.message(attached).unwrap().server_attachments, None);
@@ -171,7 +171,7 @@ fn a_message_from_before_goes_by_its_parts_until_its_server_says() {
     assert_eq!(keys(&mb), before);
     // (Only the three let go of are fetched again: one already whole is not asked for.)
     for (id, mime, _) in MAIL.into_iter().filter(|(id, ..)| *id != "AAkI4") {
-        assert!(take_fetched(&mut mb, &mut index, account, id, mime));
+        assert!(take_fetched_as(&mut mb, &mut index, account, id, mime).is_some());
     }
     assert_eq!(keys(&mb), before);
     assert_eq!(mb.message(pdf).unwrap().server_attachments, None);
@@ -246,7 +246,7 @@ fn a_message_its_server_said_nothing_of_goes_by_its_parts() {
     take_page(&mut mb, &mut index, account, &page(false), &mut Down::default());
     let pdf = index.find(&mb, account, "AAkI3").unwrap();
     assert_eq!(mb.message(pdf).unwrap().server_attachments, None);
-    assert!(take_fetched(&mut mb, &mut index, account, "AAkI3", PDF_ATTACHED));
+    assert!(take_fetched_as(&mut mb, &mut index, account, "AAkI3", PDF_ATTACHED).is_some());
     let m = mb.message(pdf).unwrap();
     assert_eq!((m.server_attachments, sorts_with_files(m), has_files(m)), (None, true, true));
 }
@@ -276,7 +276,7 @@ fn a_file_removed_here_takes_the_paperclip_with_it_until_the_servers_copy_is_bac
     let mut s = crate::session::Session::new(mb);
     let mut index = ServerIndex::default();
     take_page(&mut s.mailbox, &mut index, account, &page(true), &mut Down::default());
-    assert!(take_fetched(&mut s.mailbox, &mut index, account, "AAkI3", PDF_ATTACHED));
+    assert!(take_fetched_as(&mut s.mailbox, &mut index, account, "AAkI3", PDF_ATTACHED).is_some());
     let pdf = index.find(&s.mailbox, account, "AAkI3").unwrap();
     let key = |s: &crate::session::Session| {
         let m = s.mailbox.message(pdf).unwrap();
@@ -321,7 +321,7 @@ fn a_file_removed_here_takes_the_paperclip_with_it_until_the_servers_copy_is_bac
     assert_eq!(key(&s), (false, false, false), "thinned, described again");
 
     // Fetched again: the server's copy, with its file.
-    assert!(take_fetched(&mut s.mailbox, &mut index, account, "AAkI3", PDF_ATTACHED));
+    assert!(take_fetched_as(&mut s.mailbox, &mut index, account, "AAkI3", PDF_ATTACHED).is_some());
     let m = s.mailbox.message(pdf).unwrap();
     assert_eq!((m.attachments_changed_here, m.server_attachments), (None, Some(true)));
     assert_eq!(key(&s), (true, true, true), "fetched again");
@@ -340,7 +340,7 @@ fn a_calendar_file_left_after_a_removal_is_still_a_file() {
     let mut s = crate::session::Session::new(mb);
     let mut index = ServerIndex::default();
     take_page(&mut s.mailbox, &mut index, account, &page(true), &mut Down::default());
-    assert!(take_fetched(&mut s.mailbox, &mut index, account, "AAkI2", PDF_AND_ICS));
+    assert!(take_fetched_as(&mut s.mailbox, &mut index, account, "AAkI2", PDF_AND_ICS).is_some());
     let mail = index.find(&s.mailbox, account, "AAkI2").unwrap();
     let pdf = s.mailbox.message(mail).unwrap().attachments.iter().position(|a| a.name == "figures.pdf").unwrap();
     s.run("mail.removeAttachment", &json!({"id": mail, "index": pdf})).unwrap();
@@ -356,7 +356,7 @@ fn a_calendar_file_left_after_a_removal_is_still_a_file() {
     thin_message(s.mailbox.message_mut(mail).unwrap(), "Preview".into());
     assert_eq!(key(&s), (true, true, true), "thinned");
     // Fetched again, both files are back, and the server's answer, kept all along, says.
-    assert!(take_fetched(&mut s.mailbox, &mut index, account, "AAkI2", PDF_AND_ICS));
+    assert!(take_fetched_as(&mut s.mailbox, &mut index, account, "AAkI2", PDF_AND_ICS).is_some());
     assert_eq!(key(&s), (true, true, true), "fetched again");
     let mail = s.mailbox.message(mail).unwrap();
     assert_eq!((mail.attachments.len(), mail.attachments_changed_here), (2, None));
@@ -373,7 +373,7 @@ fn a_file_removed_while_the_message_waits_to_be_fetched_again() {
     let mut s = crate::session::Session::new(mb);
     let mut index = ServerIndex::default();
     take_page(&mut s.mailbox, &mut index, account, &page(true), &mut Down::default());
-    assert!(take_fetched(&mut s.mailbox, &mut index, account, "AAkI3", PDF_ATTACHED));
+    assert!(take_fetched_as(&mut s.mailbox, &mut index, account, "AAkI3", PDF_ATTACHED).is_some());
     let pdf = index.find(&s.mailbox, account, "AAkI3").unwrap();
     s.mailbox.message_mut(pdf).unwrap().subject.push(char::REPLACEMENT_CHARACTER);
     s.mailbox.redecoded = false;
@@ -384,7 +384,7 @@ fn a_file_removed_while_the_message_waits_to_be_fetched_again() {
     let m = s.mailbox.message(pdf).unwrap();
     assert_eq!((m.attachments.len(), m.parts_removed, m.attachments_changed_here), (1, false, None));
     assert_eq!((sorts_with_files(m), has_files(m), m.has_attachments()), (true, true, true));
-    assert!(take_fetched(&mut s.mailbox, &mut index, account, "AAkI3", PDF_ATTACHED));
+    assert!(take_fetched_as(&mut s.mailbox, &mut index, account, "AAkI3", PDF_ATTACHED).is_some());
     s.run("mail.removeAttachment", &json!({"id": pdf, "index": 0})).unwrap();
     take_page(&mut s.mailbox, &mut index, account, &page(true), &mut Down::default());
     let m = s.mailbox.message(pdf).unwrap();
@@ -400,7 +400,7 @@ fn one_of_two_files_removed_here_leaves_the_paperclip() {
     let mut s = crate::session::Session::new(mb);
     let mut index = ServerIndex::default();
     take_page(&mut s.mailbox, &mut index, account, &page(true), &mut Down::default());
-    assert!(take_fetched(&mut s.mailbox, &mut index, account, "AAkI3", TWO_PDFS));
+    assert!(take_fetched_as(&mut s.mailbox, &mut index, account, "AAkI3", TWO_PDFS).is_some());
     let pdf = index.find(&s.mailbox, account, "AAkI3").unwrap();
     s.run("mail.removeAttachment", &json!({"id": pdf, "index": 0})).unwrap();
     let m = s.mailbox.message(pdf).unwrap();
@@ -411,7 +411,7 @@ fn one_of_two_files_removed_here_leaves_the_paperclip() {
     s.mailbox.message_mut(pdf).unwrap().subject.push(char::REPLACEMENT_CHARACTER);
     s.mailbox.redecoded = false;
     assert_eq!(refetch_unreadable(&mut s.mailbox), 1);
-    assert!(take_fetched(&mut s.mailbox, &mut index, account, "AAkI3", TWO_PDFS));
+    assert!(take_fetched_as(&mut s.mailbox, &mut index, account, "AAkI3", TWO_PDFS).is_some());
     assert_eq!(s.mailbox.message(pdf).unwrap().attachments_changed_here, None);
     s.run("edit.undo", &json!({})).unwrap();
     let m = s.mailbox.message(pdf).unwrap();
@@ -428,7 +428,7 @@ fn a_removal_undone_after_the_server_lost_the_file_too_keeps_the_paperclip() {
     let mut s = crate::session::Session::new(mb);
     let mut index = ServerIndex::default();
     take_page(&mut s.mailbox, &mut index, account, &page(true), &mut Down::default());
-    assert!(take_fetched(&mut s.mailbox, &mut index, account, "AAkI3", PDF_ATTACHED));
+    assert!(take_fetched_as(&mut s.mailbox, &mut index, account, "AAkI3", PDF_ATTACHED).is_some());
     let pdf = index.find(&s.mailbox, account, "AAkI3").unwrap();
     s.run("mail.removeAttachment", &json!({"id": pdf, "index": 0})).unwrap();
     let mut gone = page(true);
@@ -454,7 +454,7 @@ fn a_jmap_servers_answer_is_for_mail_not_fetched_yet() {
         assert_eq!((m.server_attachments, m.attachments_on_server, sorts_with_files(m)), (None, has, has), "{id} before it is fetched");
     }
     for (id, mime, _) in MAIL {
-        assert!(take_fetched(&mut mb, &mut index, account, id, mime));
+        assert!(take_fetched_as(&mut mb, &mut index, account, id, mime).is_some());
     }
     let key = |mb: &Mailbox, index: &mut ServerIndex, id| {
         let m = mb.message(index.find(mb, account, id).unwrap()).unwrap();

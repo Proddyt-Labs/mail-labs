@@ -1,1 +1,0 @@
-| 2026-12-22 | The security baseline covers CASA and DASA (ASA-WG v2.2.0), all 89 requirements, in [docs/casa-requirements.md](docs/casa-requirements.md); a gate in `AGENTS.md`, `cargo xtask baseline`, a secret scan in CI, checks of the published files' hardening and signatures, and a scan of the browser build on a local server |

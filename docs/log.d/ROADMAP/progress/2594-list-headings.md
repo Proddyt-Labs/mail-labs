@@ -1,1 +1,0 @@
-| 2026-12-19 | #2594: the message list's date headings find the time zone once per list, not once per message, and keep the day's group for the next message on the same day: a list of 100,000 messages 70 ms to 64 ms, the same headings |

@@ -631,6 +631,21 @@ pub fn status_bar(app: &mut MailApp, ui: &mut Ui) {
                                 app.status(e);
                             }
                         }
+                        // A mail server turned the sign-in away without saying the password is
+                        // wrong (#2804): the box says what it said, and tries again or takes another.
+                        else if !app.sync_would_wait()
+                            && let Some((account, address)) = app.password_to_ask()
+                        {
+                            let link = ui.link(egui::RichText::new(tl!("Sign In Again")).size(STATUS_TEXT));
+                            app.hit.add("signInAgain", account, link.rect);
+                            let tip = crate::i18n::fmt(
+                                tl!("The server turned down the sign-in for {account}: type its password again"),
+                                &[("account", &address)],
+                            );
+                            if link.on_hover_text(tip).clicked() {
+                                app.open_password_question(account);
+                            }
+                        }
                         let shown_sync = sync_shown(app);
                         if shown_sync != SyncShown::Nothing {
                             // Waiting for the owner in the browser (or for an administrator on

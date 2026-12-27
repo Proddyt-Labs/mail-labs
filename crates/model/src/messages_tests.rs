@@ -22,7 +22,7 @@ enum Op {
     Remove(Id),
     Change(Id, u8),
     Retain(u8),
-    PopFirst,
+    RemoveFirst,
     Copy,
     Clear,
 }
@@ -37,7 +37,7 @@ fn op() -> impl Strategy<Value = Op> {
         2 => id().prop_map(Op::Remove),
         2 => (id(), any::<u8>()).prop_map(|(i, s)| Op::Change(i, s)),
         1 => any::<u8>().prop_map(Op::Retain),
-        1 => Just(Op::PopFirst),
+        1 => Just(Op::RemoveFirst),
         1 => Just(Op::Copy),
         1 => Just(Op::Clear),
     ]
@@ -50,7 +50,6 @@ fn same(map: &Messages, model: &BTreeMap<Id, Arc<Message>>) {
     assert!(map.iter().map(|(k, v)| (*k, v.clone())).eq(model.iter().map(|(k, v)| (*k, v.clone()))));
     assert!(map.keys().rev().eq(model.keys().rev()));
     assert!(map.values().eq(model.values()));
-    assert_eq!(map.first_key_value(), model.first_key_value());
     assert_eq!(map.last_key_value(), model.last_key_value());
     for probe in [0, 1, 5, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 3, u64::MAX] {
         assert_eq!(map.get(&probe), model.get(&probe));
@@ -99,7 +98,10 @@ proptest! {
                     map.retain(|id, _| keep(id));
                     model.retain(|id, _| keep(id));
                 }
-                Op::PopFirst => assert_eq!(map.pop_first(), model.pop_first()),
+                Op::RemoveFirst => {
+                    let first = map.keys().next().copied();
+                    assert_eq!(first.and_then(|id| map.remove(&id).map(|m| (id, m))), model.pop_first());
+                }
                 Op::Copy => copies.push((map.clone(), model.clone())),
                 Op::Clear => {
                     map.clear();

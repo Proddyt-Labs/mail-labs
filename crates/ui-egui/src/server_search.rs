@@ -104,7 +104,7 @@ impl MailApp {
         self.graph_tokens
             .get(&account)
             .filter(|t| t.fresh(mailcraft_time::now()) && !t.someone_else(&owner.email, owner.login()) && mail_scope(&t.granted_scope, a.is_shared()))
-            .map(|t| t.access.clone())
+            .map(|t| t.access.to_string())
     }
 
     fn search_refresh(&self, account: Id) -> Option<String> {
@@ -116,7 +116,7 @@ impl MailApp {
             return None;
         }
         let kept = self.tokens.get(&account).or(self.graph_tokens.get(&account)).map(|t| t.refresh.as_str());
-        let refresh = mailcraft_engine::sync_driver::refresh_token(kept, self.remembered("refresh", account));
+        let refresh = mailcraft_engine::sync_driver::refresh_token(kept, self.remembered("refresh", account).map(|r| r.to_string()));
         (!refresh.is_empty()).then_some(refresh)
     }
 
@@ -204,7 +204,7 @@ impl MailApp {
             return Err(tl!("Microsoft did not return valid mail authorization for this account").to_string());
         }
         if tokens.refresh.is_empty() {
-            tokens.refresh.clone_from(&job.from);
+            tokens.refresh = job.from.as_str().into();
         }
         let refresh = tokens.refresh.clone();
         let account = job.account.id;

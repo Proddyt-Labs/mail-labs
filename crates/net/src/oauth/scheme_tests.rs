@@ -67,15 +67,23 @@ fn noting(seen: &Seen) -> impl Fn(&str) + use<> {
 
 /// A sign-in that comes back to `template`, through the registered scheme. Gives what the
 /// sign-in said and the address of the page it opened.
-fn sign_in_back(server: &FakeHttp, template: &str) -> (Result<Tokens, NetError>, Seen) {
+fn sign_in_back(server: &FakeHttp, template: &str) -> (Result<Tokens, Ending>, Seen) {
     let seen = Seen::default();
     let handback = handback_of(&seen, template);
     let via = RedirectStrategy::CustomScheme(CustomScheme::new(SCHEME, PATH, &handback).unwrap());
-    let result = sign_in_via(&endpoints_of(server), &oauth(), "ada@example.org", &noting(&seen), &AtomicBool::new(false), &via);
+    let result = sign_in_ending_via(&endpoints_of(server), &oauth(), "ada@example.org", &noting(&seen), &AtomicBool::new(false), &via);
     (result, seen)
 }
 
-fn refused(result: Result<Tokens, NetError>, server: &FakeHttp, what: &str) {
+/// The error of a sign-in that ended in none of the ways that have a name of their own.
+fn other(end: Ending) -> NetError {
+    match end {
+        Ending::Other(error) => error,
+        end => panic!("{end:?}"),
+    }
+}
+
+fn refused(result: Result<Tokens, Ending>, server: &FakeHttp, what: &str) {
     assert!(result.is_err(), "{what}: {result:?}");
     assert_eq!(server.asked(), 0, "{what}: nothing is traded for an address that isn't right");
 }
@@ -214,12 +222,12 @@ fn an_error_says_nothing_of_the_address_the_code_or_the_state() {
     let server = token_server();
     let secret = "SECRET-code-12345";
     let (result, seen) = sign_in_back(&server, &format!("{SCHEME}:{PATH}?code={secret}&state=wrong&extra={secret}"));
-    let error = result.unwrap_err();
+    let error = other(result.unwrap_err());
     let text = format!("{error:?} {error}");
     let state = asked_of(&seen)["state"].clone();
     assert!(!text.contains(secret) && !text.contains("wrong") && !text.contains(&state) && !text.contains(SCHEME), "{text}");
     let (result, _) = sign_in_back(&server, &format!("{SCHEME}:{PATH}?code={secret}&state={{state}}&extra={secret}"));
-    let error = result.unwrap_err();
+    let error = other(result.unwrap_err());
     let text = format!("{error:?} {error}");
     assert!(!text.contains(secret), "{text}");
 }
@@ -229,7 +237,7 @@ fn a_token_endpoint_that_says_no_does_not_give_back_the_code_or_the_verifier() {
     let no = json_answer("400 Bad Request", r#"{"error":"invalid_grant","error_description":"The code the-code-9 and verifier were wrong."}"#);
     let server = FakeHttp::answering(no);
     let (result, _) = sign_in_back(&server, &format!("{SCHEME}:{PATH}?code=the-code-9&state={{state}}"));
-    let error = result.unwrap_err();
+    let error = other(result.unwrap_err());
     assert!(error.is_refused_sign_in(), "{error:?}");
     let form = fields(server.request(0).split_once("\r\n\r\n").unwrap().1);
     let text = format!("{error:?} {error}");
@@ -240,13 +248,13 @@ fn a_token_endpoint_that_says_no_does_not_give_back_the_code_or_the_verifier() {
 fn a_no_on_the_providers_page_is_the_owners_no() {
     let server = token_server();
     let (result, _) = sign_in_back(&server, &format!("{SCHEME}:{PATH}?error=access_denied&error_description=The+owner+said+no&state={{state}}"));
-    assert!(result.unwrap_err().is_refused_sign_in());
+    assert_eq!(result.unwrap_err(), Ending::Declined);
     assert_eq!(server.asked(), 0);
     // A no that doesn't carry the state is not believed: nobody else can call the sign-in off.
     let (result, _) = sign_in_back(&server, &format!("{SCHEME}:{PATH}?error=access_denied&state=other"));
-    assert!(!result.unwrap_err().is_refused_sign_in());
+    assert!(!other(result.unwrap_err()).is_refused_sign_in());
     let (result, _) = sign_in_back(&server, &format!("{SCHEME}:{PATH}?error=access_denied"));
-    assert!(!result.unwrap_err().is_refused_sign_in());
+    assert!(!other(result.unwrap_err()).is_refused_sign_in());
 }
 
 #[test]
@@ -258,8 +266,8 @@ fn an_administrators_no_is_told_apart_on_the_way_back_too() {
         &format!("{SCHEME}:{PATH}?error=access_denied&error_description=AADSTS90094%3A+Admin+consent+is+required.&state={{state}}"),
     );
     let via = RedirectStrategy::CustomScheme(CustomScheme::new(SCHEME, PATH, &handback).unwrap());
-    let end = sign_in_explained_via(&endpoints_of(&server), &oauth(), "", &noting(&seen), &AtomicBool::new(false), &via);
-    assert_eq!(end.unwrap_err(), SignInEnd::Approval);
+    let end = sign_in_ending_via(&endpoints_of(&server), &oauth(), "", &noting(&seen), &AtomicBool::new(false), &via);
+    assert_eq!(end.unwrap_err(), Ending::Approval);
 }
 
 #[test]
@@ -267,12 +275,12 @@ fn the_host_ending_the_wait_ends_the_sign_in_as_it_says() {
     let server = token_server();
     let sign_in = |handback: &Handback, cancel: &AtomicBool| {
         let via = RedirectStrategy::CustomScheme(CustomScheme::new(SCHEME, PATH, handback).unwrap());
-        sign_in_via(&endpoints_of(&server), &oauth(), "", &|_| {}, cancel, &via)
+        sign_in_ending_via(&endpoints_of(&server), &oauth(), "", &|_| {}, cancel, &via)
     };
     let timed_out = |_: &AtomicBool, _: Duration| Err(NetError::SignInTimedOut);
-    assert!(matches!(sign_in(&timed_out, &AtomicBool::new(false)), Err(NetError::SignInTimedOut)));
+    assert!(matches!(sign_in(&timed_out, &AtomicBool::new(false)), Err(Ending::TimedOut)));
     let called_off = |_: &AtomicBool, _: Duration| Err(NetError::SignInCancelled);
-    assert!(matches!(sign_in(&called_off, &AtomicBool::new(false)), Err(NetError::SignInCancelled)));
+    assert!(matches!(sign_in(&called_off, &AtomicBool::new(false)), Err(Ending::Cancelled)));
     // Called off before the page is opened: the page is not opened and the host is not asked.
     let events = Arc::new(Mutex::new(0));
     let (opened, asked) = (events.clone(), events.clone());
@@ -281,8 +289,8 @@ fn the_host_ending_the_wait_ends_the_sign_in_as_it_says() {
         Err(NetError::SignInTimedOut)
     };
     let via = RedirectStrategy::CustomScheme(CustomScheme::new(SCHEME, PATH, &handback).unwrap());
-    let off = sign_in_via(&endpoints_of(&server), &oauth(), "", &move |_| *opened.lock().unwrap() += 1, &AtomicBool::new(true), &via);
-    assert!(matches!(off, Err(NetError::SignInCancelled)), "{off:?}");
+    let off = sign_in_ending_via(&endpoints_of(&server), &oauth(), "", &move |_| *opened.lock().unwrap() += 1, &AtomicBool::new(true), &via);
+    assert!(matches!(off, Err(Ending::Cancelled)), "{off:?}");
     assert_eq!(*events.lock().unwrap(), 0);
     // Called off while the address was on its way: it is not used.
     let cancel = AtomicBool::new(false);
@@ -290,7 +298,7 @@ fn the_host_ending_the_wait_ends_the_sign_in_as_it_says() {
         flag.store(true, Ordering::Relaxed);
         Ok(format!("{SCHEME}:{PATH}?code=c&state=whatever"))
     };
-    assert!(matches!(sign_in(&late, &cancel), Err(NetError::SignInCancelled)));
+    assert!(matches!(sign_in(&late, &cancel), Err(Ending::Cancelled)));
     assert_eq!(server.asked(), 0);
 }
 
@@ -304,7 +312,7 @@ fn the_host_is_told_how_long_to_wait() {
         Err(NetError::SignInTimedOut)
     };
     let via = RedirectStrategy::CustomScheme(CustomScheme::new(SCHEME, PATH, &handback).unwrap());
-    let _ = sign_in_via(&endpoints_of(&server), &oauth(), "", &|_| {}, &AtomicBool::new(false), &via);
+    let _ = sign_in_ending_via(&endpoints_of(&server), &oauth(), "", &|_| {}, &AtomicBool::new(false), &via);
     assert_eq!(*told.lock().unwrap(), Some(SIGN_IN_TIMEOUT));
 }
 
@@ -370,8 +378,8 @@ fn a_custom_scheme_is_not_for_google() {
     let google = OAuth { provider: OAuthProvider::Google, ..oauth() };
     let opened = Arc::new(Mutex::new(false));
     let shared = opened.clone();
-    let result = sign_in_via(&endpoints_of(&server), &google, "", &move |_| *shared.lock().unwrap() = true, &AtomicBool::new(false), &via);
-    assert!(matches!(result, Err(NetError::Config(_))), "{result:?}");
+    let result = sign_in_ending_via(&endpoints_of(&server), &google, "", &move |_| *shared.lock().unwrap() = true, &AtomicBool::new(false), &via);
+    assert!(matches!(result, Err(Ending::Other(NetError::Config(_)))), "{result:?}");
     assert!(!*opened.lock().unwrap());
 }
 
@@ -390,7 +398,7 @@ fn loopback_through_the_strategy_is_what_it_was() {
             let _ = stream.read_to_end(&mut page);
         });
     };
-    let tokens = sign_in_via(&endpoints_of(&server), &oauth(), "", &open, &AtomicBool::new(false), &RedirectStrategy::Loopback).unwrap();
+    let tokens = sign_in_ending_via(&endpoints_of(&server), &oauth(), "", &open, &AtomicBool::new(false), &RedirectStrategy::Loopback).unwrap();
     assert_eq!(tokens.access, "acc-ess.tok_en");
     let form = fields(server.request(0).split_once("\r\n\r\n").unwrap().1);
     assert!(form["redirect_uri"].starts_with("http://localhost:") && form["code"] == "loop-code");
@@ -475,7 +483,7 @@ fn an_address_with_an_authority_is_registered_and_read_to_the_letter() {
         let handback = handback_of(&seen, template);
         let scheme = CustomScheme::new(SCHEME, PATH, &handback).unwrap().with_authority("auth").unwrap();
         let via = RedirectStrategy::CustomScheme(scheme);
-        let result = sign_in_via(&endpoints_of(&server), &oauth(), "ada@example.org", &noting(&seen), &AtomicBool::new(false), &via);
+        let result = sign_in_ending_via(&endpoints_of(&server), &oauth(), "ada@example.org", &noting(&seen), &AtomicBool::new(false), &via);
         assert_eq!(asked_of(&seen)["redirect_uri"], format!("{SCHEME}://auth{PATH}"));
         (result.is_ok(), server.asked())
     };
@@ -509,14 +517,14 @@ fn what_the_host_says_when_it_fails_never_reaches_the_owner() {
     let secret = "org.example.mail:/oauth2redirect?code=SECRET-CODE&state=SECRET-STATE";
     let handback = move |_: &AtomicBool, _: Duration| Err(NetError::Config(secret.into()));
     let via = RedirectStrategy::CustomScheme(CustomScheme::new(SCHEME, PATH, &handback).unwrap());
-    let result = sign_in_via(&endpoints_of(&server), &oauth(), "ada@example.org", &|_| {}, &AtomicBool::new(false), &via);
+    let result = sign_in_ending_via(&endpoints_of(&server), &oauth(), "ada@example.org", &|_| {}, &AtomicBool::new(false), &via);
     let said = format!("{result:?}");
     assert!(result.is_err() && !said.contains("SECRET"), "{said}");
     // The two ways a host may end the wait go through as they are.
     let timed_out = |_: &AtomicBool, _: Duration| Err(NetError::SignInTimedOut);
     let via = RedirectStrategy::CustomScheme(CustomScheme::new(SCHEME, PATH, &timed_out).unwrap());
-    let result = sign_in_explained_via(&endpoints_of(&server), &oauth(), "ada@example.org", &|_| {}, &AtomicBool::new(false), &via);
-    assert!(matches!(result, Err(SignInEnd::TimedOut)), "{result:?}");
+    let result = sign_in_ending_via(&endpoints_of(&server), &oauth(), "ada@example.org", &|_| {}, &AtomicBool::new(false), &via);
+    assert!(matches!(result, Err(Ending::TimedOut)), "{result:?}");
 }
 
 #[test]
@@ -525,8 +533,8 @@ fn a_no_on_the_page_is_declined_through_a_custom_scheme_too() {
     let seen = Seen::default();
     let handback = handback_of(&seen, &format!("{SCHEME}:{PATH}?error=access_denied&error_description=The+user+said+no.&state={{state}}"));
     let via = RedirectStrategy::CustomScheme(CustomScheme::new(SCHEME, PATH, &handback).unwrap());
-    let result = sign_in_explained_via(&endpoints_of(&server), &oauth(), "ada@example.org", &noting(&seen), &AtomicBool::new(false), &via);
-    assert!(matches!(result, Err(SignInEnd::Declined)), "{result:?}");
+    let result = sign_in_ending_via(&endpoints_of(&server), &oauth(), "ada@example.org", &noting(&seen), &AtomicBool::new(false), &via);
+    assert!(matches!(result, Err(Ending::Declined)), "{result:?}");
     assert_eq!(server.asked(), 0);
 }
 
@@ -559,7 +567,7 @@ fn the_retries_each_have_a_state_of_their_own_and_an_old_address_is_refused() {
     let (handback, states) = in_turn(&seen, &[&first, &first, &last]);
     let via = RedirectStrategy::CustomScheme(CustomScheme::new(SCHEME, PATH, &handback).unwrap());
     let endpoints = Endpoints { consent: "graph.send graph.calendars".into(), lesser: "graph.send".into(), ..endpoints_of(&server) };
-    let result = sign_in_via(&endpoints, &oauth(), "ada@example.org", &noting(&seen), &AtomicBool::new(false), &via);
+    let result = sign_in_ending_via(&endpoints, &oauth(), "ada@example.org", &noting(&seen), &AtomicBool::new(false), &via);
     assert!(result.is_ok(), "{result:?}");
     let states = states.lock().unwrap().clone();
     assert_eq!(states.len(), 3);
@@ -571,7 +579,7 @@ fn the_retries_each_have_a_state_of_their_own_and_an_old_address_is_refused() {
     let (handback, _) = in_turn(&seen, &[&first, &replay]);
     let via = RedirectStrategy::CustomScheme(CustomScheme::new(SCHEME, PATH, &handback).unwrap());
     let endpoints = Endpoints { consent: "graph.send".into(), ..endpoints_of(&server) };
-    let result = sign_in_via(&endpoints, &oauth(), "ada@example.org", &noting(&seen), &AtomicBool::new(false), &via);
+    let result = sign_in_ending_via(&endpoints, &oauth(), "ada@example.org", &noting(&seen), &AtomicBool::new(false), &via);
     assert!(result.is_err(), "{result:?}");
     assert_eq!(server.asked(), 0);
 }

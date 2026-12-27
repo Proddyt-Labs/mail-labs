@@ -17,7 +17,7 @@ use mailcraft_model::{Address, FlagStatus, Importance};
 use crate::b64;
 use crate::error::{Error, ResponseCode};
 use crate::folder::valid_id;
-use crate::reply::Reply;
+use crate::reply::{Reach, Reply};
 use crate::soap::{Element, MESSAGES, TYPES};
 use crate::xml::{MAX_MIME_TEXT, Node};
 
@@ -68,7 +68,8 @@ pub enum Shape {
     /// The ids alone: for a server whose `SyncFolderItems` leaves an item's `ItemId` out when any
     /// other property is asked for (Zimbra's EWS does, in the `Default` and `AllProperties`
     /// shapes; it gives the id in `IdOnly`, with nothing else asked). What a list shows is then
-    /// asked item by item with `GetItem` ([`GetItemListed`]).
+    /// asked item by item with `GetItem` ([`GetItemListed`]). The check before a folder is deleted
+    /// for good asks in it on every server (#3189).
     Ids,
 }
 
@@ -95,6 +96,9 @@ pub struct ItemsPage {
     pub state: String,
     /// The page reaches the last change the server has (`IncludesLastItemInRange`).
     pub last: bool,
+    /// How far the page takes the folder, for the check before one is deleted for good. A page that
+    /// doesn't say whether it is the last is `last` too, but no proof that the folder ended (#3141).
+    pub reach: Reach,
     /// Messages created or updated, whole as a list shows them (the folder is not said: the caller
     /// knows it).
     pub messages: Vec<GraphMessage>,
@@ -175,15 +179,30 @@ impl SyncFolderItems {
     /// else an item lacks (its read state, importance, categories, preview, times) is read as
     /// nothing said, as a message without it. A `ReadFlagChange` that doesn't say which state it
     /// is carries nothing to lose, and is passed over. A kind of change this program doesn't know
-    /// is passed over too (E7).
+    /// is passed over too (E7). A page with either is [`Reach::Unread`]. An empty page that isn't the
+    /// last and has the state it was asked from is [`Error::Unexpected`].
     pub fn answer(&self, reply: &Reply) -> Result<ItemsPage, Error> {
         let messages = reply.messages("SyncFolderItems")?;
         let [message] = messages.as_slice() else { return Err(Error::Unexpected) };
         let node = message.ok()?;
         let state = node.child_in(MESSAGES, "SyncState").map(|n| n.text.trim().to_owned()).filter(|s| !s.is_empty()).ok_or(Error::Unexpected)?;
-        let last = node.child_in(MESSAGES, "IncludesLastItemInRange").is_none_or(|n| n.text.trim() != "false");
-        let mut page = ItemsPage { state, last, ..ItemsPage::default() };
-        let Some(changes) = node.child_in(MESSAGES, "Changes") else { return Ok(page) };
+        // (Read as the folder list's flag is, `SyncFolderHierarchy::answer`: only `true` or `1` says it
+        // is the last page. `0` was taken for that too, and the check before a folder is deleted for good
+        // missed the mail on the pages after it, #3141. One read on stops at its caller's most pages.)
+        let last = node.child_in(MESSAGES, "IncludesLastItemInRange").is_none_or(|n| {
+            let flag = n.text.trim();
+            flag == "1" || flag.eq_ignore_ascii_case("true")
+        });
+        let changes = node.child_in(MESSAGES, "Changes");
+        // (An empty page that isn't the last, with the state it was asked from, can't be read on from:
+        // the next would be the same. A server that writes `0` on every page would be asked for it
+        // until its caller's most pages.)
+        if !last && state == self.state && changes.is_none_or(|changes| changes.children.is_empty()) {
+            return Err(Error::Unexpected);
+        }
+        let reach = Reach::of(message, "IncludesLastItemInRange", last, state == self.state);
+        let mut page = ItemsPage { state, last, reach, ..ItemsPage::default() };
+        let Some(changes) = changes else { return Ok(page) };
         // (What the model takes in of one page: more than that is a page that can't be taken in.)
         if changes.children.len() > MAX_PAGE {
             return Err(Error::Unreadable);
@@ -200,10 +219,13 @@ impl SyncFolderItems {
                     let id = id().ok_or(Error::Unreadable)?;
                     match change.child_in(TYPES, "IsRead").map(|n| n.text.trim().eq_ignore_ascii_case("true")) {
                         Some(read) => page.read.push(ReadState { id: id.to_owned(), read }),
-                        None => page.read_unsaid = page.read_unsaid.saturating_add(1),
+                        None => {
+                            page.read_unsaid = page.read_unsaid.saturating_add(1);
+                            page.reach = Reach::Unread;
+                        }
                     }
                 }
-                _ => {}
+                _ => page.reach = Reach::Unread,
             }
         }
         Ok(page)

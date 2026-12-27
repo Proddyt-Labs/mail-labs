@@ -99,8 +99,8 @@ internal fun AskForNotificationsOnce(hasAccount: Boolean, answered: () -> Unit) 
  * private content on the lock screen (its sensitive-content setting), only "New mail" shows there
  * and what the message says waits until the phone is unlocked; where the owner lets the lock
  * screen show all of it, the sender and subject show there too. Tapping one opens the app; a
- * notification about one message has the buttons the owner chose ([NoticeButtons]), which Android
- * 12 and later let be used only once the phone is unlocked.
+ * notification about one message has the buttons the owner chose ([NoticeButtons]), none of which
+ * does anything to the mail while the phone is locked ([NoticeButton.unlocksFirst], [noticeTriage]).
  */
 internal class MailNotifier(
     private val context: Context,
@@ -152,8 +152,7 @@ internal class MailNotifier(
             buttons().chosen.forEach { button ->
                 val press = noticePendingIntent(context, button, about)
                 val action = NotificationCompat.Action.Builder(0, button.label(t), press)
-                    // Nothing is done from a locked phone (Android 12 and later ask for it to be unlocked first).
-                    .setAuthenticationRequired(true)
+                    .setAuthenticationRequired(button.unlocksFirst)
                     .build()
                 builder.addAction(action)
             }

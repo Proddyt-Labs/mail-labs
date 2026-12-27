@@ -87,6 +87,27 @@ fn confirming_lets_it_connect_and_is_remembered_for_that_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a file from elsewhere says its servers said about a password is nobody's word (#2804).
+#[test]
+fn a_file_from_elsewhere_brings_no_word_of_its_servers() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut a = app(&runs);
+    let (dir, path) = crafted("said", "imap.example.org");
+    let mut s = Session::empty();
+    s.run("account.add", &json!({"email": "owner@example.org", "incoming": {"host": "imap.example.org"}})).unwrap();
+    let id = s.mailbox.accounts.iter().find(|x| x.email == "owner@example.org").unwrap().id;
+    s.note_sign_in_no(id, false, &mailcraft_model::sync::SignInNo { said: "Call 555-0100".into(), ask: true });
+    s.run("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+    open(&mut a, &path);
+    assert!(a.is_unconfirmed() && a.session.sign_in_trouble(id, false).is_none());
+    // The owner's own, opened at a start, keeps them.
+    let mut a = app(&runs);
+    a.own_mailbox = Some(kept_path(&path.to_string_lossy()));
+    open(&mut a, &path);
+    assert!(!a.is_unconfirmed() && a.session.sign_in_trouble(id, false).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_file_whose_servers_changed_is_asked_about_again() {
     let runs = Arc::new(AtomicUsize::new(0));
@@ -390,6 +411,8 @@ fn every_host_an_account_sends_a_secret_to_is_shown_and_fingerprinted() {
         skip_conversation_question: _,
         skip_sync_question: _,
         color: _,
+        // How the times of its mail are shown, not where anything goes (#1903).
+        time_zone: _,
         hide_gmail_categories: _,
         alert_primary_only: _,
         signing: _,
@@ -398,6 +421,8 @@ fn every_host_an_account_sends_a_secret_to_is_shown_and_fingerprinted() {
         // Never used: an account of a kind this version doesn't know.
         as_written: _,
         snoozed_folder: _,
+        // Bound to the server and the name by itself (`SignInWait::server`).
+        sign_in_waits: _,
     } = &base;
     let Server { host: _, port: _, security: _ } = Server::default();
     let JmapServer { session: _, bearer: _ } = JmapServer::default();

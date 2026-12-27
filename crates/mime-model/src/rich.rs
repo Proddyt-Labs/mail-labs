@@ -22,7 +22,8 @@
 //! paragraphs in reading order. A paragraph's indent and its alignment (a list item's excepted)
 //! are kept.
 
-use mailcraft_html::{Block, BlockKind, Marker, Span};
+pub use mailcraft_html::COPIED_CELL_MARK;
+use mailcraft_html::{Block, BlockKind, CopiedCells, Marker, Span};
 use mailcraft_model::rich::{
     Align, CellAlignment, CellText, Font, LINE_BREAK, ListKind, MAX_LEVEL, MAX_PARAGRAPHS, MAX_PASTED_CELLS, MAX_PASTED_COLUMNS, MAX_PASTED_ROWS,
     MAX_PASTED_SPANS, MAX_SIZE, MIN_SIZE, OBJECT, Paragraph, PastedTable, RichText, Run, Style, TableCell, safe_color, safe_link,
@@ -310,11 +311,6 @@ pub fn signature_html(sig: &Signature, content_id: &dyn Fn(&Picture) -> String) 
     out
 }
 
-/// A whole HTML document holding the text, and under it `below` as it is (a quoted original).
-pub fn to_html_document(text: &RichText, below: Option<&str>) -> String {
-    document(&to_html(text), below)
-}
-
 /// A whole HTML document holding `fragment` (HTML this module wrote), and under it `below` as it
 /// is.
 pub fn document(fragment: &str, below: Option<&str>) -> String {
@@ -409,12 +405,14 @@ fn runs(out: &mut String, p: &Paragraph, pictures: &dyn Fn(u32) -> Option<Img>) 
 /// [`to_html`] writes them (`<div><br></div>`): a reader shows nothing there, but the owner put
 /// them there.
 pub fn from_html(html: &str) -> RichText {
-    read(html, Claimed::new(), false, false, false)
+    read(html, Claimed::new(), Tables::Text, false, false)
 }
 
-/// Paste into a message body, keeping the cells of a table as an editor object.
+/// Paste into a message body, keeping the cells of a table as an editor object. One cell copied
+/// alone (in a spreadsheet, as a rule: [`mailcraft_html::copied_cells`]) is no table but what it
+/// holds, to go into the line it is pasted in (#3249).
 pub fn from_html_for_compose(html: &str) -> RichText {
-    read(html, Claimed::new(), true, false, false)
+    read_pasted(html, Claimed::new())
 }
 
 /// An `<img src="cid:…">` of an HTML draft this program wrote.
@@ -439,7 +437,7 @@ pub struct ImgRef {
 /// at each `<br>`. Never for received mail.
 pub fn from_html_with_pictures(html: &str, claim: &mut dyn FnMut(&ImgRef) -> Option<u32>) -> RichText {
     let (marked, claimed) = mark_pictures(html, claim);
-    read(&marked, claimed, true, true, true)
+    read(&marked, claimed, Tables::Grid, true, true)
 }
 
 /// [`from_html_with_pictures`] for the original a reply or forward carries (#1006), received
@@ -464,7 +462,7 @@ pub fn from_quote_with_pictures(html: &str, claim: &mut dyn FnMut(&ImgRef) -> Op
         return None;
     }
     // Received mail: a `<br>` starts a paragraph, as in [`from_html`], so the paragraph cap covers it.
-    let (rich, whole) = read_in(&marked, claimed, true, false, false, true);
+    let (rich, whole) = read_in(&marked, claimed, Tables::Grid, false, false, true);
     whole.then_some(rich)
 }
 
@@ -677,30 +675,79 @@ pub fn data_pictures_as_cid(html: &str) -> (String, Vec<DataImg>) {
 /// whether the cells of a table stay an editor object, as in [`from_html_for_compose`].
 pub fn from_html_with_pasted_pictures(html: &str, tables: bool, claim: &mut dyn FnMut(&ImgRef) -> Option<u32>) -> RichText {
     let (marked, claimed) = mark_pictures(html, claim);
-    read(&marked, claimed, tables, false, false)
+    if tables { read_pasted(&marked, claimed) } else { read(&marked, claimed, Tables::Text, false, false) }
+}
+
+/// What a read makes of a table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tables {
+    /// Its cells' paragraphs.
+    Text,
+    /// An editor object.
+    Grid,
+    /// An editor object, but for a table of one cell with nothing beside it: what the cell holds.
+    CopiedCells,
+}
+
+/// Pasted HTML as [`read`] has it for a message body. Rows or cells with no table around them get
+/// one to be read in, or they would be loose lines of text.
+fn read_pasted(html: &str, claimed: Claimed) -> RichText {
+    match mailcraft_html::copied_cells(html) {
+        Some(CopiedCells::Loose) => read(&format!("<table>{html}</table>"), claimed, Tables::CopiedCells, false, false),
+        Some(CopiedCells::Spreadsheet) => read(html, claimed, Tables::CopiedCells, false, false),
+        None => read(html, claimed, Tables::Grid, false, false),
+    }
+}
+
+/// What the only cell of `blocks` holds, when they are one table of one cell and nothing else. The
+/// cell's own look is left with it: its fill, and where its text sits in it, which would otherwise
+/// become the alignment of the paragraph it is pasted into.
+fn only_cell(blocks: &mut [Block]) -> Option<Vec<Block>> {
+    let [Block { kind: BlockKind::Table(table), .. }] = blocks else { return None };
+    if !table.compose_grid {
+        return None;
+    }
+    let mut cells = table.rows.iter_mut().flat_map(|row| &mut row.cells);
+    let cell = cells.next()?;
+    if cells.next().is_some() {
+        return None;
+    }
+    let mut held = std::mem::take(&mut cell.blocks);
+    for block in &mut held {
+        block.align = mailcraft_html::Align::Left;
+    }
+    Some(held)
 }
 
 /// `html` as rich text: the pictures `claimed` ([`mark_pictures`]) as picture runs, the cells of a
-/// table an editor object when `tables`, and a link keeping any address the model accepts when
+/// table as `tables` says, and a link keeping any address the model accepts when
 /// `own_links` (the owner's own HTML), else only what a reader follows. A `<br>` inside a block
 /// stays a manual line break when `keep_breaks` (a draft of this program's); otherwise it starts
 /// a paragraph.
-fn read(html: &str, claimed: Claimed, tables: bool, own_links: bool, keep_breaks: bool) -> RichText {
+fn read(html: &str, claimed: Claimed, tables: Tables, own_links: bool, keep_breaks: bool) -> RichText {
     read_in(html, claimed, tables, own_links, keep_breaks, false).0
 }
 
 /// [`read`], and whether `html` was taken whole when `report`: no block cap, no rich-text cap,
 /// no link dropped for the copy allowance, and, when `keep_breaks`, no line left out because the
 /// paragraph or the document already holds [`MAX_PARAGRAPHS`] lines. The text is the same either way.
-fn read_in(html: &str, claimed: Claimed, tables: bool, own_links: bool, keep_breaks: bool, report: bool) -> (RichText, bool) {
+fn read_in(html: &str, claimed: Claimed, tables: Tables, own_links: bool, keep_breaks: bool, report: bool) -> (RichText, bool) {
     // The look and the text only: pictures written into the HTML are not decoded for this.
-    let blocks = if tables { mailcraft_html::parse_text_with_tables(html, own_links.then_some(safe_link)) } else { mailcraft_html::parse_text(html) };
+    let mut blocks = match tables {
+        Tables::Text => mailcraft_html::parse_text(html),
+        Tables::Grid | Tables::CopiedCells => mailcraft_html::parse_text_with_tables(html, own_links.then_some(safe_link)),
+    };
+    if tables == Tables::CopiedCells
+        && let Some(held) = only_cell(&mut blocks)
+    {
+        blocks = held;
+    }
     // At the block cap the read has stopped and what follows is not in `blocks`. Exactly the cap
     // with nothing after it is the same count, and is treated as not whole.
     let capped = report && blocks_hit_cap(&blocks);
     let read = html.len().min(mailcraft_html::MAX_INPUT_WITH_PICTURES);
     let copies = read.saturating_mul(COPY_ALLOWANCE).saturating_add(COPY_FLOOR);
-    let mut reader = Reader { out: Vec::new(), claimed, copies, tables, short: false, keep_breaks, lines: 0 };
+    let mut reader = Reader { out: Vec::new(), claimed, copies, tables: tables != Tables::Text, short: false, keep_breaks, lines: 0 };
     reader.blocks(&blocks);
     let short = reader.short;
     let (lead, trail) = edge_blank_lines(html);
@@ -1108,6 +1155,8 @@ fn cut(text: &str, max: usize) -> &str {
 
 #[cfg(test)]
 mod line_break_tests;
+#[cfg(test)]
+mod one_cell_tests;
 #[cfg(test)]
 mod picture_link_tests;
 #[cfg(test)]

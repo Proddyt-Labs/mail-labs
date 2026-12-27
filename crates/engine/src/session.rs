@@ -260,10 +260,26 @@ pub enum Pane {
 #[serde(rename_all = "camelCase")]
 pub enum AfterRemoval {
     /// The row that takes its place, the one below.
-    #[default]
     Below,
     /// The nearest row above it.
     Above,
+    /// The way the keyboard last went through the list: above after Up, below after Down, and
+    /// below when the keyboard has not moved since the list was clicked or changed
+    /// ([`Selection::heading`]). The default: it is "below" until the owner goes up the list.
+    #[default]
+    Heading,
+}
+
+/// Which way the keyboard last went through the message list, and where to: the row it came to,
+/// in which list, sorted how. It is the list's heading while the focus stays on that row of that
+/// list: a click elsewhere, another folder, tab or search, or another sort leave none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Heading {
+    /// `Below` going down, `Above` going up.
+    way: AfterRemoval,
+    row: (Id, u16),
+    list: ListOf,
+    sort: (SortBy, bool, bool),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -475,6 +491,11 @@ impl ViewState {
     pub fn selected_weeks(&self) -> Option<i64> {
         (2..=6).contains(&self.weeks).then_some(i64::from(self.weeks))
     }
+
+    /// How the message list is put in order: by what, which way, and in conversations or not.
+    pub(crate) fn order(&self) -> (SortBy, bool, bool) {
+        (self.sort, self.sort_descending, self.conversations)
+    }
 }
 
 impl Default for ViewState {
@@ -613,6 +634,10 @@ pub struct Selection {
     /// or pick messages (#428). See [`Session::kept`]. Shared with the undo steps that hold it.
     #[serde(skip)]
     pub stays: Option<Arc<Stays>>,
+    /// Which way the keyboard last went through the list, for File › Options › Mail › After moving
+    /// or deleting › the way I was going ([`Session::heading`]). Never saved.
+    #[serde(skip)]
+    pub(crate) heading: Option<Heading>,
 }
 
 /// The messages the message list keeps while they are selected, and the list it keeps them in.
@@ -792,6 +817,7 @@ impl Selection {
         self.anchor_row = other.anchor_row;
         self.whole = other.whole.clone();
         self.stays = other.stays.clone();
+        self.heading = other.heading.clone();
     }
 }
 
@@ -840,6 +866,11 @@ pub struct Quote {
     /// say what it answers: then its pictures go rather than are lost).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub forward: bool,
+    /// The original was an Encrypted message as it is stored: its pictures here are decrypted, and
+    /// opening one leaves a decrypted copy on disk, so the owner is asked first. Kept with the
+    /// quote, so it holds after the original is deleted, whatever is in view then (#288).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub encrypted: bool,
 }
 
 /// What Edit Original and Remove Original took out of the message being written (#1006): the
@@ -1292,7 +1323,7 @@ impl Default for Prefs {
             work_start: 8,
             work_end: 17,
             mark_read_on_open: true,
-            after_removal: AfterRemoval::Below,
+            after_removal: AfterRemoval::Heading,
             read_delay: 0,
             default_reminder: Some(15),
             quote_on_reply: true,
@@ -1623,6 +1654,9 @@ pub struct Session {
     /// Who the owner sent mail to, as of the revision, opening and message count it was counted
     /// at (`cmd::compose::suggest`, #1803). In memory only.
     pub(crate) send_counts: std::sync::Mutex<Option<((u64, u64, usize), std::sync::Arc<crate::cmd::compose::SendCounts>)>>,
+    /// What the walks that count the changes waiting to go to each account's server found, chunk by
+    /// chunk of the messages (`cmd::graph_up::message_changes`, #2594). In memory only.
+    pub(crate) walk_memo: crate::cmd::graph_up::WalkMemo,
     /// The current message being written, if one is open: the one a command acts on when it names
     /// none (#286), shown in the reading pane.
     pub compose: Option<Compose>,
@@ -1835,6 +1869,10 @@ pub struct Session {
     /// content folder beside the mailbox file, where there is one (the desktop); the browser,
     /// which keeps everything in memory, never asks.
     pub content_source: Option<Arc<dyn crate::io::ContentSource>>,
+    /// Where the host finds the key of an encrypted mailbox `file.open` is pointed at
+    /// (`crate::store::seal`). `None`: such a mailbox opens only if it was unlocked already.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mailbox_keys: Option<Arc<dyn crate::store::seal::MailboxKeys>>,
     /// The font files that print the scripts the bundled faces lack (Chinese, Arabic…), best
     /// first, read when something is printed ([`crate::print`], #32). `None`: the system's own
     /// ([`crate::system_fonts::fallback_paths`]), wherever the print is made; empty, the bundled
@@ -2116,6 +2154,7 @@ impl Session {
             dav_wanted: std::sync::Mutex::default(),
             told_held: std::sync::Mutex::default(),
             send_counts: std::sync::Mutex::default(),
+            walk_memo: Default::default(),
             compose: None,
             composing: Vec::new(),
             compose_seq: 0,
@@ -2185,6 +2224,8 @@ impl Session {
             sealer: None,
             decryptions: Default::default(),
             content_source: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            mailbox_keys: None,
             print_fallbacks: None,
             loads: 0,
             unsearched: 0,
@@ -2328,6 +2369,20 @@ impl Session {
         }
     }
 
+    /// The offset at `ts`, in minutes east of UTC, that the times of `account`'s mail are shown
+    /// by (#1903): its own time zone's, when the owner gave it one; else the zone the calendar is
+    /// shown in ([`Session::offset_at`]), as for every account before there were zones of their own.
+    pub fn mail_offset_at(&self, account: Id, ts: Timestamp) -> i32 {
+        // (Asked for with every row of a list: most mailboxes have no account with a zone of its own.)
+        if self.mailbox.accounts.iter().all(|a| a.time_zone.is_empty()) {
+            return self.offset_at(ts);
+        }
+        match self.mailbox.account(account).and_then(mailcraft_model::Account::own_zone) {
+            Some(zone) => zone.offset_at(ts),
+            None => self.offset_at(ts),
+        }
+    }
+
     /// The wall-clock time in the zone the calendar is shown in at `ts`, by the same offset as
     /// [`Session::offset_at`] (the phone's, where the system names no zone).
     pub fn wall_at(&self, ts: Timestamp) -> DateTime {
@@ -2453,6 +2508,32 @@ impl Session {
 
     pub fn today(&self) -> Date {
         self.local_now().date
+    }
+
+    /// The keyboard went `way` (`Below` or `Above`) through the message list, to the row the focus
+    /// is on now. An agent's moves leave no heading, and take the owner's with them: where the
+    /// owner's Delete goes is the owner's, and the focus is no longer where they left it.
+    pub(crate) fn went(&mut self, way: AfterRemoval) {
+        if self.agent.is_none() {
+            self.keep_heading(way);
+        } else {
+            self.sel.heading = None;
+        }
+    }
+
+    /// The list's heading is `way`, from the row the focus is on now: after a removal, so that
+    /// Delete, Delete goes on the same way.
+    pub(crate) fn keep_heading(&mut self, way: AfterRemoval) {
+        let sort = self.view.order();
+        self.sel.heading = self.sel.focus().map(|id| Heading { way, row: (id, self.sel.focus_copy()), list: self.list_of(), sort });
+    }
+
+    /// Which way the keyboard last went through the list, while the focus is still on the row it
+    /// came to, in the same list sorted the same way; `None` otherwise.
+    pub(crate) fn heading(&self) -> Option<AfterRemoval> {
+        let h = self.sel.heading.as_ref()?;
+        let here = (self.sel.focus()?, self.sel.focus_copy());
+        (h.row == here && h.sort == self.view.order() && h.list == self.list_of()).then_some(h.way)
     }
 
     /// The list in view ([`ListOf`]), as made on today's date in this zone.
@@ -3151,7 +3232,7 @@ impl Session {
 
     /// The zone dates are searched in, for the keys searches are kept under (#329): its name, or
     /// for this computer's zone when the system names none, its offset now.
-    pub(crate) fn zone_key(&self) -> String {
+    pub fn zone_key(&self) -> String {
         let zone = self.zone();
         if zone.is_local() { format!("{:+}", self.offset_at(self.now())) } else { zone.id() }
     }
@@ -4123,6 +4204,7 @@ impl Session {
     /// naming it on disk at the next one taken in or brought in, so that a long download holds
     /// about the budget and the batch just taken, not everything it brought.
     pub(crate) fn took_whole(&mut self, ids: &[Id]) {
+        self.forget_signatures(ids);
         #[cfg(not(target_arch = "wasm32"))]
         {
             // One look over the line for its highest id: a message past it (just made, as most of a
@@ -4145,8 +4227,6 @@ impl Session {
                 }
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = ids;
     }
 
     /// Let go of content brought into messages, the longest unused first, until what is kept is
@@ -4315,11 +4395,6 @@ impl Session {
         self.resident_bytes
     }
 
-    /// Bring everything of message `id` into memory ([`Session::load_where`]).
-    pub fn load_message(&mut self, id: Id) -> Result<bool, CmdError> {
-        self.load_where(id, |_| true)
-    }
-
     /// Bring in what showing message `id` needs: its body, the pictures its HTML shows in place
     /// (`cid:`), and any calendar part (an invitation's bar reads it). Other attachments wait
     /// until they are opened or saved. What fails is said once: the message isn't asked for again
@@ -4466,18 +4541,6 @@ impl Session {
             return self.sel.messages.clone();
         }
         let rows = self.rows();
-        self.acting_on_in(&rows)
-    }
-
-    /// [`Session::acting_on`] for a caller that can't fill the list's cache, such as the question
-    /// put to the owner about an agent's Delete or Move: what it would take now.
-    pub fn acting_on_now(&self) -> Vec<Id> {
-        if !self.rows_take_more() {
-            return self.sel.messages.clone();
-        }
-        // (The window's while they stand, with what its search found of bodies on disk; else built
-        // now, a search within its budget.)
-        let rows = self.rows_standing().map_or_else(|| Arc::new(crate::list::rows(self)), |(rows, _)| rows);
         self.acting_on_in(&rows)
     }
 
@@ -4667,7 +4730,8 @@ impl Session {
         self.reading().and_then(|id| self.mailbox.message(id))
     }
 
-    /// [`Session::acting_on`], with the list's `rows`.
+    /// [`Session::acting_on`], with the list's `rows`: also for a caller that can't fill the list's
+    /// cache, such as the question put to the owner about a Delete.
     pub fn acting_on_in(&self, rows: &[Row]) -> Vec<Id> {
         let whole: HashSet<Id> = self.sel.whole.iter().copied().collect();
         let hidden = self.hidden_in(rows);
@@ -5294,6 +5358,7 @@ impl Session {
         let now = std::mem::take(&mut self.mailbox);
         let (back, said) = crate::undo::keep_in_step(u.mailbox, &u.touched, &now, self.interface_language);
         self.mailbox = back;
+        crate::sync_driver::keep_waits(&mut self.mailbox.accounts, &now.accounts);
         // (A calendar server's read under way says only what is new since events that a calendar
         // put back hasn't, or that went with a change of zone: it isn't taken in, #209.)
         let mut behind: std::collections::BTreeSet<Id> = crate::undo::dav_back(&self.mailbox, &now).map(|(account, _)| account).collect();
@@ -5479,20 +5544,11 @@ impl Session {
             .collect()
     }
 
-    /// Whether undoing the last step (or redoing, `redo`) would take a message away: a copy or an
-    /// import undone, a permanent delete redone (#473), as `mail.delete` asks for the ones it
-    /// deletes for good. It runs the merge the undo itself runs, on a copy of the mailbox (O(n)),
-    /// and compares the message ids after: a key difference with the step's mailbox alone is not
-    /// enough, since the merge keeps mail that came down since and can drop one that both have.
-    /// A server account's copy goes to Deleted Items instead, which is not a removal; a copy
-    /// not yet made on the server is dropped, so that asks (fails closed).
-    pub fn undo_takes_mail(&self, redo: bool) -> bool {
-        !self.undo_taken(redo).is_empty()
-    }
-
-    /// The messages that undoing the last step (or redoing, `redo`) would take away, drafts
-    /// among them, as [`Session::undo_takes_mail`] finds them: for the owner's question, which
-    /// names them.
+    /// The messages that undoing the last step (or redoing, `redo`) would take away, drafts among
+    /// them: for the owner's question, which names them. A copy or an import undone, a permanent
+    /// delete redone (#473), as `mail.delete` asks for the ones it deletes for good. A server
+    /// account's copy goes to Deleted Items instead, which is not a removal; a copy not yet made on
+    /// the server is dropped, so that asks (fails closed).
     pub fn undo_taken(&self, redo: bool) -> Vec<Id> {
         self.undo_takes(redo).0
     }
@@ -5501,7 +5557,9 @@ impl Session {
     /// among them, and the contacts, events, tasks, calendars and categories, each of those
     /// named by its kind and id (a category by its name). Read off the mailbox the undo itself
     /// makes, by the merge it runs (on a copy, O(n), once for both), from the mailbox it runs on
-    /// (`Session::as_run_finds`: the zone settled, #1674).
+    /// (`Session::as_run_finds`: the zone settled, #1674). A key difference with the step's mailbox
+    /// alone is not enough, since the merge keeps mail that came down since and can drop one that
+    /// both have.
     pub fn undo_takes(&self, redo: bool) -> (Vec<Id>, Vec<String>) {
         let Some(step) = (if redo { self.redo.last() } else { self.history.last() }) else { return (Vec::new(), Vec::new()) };
         let ahead = self.as_run_finds();
@@ -5530,7 +5588,7 @@ impl Session {
     /// The categories that undoing (`redo`: redoing) would have a job delete on their account's
     /// server (#661), which nothing had to be deleted there before: known there, and off the list
     /// here, kept here alone or written in other letters after it. Worked out as the undo would, on a copy, as for
-    /// [`Session::undo_takes_mail`].
+    /// [`Session::undo_takes`].
     pub fn undo_deletes_categories(&self, redo: bool) -> Vec<String> {
         self.undo_category_deletes(redo).into_iter().map(|(_, name)| name).collect()
     }
@@ -5796,14 +5854,8 @@ impl Session {
         crate::agent::undo_rules_onto_named(self, &step.mailbox)
     }
 
-    /// Whether undoing the last step (or redoing, `redo`) would take away contacts, events, tasks,
-    /// calendars or categories made since: things that go for good (they don't go to Deleted
-    /// Items) and that the mailbox the undo makes lacks.
-    pub fn undo_removes_items(&self, redo: bool) -> bool {
-        !self.undo_removed_items(redo).is_empty()
-    }
-
-    /// The contacts and the like of [`Session::undo_takes`].
+    /// The contacts and the like of [`Session::undo_takes`]: things that go for good (they don't go
+    /// to Deleted Items) and that the mailbox the undo makes lacks.
     pub fn undo_removed_items(&self, redo: bool) -> Vec<String> {
         self.undo_takes(redo).1
     }
@@ -5855,6 +5907,21 @@ impl Session {
         let cur = self.swap(u);
         self.history.push(cur);
         true
+    }
+
+    /// Do `f`, whose commands come to one thing: when it fails, the mailbox, what is selected and the
+    /// steps to undo and redo are as before it. (Removing an account it added would leave no step at all,
+    /// #2804.) Not for commands that tell a server something: that isn't taken back.
+    pub fn all_or_nothing<T, E>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
+        let before = (self.mailbox.clone(), self.sel.clone(), self.view.folder, self.history.clone(), self.redo.clone());
+        let done = f(self);
+        if done.is_err() {
+            (self.mailbox, self.sel, self.view.folder, self.history, self.redo) = before;
+            self.steps_moved = self.steps_moved.wrapping_add(1);
+            self.mailbox_changed();
+            self.counts_seen_now();
+        }
+        done
     }
 
     // ---- commands ----
@@ -6212,6 +6279,12 @@ impl Session {
                 if list_before != self.list_of() {
                     self.view.open.clear();
                     self.keep_shown();
+                    // And no heading: coming back to the list it was made in doesn't find it again.
+                    self.sel.heading = None;
+                }
+                // Another order leaves none either: sorted back as it was, it isn't found again.
+                if view.order() != self.view.order() {
+                    self.sel.heading = None;
                 }
                 // A message is picked as its conversation only while it is selected: let go of in
                 // any way (another folder, a search), it isn't when it is picked again (#503).
