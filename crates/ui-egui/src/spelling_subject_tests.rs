@@ -83,19 +83,10 @@ fn replacing_a_suggestion_edits_only_that_word_and_is_one_undo_step() {
 
 #[test]
 fn as_you_type_off_gives_no_subject_squiggles_and_a_frame_does_not_recheck() {
-    use egui::vec2;
-
     let mut window = app();
     window.execute("mail.new", json!({})).unwrap();
     window.execute("compose.set", json!({"subject": "Lunch tomorow"})).unwrap();
-    let mut harness =
-        egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(vec2(1100.0, 700.0)).build_ui_state(
-            |ui, window: &mut MailApp| {
-                window.logic(ui.ctx());
-                window.ui(ui);
-            },
-            window,
-        );
+    let mut harness = crate::testing::TestWindow::new(1100.0, 700.0).show(window);
     harness.run_steps(4);
     let ctx = harness.ctx.clone();
     assert!(spelling_subject::mark_count(&ctx) > 0, "the misspelt subject is underlined");

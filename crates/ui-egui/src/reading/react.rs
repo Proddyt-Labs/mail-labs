@@ -23,15 +23,11 @@ pub(crate) fn drawn(emoji: &str) -> &str {
 /// a long one must not push the address (what matters) out of the row or fill the screen.
 const NAME_LIMIT: usize = 40;
 
-/// `Name <address>` as the row shows it: the name cut at [`NAME_LIMIT`] characters, the address whole.
+/// `Name <address>` as the row shows it: the name as names are shown (#454), at most
+/// [`NAME_LIMIT`] characters, the address whole; the address alone when the name shows nothing.
 pub(crate) fn shown(a: &mailcraft_model::Address) -> String {
-    let name = a.name.trim();
-    if name.is_empty() {
-        return a.email.clone();
-    }
-    let cut: String = name.chars().take(NAME_LIMIT).collect();
-    let dots = if name.chars().count() > NAME_LIMIT { "\u{2026}" } else { "" };
-    format!("{cut}{dots} <{}>", a.email)
+    let name = crate::forms::kit::shown(&a.name, NAME_LIMIT);
+    if name.is_empty() { a.email.clone() } else { format!("{name} <{}>", a.email) }
 }
 
 pub(super) fn label() -> &'static str {

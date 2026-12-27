@@ -126,8 +126,9 @@ mod freedesktop {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use futures_util::StreamExt as _;
     use mailcraft_ui_egui::alerts::{AlertHost, AlertKind, AlertTrouble, Click, DesktopAlert};
-    use zbus::zvariant::Value;
+    use zbus::{Variant, block_on};
 
     use super::{Clicks, drain, escape_markup};
 
@@ -198,15 +199,10 @@ mod freedesktop {
 
     /// The sending thread: connect, ask what the service can do, listen for clicks, then send.
     fn run(alerts: &Receiver<DesktopAlert>, clicks: Clicks, state: &AtomicU8) -> zbus::Result<()> {
-        let bus = zbus::blocking::connection::Builder::session()?.method_timeout(CALL_TIMEOUT).build()?;
-        let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(&bus)
-            .destination(SERVICE)?
-            .path(PATH)?
-            .interface(SERVICE)?
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build()?;
+        let bus = block_on(zbus::connection::Builder::session().method_timeout(CALL_TIMEOUT).build())?;
+        let proxy = block_on(service(&bus))?;
         // (Also starts a service that is started on demand.)
-        let capabilities: Vec<String> = proxy.call("GetCapabilities", &())?;
+        let capabilities: Vec<String> = block_on(proxy.call("GetCapabilities", &()))?;
         state.store(THERE, Ordering::Relaxed);
         let markup = capabilities.iter().any(|c| c == "body-markup");
         let actions = capabilities.iter().any(|c| c == "actions");
@@ -218,8 +214,9 @@ mod freedesktop {
             let body = if markup { escape_markup(&alert.body) } else { alert.body.clone() };
             // The default action is a click on the notification itself.
             let offered: Vec<&str> = if actions { vec!["default", "Open"] } else { Vec::new() };
-            let hints: HashMap<&str, Value<'_>> = hints(alert.kind).into_iter().map(|(name, value)| (name, Value::from(value))).collect();
-            let sent: zbus::Result<u32> = proxy.call("Notify", &("MailCraft", 0u32, "", alert.title.as_str(), body.as_str(), offered, hints, -1i32));
+            let hints: HashMap<&str, Variant<'_>> = hints(alert.kind).into_iter().map(|(name, value)| (name, Variant::from(value))).collect();
+            let sent: zbus::Result<u32> =
+                block_on(proxy.call("Notify", &("MailCraft", 0u32, "", alert.title.as_str(), body.as_str(), offered, hints, -1i32)));
             match sent {
                 Ok(id) => {
                     if let Ok(mut shown) = shown.lock() {
@@ -248,20 +245,26 @@ mod freedesktop {
         hints
     }
 
+    /// The notification service, as this program calls and hears it.
+    async fn service(bus: &zbus::Connection) -> zbus::Result<zbus::Proxy<'_>> {
+        zbus::proxy::Builder::new(bus)
+            .destination(SERVICE)
+            .path(PATH)
+            .interface(SERVICE)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+    }
+
     /// Listen for clicks on a thread of its own, for as long as the session's bus is there.
-    fn listen(bus: &zbus::blocking::Connection, shown: Shown, clicks: Clicks) {
+    fn listen(bus: &zbus::Connection, shown: Shown, clicks: Clicks) {
         let bus = bus.clone();
         let spawned = std::thread::Builder::new().name("desktop alert clicks".into()).spawn(move || {
-            let listened = || -> zbus::Result<()> {
-                let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(&bus)
-                    .destination(SERVICE)?
-                    .path(PATH)?
-                    .interface(SERVICE)?
-                    .cache_properties(zbus::proxy::CacheProperties::No)
-                    .build()?;
+            let listened = async {
+                let mut signals = service(&bus).await?.receive_all_signals().await?;
                 // The token for a click (`ActivationToken`) comes just before the click itself.
                 let mut heard = Heard::default();
-                for signal in proxy.receive_all_signals()? {
+                while let Some(signal) = signals.next().await {
                     let header = signal.header();
                     let Some(member) = header.member() else { continue };
                     let Ok((id, said)) = signal.body().deserialize::<(u32, String)>() else { continue };
@@ -271,9 +274,9 @@ mod freedesktop {
                         clicks.clicked(key, token);
                     }
                 }
-                Ok(())
+                zbus::Result::Ok(())
             };
-            if let Err(e) = listened() {
+            if let Err(e) = block_on(listened) {
                 log::debug!("clicks on desktop alerts aren't heard: {e}");
             }
         });

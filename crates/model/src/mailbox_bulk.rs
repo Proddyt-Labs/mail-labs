@@ -242,7 +242,7 @@ impl Mailbox {
         match waiting.and_then(|at| self.pending.get_mut(at)) {
             Some(op) => {
                 if let Pending::Move { account, from, uid, .. } = &mut *op {
-                    let delete = Pending::Delete { account: *account, from: std::mem::take(from), uid: *uid, message_id, seen };
+                    let delete = Pending::Delete { account: *account, from: std::mem::take(from), uid: *uid, message_id, seen, original: false };
                     *op = delete;
                 }
             }
@@ -253,7 +253,7 @@ impl Mailbox {
                 if let Some(gone_after) = self.sent_copy_gone_after(id) {
                     self.pending.push(gone_after);
                 } else if let Some(from) = from.filter(|_| uid != 0 || (awaiting && seen.is_some())) {
-                    self.pending.push(Pending::Delete { account, from, uid, message_id, seen });
+                    self.pending.push(Pending::Delete { account, from, uid, message_id, seen, original: false });
                 }
             }
         }

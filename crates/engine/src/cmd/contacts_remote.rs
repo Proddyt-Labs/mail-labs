@@ -910,10 +910,10 @@ impl ContactsApplied {
     }
 }
 
-/// A name for a line about a contact: short, and never empty.
+/// A name for a line about a contact: as names are shown (#454), short, and never empty.
 pub(crate) fn called(c: Option<&Contact>) -> String {
-    let name: String = c.map(Contact::name).unwrap_or_default().chars().filter(|ch| !ch.is_control()).take(60).collect();
-    if name.trim().is_empty() { "A contact".to_string() } else { format!("\"{}\"", name.trim()) }
+    let name = c.map(|c| c.shown_name(60)).unwrap_or_default();
+    if name.is_empty() { "A contact".to_string() } else { format!("\"{name}\"") }
 }
 
 /// Take in what a server said to a [`ContactsUpload`] (see the module). Not an undo step.

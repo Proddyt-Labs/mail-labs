@@ -104,14 +104,7 @@ fn enter_doesnt_merge() {
     let ids = three(&mut app);
     let before = app.session.mailbox.contacts.clone();
     app.run("people.merge", json!({"ids": ids})).unwrap();
-    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 900.0)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = crate::testing::TestWindow::new(1280.0, 900.0).show(app);
     h.run_steps(4);
     assert!(matches!(h.state().dialog, Some(Dialog::MergeContacts(_))));
     h.key_press(egui::Key::Enter);
@@ -137,14 +130,7 @@ fn copies(app: &mut MailApp, who: &str) -> Vec<Id> {
 /// The window, with Merge Duplicates open over it.
 fn window(mut app: MailApp) -> Harness<'static, MailApp> {
     app.run("people.merge", json!({})).unwrap();
-    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 900.0)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = crate::testing::TestWindow::new(1280.0, 900.0).show(app);
     h.run_steps(4);
     h
 }

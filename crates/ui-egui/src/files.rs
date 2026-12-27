@@ -720,6 +720,8 @@ pub(crate) fn from_system(app: &mut MailApp, what: &str) {
             // Read in a window of its own and filed nowhere (#515): the owner keeps it with Move
             // to Folder or Save As, and closing the window leaves nothing in the mailbox.
             app.ui.backstage = false;
+            // (No frame may have been drawn since a message was sent: its window is no longer one.)
+            crate::windows::let_go_of_gone(app);
             let opened = crate::opened_message::read(&path).and_then(|o| app.windows.add_file(o.message, o.bytes));
             if let Err(e) = opened {
                 app.status(e);

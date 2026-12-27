@@ -202,6 +202,7 @@ mod font_index;
 mod foreign_sign_in_tests;
 #[cfg_attr(target_arch = "wasm32", path = "mailbox_encryption_none.rs")]
 pub mod mailbox_encryption;
+pub mod run_stop;
 pub mod signature_files;
 
 #[cfg(test)]
@@ -264,6 +265,9 @@ mod label_columns_tests;
 mod late_work_tests;
 #[cfg(test)]
 mod leave_message_tests;
+mod leaving;
+#[cfg(test)]
+mod leaving_tests;
 mod left_out;
 #[cfg(test)]
 mod left_out_tests;
@@ -423,12 +427,17 @@ mod subscribed;
 #[cfg(test)]
 mod subscribed_tests;
 pub mod swipe;
+#[cfg(test)]
+mod switch_value_tests;
 mod symbol;
 mod sync_panel;
 pub mod task_sync;
 #[cfg(test)]
 mod task_sync_tests;
 pub mod tasks_view;
+#[cfg(test)]
+#[path = "testing_tests.rs"]
+mod testing;
 mod text_menu;
 #[cfg(test)]
 mod text_menu_gesture_tests;
@@ -557,8 +566,9 @@ pub struct Services {
     /// the host wakes the UI for each. Absent in the browser, which can't open sockets.
     pub sync: Option<Box<dyn Fn(SyncRequest) -> Receiver<SyncResult>>>,
     /// Set to call a Send/Receive off: the host's run stops at the next safe place and says so
-    /// in its last piece. The host clears it when it starts a run.
-    pub sync_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// in its last piece. Each run takes a flag of its own from it as it starts
+    /// ([`run_stop::RunStop::begin`]; an IMAP run's is taken by the host).
+    pub sync_cancel: run_stop::RunStop,
     /// Desktop: keep a connection to an IMAP account's server open in IDLE on its Inbox, on a
     /// thread of the host's, and say when mail arrives (#276, [`idle_watch`]). The watch ends when
     /// its flag is set. Absent in the browser, and where the host doesn't listen.
@@ -1318,7 +1328,7 @@ struct SigningIn {
 /// A switch's new state from a command's params: `value` when it is given (true or false), or
 /// else `now` turned over.
 fn switched(p: &serde_json::Value, now: bool) -> Result<bool, String> {
-    match p.get("value").filter(|v| !v.is_null()) {
+    match p.get("value") {
         None => Ok(!now),
         Some(v) => v.as_bool().ok_or_else(|| "`value` is true or false".to_string()),
     }
@@ -2816,6 +2826,11 @@ pub struct MailApp {
     /// The signature open in File › Signatures couldn't be kept when the window was closed: the
     /// window stayed open on that page saying why, and the next close leaves it as it is (#1746).
     signature_held: bool,
+    /// The window is going away ([`leaving`]): no Send/Receive starts any more.
+    leaving: bool,
+    /// The accounts whose last run left with changes for the server, and the step to undo or redo
+    /// ([`Session::undo_steps_moved`]) that was the last one then.
+    left_with_changes: std::collections::BTreeMap<Id, u64>,
     /// File › New or File › Open, asked for while the saver had the open mailbox to write: it
     /// runs once the saver is done with the file ([`MailApp::through_saver`]).
     pub(crate) after_save: Option<(String, Value)>,
@@ -3127,6 +3142,8 @@ impl MailApp {
             close_ready: false,
             close_anyway: false,
             signature_held: false,
+            leaving: false,
+            left_with_changes: Default::default(),
             after_save: None,
             after_search: None,
             copy_hint: calendar_view::CopyHint::default(),
@@ -5264,7 +5281,9 @@ impl MailApp {
         // (Read through `gone`: the account is no longer in the mailbox, #1844 review.)
         let secret = self.client_secret_for(gone);
         self.client_secrets.remove(&gone.id);
-        if let (false, Some(revoke)) = (refresh.is_empty(), self.services.revoke_sign_in.as_ref()) {
+        if !oauth.may_give_back() {
+            log::info!("a removed account's sign-in is forgotten here only");
+        } else if let (false, Some(revoke)) = (refresh.is_empty(), self.services.revoke_sign_in.as_ref()) {
             revoke(oauth, secret, refresh.to_string());
         }
     }
@@ -5887,7 +5906,7 @@ impl MailApp {
         // The mail comes a piece at a time; a busy window holds the run back rather than letting
         // pieces pile up.
         let (pieces, taken) = std::sync::mpsc::sync_channel(8);
-        let ask = GraphRequest {
+        let mut ask = GraphRequest {
             account: owner,
             oauth: self.effective_oauth(oauth),
             refresh,
@@ -5906,14 +5925,14 @@ impl MailApp {
             favorites_scopes: false,
             mail: Some(mail),
             mail_pieces: Some(pieces),
-            cancel: self.services.sync_cancel.clone(),
+            cancel: Default::default(),
             // A renewed sign-in that isn't the account's own stops the run before the Outbox or
             // anything of the mail goes.
             signer: Some(signer),
             contacts: None,
         };
         self.resume_fetch();
-        self.services.sync_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        ask.cancel = self.services.sync_cancel.begin();
         // What it sends is marked so, on disk, before it leaves (AU3-26).
         let opening = self.session.openings();
         let rx = self.hand_graph(account, ask)?;
@@ -7504,6 +7523,9 @@ impl MailApp {
             return;
         }
         opening::after(self, ctx);
+        // Before a calendar run is started or taken in below: its times go by the new clock, and
+        // nothing is drawn while the window is minimized.
+        self.follow_zone();
         // The conversations (#795), which the message list and the reading pane look a message's
         // up in: worked out on the first frame over the mailbox, rather than at the first click
         // or the first list in conversation view, and kept through the changes that don't
@@ -8267,6 +8289,8 @@ impl MailApp {
         if self.data_removed || self.opening.is_some() {
             return Ok(());
         }
+        // What a run under way did on the server so far goes into what is saved.
+        self.end_runs_to_leave();
         let unsaved = self.autosave && self.session.path.is_some() && (self.session.dirty || self.session.rev() != self.saved_rev);
         if let (Some(saver), Some(path)) = (&self.services.saver, &self.session.path) {
             // Through the saver too, never in place: a save in place would wait out whatever the

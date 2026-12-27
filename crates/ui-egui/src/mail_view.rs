@@ -642,7 +642,7 @@ fn search_bar(app: &mut MailApp, ui: &mut Ui, found: usize) {
         // The account in view, by the name the folder pane gives it (#493).
         mailcraft_engine::Scope::Mailbox => folder
             .and_then(|f| mb.account(f.account))
-            .map(|a| if a.name.trim().is_empty() { a.email.trim().to_string() } else { a.name.trim().to_string() })
+            .map(crate::nav::account_label)
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| tl!("Current Mailbox").to_string()),
         mailcraft_engine::Scope::Subfolders => {
@@ -1557,13 +1557,13 @@ fn outgoing(s: &mailcraft_engine::Session, m: &Message, under: bool) -> bool {
     outgoing_folder(m.folder) && (!under || outgoing_folder(s.view.folder))
 }
 
-/// Who a row names (see [`outgoing`]).
+/// Who a row names (see [`outgoing`]), as names are shown (#454).
 fn who(s: &mailcraft_engine::Session, m: &Message, under: bool) -> String {
     if outgoing(s, m, under) {
-        let names: Vec<&str> = m.to.iter().map(|a| a.display()).collect();
-        if names.is_empty() { tl!("(no recipients)").to_string() } else { names.join("; ") }
+        let names = mailcraft_engine::columns::shown_names(&m.to);
+        if names.is_empty() { tl!("(no recipients)").to_string() } else { names }
     } else {
-        m.from.display().to_string()
+        m.from.shown_name(mailcraft_engine::columns::SHOWN_NAME)
     }
 }
 

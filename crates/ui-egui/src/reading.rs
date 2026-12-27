@@ -80,7 +80,7 @@ use std::sync::Arc;
 
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use mailcraft_html::Block;
-use mailcraft_model::{FlagStatus, Importance, Message, format_list_capped};
+use mailcraft_model::{FlagStatus, Importance, Message, shown_list_capped};
 use serde_json::json;
 
 pub(crate) use invitation::{options as invitation_options, question as invitation_question, row_marks};
@@ -124,6 +124,8 @@ const RECIPIENTS_OPEN_HEIGHT: f32 = 120.0;
 const RECIPIENTS_OPEN_LEAST: f32 = 40.0;
 /// Most of a message's Gmail labels shown in the reading pane (#1153).
 const SHOWN_LABELS: usize = 16;
+/// Most characters of a sender's name the reading pane shows, as the message list does (#454).
+const SHOWN_NAME: usize = mailcraft_engine::columns::SHOWN_NAME;
 
 /// The widest a picture in a message's body is shown, in points. Its text fills the pane, as
 /// Outlook's does, and as the body of a reply being written does above the original (#47).
@@ -562,8 +564,8 @@ fn recipients_line(field: select::Field) -> Option<(usize, &'static str)> {
 }
 
 /// Whether a To, Cc or Bcc line is cut at `room`: one too long to measure (`measure` is not asked)
-/// is, for no pane is that wide; so is one with a line break in a name (`measure` gives its width
-/// and its rows), which a line of one row can't show.
+/// is, for no pane is that wide; so is one with a line break in it, as an address may have
+/// (`measure` gives its width and its rows), which a line of one row can't show.
 fn is_cut(text: &str, measure: impl FnOnce() -> (f32, usize), room: f32) -> bool {
     if text.len() > RECIPIENTS_MEASURED {
         return true;
@@ -580,14 +582,26 @@ fn recipients_open_height(pane: f32) -> f32 {
 
 /// `text` as it is, or its first `max` bytes (at a character) and an ellipsis.
 fn capped(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
+    let start = first_bytes(text, max);
+    if start.len() == text.len() { text.to_string() } else { format!("{start}…") }
+}
+
+/// `text`, or no more than its first `max` bytes (at a character).
+fn first_bytes(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
     while !text.is_char_boundary(end) {
         end = end.saturating_sub(1);
     }
-    format!("{}…", text.get(..end).unwrap_or_default())
+    text.get(..end).unwrap_or_default()
+}
+
+/// A recipients line (`said`, with `{names}` to fill) opened: no more than
+/// [`RECIPIENTS_OPEN_BYTES`] of its `names`, and `tail`; and how many characters from its start
+/// are there before the names are cut.
+fn opened(said: &str, names: &str, tail: &str) -> (String, usize) {
+    let text = crate::i18n::fmt(said, &[("names", &format!("{}{tail}", capped(names, RECIPIENTS_OPEN_BYTES)))]);
+    let before = said.split("{names}").next().unwrap_or_default();
+    (text, before.chars().count() + first_bytes(names, RECIPIENTS_OPEN_BYTES).chars().count())
 }
 
 /// The control at the end of a cut-off recipients line: an arrow that opens it or folds it.
@@ -697,15 +711,17 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                     let room = ui.available_width();
                     let external = warnings::external(app, m);
                     let tag_room = if external { warnings::external_tag_width(ui, &t) + TAG_GAP } else { 0.0 };
-                    let has_address = !m.from.name.is_empty();
+                    // The name as names are shown (#454): the address beside it, or in its place
+                    // when the name shows nothing.
+                    let named = crate::forms::kit::shown(&m.from.name, SHOWN_NAME);
+                    let has_address = !named.is_empty();
+                    // (The address whole, as long as an address can be: it is copied as it is
+                    // shown, and the label cuts it to its width.)
+                    let shown_name = if has_address { named } else { m.from.shown_name(mailcraft_model::MAX_ADDRESS) };
                     let looks_like_address = mailcraft_model::confusables::as_seen(&m.from.name, 1_000).contains('@');
-                    let name = egui::RichText::new(m.from.display().to_string()).font(semibold(13.0)).color(if looks_like_address {
-                        t.orange
-                    } else {
-                        t.text
-                    });
+                    let name = egui::RichText::new(shown_name.clone()).font(semibold(13.0)).color(if looks_like_address { t.orange } else { t.text });
                     let address_text = format!("<{}>", m.from.email);
-                    let name_width = ui.painter().layout_no_wrap(m.from.display().to_string(), semibold(13.0), t.text).size().x;
+                    let name_width = ui.painter().layout_no_wrap(shown_name, semibold(13.0), t.text).size().x;
                     let address_width = ui.painter().layout_no_wrap(address_text.clone(), regular(11.5), t.text_dim).size().x;
                     let address_on_own_line = has_address && name_width + ADDRESS_GAP + address_width + tag_room > room;
 
@@ -763,10 +779,15 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                     let Some((which, hit)) = recipients_line(field) else { return };
                     if !list.is_empty() {
                         // (A sender can write thousands of names; the first ones are shown.)
-                        let (mut names, more) = format_list_capped(list, SHOWN_NAMES);
+                        let (mut names, more) = shown_list_capped(list, SHOWN_NAMES, SHOWN_NAME);
+                        if names.is_empty() && more == 0 {
+                            // (Nobody on it shows anything.)
+                            return;
+                        }
                         let mut tail = String::new();
                         if more > 0 {
-                            tail = format!("; {}", tln!(more, "and {n} more", "and {n} more"));
+                            let and = tln!(more, "and {n} more", "and {n} more");
+                            tail = if names.is_empty() { and } else { format!("; {and}") };
                             names.push_str(&tail);
                         }
                         let line_text = crate::i18n::fmt(said, &[("names", &names)]);
@@ -786,11 +807,12 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                         // A line that is cut short has a control at its end that wraps it whole (#2734).
                         let open = app.text_selection.state(place).is_some_and(|s| s.recipients_open.get(which).copied().unwrap_or(false));
                         // (Opened, no more than a bounded amount of it is laid out.)
-                        let shown = if open && line_text.len() > RECIPIENTS_OPEN_BYTES {
+                        let (shown, whole) = if open && line_text.len() > RECIPIENTS_OPEN_BYTES {
                             let head = names.get(..names.len().saturating_sub(tail.len())).unwrap_or_default();
-                            crate::i18n::fmt(said, &[("names", &format!("{}{tail}", capped(head, RECIPIENTS_OPEN_BYTES)))])
+                            let (text, cut) = opened(said, head, &tail);
+                            (text, Some((line_text, cut)))
                         } else {
-                            line_text
+                            (line_text, None)
                         };
                         let text = egui::RichText::new(shown).font(regular(11.5)).color(t.text_dim);
                         let pane = ui.clip_rect().height();
@@ -807,7 +829,7 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                                             .max_height(height)
                                             .auto_shrink([false, true])
                                             .show(ui, |ui| {
-                                                fields.add(ui, field, egui::Label::new(text).wrap());
+                                                fields.add_part(ui, field, egui::Label::new(text).wrap(), whole);
                                             });
                                     } else {
                                         fields.add(ui, field, egui::Label::new(text).truncate());
@@ -903,7 +925,7 @@ fn notes(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, t: &Tokens, pictures:
             );
             for id in thread.iter().rev().take(12) {
                 let Some(other) = app.session.mailbox.message(*id) else { continue };
-                let label = format!("{} · {}", other.from.display(), crate::dates::mail_label(&app.session, other.account, other.date));
+                let label = format!("{} · {}", other.from.shown_name(SHOWN_NAME), crate::dates::mail_label(&app.session, other.account, other.date));
                 let button = ui.add_enabled(
                     *id != m.id,
                     egui::Button::new(egui::RichText::new(label).font(regular(11.5))).min_size(vec2(0.0, 22.0)).corner_radius(6),

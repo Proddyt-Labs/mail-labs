@@ -130,7 +130,7 @@ impl MailApp {
             self.dav.contacts.shown.remove(&account);
             return;
         }
-        if matches!(problem, DavProblem::Full | DavProblem::ServerErrors) {
+        if matches!(problem, DavProblem::CutShort | DavProblem::Full | DavProblem::ServerErrors) {
             self.dav.contacts.trouble.remove(&account);
         } else {
             // (The back-off says when, not the quarter of an hour: another password ends it.)
@@ -152,15 +152,14 @@ impl MailApp {
             DavProblem::ServerErrors => {
                 tl!("The contacts server of {account} answered with errors, so some contacts may be out of date. MailCraft will try again later.")
             }
+            DavProblem::CutShort => {
+                tl!("The contacts server of {account} gives only part of an address book at a time: some contacts are missing here.")
+            }
             DavProblem::Full => tl!("MailCraft holds as much from the contacts server of {account} as it can: some contacts were left out."),
             _ => return,
         };
-        let name = self
-            .session
-            .mailbox
-            .account(account)
-            .map(|a| if a.name.trim().is_empty() { a.email.trim().to_string() } else { a.name.trim().to_string() })
-            .unwrap_or_default();
+        // As names are shown (#454), as the calendar server's are.
+        let name = self.session.mailbox.account(account).map(|a| a.shown_name(200)).unwrap_or_default();
         self.status(crate::i18n::fmt(said, &[("account", name.as_str())]));
     }
 }

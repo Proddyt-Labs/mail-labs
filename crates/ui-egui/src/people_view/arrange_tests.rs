@@ -146,7 +146,8 @@ fn by_first_name_the_headings_are_the_first_names_letters() {
     for id in &ids {
         w.state_mut().session.mailbox.contact_mut(*id).unwrap().favorite = false;
     }
-    for (id, (first, last)) in ids.iter().zip([("Aisha", "Rahman"), ("Ben", "Ahmad")]) {
+    // (A mark that shows nothing before a name isn't its first letter, #454.)
+    for (id, (first, last)) in ids.iter().zip([("Aisha", "Rahman"), ("\u{202e}Ben", "Ahmad")]) {
         let c = w.state_mut().session.mailbox.contact_mut(*id).unwrap();
         (c.first, c.last, c.display_name) = (first.into(), last.into(), String::new());
     }

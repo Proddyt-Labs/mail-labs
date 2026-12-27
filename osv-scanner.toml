@@ -47,4 +47,4 @@ reason = "ml-dsa 0.0.4 accepts some malleable signatures, through rPGP 0.21.1's 
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0724"
-reason = "zbus 5 stops reading from D-Bus after a message with an unknown header field: a program of the same desktop session can cut MailCraft off from the tray, the credential store and screen readers until it restarts. No data is exposed, and mail can't reach it. Fixed in zbus 6.9 only, which accesskit_unix and atspi don't take yet; ksni, the credential store and our own use move next (kept in step with deny.toml)"
+reason = "zbus 5 stops reading from D-Bus after a message with an unknown header field: a program of the same desktop session can cut MailCraft off from screen readers until it restarts. No data is exposed, and mail can't reach it. Fixed in zbus 6.9 only, which accesskit_unix and atspi don't take yet (kept in step with deny.toml)"

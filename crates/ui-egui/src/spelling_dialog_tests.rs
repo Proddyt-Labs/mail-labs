@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use egui::{Event, Key, Modifiers, PointerButton, vec2};
+use egui::{Event, Key, Modifiers, PointerButton};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use mailcraft_spell::{EN_US_TAG, HostChecker};
@@ -75,13 +75,7 @@ fn hosted() -> MailApp {
 }
 
 fn window(app: MailApp) -> Harness<'static, MailApp> {
-    let mut harness = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(vec2(1280.0, 860.0)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            app.logic(ui.ctx());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut harness = crate::testing::TestWindow::new(1280.0, 860.0).show(app);
     harness.run_steps(4);
     harness
 }
@@ -608,6 +602,49 @@ fn a_word_scrolled_out_of_the_body_has_no_selection_rect() {
     h.run_steps(8);
     let off = crate::compose::editor::spelling_selection_rect(h.state(), &h.ctx, 0, 3);
     assert!(off.is_none(), "a word scrolled out of view is not placed at the screen edge: {off:?}");
+}
+
+/// One message in the reading pane and another in a window of its own: Spelling in the second goes
+/// by where that one's text is, for the word and for the pane (#3376).
+#[test]
+fn spelling_in_a_message_window_goes_by_that_windows_text() {
+    let mut app = hosted();
+    message(&mut app, "First", "the other message");
+    message(&mut app, "Second", "Please check teh spelling.");
+    let compose = app.session.compose_id().unwrap();
+    app.execute("ui.openWindow", json!({"compose": compose})).unwrap();
+    let mut h = window(app);
+    h.run_steps(4);
+    assert!(crate::windows::compose_window::pane_compose(h.state()).is_some_and(|c| c != compose), "the first is in the reading pane");
+    h.ctx.memory_mut(|m| m.request_focus(crate::compose::editor::id_of(compose)));
+    h.run_steps(4);
+    h.key_press(Key::F7);
+    h.run_steps(4);
+    assert_eq!(word(h.state()), "teh");
+    let own = h.state().windows.of_compose(compose).unwrap();
+    let body = h.state().hit.rect_in(own, "composeBody", 0).expect("the window's text");
+    assert_ne!(h.state().hit.rect_in(0, "composeBody", 0), Some(body));
+    assert_eq!(spelling(h.state()).pane_rect(h.state()), Some(body));
+    let at = spelling(h.state()).anchored_word(h.state(), &h.ctx).expect("the word is on screen");
+    assert!(body.contains_rect(at), "the word {at:?} is not in its window's {body:?}");
+}
+
+/// A message left in the reading pane isn't on screen in Calendar: F7 there is nobody's (#3376).
+#[test]
+fn f7_checks_nothing_that_is_not_on_screen() {
+    let mut app = hosted();
+    message(&mut app, "Hello", "Please check teh spelling.");
+    let mut h = window(app);
+    h.state_mut().run("view.calendar", json!({})).unwrap();
+    h.run_steps(4);
+    h.key_press(Key::F7);
+    h.run_steps(4);
+    assert!(h.state().dialog.is_none());
+    h.state_mut().run("view.mail", json!({})).unwrap();
+    h.run_steps(4);
+    h.key_press(Key::F7);
+    h.run_steps(4);
+    assert_eq!(word(h.state()), "teh");
 }
 
 #[test]

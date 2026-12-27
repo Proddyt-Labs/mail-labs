@@ -534,3 +534,62 @@ fn what_was_sent_before_a_journey_is_found_on_the_server_after_it() {
     assert_eq!(by_remote(&s, "meeting").start, clock(2026, 10, 14, 0, 0));
     assert!(s.mailbox.events.values().all(|event| event.origin.id != "day"));
 }
+
+/// The last appointment deleted, then the zone changed: nothing is left that says a time, and the
+/// next appointment is at the time it is given. An undo brings the deleted one back at its instant.
+#[test]
+fn a_calendar_emptied_before_a_journey_takes_new_times_as_they_are_given() {
+    // (The zone the mailbox names; a name nobody knows is as good as none once no time is left.)
+    for named in ["America/Chicago", "Mars/Olympus_Mons"] {
+        let mut s = Session::in_zone(Mailbox::with_local_account("", ""), NOW, zone("America/Chicago"));
+        let own = own_calendar(&mut s);
+        let made = run(&mut s, "calendar.new", json!({"title": "Dentist", "start": "2026-10-15T16:30", "end": "2026-10-15T17:30", "calendar": own}));
+        let dentist = made["id"].as_u64().unwrap();
+        run(&mut s, "calendar.delete", json!({"id": dentist}));
+        assert!(!s.mailbox.has_times());
+        s.mailbox.zone = named.into();
+        // The computer is carried to London. Only the stamp changes, which is nothing to save for.
+        s.dirty = false;
+        s.clock.zone = Some(zone("Europe/London"));
+        assert!(!s.settle_zone() && !s.dirty);
+        assert_eq!(s.mailbox.zone, "Europe/London");
+        let lunch = run(&mut s, "calendar.new", json!({"title": "Lunch", "start": "2026-10-13T12:00", "end": "2026-10-13T13:00", "calendar": own}));
+        let lunch = lunch["id"].as_u64().unwrap();
+        assert_eq!(s.mailbox.event(lunch).unwrap().start, clock(2026, 10, 13, 12, 0), "{named}");
+        run(&mut s, "view.today", json!({}));
+        assert_eq!(s.mailbox.event(lunch).unwrap().start, clock(2026, 10, 13, 12, 0));
+        if named == "America/Chicago" {
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+            // Half past four in Chicago is half past ten in the evening in London.
+            assert_eq!(s.mailbox.event(dentist).unwrap().start, clock(2026, 10, 15, 22, 30));
+            assert_eq!(s.mailbox.zone, "Europe/London");
+        }
+    }
+}
+
+/// An account with one meeting on its server and nothing else in the calendar, in Chicago.
+fn one_meeting() -> (Session, Id) {
+    let mut s = Session::in_zone(Mailbox::with_local_account("", ""), NOW, zone("America/Chicago"));
+    let account =
+        run(&mut s, "account.add", json!({"email": "ada@example.org", "incoming": {"host": "outlook.example.org"}, "auth": "oauth2"}))["id"]
+            .as_u64()
+            .unwrap();
+    let start = at(2026, 10, 13, 14, 0);
+    let meeting =
+        RemoteEvent { id: "meeting".into(), change_key: "ck-1".into(), title: "Review".into(), start, end: start + 3_600, ..Default::default() };
+    apply_events(&mut s, &october(account, vec![meeting])).unwrap();
+    assert_eq!(by_remote(&s, "meeting").start, clock(2026, 10, 13, 9, 0));
+    (s, account)
+}
+
+#[test]
+fn an_undo_after_a_journey_brings_back_no_meeting_its_server_took_away() {
+    let (mut s, account) = one_meeting();
+    run(&mut s, "tasks.new", json!({"title": "Pack"}));
+    apply_events(&mut s, &october(account, Vec::new())).unwrap();
+    s.clock.zone = Some(zone("Europe/London"));
+    s.settle_zone();
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.mailbox.tasks.is_empty() && s.mailbox.events.is_empty(), "{:?}", s.mailbox.events);
+}

@@ -742,13 +742,16 @@ pub fn window_command(app: &MailApp, id: &'static str) -> Option<&'static str> {
 /// The command a key runs now: the first enabled one bound to it that fits the module in front.
 pub fn resolve(app: &MailApp, key: &str) -> Option<&'static str> {
     // (The main window's message being written is the reading pane's; one in a window of its
-    // own has the keys of that window, #286.)
-    let composing = crate::windows::compose_window::pane_compose(app).is_some_and(|c| app.session.compose_id() == Some(c));
+    // own has the keys of that window, #286. It is on screen in Mail only: a key pressed in
+    // Calendar isn't about a message that isn't there.)
+    let composing = app.session.view.module == Module::Mail
+        && crate::windows::compose_window::pane_compose(app).is_some_and(|c| app.session.compose_id() == Some(c));
     let bound = |c: &&mailcraft_engine::CommandSpec| !c.shortcut.is_empty() && c.shortcut.split(" / ").any(|k| k.eq_ignore_ascii_case(key));
     let fits = |c: &&mailcraft_engine::CommandSpec| window_command(app, c.id).is_some() && (composing || !c.writing);
     let mut hits: Vec<&mailcraft_engine::CommandSpec> = app.session.registry.all().iter().filter(bound).filter(fits).collect();
-    // While writing, the Message commands win (Mod+S saves the draft); otherwise they are out.
-    hits.sort_by_key(|c| c.id.starts_with("compose.") != composing);
+    // While writing, the commands on the message being written win (Mod+S saves the draft, Mod+F
+    // is Find and not Forward, #3376); otherwise they are out.
+    hits.sort_by_key(|c| (c.writing || c.id.starts_with("compose.")) != composing);
     hits.into_iter().find(|c| (c.enabled)(&app.session).is_none()).map(|c| c.id)
 }
 

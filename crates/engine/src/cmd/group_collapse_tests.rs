@@ -841,10 +841,10 @@ fn a_message_after_pinned_is_in_no_group() {
 
 /// A heading too long to be kept is refused when it is named (#929): stored, it would be skipped
 /// when the groups are read back and the group would stay open, while still taking one of the
-/// places the folder has. From Collapse All it stays open and is counted with the rest that didn't
-/// fit, because one sender's name of 255 characters would otherwise refuse the whole list (#1318).
+/// places the folder has. A sender's name too long to be kept heads its group as its row shows
+/// it, cut to fit (#454), so Collapse All collapses that group with the rest (#1318).
 #[test]
-fn a_heading_too_long_stays_open_and_is_counted() {
+fn a_heading_too_long_is_refused_and_a_sender_s_long_name_is_cut_to_fit() {
     let (mut s, _) = inbox();
     let long = "N".repeat(crate::Prefs::GROUP_CHARS + 1);
     let folder = s.view.folder;
@@ -854,16 +854,16 @@ fn a_heading_too_long_stays_open_and_is_counted() {
     s.mailbox.add_message(m).unwrap();
     s.mailbox_changed();
     run(&mut s, "view.sort", json!({"by": "from"}));
-    assert!(s.rows().iter().any(|r| r.group.as_deref() == Some(long.as_str())), "the long name is a heading of the list");
+    let cut = format!("{}…", "N".repeat(crate::columns::SHOWN_NAME - 1));
+    assert!(s.rows().iter().any(|r| r.group.as_deref() == Some(cut.as_str())), "the long name heads its group cut to fit");
+    assert!(s.rows().iter().all(|r| r.group.as_deref() != Some(long.as_str())), "never whole");
 
     let answer = run(&mut s, "view.collapseAllGroups", json!({}));
-    assert_eq!(answer["left"], json!(1), "the heading too long is what stayed open: {answer}");
+    assert_eq!(answer["left"], json!(0), "every group collapsed: {answer}");
     let kept = &s.prefs.collapsed_groups[&folder];
-    assert!(!kept.contains(&long), "it is not kept: {kept:?}");
-    assert!(kept.iter().all(|g| g.chars().count() <= Prefs::GROUP_CHARS), "and nothing like it: {kept:?}");
-    assert!(!kept.is_empty(), "while the other groups of the list did collapse");
-    assert!(s.rows().iter().any(|r| r.group.as_deref() == Some(long.as_str()) && r.folded.is_none()), "its group shows whole");
-    assert!(s.run("view.collapseGroup", &json!({"group": long})).is_err(), "and naming it is still refused");
+    assert!(kept.contains(&Prefs::group_key("from", &cut)), "the cut heading is kept: {kept:?}");
+    assert!(kept.iter().all(|g| Prefs::split_group_key(g).1.chars().count() <= Prefs::GROUP_CHARS), "and nothing too long: {kept:?}");
+    assert!(s.run("view.collapseGroup", &json!({"group": long})).is_err(), "naming a heading too long is still refused");
 }
 
 /// A fold comes over a selection with no command running (#1318): at midnight Today becomes

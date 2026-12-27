@@ -51,6 +51,17 @@ fn not_saved(why: &str) -> String {
 impl MailApp {
     /// Mark `ids` of `account` as being sent, and write the mailbox, before they leave.
     fn saved_before_sending(&mut self, account: Id, ids: &[Id]) -> Saved {
+        // The window is going away ([`crate::leaving`]): what waits goes when MailCraft starts again.
+        if self.leaving {
+            log::info!("send/receive: MailCraft is closing; no other run starts");
+            return Saved::Failed(String::new());
+        }
+        // (What it goes with can be taken back while it is under way.)
+        if self.waiting_to_go(account) > 0 {
+            self.left_with_changes.insert(account, self.session.undo_steps_moved());
+        } else {
+            self.left_with_changes.remove(&account);
+        }
         // What this tab has isn't kept in the browser's storage: no mark can be either, so nothing
         // goes (asked before anything is marked: a retry marks nothing new).
         if self.autosave

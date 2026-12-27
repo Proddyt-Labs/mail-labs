@@ -715,7 +715,7 @@ fn hold_sends(s: &mut Session, v: &Value) -> CmdResult {
     let account = p::id(v, "account").ok_or_else(|| bad("`account` is required"))?;
     let a = s.mailbox.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if !a.is_shared() {
-        return Err(failed!("{name} isn't a shared mailbox", name = a.name));
+        return Err(failed!("{name} isn't a shared mailbox", name = a.shown_name(120)));
     }
     let why = p::str(v, "why").and_then(hold_reason).ok_or_else(|| bad("`why` is declined, approval or organisation"))?;
     let Some(outbox) = s.mailbox.folder_of_kind(account, FolderKind::Outbox) else { return Ok(json!({"held": []})) };

@@ -345,7 +345,8 @@ impl Session {
 
 /// One contact: its name as a heading, then what is known of it, a line each.
 fn contact_blocks(s: &Session, c: &Contact, labels: &Labels, first: bool) -> Vec<Block> {
-    let mut out = vec![spaced(Block::new(BlockKind::Heading(3), vec![text(capped(&c.name(), MAX_FIELD))]), if first { 0 } else { 2 })];
+    // (Its name as names are shown, #454.)
+    let mut out = vec![spaced(Block::new(BlockKind::Heading(3), vec![text(c.shown_name(MAX_FIELD))]), if first { 0 } else { 2 })];
     let work: Vec<&str> =
         [c.title.as_str(), c.department.as_str(), c.company.as_str()].into_iter().map(str::trim).filter(|t| !t.is_empty()).collect();
     if !work.is_empty() {

@@ -535,6 +535,8 @@ mod sender_warnings_tests;
 #[cfg(test)]
 mod shared_namespace_tests;
 #[cfg(test)]
+mod shown_names_tests;
+#[cfg(test)]
 mod shown_text_tests;
 #[cfg(test)]
 mod spelling_tests;

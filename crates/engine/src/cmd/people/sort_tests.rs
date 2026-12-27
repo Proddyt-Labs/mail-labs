@@ -56,6 +56,15 @@ fn by_first_name_a_contact_goes_by_the_name_its_row_shows() {
     assert_eq!(names(&s), ["Ben Ahmad", "Dr Rahman", "Lumen Studio"]);
 }
 
+/// A name is shown without what shows nothing (#454), so a contact sits where the name without it
+/// puts it, and one whose display name shows nothing goes by its first and last name.
+#[test]
+fn by_first_name_what_shows_nothing_in_a_name_doesnt_move_a_contact() {
+    let (mut s, ids) = session(&[("", "", "\u{202e}Maya Chen"), ("Zoe", "Ali", "\u{200b}"), ("Aisha", "Rahman", "")]);
+    s.run("people.arrange", &json!({"by": "firstName"})).unwrap();
+    assert_eq!(sorted_of(&s, "", AccountChoice::All), [ids[2], ids[0], ids[1]]);
+}
+
 #[test]
 fn an_arrangement_it_doesnt_know_is_refused() {
     let (mut s, _) = session(&[("Aisha", "Rahman", "")]);

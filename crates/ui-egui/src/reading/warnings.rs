@@ -26,18 +26,13 @@ const SHOWN: usize = 60;
 
 /// The most characters of an address, a domain or a host a line shows: as long as an address
 /// can be (RFC 5321), so a real one is never cut.
-const SHOWN_WHOLE: usize = 254;
+const SHOWN_WHOLE: usize = mailcraft_model::MAX_ADDRESS;
 
-/// Whether `c` turns the direction of text round (or marks it), which would let a name or a
-/// domain show its letters in another order than they are written in (`moc.example`).
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
-
-/// `text` cut to [`SHOWN`] characters, with an ellipsis when it is longer.
+/// `text` as names are shown (#454): one line, without what shows nothing (a mark that turns the
+/// direction of text round would let a name show its letters in another order than they are
+/// written in, `moc.example`), cut to [`SHOWN`] characters with an ellipsis.
 pub(super) fn short(text: &str) -> String {
-    let text: String = text.chars().filter(|c| !is_bidi_control(*c)).collect();
-    if text.chars().count() > SHOWN { text.chars().take(SHOWN - 1).chain(['…']).collect() } else { text }
+    crate::forms::kit::shown(text, SHOWN)
 }
 
 /// An address, a domain or a host, whole: its end is what says whose it is, so the line wraps
@@ -53,9 +48,11 @@ pub(super) fn short_address(text: &str) -> String {
     ending(text, SHOWN)
 }
 
-/// `text` without direction marks, and past `most` characters its end only, after an ellipsis.
+/// `text` without what shows nothing, direction marks with it
+/// ([`mailcraft_model::shown_whole_address`]), and past `most` characters its end only, after an
+/// ellipsis.
 fn ending(text: &str, most: usize) -> String {
-    let text: String = text.chars().filter(|c| !is_bidi_control(*c)).collect();
+    let text = mailcraft_model::shown_whole_address(text);
     let count = text.chars().count();
     if count > most { ['…'].into_iter().chain(text.chars().skip(count.saturating_sub(most.saturating_sub(1)))).collect() } else { text }
 }

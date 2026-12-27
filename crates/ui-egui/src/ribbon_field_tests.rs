@@ -24,19 +24,7 @@ fn app() -> MailApp {
 /// so that the ribbon's left end is free to click.
 fn window(width: f32) -> Harness {
     let state = app();
-    let mut harness = egui_kittest::Harness::builder()
-        .with_accessibility_check(false)
-        .allow_missing_glyphs()
-        .with_size(egui::vec2(width, 900.0))
-        .with_step_dt(1.0 / 60.0)
-        .build_ui_state(
-            |ui, app: &mut MailApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            state,
-        );
+    let mut harness = crate::testing::TestWindow::new(width, 900.0).frame_time(1.0 / 60.0).show(state);
     harness.run_steps(3);
     // The sample mailbox's reminders float over the ribbon's left end.
     crate::reminders::dismiss(harness.state_mut(), None);

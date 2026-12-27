@@ -62,7 +62,9 @@ pub(super) fn bar(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>) {
             && (c.origin.id.eq_ignore_ascii_case(&id)
                 || (opened_address(&c.origin.id).is_none() && c.owner.as_ref().is_some_and(|o| o.address.eq_ignore_ascii_case(&address))))
     });
-    let name = if m.from.name.trim().is_empty() { address.clone() } else { m.from.name.trim().to_string() };
+    // (As names are shown, #454: a name that shows nothing is none.)
+    let named = crate::forms::kit::shown(&m.from.name, super::SHOWN_NAME);
+    let name = if named.is_empty() { address.clone() } else { named };
     egui::Frame::NONE.fill(t.panel).inner_margin(egui::Margin { left: 20, right: 12, top: 8, bottom: 9 }).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {

@@ -149,7 +149,8 @@ impl MailApp {
     /// The owner is told that the server of `account` turned its sign-in down, in the status bar and in the
     /// account's problems, when no run of its own says so.
     pub(crate) fn say_turned_down(&mut self, account: Id) {
-        let name = self.session.mailbox.account(account).map(|a| a.name.clone()).unwrap_or_default();
+        // As names are shown (#454).
+        let name = self.session.mailbox.account(account).map(|a| a.shown_name(200)).unwrap_or_default();
         let said = mailcraft_i18n::said!("The server turned down the sign-in for {name}: sign in again", name);
         self.status(said.in_lang(crate::i18n::current()));
         self.note_said_problems(account, vec![said], true);
@@ -176,10 +177,10 @@ impl MailApp {
         if self.services.jmap.is_none() {
             return Err(tl!("This build can't connect to mail servers").to_string());
         }
-        self.services.sync_cancel.store(false, Ordering::Relaxed);
+        let cancel = self.services.sync_cancel.begin();
         self.remote_pictures.run_started(account, &secret);
         // What it sends is marked so, on disk, before it leaves (AU3-26).
-        let pieces = self.hand_jmap(account, JmapJob { request, secret: secret.into(), cancel: self.services.sync_cancel.clone() })?;
+        let pieces = self.hand_jmap(account, JmapJob { request, secret: secret.into(), cancel })?;
         self.sync_refused = false;
         // (Something made here while the run is under way calls it off to go up first, as a Microsoft account's does.)
         self.sync_run = Some((account, Some(self.waiting_to_go(account)), false, quiet));

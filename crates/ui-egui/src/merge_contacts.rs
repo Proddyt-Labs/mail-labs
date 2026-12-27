@@ -270,7 +270,7 @@ impl MergeContacts {
                         }
                         self.error.clear();
                     }
-                    let name = RichText::new(one_line(&c.name(), 60)).strong();
+                    let name = RichText::new(c.shown_name(60)).strong();
                     if ui.add_enabled(locked.is_none(), egui::RadioButton::new(kept, name)).on_hover_text(tl!("Keep this one")).clicked() && !kept {
                         self.keep = *id;
                         self.left_out.remove(id);

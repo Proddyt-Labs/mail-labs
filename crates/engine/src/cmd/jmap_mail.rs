@@ -91,10 +91,10 @@ fn named_account(s: &Session, v: &Value) -> Result<Id, CmdError> {
 fn jmap_account(mb: &Mailbox, account: Id) -> Result<(&mailcraft_model::Account, &JmapServer), CmdError> {
     let a = mb.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if a.kind != AccountKind::Jmap {
-        return Err(failed!("{name} isn't kept in step over JMAP", name = a.name));
+        return Err(failed!("{name} isn't kept in step over JMAP", name = a.shown_name(120)));
     }
     let server = a.jmap.as_ref().filter(|server| server.problem().is_none());
-    let server = server.ok_or_else(|| failed!("{name} has no JMAP server address that can be used", name = a.name))?;
+    let server = server.ok_or_else(|| failed!("{name} has no JMAP server address that can be used", name = a.shown_name(120)))?;
     Ok((a, server))
 }
 
@@ -229,7 +229,7 @@ pub fn jmap_fetch_request(s: &Session, account: Id, message: Option<Id>, most: u
                 .mailbox
                 .message(id)
                 .filter(|m| m.account == account)
-                .ok_or_else(|| failed!("no message with id {id} in {name}", id, name = a.name))?;
+                .ok_or_else(|| failed!("no message with id {id} in {name}", id, name = a.shown_name(120)))?;
             m.server
                 .as_ref()
                 .filter(|server| (graph_down::still_to_fetch(&s.mailbox, m) || s.asked_for_save(id)) && jmap_down::is_id(&server.id))
@@ -274,15 +274,16 @@ fn apply_fetch(s: &mut Session, v: &Value) -> CmdResult {
 fn receiving(mb: &Mailbox, account: Id, email: &str, session: &str) -> Result<String, CmdError> {
     let a = mb.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if a.kind != AccountKind::Jmap {
-        return Err(failed!("{name} isn't kept in step over JMAP", name = a.name));
+        return Err(failed!("{name} isn't kept in step over JMAP", name = a.shown_name(120)));
     }
     if !email.is_empty() && !a.email.trim().eq_ignore_ascii_case(email.trim()) {
-        return Err(failed!("this Send/Receive was for another account, not for {name}", name = a.name));
+        return Err(failed!("this Send/Receive was for another account, not for {name}", name = a.shown_name(120)));
     }
     if !session.is_empty() && a.jmap.as_ref().map(|server| server.session.trim()) != Some(session.trim()) {
-        return Err(failed!("this Send/Receive was for the server {name} named before", name = a.name));
+        return Err(failed!("this Send/Receive was for the server {name} named before", name = a.shown_name(120)));
     }
-    Ok(a.name.clone())
+    // (Its name as names are shown, #454: what a run says of trouble names it so.)
+    Ok(a.shown_name(200))
 }
 
 /// Take in a piece of what a JMAP run brought back (pieces come in the order the run made them,

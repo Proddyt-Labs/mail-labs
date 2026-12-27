@@ -614,6 +614,10 @@ pub struct Selection {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<SelectedEvent>,
     pub task: Option<Id>,
+    /// The flagged message selected in the To-Do List (`todo.select`, #2369): the details pane shows
+    /// it in place of a task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub todo_message: Option<Id>,
     /// Which of the focused message's rows has the focus, for a message the list shows more than
     /// once (arranged by categories, under each of its categories): the message and the row's
     /// [`copy`](crate::list::Row::copy).
@@ -2462,7 +2466,7 @@ impl Session {
             // A name this program doesn't know: the times stay as they are written.
             return false;
         }
-        if moved == 0 && stamped.is_empty() {
+        if moved == 0 && (stamped.is_empty() || !self.mailbox.has_times()) {
             // Only the stamp, which rides along with the next save.
             return false;
         }
@@ -2481,7 +2485,8 @@ impl Session {
     /// the computer was carried to another zone, or another was chosen in the options, and no
     /// command or frame has settled it since.
     fn zone_due(&self) -> Option<Zone> {
-        if !self.mailbox.has_times() {
+        // (One emptied of its events still names the zone they were by: the next is by today's.)
+        if self.mailbox.zone.is_empty() && !self.mailbox.has_times() {
             return None;
         }
         let zone = self.zone();
@@ -4821,6 +4826,13 @@ impl Session {
         }
         if self.sel.task.is_some_and(|t| mb.task(t).is_none()) {
             self.sel.task = None;
+        }
+        // A flagged message stays selected in the To-Do List while the list has a row for it
+        // (#2369): one moved to Deleted Items and back, or marked complete under Active and
+        // flagged again, isn't selected again by itself. (Undo brings the selection back with
+        // the message.)
+        if self.sel.todo_message.is_some_and(|m| !crate::cmd::todo::shows_message(self, m)) {
+            self.sel.todo_message = None;
         }
         let fallback = mb.default_account().map_or(0, |a| a.id);
         for c in self.compose.iter_mut().chain(self.composing.iter_mut()) {

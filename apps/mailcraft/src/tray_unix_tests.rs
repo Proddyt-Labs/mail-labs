@@ -79,7 +79,7 @@ fn watcher_loss_during_spawn_remains_offline_after_success() {
     start_item(signals.clone(), |item| {
         assert!(signals.online.load(Ordering::Relaxed));
         // This callback can run on ksni's service thread before spawn returns its handle.
-        assert!(item.watcher_offline(ksni::OfflineReason::No));
+        assert!(item.tray_unavailable(ksni::Error::NoHost));
         Ok(())
     })
     .unwrap();

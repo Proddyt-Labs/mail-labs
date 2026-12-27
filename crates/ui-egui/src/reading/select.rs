@@ -385,6 +385,9 @@ pub struct HeaderField {
     written: Option<crate::upright::Written>,
     /// What a copy writes between it and the field before.
     join: &'static str,
+    /// The whole text, when `galley` was laid out with only part of it, and how many characters
+    /// from its start are shown before it is cut.
+    whole: Option<(Arc<String>, usize)>,
 }
 
 impl HeaderField {
@@ -415,9 +418,12 @@ impl Surface for [HeaderField] {
         let Some(field) = self.get(seg) else { return false };
         // A field that is cut short with an ellipsis is copied whole when it is selected to its end.
         let to = if field.galley.elided && part.end >= field.shown() { usize::MAX } else { part.end };
-        let piece = match (&field.written, to) {
-            (Some(written), usize::MAX) => std::borrow::Cow::Borrowed(written.text()),
-            (written, _) => written_part(field.galley.text(), written.as_ref(), part.start..to),
+        // So is one laid out only in part, from a start in what it shows of the whole text.
+        let whole = field.whole.as_ref().filter(|(_, cut)| part.end >= field.shown() && part.start < *cut);
+        let piece = match (whole, &field.written, to) {
+            (Some((whole, _)), ..) => std::borrow::Cow::Borrowed(char_slice(whole, part.start, usize::MAX)),
+            (None, Some(written), usize::MAX) => std::borrow::Cow::Borrowed(written.text()),
+            (None, written, _) => written_part(field.galley.text(), written.as_ref(), part.start..to),
         };
         if piece.is_empty() {
             return false;
@@ -463,6 +469,8 @@ struct Shown {
     response: Response,
     /// What of it may be painted: a line in a scroll area is cut at its edge (#2734).
     clip: Rect,
+    /// [`HeaderField::whole`].
+    whole: Option<(Arc<String>, usize)>,
 }
 
 /// The fields of a header as they are laid out, to be painted once the pointer has had its say
@@ -487,7 +495,17 @@ impl Fields {
         // What is cut short is shown whole when the pointer rests on it.
         let response = if galley.elided { response.on_hover_text(text.to_string()) } else { response };
         let clip = ui.clip_rect();
-        self.shown.push(Shown { field, pos, galley, written, response, clip });
+        self.shown.push(Shown { field, pos, galley, written, response, clip, whole: None });
+    }
+
+    /// [`Self::add`], `label` showing only part of `whole` when that is given (with how many
+    /// characters of it are shown): a copy that goes to the end of what is shown takes the rest of
+    /// `whole` with it ([`HeaderField`]'s `write`).
+    pub(super) fn add_part(&mut self, ui: &mut Ui, field: Field, label: egui::Label, whole: Option<(String, usize)>) {
+        self.add(ui, field, label);
+        if let Some(shown) = self.shown.last_mut() {
+            shown.whole = whole.map(|(text, cut)| (Arc::new(text), cut));
+        }
     }
 }
 
@@ -1248,7 +1266,12 @@ pub(super) fn header(app: &mut MailApp, ui: &Ui, place: Place, mut fields: Field
     if let Some(state) = app.text_selection.state(place) {
         let header: Vec<HeaderField> = shown
             .iter()
-            .map(|field| HeaderField { galley: field.galley.clone(), written: field.written.clone(), join: field.field.join() })
+            .map(|field| HeaderField {
+                galley: field.galley.clone(),
+                written: field.written.clone(),
+                join: field.field.join(),
+                whole: field.whole.clone(),
+            })
             .collect();
         if pressed_elsewhere {
             (state.selection, state.dragging) = (None, None);
@@ -1554,3 +1577,7 @@ mod tests {
         assert!(all.state(pane).is_none() && all.state(Place::Window(100 + MAX_PLACES as u64 * 3 - 1)).is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "select_copy_tests.rs"]
+mod select_copy_tests;

@@ -542,6 +542,11 @@ fn the_status_says_how_the_run_ended() {
     assert_eq!(answer["authRefused"].as_bool(), Some(true));
     assert_eq!(answer["errors"][0].as_str(), Some(format!("The server turned down the sign-in for {ME}: sign in again").as_str()));
     assert!(s.sync_status.starts_with("The server turned down the sign-in"), "{}", s.sync_status);
+    // The account is named as names are shown (#454).
+    s.mailbox.account_mut(account).unwrap().name = "Home\n\u{200b}Mail".into();
+    let answer = apply_jmap_mail(&mut s, JmapMailResult { auth_refused: true, partial: false, ..piece(account) }).unwrap();
+    assert_eq!(answer["errors"][0].as_str(), Some("The server turned down the sign-in for Home Mail: sign in again"));
+    s.mailbox.account_mut(account).unwrap().name = ME.into();
     let busy = vec!["Couldn't bring the mail down from the server: busy\r\nnow".to_string()];
     let answer = apply_jmap_mail(&mut s, JmapMailResult { errors: busy, busy_for: Some(120), partial: false, ..piece(account) }).unwrap();
     assert_eq!(

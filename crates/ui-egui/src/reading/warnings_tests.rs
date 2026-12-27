@@ -230,6 +230,9 @@ fn what_the_banner_shows_never_turns_round() {
     // A right-to-left override would show `lumen.example` for `lumen.elpmaxe`.
     assert_eq!(super::warnings::short("lumen.\u{202e}elpmaxe"), "lumen.elpmaxe");
     assert_eq!(super::warnings::short("\u{2067}Maya\u{2069} \u{200f}Okafor\u{061c}"), "Maya Okafor");
+    // (#454) As names are shown: one line, without a zero-width space, cut where a letter ends.
+    assert_eq!(super::warnings::short("Maya\n\u{200b}Okafor"), "Maya Okafor");
+    assert_eq!(super::warnings::short(&"M".repeat(100)).chars().count(), 60);
 }
 
 #[test]
@@ -247,11 +250,16 @@ fn an_address_keeps_its_end_and_a_name_its_start() {
     use super::warnings::{short, short_address, whole};
     assert_eq!(whole(LONG), LONG);
     assert_eq!(whole("verification@evil.\u{202e}elpmaxe"), "verification@evil.elpmaxe");
+    // (#454) Nothing that shows nothing, and an address's spaces as they are.
+    assert_eq!(whole(" \"a  b\"@ev\u{200b}il.example\n"), "\"a  b\"@evil.example");
     // Past the longest address there can be, the start goes and the domain stays.
     let made_up = format!("{}@evil.example", "a".repeat(300));
     let shown = whole(&made_up);
     assert_eq!(shown.chars().count(), 254);
     assert!(shown.starts_with('…') && shown.ends_with("aaa@evil.example"));
+    // However long: the end is what is shown, never a domain written before it.
+    let padded = format!("{}@pay.example{}@evil.example", "a".repeat(65_524), "a".repeat(300));
+    assert!(whole(&padded).ends_with("aaa@evil.example") && !whole(&padded).contains("pay.example"));
     // Where a line shares its row with buttons (a signature's), an address is cut at 60 but
     // keeps its domain.
     let cut = short_address(LONG);

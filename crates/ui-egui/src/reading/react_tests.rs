@@ -164,4 +164,9 @@ fn a_long_name_is_cut_in_the_row_and_the_address_kept() {
     assert!(row.ends_with("<bo@example.org>") && row.contains('\u{2026}'));
     assert_eq!(super::react::shown(&mailcraft_model::Address::new("", "bo@example.org")), "bo@example.org");
     assert_eq!(super::react::shown(&mailcraft_model::Address::new("Bo", "bo@example.org")), "Bo <bo@example.org>");
+    // (#454) As names are shown: one line, without what shows nothing, the address alone when the
+    // name shows nothing.
+    let who = |name: &str| mailcraft_model::Address { name: name.into(), email: "bo@example.org".into() };
+    assert_eq!(super::react::shown(&who("Bo\n\u{200b}Ray")), "Bo Ray <bo@example.org>");
+    assert_eq!(super::react::shown(&who("\u{200b}\u{202e}")), "bo@example.org");
 }

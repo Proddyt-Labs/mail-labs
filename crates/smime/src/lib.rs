@@ -52,7 +52,7 @@ mod sign_tests;
 mod tests;
 
 pub use chain::{Anchors, MAX_ANCHORS};
-pub use decrypt::{DecryptError, Decrypted, KeyTransport, MAX_CMS, MAX_UNWRAPS, Unwrapped, decrypt, is_enveloped};
+pub use decrypt::{DecryptError, Decrypted, KeyTransport, MAX_CMS, MAX_UNWRAPS, MAX_UNWRAPS_PER_CERTIFICATE, Unwrapped, decrypt, is_enveloped};
 pub use encrypt::{EncryptError, EncryptRequest, MAX_ENCRYPTED_BYTES, MAX_RECIPIENTS, can_encrypt_to, encrypt};
 pub use sign::{DigestAlgorithm, MAX_CHAIN, MAX_SIGNED_BYTES, SignError, SignRequest, SignatureScheme, sign};
 pub use verify::{Checked, Context, MAX_CERTS, MAX_SIGNERS, MAX_VERIFICATIONS, Signed, check};

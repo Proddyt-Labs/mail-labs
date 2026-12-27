@@ -141,14 +141,45 @@ pub fn is_outgoing(f: &mailcraft_model::Folder) -> bool {
 pub const NO_RECIPIENTS: &str = "(no recipients)";
 
 /// The name a row is arranged by under From, and its heading: the recipients in a folder of
-/// mail going out, else the sender.
+/// mail going out, else the sender, as the row shows them ([`shown_names`]).
 pub fn person(mb: &mailcraft_model::Mailbox, m: &mailcraft_model::Message) -> String {
     if mb.folder(m.folder).is_some_and(is_outgoing) {
-        let names: Vec<&str> = m.to.iter().map(|a| a.display()).collect();
-        if names.is_empty() { NO_RECIPIENTS.to_string() } else { names.join("; ") }
+        let names = shown_names(&m.to);
+        if names.is_empty() { NO_RECIPIENTS.to_string() } else { names }
     } else {
-        m.from.display().to_string()
+        m.from.shown_name(SHOWN_NAME)
     }
+}
+
+/// How many characters of a person's name a row of the message list shows, and of the names of
+/// the people a message went to, together: more than a row has room for.
+pub const SHOWN_NAME: usize = 200;
+
+/// How many of the people a message went to a row looks at for their names: more than
+/// [`SHOWN_NAME`] characters hold.
+const LOOKED_AT: usize = 100;
+
+/// The people a message went to, as a row of the message list names them, as names are shown
+/// (#454): each by name, or by address when the name shows nothing, parted by `; `, as many as
+/// [`SHOWN_NAME`] characters hold, the last cut to fit (a message may go to thousands).
+pub fn shown_names(people: &[mailcraft_model::Address]) -> String {
+    let mut names = String::new();
+    let mut room = SHOWN_NAME;
+    for who in people.iter().take(LOOKED_AT) {
+        if room == 0 {
+            break;
+        }
+        let name = who.shown_name(room);
+        if name.is_empty() {
+            continue;
+        }
+        if !names.is_empty() {
+            names.push_str("; ");
+        }
+        room = room.saturating_sub(name.chars().count().saturating_add(2));
+        names.push_str(&name);
+    }
+    names
 }
 
 /// [`person`] in lower case, to sort by.

@@ -57,14 +57,7 @@ fn composer_offers_an_italian_replacement_on_right_click() {
         app.execute("ui.theme", json!({"value": theme})).unwrap();
         app.execute("mail.new", json!({})).unwrap();
         app.execute("compose.set", json!({"body": "sopratutto funziona."})).unwrap();
-        let mut harness =
-            egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(vec2(1280.0, 800.0)).build_ui_state(
-                |ui, app: &mut MailApp| {
-                    app.logic(ui.ctx());
-                    app.ui(ui);
-                },
-                app,
-            );
+        let mut harness = crate::testing::TestWindow::new(1280.0, 800.0).show(app);
         let language = editor::id(harness.state()).with("spelling-language");
         harness.ctx.data_mut(|data| data.insert_temp(language, "it-IT".to_string()));
         harness.run_steps(3);
@@ -291,14 +284,7 @@ fn beginning_ime_composition_cancels_a_pending_spelling_review() {
     app.execute("compose.set", json!({"body": "Prima sopratutto"})).unwrap();
     app.execute("compose.select", json!({"from": 0})).unwrap();
     app.want_body_focus();
-    let mut harness =
-        egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
-            |ui, app: &mut MailApp| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut harness = crate::testing::TestWindow::new(1280.0, 800.0).show(app);
     let ctx = harness.ctx.clone();
     let language = editor::id(harness.state()).with("spelling-language");
     ctx.data_mut(|d| d.insert_temp(language, "it-IT".to_string()));

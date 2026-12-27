@@ -13,11 +13,12 @@
 //! redirect port is an own identity provider's alone (one a Microsoft or Google account holds, as
 //! an older version could store, is ignored and dropped when the mailbox is read). An account whose addresses are anybody else's is
 //! a [`OAuthProvider::Custom`] one, so that what may be sent to Microsoft's and Google's hosts
-//! is never loosened by a setting ([`OAuth::check`]).
+//! is never loosened by a setting ([`OAuth::check`]). Nor may an own identity provider have an
+//! address Microsoft, Google, Yahoo or AOL is known to sign people in at.
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelError, OAuth, OAuthProvider};
+use crate::{ModelError, OAuth, OAuthProvider, is_within};
 
 /// Where Microsoft signs people in.
 pub const MICROSOFT_LOGIN: &str = "https://login.microsoftonline.com";
@@ -41,6 +42,39 @@ pub const GOOGLE_HOSTS: [&str; 2] = ["imap.gmail.com", "smtp.gmail.com"];
 /// What an own identity provider is always asked for: who signs in, their address, and a refresh
 /// token so that the owner isn't asked again each time a token runs out.
 pub const CUSTOM_SCOPE: &str = "openid email offline_access";
+
+/// The names Microsoft is known to sign people in at, in its clouds, and every name under them. A
+/// customer's own directory at Entra External ID or Azure AD B2C (`ciamlogin.com`, `b2clogin.com`)
+/// is theirs.
+const MICROSOFT_SIGN_IN_DOMAINS: [&str; 19] = [
+    "microsoftonline.com",
+    "microsoftonline-p.com",
+    "microsoftonline.us",
+    "microsoftonline.de",
+    "partner.microsoftonline.cn",
+    "login.chinacloudapi.cn",
+    "login.usgovcloudapi.net",
+    "sovcloud-identity.fr",
+    "sovcloud-identity.de",
+    "sovcloud-identity.sg",
+    "sts.chinacloudapi.cn",
+    "accounts.accesscontrol.chinacloudapi.cn",
+    "login.partner.microsoftonline-p.cn",
+    "login.microsoft.com",
+    "mtlsauth.microsoft.com",
+    "login.live.com",
+    "login.windows.net",
+    "sts.windows.net",
+    "accounts.accesscontrol.windows.net",
+];
+/// Where Google is known to give out tokens, besides [`is_google_accounts`]'s names. Both are all
+/// Google's own; an identity provider the owner runs on Google's cloud has a name elsewhere
+/// (`run.app`, `googleusercontent.com`).
+const GOOGLE_SIGN_IN_DOMAINS: [&str; 2] = ["googleapis.com", "googleapis.cn"];
+/// Where Yahoo is known to sign people in (`api.login.yahoo.com` under it).
+const YAHOO_SIGN_IN_DOMAINS: [&str; 1] = ["login.yahoo.com"];
+/// Where AOL is known to sign people in (`api.login.aol.com` under it).
+const AOL_SIGN_IN_DOMAINS: [&str; 1] = ["login.aol.com"];
 
 /// Longest address of an identity provider, its pages or its endpoints.
 pub const MAX_ENDPOINT: usize = 2048;
@@ -243,7 +277,9 @@ impl OAuth {
     /// Whether these settings can be saved: every value that is there is one that can be used
     /// (addresses `https://` ones, or `http://` ones on this computer; no user name or fragment
     /// in them; scopes of the characters RFC 6749 §3.3 allows; a client id, tenant and port that
-    /// can be sent). An own identity provider needs a client id. Microsoft's and Google's
+    /// can be sent). An own identity provider needs a client id, and none of its addresses may be
+    /// one Microsoft, Google, Yahoo or AOL is known to sign people in at: their tokens would
+    /// otherwise go to whichever mail servers the account names. Microsoft's and Google's
     /// accounts have no addresses, scopes or mechanism of their own: those are built in.
     ///
     /// It doesn't say whether a sign-in can start: [`OAuth::ready`] does.
@@ -277,13 +313,12 @@ impl OAuth {
         if client.is_empty() {
             return invalid("enter the client id registered for MailCraft at your identity provider".into());
         }
-        for (what, value) in
-            [("identity provider (issuer)", &self.issuer), ("sign-in", &self.authorize), ("token", &self.token), ("revocation", &self.revoke)]
-        {
+        for (what, value) in self.addresses() {
             if let Err(why) = endpoint(value) {
                 return invalid(format!("the {what} address {why}"));
             }
         }
+        self.check_addresses_are_the_owners()?;
         if !self.issuer.trim().is_empty() && self.issuer.contains(['?', '#']) {
             return invalid("the identity provider (issuer) address can't have a query or a fragment".into());
         }
@@ -333,6 +368,100 @@ impl OAuth {
             );
         }
         format!("{}|{}|{}|{}", self.provider.code(), used.issuer, used.token, used.client_id)
+    }
+
+    /// Refuses an own identity provider one of whose addresses is where Microsoft, Google, Yahoo
+    /// or AOL is known to sign people in. Part of [`OAuth::check`].
+    pub fn check_addresses_are_the_owners(&self) -> Result<(), ModelError> {
+        if self.provider != OAuthProvider::Custom {
+            return Ok(());
+        }
+        for (what, value) in self.addresses() {
+            if let Some(company) = Company::at(value) {
+                return Err(ModelError::Invalid(format!("the {what} address is {}", company.why_not())));
+            }
+        }
+        Ok(())
+    }
+
+    /// The addresses an own identity provider's settings have, each with what it is called.
+    fn addresses(&self) -> [(&'static str, &str); 4] {
+        [("identity provider (issuer)", &self.issuer), ("sign-in", &self.authorize), ("token", &self.token), ("revocation", &self.revoke)]
+    }
+}
+
+/// A company whose own sign-in an identity provider of the owner's must not be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Company {
+    Microsoft,
+    Google,
+    Yahoo,
+    Aol,
+}
+
+impl Company {
+    /// The one that is known to sign people in at `address`; `None` too for what can't be read as
+    /// an address, which [`OAuth::check`] refuses by itself.
+    fn at(address: &str) -> Option<Company> {
+        let link = mailcraft_link::WebLink::parse(address.trim())?;
+        let host = link.host().trim_end_matches('.');
+        let among = |domains: &[&str]| domains.iter().any(|domain| is_within(host, domain));
+        if among(&MICROSOFT_SIGN_IN_DOMAINS) {
+            Some(Company::Microsoft)
+        } else if is_google_accounts(host) || among(&GOOGLE_SIGN_IN_DOMAINS) {
+            Some(Company::Google)
+        } else if among(&YAHOO_SIGN_IN_DOMAINS) {
+            Some(Company::Yahoo)
+        } else if among(&AOL_SIGN_IN_DOMAINS) {
+            Some(Company::Aol)
+        } else {
+            None
+        }
+    }
+
+    /// Why its address can't be used, to follow "the … address is".
+    fn why_not(self) -> &'static str {
+        match self {
+            Company::Microsoft => {
+                "Microsoft's: a mailbox on Microsoft's worldwide service signs in with the built-in Microsoft sign-in; a mail server of your own needs a password or another identity provider"
+            }
+            Company::Google => {
+                "Google's: a Google mailbox signs in with the built-in Google sign-in or an app password; a mail server of your own needs a password or another identity provider"
+            }
+            Company::Yahoo => {
+                "Yahoo's: a Yahoo mailbox signs in with an app password; a mail server of your own needs a password or another identity provider"
+            }
+            Company::Aol => {
+                "AOL's: an AOL mailbox signs in with an app password; a mail server of your own needs a password or another identity provider"
+            }
+        }
+    }
+}
+
+/// Whether `host` (lower case) is, or is under, one of Google's sign-in names: `accounts.google`
+/// with `com`, `cat` or a country (`accounts.google.de`), or with `co` or `com` and a country
+/// (`accounts.google.co.uk`). By shape, as Google has too many to list.
+fn is_google_accounts(host: &str) -> bool {
+    let is_country = |label: &str| label.len() == 2 && label.bytes().all(|b| b.is_ascii_lowercase());
+    let labels: Vec<&str> = host.split('.').collect();
+    match labels.as_slice() {
+        [.., "accounts", "google", "com" | "cat"] => true,
+        [.., "accounts", "google", country] | [.., "accounts", "google", "co" | "com", country] => is_country(country),
+        _ => false,
+    }
+}
+
+/// Whether `address` is one Microsoft, Google, Yahoo or AOL is known to sign people in at, so that
+/// no own identity provider's settings take it.
+pub fn is_providers_own_sign_in(address: &str) -> bool {
+    Company::at(address).is_some()
+}
+
+impl OAuth {
+    /// Whether an own identity provider's refresh token is to be given back to the revocation
+    /// address when its account is removed.
+    pub fn may_give_back(&self) -> bool {
+        Company::at(&self.revoke) == Company::at(&self.token)
     }
 }
 
@@ -449,3 +578,9 @@ pub(crate) const OWN_SIGN_IN_KIND: &str = "imapOwnSignIn";
 #[cfg(test)]
 #[path = "oauth_custom_tests.rs"]
 mod oauth_custom_tests;
+#[cfg(test)]
+#[path = "oauth_give_back_tests.rs"]
+mod oauth_give_back_tests;
+#[cfg(test)]
+#[path = "oauth_provider_hosts_tests.rs"]
+mod oauth_provider_hosts_tests;

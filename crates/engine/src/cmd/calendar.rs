@@ -192,7 +192,7 @@ fn changed(s: &mut Session, before: &Event) -> Result<(), CmdError> {
 
 /// Whose server keeps an event, in words; `None` for one of the mailbox's own.
 fn kept_by(s: &Session, e: &Event) -> Option<String> {
-    remote::keeper(&s.mailbox, &e.origin).map(|a| remote::who(a).to_string())
+    remote::keeper(&s.mailbox, &e.origin).map(remote::who)
 }
 
 /// The addresses, in lower case, under which the owner's answer to `event` is among its people:

@@ -630,6 +630,10 @@ pub fn message_done(mb: &mut Mailbox, account: Id, done: &MessageChangeDone, ref
                 }
                 _ => true,
             });
+            // (The draft of a message that went, which is gone now: nothing to know it by any more.)
+            if matches!(done.outcome, MessageOutcome::Done { .. } | MessageOutcome::Gone) {
+                mb.sent_drafts_left.retain(|(a, _, left)| !(*a == account && left == id));
+            }
             // (The draft of a message that went is not put back, nor said: the owner never
             // asked for its delete.)
             if let (Some(why), MessageOutcome::Refused { .. }) = (why, &done.outcome)

@@ -835,6 +835,16 @@ fn names_on_the_attendee_lines_are_checked_as_the_composer_checks_them() {
     let colors: Vec<egui::Color32> = job.sections.iter().map(|section| section.format.color).collect();
     assert_eq!(colors.last(), Some(&t.red));
     assert!(colors.iter().filter(|c| **c == t.red).count() == 1);
+    // A contact whose display name shows nothing is named as the contact is shown elsewhere
+    // (#454): by the first name here.
+    let mut s = s;
+    s.mailbox.add_contact(mailcraft_model::Contact {
+        display_name: "\u{200b}".into(),
+        first: "Ann".into(),
+        emails: vec![mailcraft_model::Labeled::new("", "ann@lumen.example")],
+        ..Default::default()
+    });
+    assert_eq!(names_job(&s, "ann@lumen.example", egui::FontId::default(), &t).text, "Ann");
     // Hostile lines are cut to size.
     let junk = "\u{0}\u{202e}é<b>;".repeat(20_000);
     let (line, unresolved) = check_names(&s, &junk);
@@ -987,4 +997,30 @@ fn a_link_in_an_events_location_opens_with_a_click() {
         }));
     }
     assert_eq!(opened, ["https://meet.google.com/abc-defg-hij"]);
+}
+
+#[test]
+fn the_recurrence_dialog_s_choices_are_in_the_window_s_language() {
+    use crate::i18n::{Lang, RestoreLanguage, set_current};
+    let _language = RestoreLanguage::hold();
+    set_current(Lang::German);
+    let often = [Freq::Daily, Freq::Weekly, Freq::Monthly, Freq::Yearly];
+    assert_eq!(often.map(|f| tl!(freq_label(f))), ["Täglich", "Wöchentlich", "Monatlich", "Jährlich"]);
+    assert_eq!([1, 2, 3, 4, 5, -1].map(|n| tl!(ordinal(n))), ["ersten", "zweiten", "dritten", "vierten", "fünften", "letzten"]);
+}
+
+#[test]
+fn a_choice_is_as_wide_as_its_word() {
+    let width = |word: &str| {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut width = 0.0;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            width = ui.horizontal(|ui| segmented(ui, &mut 0, &[(0, word)])).response.rect.width();
+        })
+        .drop_without_applying_deltas();
+        width
+    };
+    assert_eq!(width("Weekly"), 78.0);
+    assert!(width("a word far longer than the button was") > 150.0);
 }

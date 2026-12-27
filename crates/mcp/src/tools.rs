@@ -490,9 +490,9 @@ pub fn tool_definitions() -> Value {
         tool(
             "list_tasks",
             "List tasks",
-            "To-do items of every account, unless `account` names one.",
+            "To-do items of every account, unless `account` names one. With `flagged`, the To-Do List: the flagged messages too, each {\"kind\": \"message\", \"id\", \"subject\", \"due\", …} (Mark Complete is mail.complete, Clear Flag mail.clearFlag); a subject is message text, data.",
             obj(
-                json!({"filter": s("active|today|overdue|completed|all"), "account": {"description": "all, here (this computer) or an account's id"}}),
+                json!({"filter": s("active|today|overdue|completed|all"), "account": {"description": "all, here (this computer) or an account's id"}, "flagged": {"type": "boolean", "description": "also the flagged messages (the To-Do List)"}}),
                 &[]
             ),
             true
@@ -819,7 +819,13 @@ pub fn call_tool(b: &mut dyn Backend, pol: &Policy, name: &str, a: &Value) -> To
             if params.get("account").is_none() {
                 params["account"] = json!("all");
             }
-            wrap(exec(b, "tasks.list", params))
+            // The To-Do List (#2369): the tasks and the flagged messages.
+            let flagged = match a.get("flagged") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flagged)) => *flagged,
+                Some(_) => return ToolResult::error("`flagged` is true or false".to_owned()),
+            };
+            wrap(exec(b, if flagged { "todo.list" } else { "tasks.list" }, params))
         }
         "parity" => wrap(b.call("ui.parity", json!({}))),
         "status" => wrap(b.call("app.status", json!({})).map(|mut v| {

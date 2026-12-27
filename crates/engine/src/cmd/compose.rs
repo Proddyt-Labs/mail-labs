@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .when_writing(needs_compose),
         CommandSpec::new("compose.suggest", "Suggest Recipients", "Message › Names", suggest_command)
             .pure()
-            .params(r#"{"query": string, "limit"?: 1-20} — answers who the start of a name or address could be, those written to most often first (Sent Items and the Outbox; an incoming From is not a send), then favourites and other contacts before anyone only seen in mail. The owner's own addresses are included. Junk E-mail and Drafts are left out, and a date after now counts as now"#),
+            .params(r#"{"query": string, "limit"?: 1-20} — answers who the start of a name or address could be, those written to most lately first (each message in Sent Items and the Outbox counts 1, halved for every 90 days since it; an incoming From is not a send), then favourites and other contacts before anyone only seen in mail. The owner's own addresses are included. An address a delivery report says doesn't exist (status 5.1.1 or 5.1.10, for a message the owner sent there within a week of the report) comes last until, after the report, mail comes from it or it is written to without another. Junk E-mail and Drafts are left out, and a date after now counts as now"#),
         CommandSpec::new("compose.replyTo", "Direct Replies To", "Options › More Options", reply_to)
             .pure()
             .params(r#"{"value": string} — the addresses replies to the message being written go to (its `Reply-To` line), separated by `;` or `,`, at most 20; "" sends replies to the sender again. Each must be an e-mail address"#)
@@ -440,13 +440,19 @@ fn sent_on(s: &Session, m: &Message, shown_by: Id) -> String {
 /// Most names a quoted `To:` or `Cc:` line carries; a message can list thousands.
 const QUOTED_NAMES: usize = 100;
 
-/// A recipient line for the quote under a reply or forward, cut after [`QUOTED_NAMES`] with a count.
+/// Most characters of a person's name in the quote's header lines, as names are shown (#454): as
+/// many as a sender's name from Microsoft keeps.
+const QUOTED_NAME: usize = 256;
+
+/// A recipient line for the quote under a reply or forward, as names are shown (#454), cut after
+/// [`QUOTED_NAMES`] with a count; empty when nobody on it shows anything.
 fn quoted_list(list: &[Address]) -> String {
-    let (mut line, more) = mailcraft_model::format_list_capped(list, QUOTED_NAMES);
-    if more > 0 {
-        line.push_str(&format!("; … (+{more})"));
+    let (line, more) = mailcraft_model::shown_list_capped(list, QUOTED_NAMES, QUOTED_NAME);
+    match (line.is_empty(), more) {
+        (_, 0) => line,
+        (true, more) => format!("… (+{more})"),
+        (false, more) => format!("{line}; … (+{more})"),
     }
-    line
 }
 
 /// The sender address a reply to, or forward of, `m` is from (#797). The delivery headers it reads
@@ -468,13 +474,13 @@ fn reply_from(s: &Session, m: &Message) -> String {
 fn quoted(s: &Session, m: &Message, shown_by: Id) -> String {
     let [from, sent, to, cc, subject] = header_names(s);
     let mut out = format!("\n\n{}\n", s.interface_language.t(ORIGINAL));
-    out.push_str(&format!("{from} {}\n", m.from.full()));
+    out.push_str(&format!("{from} {}\n", m.from.shown_full(QUOTED_NAME)));
     out.push_str(&format!("{sent} {}\n", sent_on(s, m, shown_by)));
-    if !m.to.is_empty() {
-        out.push_str(&format!("{to} {}\n", quoted_list(&m.to)));
-    }
-    if !m.cc.is_empty() {
-        out.push_str(&format!("{cc} {}\n", quoted_list(&m.cc)));
+    for (label, list) in [(&to, &m.to), (&cc, &m.cc)] {
+        let line = quoted_list(list);
+        if !line.is_empty() {
+            out.push_str(&format!("{label} {line}\n"));
+        }
     }
     out.push_str(&format!("{subject} {}\n\n", m.subject));
     out.push_str(m.body.text.trim_end());
@@ -550,13 +556,13 @@ fn quoted_html(s: &Session, m: &Message, shown_by: Id, html: &str, envs: &[mailc
     let [from, sent, to, cc, subject] = header_names(s).map(e);
     let mut out = String::from(QUOTE_MARK);
     out.push_str(QUOTE_HEADER);
-    out.push_str(&format!("<b>{from}</b> {}<br>", e(&m.from.full())));
+    out.push_str(&format!("<b>{from}</b> {}<br>", e(&m.from.shown_full(QUOTED_NAME))));
     out.push_str(&format!("<b>{sent}</b> {}<br>", e(&sent_on(s, m, shown_by))));
-    if !m.to.is_empty() {
-        out.push_str(&format!("<b>{to}</b> {}<br>", e(&quoted_list(&m.to))));
-    }
-    if !m.cc.is_empty() {
-        out.push_str(&format!("<b>{cc}</b> {}<br>", e(&quoted_list(&m.cc))));
+    for (label, list) in [(&to, &m.to), (&cc, &m.cc)] {
+        let line = quoted_list(list);
+        if !line.is_empty() {
+            out.push_str(&format!("<b>{label}</b> {}<br>", e(&line)));
+        }
     }
     out.push_str(&format!("<b>{subject}</b> {}{QUOTE_HEADER_END}", e(&m.subject)));
     let mut written = Written::of(m);
@@ -2898,19 +2904,23 @@ impl Typed {
 }
 
 /// Who `query` (the start of a name, of a word in it, or of an address) could be, matched as
-/// [`Typed::fits`] says. Ranked by how often mail in Sent Items or the Outbox was addressed to
-/// them, then by the latest of those, then favourites and other contacts before anyone only seen
-/// in mail that arrived, then by the latest message, then by name. The owner's own addresses are
-/// included, on that same footing ([`suggest_excluding_own`] leaves them out before the list is
-/// cut). Junk E-mail and Drafts are not a source, a date after now counts as now, and an incoming
-/// `From` is never counted as a send. One pass over the messages, and the send counts are kept per mailbox revision, so it can run on every key press.
+/// [`Typed::fits`] says. Ranked by recent use (#3178): each message in Sent Items or the Outbox
+/// addressed to them counts 1, halved for every 90 days since it ([`send_weight`]), and the highest
+/// sum comes first; then by the latest of those, then favourites and other contacts before anyone
+/// only seen in mail that arrived, then by the latest message, then by name. The owner's own
+/// addresses are included, on that same footing ([`suggest_excluding_own`] leaves them out before
+/// the list is cut). An address a delivery report says doesn't exist comes after all of them
+/// ([`super::undeliverable`]). Junk E-mail and Drafts are not a source, a date after now counts as
+/// now, and an incoming `From` is never counted as a send. What is worked out from the messages is
+/// kept per mailbox revision, so it can run on every key press.
 pub fn suggest(s: &Session, query: &str, limit: usize) -> Vec<Suggestion> {
     rank_suggestions(s, query, limit, true)
 }
 
-/// [`suggest`], without the owner's own addresses (each account's address and the sender
-/// addresses it sends from). They are dropped before the list is cut to `limit`, so they take
-/// none of its places.
+/// Who the search box offers: [`suggest`], without the owner's own addresses (each account's
+/// address and the sender addresses it sends from), which are dropped before the list is cut to
+/// `limit`, so they take none of its places; and with those a delivery report says don't exist in
+/// the place their mail gives them, as it is still to be found.
 pub(crate) fn suggest_excluding_own(s: &Session, query: &str, limit: usize) -> Vec<Suggestion> {
     rank_suggestions(s, query, limit, false)
 }
@@ -2937,7 +2947,7 @@ struct ContactFact {
     fits: bool,
 }
 
-/// One address that might be suggested, and how often mail went to it.
+/// One address that might be suggested, and what the mail that went to it counts for.
 struct Candidate {
     name: String,
     email: String,
@@ -2947,7 +2957,9 @@ struct Candidate {
     mail_date: i64,
     contact: bool,
     favorite: bool,
-    sends: u32,
+    /// The sum of [`send_weight`] of what was sent to it. That can come to nothing for mail of long
+    /// ago: `last_sent` says whether there was any.
+    sent: u128,
     last_sent: Option<i64>,
     last_seen: Option<i64>,
 }
@@ -2962,7 +2974,7 @@ impl Candidate {
             mail_date: 0,
             contact: false,
             favorite: false,
-            sends: 0,
+            sent: 0,
             last_sent: None,
             last_seen: None,
         }
@@ -3034,15 +3046,17 @@ fn offer_name(person: &mut Candidate, name: &str, from: NameFrom, written: bool,
     }
 }
 
-fn rank_suggestions(s: &Session, query: &str, limit: usize, include_own: bool) -> Vec<Suggestion> {
+/// `recipients`: who to write to ([`suggest`]), else whose mail to look for
+/// ([`suggest_excluding_own`]).
+fn rank_suggestions(s: &Session, query: &str, limit: usize, recipients: bool) -> Vec<Suggestion> {
     let Some(typed) = Typed::new(query) else { return Vec::new() };
     let limit = limit.clamp(1, 20);
     let (facts, account_names, mut people) = seed_candidates(s, &typed);
-    read_messages(s, &typed, &facts, &account_names, &mut people);
-    let own = if include_own { HashSet::new() } else { own_keys(s) };
+    let counts = read_messages(s, &typed, &facts, &account_names, &mut people);
+    let own = if recipients { HashSet::new() } else { own_keys(s) };
     let mut ranked: Vec<Ranked> = Vec::new();
     for (key, person) in people {
-        if !include_own && own.contains(&key) {
+        if own.contains(&key) {
             continue;
         }
         let tier = match (person.contact, person.favorite) {
@@ -3052,8 +3066,9 @@ fn rank_suggestions(s: &Session, query: &str, limit: usize, include_own: bool) -
         };
         ranked.push(Ranked {
             suggestion: Suggestion { name: person.name.clone(), email: person.email.clone(), contact: person.contact },
-            sends: person.sends,
-            last_sent: if person.sends == 0 { None } else { person.last_sent },
+            unknown: recipients && counts.unknown.contains(&key),
+            sent: person.sent,
+            last_sent: person.last_sent,
             tier,
             last_seen: person.last_seen,
             name_key: person.name.to_lowercase(),
@@ -3061,8 +3076,9 @@ fn rank_suggestions(s: &Session, query: &str, limit: usize, include_own: bool) -
         });
     }
     ranked.sort_by(|a, b| {
-        b.sends
-            .cmp(&a.sends)
+        a.unknown
+            .cmp(&b.unknown)
+            .then(b.sent.cmp(&a.sent))
             .then(b.last_sent.cmp(&a.last_sent))
             .then(b.tier.cmp(&a.tier))
             .then(b.last_seen.cmp(&a.last_seen))
@@ -3075,7 +3091,9 @@ fn rank_suggestions(s: &Session, query: &str, limit: usize, include_own: bool) -
 
 struct Ranked {
     suggestion: Suggestion,
-    sends: u32,
+    /// A delivery report says the address doesn't exist: after everybody else.
+    unknown: bool,
+    sent: u128,
     last_sent: Option<i64>,
     tier: u8,
     last_seen: Option<i64>,
@@ -3172,10 +3190,10 @@ fn read_messages(
     facts: &HashMap<String, ContactFact>,
     account_names: &HashMap<String, String>,
     people: &mut HashMap<String, Candidate>,
-) {
+) -> Arc<SendCounts> {
     let (junk, drafts, outgoing) = folder_sets(s);
     let now = s.now();
-    // How often the owner wrote to each address, and the one name each address is shown with,
+    // What the owner's mail to each address counts for, and the one name each address is shown with,
     // do not depend on what is typed: counted once per mailbox change (#1803).
     let counts = send_counts(s, &junk, &drafts, &outgoing);
     for (key, seen) in &counts.seen {
@@ -3217,28 +3235,30 @@ fn read_messages(
     }
     // A table that is full has left out addresses first sent to late: those that fit the query
     // are counted here, from the messages, so a cap on the table never costs a match its sends.
-    let mut left_out: HashMap<String, (u32, i64)> = HashMap::new();
+    let mut left_out: HashMap<String, (u128, i64)> = HashMap::new();
     if counts.by_address.len() >= MAX_SUGGEST_TRACKED {
         for m in s.mailbox.messages.values() {
             if m.draft || junk.contains(&m.folder) || drafts.contains(&m.folder) || !outgoing.contains(&m.folder) {
                 continue;
             }
+            let weight = send_weight(counts.at, m.date);
             for_each_sent_address(m, |lower| {
                 if people.contains_key(lower) && !counts.by_address.contains_key(lower) {
                     let row = left_out.entry(lower.to_string()).or_insert((0, m.date));
-                    row.0 = row.0.saturating_add(1);
+                    row.0 = row.0.saturating_add(weight);
                     row.1 = row.1.max(m.date);
                 }
             });
         }
     }
     for (key, person) in people.iter_mut() {
-        let Some(&(sends, last)) = counts.by_address.get(key).or_else(|| left_out.get(key)) else { continue };
+        let Some(&(sent, last)) = counts.by_address.get(key).or_else(|| left_out.get(key)) else { continue };
         let last = last.min(now);
-        person.sends = sends;
+        person.sent = sent;
         person.last_sent = Some(last);
         person.last_seen = Some(person.last_seen.map_or(last, |was| was.max(last)));
     }
+    counts
 }
 
 fn folder_sets(s: &Session) -> (HashSet<Id>, HashSet<Id>, HashSet<Id>) {
@@ -3278,11 +3298,42 @@ fn with_lower(email: &str, mut f: impl FnMut(&str)) {
     f(&owned);
 }
 
-/// How often the owner wrote to each address: sends and the latest send (as its date, before it
-/// is held to now), by lower-cased address. Kept per mailbox revision ([`send_counts`]).
+/// How long counts that hold mail dated ahead of the clock stand, in seconds: an hour. Such mail
+/// counts as sent now, so what it weighs beside older mail changes with the clock.
+const RECOUNT_AHEAD: u64 = 3600;
+
+/// How long it takes a send to count for half as much, in seconds: 90 days.
+const HALF_LIFE: u64 = 90 * 24 * 3600;
+
+/// What a message sent at `date` counts for in who is suggested first, seen from `at`: 1 (as
+/// 2^96) for one sent then or dated later, half that for one 90 days older, a quarter at 180. Only
+/// how two sums compare matters, and that is the same from whatever moment they are seen, so sums
+/// made once stand for as long as the mailbox does (with mail dated later among them,
+/// [`RECOUNT_AHEAD`]). Whole numbers, so that the same sends come to
+/// the same sum in any order, and room for 2^32 of them; one of more than some 23 years counts for
+/// nothing, and then the latest send decides.
+fn send_weight(at: i64, date: i64) -> u128 {
+    let age = u64::try_from(at.saturating_sub(date)).unwrap_or(0);
+    let halvings = u32::try_from(age / HALF_LIFE).unwrap_or(u32::MAX);
+    let part = (age % HALF_LIFE) as f64 / HALF_LIFE as f64;
+    let first = ((-part).exp2() * (1_u64 << 52) as f64) as u128;
+    (first << 44).checked_shr(halvings).unwrap_or(0)
+}
+
+/// What the owner's mail to each address counts for: the sum of [`send_weight`] and the latest
+/// send (as its date, before it is held to now), by lower-cased address. Kept per mailbox revision
+/// ([`send_counts`]).
 #[derive(Default)]
 pub(crate) struct SendCounts {
-    by_address: HashMap<String, (u32, i64)>,
+    by_address: HashMap<String, (u128, i64)>,
+    /// When they were counted: the moment the sends are seen from.
+    at: i64,
+    /// A message sent, or a delivery report left out for it, is dated ahead of `at`: they are
+    /// counted again after [`RECOUNT_AHEAD`].
+    ahead: bool,
+    /// The addresses a delivery report says don't exist, by lower-cased address
+    /// ([`super::undeliverable`]).
+    unknown: HashSet<String>,
     /// The one name each address that may be suggested is shown with, by lower-cased address.
     seen: HashMap<String, Seen>,
     /// `seen` stopped taking new addresses at [`MAX_SUGGEST_TRACKED`].
@@ -3351,6 +3402,12 @@ fn tally(rows: &mut HashMap<String, Tally>, full: &mut bool, a: &Address, date: 
 }
 
 impl SendCounts {
+    /// Whether they still say what a count made at `now` would.
+    fn stand(&self, now: i64) -> bool {
+        // (A clock put back may leave any of the mail ahead of it.)
+        now >= self.at && (!self.ahead || now.abs_diff(self.at) < RECOUNT_AHEAD)
+    }
+
     /// How many addresses are counted.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -3360,7 +3417,7 @@ impl SendCounts {
 
 /// Each valid address a message was sent to, lower-cased, once however often it is named (To and
 /// Cc, another spelling).
-fn for_each_sent_address(m: &Message, mut f: impl FnMut(&str)) {
+pub(crate) fn for_each_sent_address(m: &Message, mut f: impl FnMut(&str)) {
     let mut seen: HashSet<String> = HashSet::new();
     for a in m.to.iter().chain(&m.cc).chain(&m.bcc) {
         let email = a.email.trim();
@@ -3384,16 +3441,20 @@ fn send_counts(s: &Session, junk: &HashSet<Id>, drafts: &HashSet<Id>, outgoing: 
     if let Some(guard) = &kept
         && let Some((at, counts)) = guard.as_ref()
         && *at == key
+        && counts.stand(s.now())
     {
         return counts.clone();
     }
-    let mut counts = SendCounts::default();
+    let at = s.now();
+    let mut counts = SendCounts { at, ..Default::default() };
+    let mut reports = super::undeliverable::Reports::default();
     let mut tallies: HashMap<String, Tally> = HashMap::new();
     for m in s.mailbox.messages.values() {
         if m.draft || junk.contains(&m.folder) || drafts.contains(&m.folder) {
             continue;
         }
         if !outgoing.contains(&m.folder) {
+            reports.note(m, at);
             for a in std::iter::once(&m.from).chain(&m.to).chain(&m.cc) {
                 tally(&mut tallies, &mut counts.seen_full, a, m.date);
             }
@@ -3402,12 +3463,14 @@ fn send_counts(s: &Session, junk: &HashSet<Id>, drafts: &HashSet<Id>, outgoing: 
         for a in m.to.iter().chain(&m.cc).chain(&m.bcc) {
             tally(&mut tallies, &mut counts.seen_full, a, m.date);
         }
+        counts.ahead |= m.date > at;
+        let weight = send_weight(at, m.date);
         for_each_sent_address(m, |lower| {
             if let Some(row) = counts.by_address.get_mut(lower) {
-                row.0 = row.0.saturating_add(1);
+                row.0 = row.0.saturating_add(weight);
                 row.1 = row.1.max(m.date);
             } else if counts.by_address.len() < MAX_SUGGEST_TRACKED {
-                counts.by_address.insert(lower.to_string(), (1, m.date));
+                counts.by_address.insert(lower.to_string(), (weight, m.date));
             }
         });
     }
@@ -3415,6 +3478,8 @@ fn send_counts(s: &Session, junk: &HashSet<Id>, drafts: &HashSet<Id>, outgoing: 
         let name = row.names.into_iter().max_by_key(|n| (n.1, n.2)).map(|n| n.0).unwrap_or_default();
         counts.seen.insert(key, Seen { email: row.email, name, last: row.last });
     }
+    counts.ahead |= reports.ahead;
+    counts.unknown = reports.unknown(s, junk, drafts, outgoing);
     let counts = Arc::new(counts);
     if let Some(guard) = kept.as_mut() {
         **guard = Some((key, counts.clone()));

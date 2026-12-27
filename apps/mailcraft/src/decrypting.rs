@@ -95,7 +95,7 @@ fn decrypt_key(_host: &Host, _held: &Held, _padding: RsaPadding, _wrapped: &[u8]
 /// that doesn't open this message (a bad padding comes as a system error on some stores) is
 /// `Refused`, alike for all: the next recipient is tried. Only what the owner can fix, or an
 /// unreachable holder, stops it.
-fn unwrapped(host: &Host, held: &Held, result: Result<zeroize::Zeroizing<Vec<u8>>, KeyHolderError>) -> Unwrapped<Failure> {
+pub(crate) fn unwrapped(host: &Host, held: &Held, result: Result<zeroize::Zeroizing<Vec<u8>>, KeyHolderError>) -> Unwrapped<Failure> {
     match result {
         Ok(key) => Unwrapped::Key(key),
         Err(KeyHolderError::PinNeeded(token)) => {
@@ -113,9 +113,14 @@ fn unwrapped(host: &Host, held: &Held, result: Result<zeroize::Zeroizing<Vec<u8>
             None => Unwrapped::Stop(Failure::Failed),
         },
         Err(KeyHolderError::Cancelled) => Unwrapped::Stop(Failure::Cancelled),
-        Err(KeyHolderError::Unavailable(_) | KeyHolderError::TokenChanged | KeyHolderError::PinLocked | KeyHolderError::PinExpired) => {
-            Unwrapped::Stop(Failure::Unavailable)
-        }
+        // (A question nobody answered is said as gpg-agent's is, see [`refusal`].)
+        Err(
+            KeyHolderError::Unavailable(_)
+            | KeyHolderError::NotAnswered
+            | KeyHolderError::TokenChanged
+            | KeyHolderError::PinLocked
+            | KeyHolderError::PinExpired,
+        ) => Unwrapped::Stop(Failure::Unavailable),
         Err(_) => Unwrapped::Refused,
     }
 }

@@ -1420,7 +1420,7 @@ fn forget_ews_certificate(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::req_id(v, "id")?;
     let a = s.mailbox.account_mut(id)?;
     if a.kind != AccountKind::Exchange {
-        return Err(failed!("{name} isn't an Exchange server account", name = a.name));
+        return Err(failed!("{name} isn't an Exchange server account", name = a.shown_name(120)));
     }
     let server = a.ews.as_mut().ok_or_else(|| fail("this Exchange server account has no server settings"))?;
     let forgotten = !server.trusted.is_empty();
@@ -1624,7 +1624,7 @@ pub fn sync_request(s: &Session, account: Id) -> Result<SyncRequest, CmdError> {
     // A JMAP account is kept in step over JMAP alone (`sync.jmapRequest`), which neither the window
     // nor the command line runs yet: nothing is asked of IMAP or SMTP servers it doesn't have.
     if a.kind == AccountKind::Jmap {
-        return Err(failed!("{name} is a JMAP account, and this version doesn't send and receive with one yet", name = a.name));
+        return Err(failed!("{name} is a JMAP account, and this version doesn't send and receive with one yet", name = a.shown_name(120)));
     }
     // So is an Exchange server account (`sync.ewsRequest`).
     if a.kind == AccountKind::Exchange {
@@ -1636,7 +1636,7 @@ pub fn sync_request(s: &Session, account: Id) -> Result<SyncRequest, CmdError> {
         return Err(fail(super::zimbra_mail::refusal_text(s)));
     }
     if a.kind != AccountKind::Imap {
-        return Err(failed!("{name} isn't connected to a mail server", name = a.name));
+        return Err(failed!("{name} isn't connected to a mail server", name = a.shown_name(120)));
     }
     let outbox_folder = s.mailbox.folder_of_kind(account, FolderKind::Outbox);
     let mut known: HashMap<Id, Vec<u32>> = HashMap::new();
@@ -2296,7 +2296,7 @@ fn apply_sync_piece(s: &mut Session, run: &mut SyncTotals, mut result: SyncResul
     // An answer for another account (the mailbox was replaced while the run was under way) would
     // tie this one's messages to a stranger's server.
     if !result.email.is_empty() && !a.email.trim().eq_ignore_ascii_case(result.email.trim()) {
-        return Err(failed!("this Send/Receive was for another account, not for {name}", name = a.name));
+        return Err(failed!("this Send/Receive was for another account, not for {name}", name = a.shown_name(120)));
     }
     // A host that says only the numbers has its line made of them.
     let progress = match (&result.step, result.progress.is_empty()) {
@@ -2441,9 +2441,18 @@ fn take_in_news(s: &mut Session, account: Id, result: &mut SyncResult) -> (Count
     let deleting: HashSet<(&str, u32)> =
         s.mailbox.pending.iter().filter(|p| matches!(p, Pending::Delete { .. }) && p.account() == account).map(Pending::source).collect();
     let deleted_meanwhile = result.moved.iter().any(|m| deleting.contains(&(m.from.as_str(), m.uid)));
+    // (The original of a message the server could only copy, deleted by a later run than copied
+    // it, is the end of that move: the move can be undone all the same.)
+    let originals: HashSet<(&str, u32)> = s
+        .mailbox
+        .pending
+        .iter()
+        .filter(|p| matches!(p, Pending::Delete { original: true, .. }) && p.account() == account)
+        .map(Pending::source)
+        .collect();
     let told = out_of_account
         || deleted_meanwhile
-        || !result.deleted.is_empty()
+        || result.deleted.iter().any(|d| !originals.contains(&(d.from.as_str(), d.uid)))
         || !result.sent.is_empty()
         // (A Bcc recipient's own message that went is a sending too: an undo that put back the
         // message as it was before would send it to them again, CodeRabbit on #1116.)
@@ -2497,8 +2506,20 @@ fn take_in_news(s: &mut Session, account: Id, result: &mut SyncResult) -> (Count
     // Only what is really new counts as new: not the server's copy of a message that was here.
     let mut counts = Counts::default();
     for moved in &result.moved {
+        // The server could only copy it: what waits of the move is the original's deletion.
+        let original = original_to_delete(mb, account, moved);
+        let undone = original.is_none().then(|| original_of_undone(mb, account, &on_server, moved)).flatten();
         move_finished(mb, account, &mut on_server, moved, &mut counts);
+        // (Of a move undone meanwhile, only when the message goes back from the copy: it would be
+        // the message itself otherwise.)
+        let here = on_server.by_remote.get(&moved.from).is_some_and(|folder| on_server.by_uid.contains_key(&(*folder, moved.uid)));
+        mb.pending.extend(original.or(undone.filter(|_| !here)));
     }
+    if !result.originals_gone.is_empty() {
+        let gone: HashSet<(&str, u32)> = result.originals_gone.iter().map(|d| (d.from.as_str(), d.uid)).collect();
+        mb.pending.retain(|p| !(matches!(p, Pending::Delete { .. }) && p.account() == account && gone.contains(&p.source())));
+    }
+    originals_stay(mb, account, &on_server, &result.delete_refused);
     deletes_finished(mb, account, &mut on_server, &result.deleted);
     let moved_now = gmail_moved(mb, account, &result.gmail_moved);
     let lang = s.interface_language;
@@ -3088,7 +3109,7 @@ fn move_finished(mb: &mut Mailbox, account: Id, on_server: &mut OnServer, moved:
         }
         // Deleted for good meanwhile: the next run deletes it where the server has it now.
         (Some(Pending::Delete { message_id, seen, .. }), Some((from, uid))) => {
-            mb.pending.push(Pending::Delete { account, from, uid, message_id, seen })
+            mb.pending.push(Pending::Delete { account, from, uid, message_id, seen, original: false })
         }
         // Moved on, or deleted for good, while this run moved it, and the server didn't say where
         // it put it: the change waits for the copy to come down, as one made after the run does
@@ -3117,13 +3138,18 @@ fn move_finished(mb: &mut Mailbox, account: Id, on_server: &mut OnServer, moved:
         (Some(Pending::Delete { message_id, seen: Some(seen), .. }), None) if !message_id.is_empty() => {
             let from = mb.folder(moved.to_folder).filter(|f| f.account == account && !f.remote.is_empty()).map(|f| f.remote.clone());
             if let Some(from) = from {
-                mb.pending.push(Pending::Delete { account, from, uid: 0, message_id, seen: Some(seen) });
+                mb.pending.push(Pending::Delete { account, from, uid: 0, message_id, seen: Some(seen), original: false });
             }
         }
-        // Put back meanwhile: the next run moves it back on the server too.
-        (None, Some((from, uid))) => {
+        // Put back meanwhile: the next run moves it back on the server too. (Only copied, and the
+        // server didn't say where: the copy is waited for, as above. The original goes.)
+        (None, there) => {
             let back = on_server.by_remote.get(&moved.from).copied().filter(|folder| *folder != moved.to_folder);
             let Some((folder, id)) = back.and_then(|folder| on_server.by_uid.get(&(folder, moved.uid)).map(|id| (folder, *id))) else { return };
+            let findable = moved.original_left && mb.message(id).is_some_and(|m| !m.message_id.is_empty());
+            let unsaid =
+                mb.folder(moved.to_folder).filter(|f| findable && f.account == account && !f.remote.is_empty()).map(|f| (f.remote.clone(), 0));
+            let Some((from, uid)) = there.or(unsaid) else { return };
             let Ok(m) = mb.message_mut(id) else { return };
             let synced = m.synced.take().map(|flags| flags.at(uid));
             m.uid = 0;
@@ -3131,6 +3157,61 @@ fn move_finished(mb: &mut Mailbox, account: Id, on_server: &mut OnServer, moved:
             mb.pending.push(Pending::Move { account, message: id, from, uid, synced, to: folder });
         }
         _ => {}
+    }
+}
+
+/// The deletion of the original of `moved`, which the server could only copy, for the runs to come:
+/// asked for until the server has made it, or refused it. With what the message says of itself, as
+/// any deletion has. `None` when nothing here waited for that move.
+fn original_to_delete(mb: &Mailbox, account: Id, moved: &Moved) -> Option<Pending> {
+    if !moved.original_left {
+        return None;
+    }
+    let (message_id, seen) = match mb.pending.iter().find(|p| p.account() == account && p.source() == (moved.from.as_str(), moved.uid))? {
+        Pending::Delete { message_id, seen, .. } => (message_id.clone(), seen.clone()),
+        Pending::Move { message, .. } => {
+            let m = mb.message(*message).filter(|m| !m.message_id.is_empty());
+            (m.map(|m| m.message_id.clone()).unwrap_or_default(), m.map(MailIdentity::of))
+        }
+    };
+    Some(Pending::Delete { account, from: moved.from.clone(), uid: moved.uid, message_id, seen, original: true })
+}
+
+/// [`original_to_delete`] of a move the owner undid while the server made it: the message is back
+/// where it was, and nothing waits.
+fn original_of_undone(mb: &Mailbox, account: Id, on_server: &OnServer, moved: &Moved) -> Option<Pending> {
+    if !moved.original_left {
+        return None;
+    }
+    let folder = on_server.by_remote.get(&moved.from)?;
+    let m = mb.message(*on_server.by_uid.get(&(*folder, moved.uid))?)?;
+    let seen = (!m.message_id.is_empty()).then(|| MailIdentity::of(m));
+    Some(Pending::Delete { account, from: moved.from.clone(), uid: moved.uid, message_id: m.message_id.clone(), seen, original: true })
+}
+
+/// The originals of copied messages that the server won't delete (`refused`, which the owner was
+/// told): not asked again, they are messages of their folder as any other, and come down with the
+/// next run, wherever the folder has been read up to ([`Folder::failing`], with no tries).
+fn originals_stay(mb: &mut Mailbox, account: Id, on_server: &OnServer, refused: &[Deleted]) {
+    if refused.is_empty() {
+        return;
+    }
+    let refused: HashSet<(&str, u32)> = refused.iter().map(|d| (d.from.as_str(), d.uid)).collect();
+    let mut stay: Vec<(String, u32)> = Vec::new();
+    mb.pending.retain(|p| {
+        let stays = matches!(p, Pending::Delete { original: true, .. }) && p.account() == account && refused.contains(&p.source());
+        if stays {
+            stay.push((p.source().0.to_string(), p.source().1));
+        }
+        !stays
+    });
+    for (from, uid) in stay {
+        let folder = on_server.by_remote.get(&from).copied();
+        if let Some(Ok(f)) = folder.map(|folder| mb.folder_mut(folder))
+            && f.failing.len() < MAX_FAILING
+        {
+            f.failing.entry(uid).or_insert(0);
+        }
     }
 }
 
@@ -3275,7 +3356,7 @@ fn places_finished(mb: &mut Mailbox, account: Id, on_server: &mut OnServer, plac
             // Called off meanwhile: the copy goes again.
             None => {
                 if let Some((from, uid)) = there {
-                    mb.pending.push(Pending::Delete { account, from, uid, message_id: String::new(), seen: None });
+                    mb.pending.push(Pending::Delete { account, from, uid, message_id: String::new(), seen: None, original: false });
                 }
             }
         }
@@ -3346,8 +3427,14 @@ pub(crate) fn original_goes(mb: &mut Mailbox, id: Id, read: bool) {
             && *message == id
             && *owner != account
         {
-            let delete =
-                Pending::Delete { account: *owner, from: std::mem::take(from), uid: *uid, message_id: message_id.clone(), seen: seen.clone() };
+            let delete = Pending::Delete {
+                account: *owner,
+                from: std::mem::take(from),
+                uid: *uid,
+                message_id: message_id.clone(),
+                seen: seen.clone(),
+                original: false,
+            };
             *p = delete;
         }
     }
@@ -3479,13 +3566,20 @@ fn matched(mb: &mut Mailbox, on_server: &mut OnServer, folder: Id, theirs: &Mess
 fn renumbered(mb: &mut Mailbox, account: Id, on_server: &mut OnServer, folder: Id, remote: &str, counts: &mut Counts) -> Vec<Id> {
     let (mut kept, mut lost) = (0usize, 0usize);
     let mut pending = std::mem::take(&mut mb.pending);
+    // (An original a copy left here isn't looked for once the message is back in this folder: a
+    // deletion found by its Message-ID could then reach the message itself.)
+    let originals = pending.iter().any(|p| matches!(p, Pending::Delete { original: true, .. }) && p.account() == account && p.source().0 == remote);
+    let back: HashSet<&str> =
+        if originals { mb.messages.values().filter(|m| m.folder == folder).map(|m| m.message_id.as_str()).collect() } else { HashSet::new() };
     pending.retain_mut(|p| {
         if p.account() != account || p.source().0 != remote {
             return true;
         }
         let findable = match &*p {
             Pending::Move { message, .. } => mb.message(*message).is_some_and(|m| !m.message_id.is_empty()),
-            Pending::Delete { message_id, seen, .. } => !message_id.is_empty() && seen.is_some(),
+            Pending::Delete { message_id, seen, original, .. } => {
+                !message_id.is_empty() && seen.is_some() && !(*original && back.contains(message_id.as_str()))
+            }
         };
         match p {
             Pending::Move { uid, synced, .. } if findable => (*uid, *synced) = (0, synced.map(|flags| flags.at(0))),
@@ -4260,6 +4354,10 @@ fn take_in(
         let missed_then = old_gaps.iter().any(|(first, last)| (*first..=*last).contains(&uid));
         let since_read = uid > old_seen || missed_then;
         let moved_in = (inbox || junk) && sorting && since_read && on_server.had(mb, account, &m.message_id);
+        // The original of a message moved off, which the server wouldn't delete ([`originals_stay`]):
+        // it is no new mail, and a rule that moved it before would have it copied again each run.
+        let original = mb.folder(folder).is_some_and(|f| f.failing.get(&uid) == Some(&0))
+            && mb.messages.values().any(|o| o.account == account && o.folder != folder && o.date == m.date && same_mail(o, &m));
         // Older than its mail to keep offline (#653): of what came, its header and the start of
         // its text, a preview is kept, and the message comes whole when it is opened.
         if m.unfetched {
@@ -4270,7 +4368,7 @@ fn take_in(
         if uid != 0 {
             on_server.by_uid.insert((folder, uid), id);
         }
-        if waited {
+        if waited || original {
             continue;
         }
         if inbox || junk {

@@ -236,7 +236,7 @@ fn read(s: &Session, v: &Value) -> Result<Invitation, CmdError> {
     }
     // (Only its headers and the server's preview are here: whether it carries one isn't known yet.)
     if message.unfetched {
-        return Err(fail("this message isn't downloaded yet: open it once you're online, then answer its invitation"));
+        return Err(fail("this message isn't downloaded yet: open it once you're online, then try again"));
     }
     Err(fail("This message carries no invitation."))
 }

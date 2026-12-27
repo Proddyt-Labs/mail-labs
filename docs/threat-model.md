@@ -558,9 +558,19 @@ An `.eml`, `.mbox`, `.ics`, `.vcf` or `.mailcraft` file from somewhere else.
   Outbox in view it goes to the account's Drafts (as drafts, not queued), else its Inbox; naming an
   Outbox is refused (`crates/engine/src/io.rs`).
 - Autocomplete (`compose.suggest`) skips Junk E-mail and Drafts, counts a date after now as now,
-  and ranks by how often each address was sent to from Sent Items or the Outbox, without trusting
+  and ranks by how much each address was sent to lately from Sent Items or the Outbox (a send
+  counts half for every 90 days since it, #3178), without trusting
   an incoming `From:` (a sender writes that line). When nobody was written to, contacts come ahead
-  of people only seen in mail that arrived. A new message's suggestions include the owner's own
+  of people only seen in mail that arrived. An address that a delivery report says doesn't exist
+  comes last. A report can be forged, so one counts only when it answers a message in Sent Items
+  that was addressed to that recipient and went out within a week of it, and never from Junk
+  E-mail: somebody who was sent a message can, that week, so put another of its recipients last,
+  and nothing more (nobody is hidden, and the next mail from the address or to it puts it back).
+  Whether the report passed a sender check isn't asked: that person's own address passes, and real
+  reports are often unsigned. What is in Sent Items is taken as sent by the
+  owner, a file imported there too; and the mail that puts an address back is taken by its `From:`,
+  which can be forged, as that only restores what would be suggested without the report. The status part is read in memory, at most
+  1 KB (`crates/engine/src/cmd/undeliverable.rs`). A new message's suggestions include the owner's own
   addresses; the people the search box offers after `from:`, `to:` and `cc:` (#308) come from the
   same ranking and then offer those addresses last. Nothing is asked of a server for them.
 - A reply, forward or reopened draft quotes an HTML original as its HTML reads
@@ -711,7 +721,9 @@ An `.eml`, `.mbox`, `.ics`, `.vcf` or `.mailcraft` file from somewhere else.
   confirms, and nothing is read from the store, and no server is contacted, for a mailbox whose
   servers are not confirmed, nor for one where two accounts share an address until the owner has
   confirmed it (AU3-02, AU3-03). A Microsoft or Google sign-in goes only to that provider's own mail
-  servers, never to this computer outside a test (AU3-19). Work started for a mailbox (a sign-in, the copy
+  servers, never to this computer outside a test (AU3-19). An own identity provider, whose token goes
+  to the account's own servers, never has an address Microsoft, Google, Yahoo or AOL is known to sign
+  people in at (`OAuth::check`). Work started for a mailbox (a sign-in, the copy
   before a switch to Graph) records `Session::openings()` and is dropped when another mailbox has
   taken its place; a mailbox waiting for confirmation starts no switch (AU2-15, AU2-16). So does
   every background job of the window, listed in one place (`crates/ui-egui/src/jobs.rs`): each

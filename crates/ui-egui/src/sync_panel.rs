@@ -238,7 +238,7 @@ pub(crate) fn rows(app: &MailApp) -> Vec<Row> {
     }
     for a in &mb.accounts {
         if !rows.iter().any(|r| r.account == a.id) && contacts_waiting(app, a.id).is_some() {
-            rows.push(Row { account: a.id, name: a.name.clone(), run: None, problems: problems(a.id), full: full(a.id), paused });
+            rows.push(Row { account: a.id, name: crate::nav::account_title(a), run: None, problems: problems(a.id), full: full(a.id), paused });
         }
     }
     rows

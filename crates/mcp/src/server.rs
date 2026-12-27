@@ -21,10 +21,12 @@ const INTERNAL_ERROR: i64 = -32603;
 const RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// The longest message read from the client: 1 MiB, a line. A longer one is answered with an
-/// error and its rest is read past without being kept.
+/// error that carries its `id` when that is a string or a number of at most `MAX_ECHO` (200)
+/// bytes as written (otherwise `null`), and its rest is read past without being kept.
 pub const MAX_LINE: usize = 1 << 20;
 
-/// The most of a client's own words (a method's name, a resource's address) an error gives back.
+/// The most of a client's own words (a method's name, a resource's address) an error gives back:
+/// characters for [`clip`], bytes as written for the `id` of a line over [`MAX_LINE`].
 const MAX_ECHO: usize = 200;
 
 /// `t` as an error message gives it back: at most [`MAX_ECHO`] characters.
@@ -35,23 +37,187 @@ pub(crate) fn clip(t: &str) -> String {
     }
 }
 
-/// Read past the rest of a line without keeping it.
-fn skip_line(input: &mut impl BufRead) -> std::io::Result<()> {
+/// Read past the rest of a line without keeping it; `finder` looks for its id on the way.
+fn skip_line(input: &mut impl BufRead, finder: &mut IdFinder) -> std::io::Result<()> {
     loop {
         let (used, done) = {
             let b = input.fill_buf()?;
             if b.is_empty() {
                 return Ok(());
             }
-            match b.iter().position(|&c| c == b'\n') {
+            let (used, done) = match b.iter().position(|&c| c == b'\n') {
                 Some(i) => (i + 1, true),
                 None => (b.len(), false),
-            }
+            };
+            finder.feed(b.get(..used).unwrap_or(b));
+            (used, done)
         };
         input.consume(used);
         if done {
             return Ok(());
         }
+    }
+}
+
+/// The longest member name [`IdFinder`] keeps: `"id"` written with both letters escaped
+/// (`"\u0069\u0064"`, 14 bytes with its quotes) fits.
+const MAX_NAME: usize = 16;
+
+/// A string or number [`IdFinder`] is reading.
+#[derive(Clone, Copy)]
+enum Token {
+    /// The name of a member of the message's own object.
+    Name,
+    /// The value of the message's `id`.
+    Id,
+    /// Anything else, which isn't kept.
+    Other,
+}
+
+/// What comes next in the message's own object.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Next {
+    /// A member's name (after the `{` or a `,`).
+    #[default]
+    Name,
+    /// The `:` after the name.
+    Colon,
+    /// The member's value.
+    Value,
+    /// A `,`, or the `}` that ends the object.
+    Comma,
+}
+
+/// Finds the `id` of a message whose line is too long to be kept, as the line is read past, so
+/// that its refusal can carry it (#1436): the member of the message's own object, never one in
+/// its params or text inside a string, the last one when it is given twice (as a line within the
+/// bound is read). It keeps no more of the line than that id, at most [`MAX_ECHO`] bytes of it,
+/// and a member's name, so a line of any length is read in the same memory.
+#[derive(Default)]
+struct IdFinder {
+    /// The objects and arrays open: 1 inside the message's own object.
+    depth: usize,
+    /// The line isn't an object, or its object has ended: nothing more is looked at.
+    done: bool,
+    next: Next,
+    /// The member whose value comes next is `id`.
+    member_is_id: bool,
+    /// Inside a string: what it is, and whether its next byte is escaped.
+    string: Option<(Token, bool)>,
+    /// Reading the id's number.
+    number: bool,
+    /// What is kept of the name or id being read, as JSON; `None` once it is longer than that.
+    kept: Option<Vec<u8>>,
+    /// The id as JSON: `None` when the message has none, or one that isn't kept.
+    found: Option<Vec<u8>>,
+}
+
+impl IdFinder {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &c in bytes {
+            if self.done {
+                return;
+            }
+            self.byte(c);
+        }
+    }
+
+    fn keep(&mut self, c: u8, max: usize) {
+        if let Some(k) = &mut self.kept {
+            if k.len() < max {
+                k.push(c);
+            } else {
+                self.kept = None;
+            }
+        }
+    }
+
+    fn start(&mut self, token: Token) {
+        self.string = Some((token, false));
+        self.kept = Some(vec![b'"']);
+    }
+
+    fn end(&mut self, token: Token) {
+        let kept = self.kept.take();
+        match token {
+            Token::Name => {
+                self.member_is_id = kept.is_some_and(|k| serde_json::from_slice::<String>(&k).is_ok_and(|name| name == "id"));
+                self.next = Next::Colon;
+            }
+            Token::Id => self.found = kept,
+            Token::Other => {}
+        }
+    }
+
+    fn byte(&mut self, c: u8) {
+        if let Some((token, escaped)) = self.string {
+            match token {
+                Token::Name => self.keep(c, MAX_NAME),
+                Token::Id => self.keep(c, MAX_ECHO),
+                Token::Other => {}
+            }
+            if escaped {
+                self.string = Some((token, false));
+            } else if c == b'\\' {
+                self.string = Some((token, true));
+            } else if c == b'"' {
+                self.string = None;
+                self.end(token);
+            }
+            return;
+        }
+        if self.number {
+            if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E') {
+                self.keep(c, MAX_ECHO);
+                return;
+            }
+            self.number = false;
+            self.end(Token::Id);
+        }
+        match (self.depth, c) {
+            (_, b' ' | b'\t' | b'\r' | b'\n') => {}
+            (0, b'{') => self.depth = 1,
+            // A batch, or not JSON.
+            (0, _) => self.done = true,
+            (1, b'"') if self.next == Next::Name => self.start(Token::Name),
+            (1, b':') if self.next == Next::Colon => self.next = Next::Value,
+            (1, b',') => self.next = Next::Name,
+            (1, b'}' | b']') => self.done = true,
+            (1, _) if self.next == Next::Value => {
+                self.next = Next::Comma;
+                if self.member_is_id {
+                    // Only a string or a number is given back, as for a line within the bound.
+                    self.found = None;
+                    match c {
+                        b'"' => self.start(Token::Id),
+                        b'-' | b'0'..=b'9' => {
+                            self.number = true;
+                            self.kept = Some(vec![c]);
+                        }
+                        _ => {}
+                    }
+                } else if c == b'"' {
+                    self.string = Some((Token::Other, false));
+                }
+                if matches!(c, b'{' | b'[') {
+                    self.depth = 2;
+                }
+            }
+            (_, b'"') => self.string = Some((Token::Other, false)),
+            (_, b'{' | b'[') => self.depth = self.depth.saturating_add(1),
+            (_, b'}' | b']') => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    /// The id to answer with: the message's own when it is a string or a number (what
+    /// [`Server::handle`] gives back for a request) of at most [`MAX_ECHO`] bytes as written,
+    /// else `null`.
+    fn id(mut self) -> Value {
+        if self.number {
+            self.end(Token::Id);
+        }
+        self.found.and_then(|t| serde_json::from_slice::<Value>(&t).ok()).filter(|v| v.is_string() || v.is_number()).unwrap_or(Value::Null)
     }
 }
 
@@ -117,7 +283,9 @@ impl Server {
 
     /// Serve newline-delimited JSON-RPC until `input` closes. Logs go to stderr only (stdout is
     /// the protocol stream). A line is read up to [`MAX_LINE`] bytes: a longer one is answered
-    /// with an error, its rest read past without being kept, and the next line served.
+    /// with an error that carries its `id` when that is a string or a number of at most
+    /// `MAX_ECHO` (200) bytes as written (otherwise `null`), so that the client's call fails at
+    /// once, its rest read past without being kept, and the next line served.
     pub fn serve(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
         loop {
             let mut buf = Vec::new();
@@ -125,10 +293,12 @@ impl Server {
                 return Ok(());
             }
             let reply = if buf.len() > MAX_LINE {
+                let mut finder = IdFinder::default();
+                finder.feed(&buf);
                 if buf.last() != Some(&b'\n') {
-                    skip_line(&mut input)?;
+                    skip_line(&mut input, &mut finder)?;
                 }
-                Some(error(Value::Null, INVALID_REQUEST, format!("line too long: a message is at most {} MiB", MAX_LINE >> 20)).to_string())
+                Some(error(finder.id(), INVALID_REQUEST, format!("line too long: a message is at most {} MiB", MAX_LINE >> 20)).to_string())
             } else {
                 match String::from_utf8(buf) {
                     Ok(line) => self.handle_line(&line),

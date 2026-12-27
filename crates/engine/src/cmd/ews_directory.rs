@@ -60,12 +60,12 @@ fn named_account(s: &Session, v: &Value) -> Result<Id, CmdError> {
 fn ews_account(mb: &Mailbox, account: Id) -> Result<(&Account, &Account, &EwsServer), CmdError> {
     let a = mb.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if a.kind != AccountKind::Exchange {
-        return Err(failed!("{name} isn't an Exchange server account", name = a.name));
+        return Err(failed!("{name} isn't an Exchange server account", name = a.shown_name(120)));
     }
     let signer = if a.is_shared() { mb.owner_of(account).filter(|owner| owner.kind == AccountKind::Exchange) } else { Some(a) };
-    let signer = signer.ok_or_else(|| failed!("{name} has no Exchange server account it is opened through", name = a.name))?;
+    let signer = signer.ok_or_else(|| failed!("{name} has no Exchange server account it is opened through", name = a.shown_name(120)))?;
     let server = signer.ews.as_ref().filter(|server| server.problem().is_none());
-    let server = server.ok_or_else(|| failed!("{name} has no Exchange server address that can be used", name = a.name))?;
+    let server = server.ok_or_else(|| failed!("{name} has no Exchange server address that can be used", name = a.shown_name(120)))?;
     Ok((a, signer, server))
 }
 
@@ -362,10 +362,10 @@ pub fn apply_ews_directory(s: &mut Session, result: &EwsDirectoryResult) -> CmdR
         .chain(result.contacts.iter().map(|list| (list.account, list.email.as_str())))
         .chain(result.contacts_uploaded.iter().map(|uploaded| (uploaded.account, uploaded.email.as_str())));
     if other(result.account, &result.email) || parts.clone().any(|(account, email)| other(account, email)) {
-        return Err(failed!("this directory was for another account, not for {name}", name = a.name));
+        return Err(failed!("this directory was for another account, not for {name}", name = a.shown_name(120)));
     }
     if !read_as_now(&s.mailbox, result.account, result) {
-        return Err(failed!("this directory was read from another server or user than {name}'s", name = a.name));
+        return Err(failed!("this directory was read from another server or user than {name}'s", name = a.shown_name(120)));
     }
     let account = result.account;
     // An answer that nothing changed stands on what was read before. The calendars it was asked

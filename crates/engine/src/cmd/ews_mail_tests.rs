@@ -383,6 +383,10 @@ fn what_a_run_says_of_trouble_is_told_and_a_certificate_asks() {
     let said = apply_ews_mail(&mut s, EwsMailResult { busy_for: Some(7), partial: false, ..piece(account) }).unwrap();
     assert_eq!(said["busyFor"], 7);
     assert!(s.sync_status.starts_with("Up to date") || !s.sync_status.is_empty());
+    // The account is named as names are shown (#454).
+    s.mailbox.account_mut(account).unwrap().name = "Home\n\u{200b}Mail".into();
+    let said = apply_ews_mail(&mut s, EwsMailResult { untrusted: print, whole: true, partial: false, ..piece(account) }).unwrap();
+    assert!(said["errors"][0].as_str().unwrap().contains("the server of Home Mail needs your say"), "{said}");
 }
 
 #[test]

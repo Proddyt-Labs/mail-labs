@@ -13,7 +13,7 @@ use mailcraft_model::{Account as MailAccount, AccountKind, GoaAccount, Security,
 use mailcraft_ui_egui::gnome_accounts::{Account, Discovery, DiscoveryError, Provider};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use zbus::zvariant::OwnedValue;
+use zbus::{OwnedVariant, block_on};
 const OAUTH: &str = "org.gnome.OnlineAccounts.OAuth2Based";
 const PASSWORD: &str = "org.gnome.OnlineAccounts.PasswordBased";
 
@@ -21,15 +21,18 @@ const SERVICE: &str = "org.gnome.OnlineAccounts";
 const PATH: &str = "/org/gnome/OnlineAccounts";
 const ACCOUNT: &str = "org.gnome.OnlineAccounts.Account";
 const MAIL: &str = "org.gnome.OnlineAccounts.Mail";
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 mod metadata;
 
 /// Ask the session bus about the service, without activating GOA or reading any accounts.
 pub fn available() -> bool {
     let probe = || -> Option<bool> {
-        let bus = zbus::blocking::connection::Builder::session().ok()?.method_timeout(Duration::from_secs(1)).build().ok()?;
-        let dbus = zbus::blocking::fdo::DBusProxy::new(&bus).ok()?;
-        Some(dbus.name_has_owner(SERVICE.try_into().ok()?).ok()? || dbus.list_activatable_names().ok()?.iter().any(|name| name.as_str() == SERVICE))
+        let bus = block_on(zbus::connection::Builder::session().method_timeout(Duration::from_secs(1)).build()).ok()?;
+        let dbus = block_on(zbus::fdo::DBusProxy::new(&bus)).ok()?;
+        Some(
+            block_on(dbus.name_has_owner(SERVICE.try_into().ok()?)).ok()?
+                || block_on(dbus.list_activatable_names()).ok()?.iter().any(|name| name.as_str() == SERVICE),
+        )
     };
     probe().unwrap_or(false)
 }
@@ -54,15 +57,12 @@ pub fn watch_availability(ctx: egui::Context) -> Arc<AtomicBool> {
 }
 
 pub fn discover() -> Discovery {
-    let bus = zbus::blocking::connection::Builder::session()
-        .map_err(|_| DiscoveryError::Unavailable)?
-        .method_timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|_| DiscoveryError::Unavailable)?;
+    let bus =
+        block_on(zbus::connection::Builder::session().method_timeout(Duration::from_secs(5)).build()).map_err(|_| DiscoveryError::Unavailable)?;
     read(&bus)
 }
 
-fn read(bus: &zbus::blocking::Connection) -> Discovery {
+fn read(bus: &zbus::Connection) -> Discovery {
     parse(metadata::snapshot(bus)?)
 }
 
@@ -222,20 +222,22 @@ fn configuration(
 }
 
 // No property cache: credential calls must not implicitly fetch OAuth client properties.
-fn uncached<'a>(bus: &'a zbus::blocking::Connection, path: &'a str, interface: &'a str) -> zbus::Result<zbus::blocking::Proxy<'a>> {
-    zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'a>>::new(bus)
-        .destination(SERVICE)?
-        .path(path)?
-        .interface(interface)?
-        .cache_properties(zbus::proxy::CacheProperties::No)
-        .build()
+fn uncached<'a>(bus: &'a zbus::Connection, path: &'a str, interface: &'a str) -> zbus::Result<zbus::Proxy<'a>> {
+    block_on(
+        zbus::proxy::Builder::new(bus)
+            .destination(SERVICE)
+            .path(path)
+            .interface(interface)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build(),
+    )
 }
 
 /// Each run validates fresh public metadata, then asks GOA to ensure/refresh its credentials.
 /// Only the returned in-memory request reaches the mail transport. No refresh tokens or
 /// application ids are requested. Errors never expose D-Bus/provider text.
 struct Checked {
-    path: zbus::zvariant::OwnedObjectPath,
+    path: zbus::OwnedObjectPath,
     smtp_username: Option<String>,
 }
 
@@ -247,7 +249,7 @@ fn metadata_problem(error: DiscoveryError) -> Text {
     }
 }
 
-fn checked(bus: &zbus::blocking::Connection, account: &MailAccount, cancel: &AtomicBool) -> Result<Checked, Text> {
+fn checked(bus: &zbus::Connection, account: &MailAccount, cancel: &AtomicBool) -> Result<Checked, Text> {
     let linked = account.goa.as_ref().ok_or_else(|| said!("This account is not linked to GNOME."))?;
     let accounts = metadata::snapshot(bus).and_then(|objects| parse_for(objects, Some(linked))).map_err(metadata_problem)?;
     let current =
@@ -294,8 +296,7 @@ fn checked(bus: &zbus::blocking::Connection, account: &MailAccount, cancel: &Ato
     }
     let proxy = uncached(bus, path.as_str(), ACCOUNT).map_err(|_| said!("The GNOME account is unavailable."))?;
     // No settings are written while validating; a failure leaves the saved link intact.
-    let _: i32 = proxy
-        .call("EnsureCredentials", &())
+    let _: i32 = block_on(proxy.call("EnsureCredentials", &()))
         .map_err(|_| said!("The account needs attention. Repair its sign-in in GNOME Online Accounts and try again."))?;
     if cancel.load(Ordering::Relaxed) {
         return Err(said!("GNOME account request cancelled."));
@@ -303,7 +304,7 @@ fn checked(bus: &zbus::blocking::Connection, account: &MailAccount, cancel: &Ato
     Ok(Checked { path: path.clone(), smtp_username: text(mail, "SmtpUserName").map(str::to_owned) })
 }
 
-fn resolve(bus: &zbus::blocking::Connection, request: &SyncRequest, cancel: &AtomicBool) -> Result<(SyncRequest, Option<Text>), Text> {
+fn resolve(bus: &zbus::Connection, request: &SyncRequest, cancel: &AtomicBool) -> Result<(SyncRequest, Option<Text>), Text> {
     let checked = checked(bus, &request.account, cancel)?;
     let path = &checked.path;
     let mut resolved = request.clone();
@@ -318,7 +319,7 @@ fn resolve(bus: &zbus::blocking::Connection, request: &SyncRequest, cancel: &Ato
     resolved.gmail_moves.clear();
     let proxy = uncached(bus, path.as_str(), PASSWORD).map_err(|_| said!("GNOME sign-in is unavailable."))?;
     let password: String =
-        proxy.call("GetPassword", &("imap-password",)).map_err(|_| said!("Repair this account's sign-in in GNOME Online Accounts."))?;
+        block_on(proxy.call("GetPassword", &("imap-password",))).map_err(|_| said!("Repair this account's sign-in in GNOME Online Accounts."))?;
     if password.is_empty() || password.len() > 65536 {
         return Err(said!("GNOME returned an invalid mail credential."));
     }
@@ -327,7 +328,7 @@ fn resolve(bus: &zbus::blocking::Connection, request: &SyncRequest, cancel: &Ato
         return Err(said!("GNOME account request cancelled."));
     }
     if !request.outbox.is_empty() {
-        let password: Result<String, _> = proxy.call("GetPassword", &("smtp-password",));
+        let password: Result<String, _> = block_on(proxy.call("GetPassword", &("smtp-password",)));
         match password {
             Ok(password) if !password.is_empty() && password.len() <= 65536 => resolved.smtp_password = Some(password.into()),
             other => {
@@ -348,12 +349,9 @@ fn resolve(bus: &zbus::blocking::Connection, request: &SyncRequest, cancel: &Ato
     Ok((resolved, outgoing_error))
 }
 
-fn bus() -> Result<zbus::blocking::Connection, Text> {
-    zbus::blocking::connection::Builder::session()
-        .ok()
-        .map(|builder| builder.method_timeout(Duration::from_secs(30)))
-        .and_then(|builder| builder.build().ok())
-        .ok_or_else(|| said!("GNOME Online Accounts is unavailable. Open GNOME Online Accounts and try again."))
+fn bus() -> Result<zbus::Connection, Text> {
+    block_on(zbus::connection::Builder::session().method_timeout(Duration::from_secs(30)).build())
+        .map_err(|_| said!("GNOME Online Accounts is unavailable. Open GNOME Online Accounts and try again."))
 }
 
 fn outgoing_problem(request: &SyncRequest, error: Text) -> SyncResult {

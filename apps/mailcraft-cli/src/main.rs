@@ -981,6 +981,8 @@ mod client_secret_tests;
 #[cfg(test)]
 mod folder_kinds_tests;
 #[cfg(test)]
+mod own_provider_hosts_tests;
+#[cfg(test)]
 mod sync_hold_tests;
 
 #[cfg(test)]

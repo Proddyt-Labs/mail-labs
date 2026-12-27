@@ -1074,22 +1074,45 @@ pub(crate) fn preedit(app: &MailApp, ctx: &egui::Context) -> String {
 }
 
 pub(crate) fn reveal_spelling(app: &MailApp, ctx: &egui::Context) {
-    ctx.data_mut(|data| data.insert_temp(id(app).with("reveal-spelling"), true));
+    let which = if app.session.signature_edit.is_some() { Which::Signature } else { Which::Message };
+    ctx.data_mut(|data| data.insert_temp(which.id(app).with("reveal-spelling"), true));
 }
 
-/// Where `[from, to)` sits on screen, from the layout painted this frame. `None` when that text
-/// is not on screen (a Subject word, the body has not been drawn yet, or the span is scrolled
-/// out of the body's visible clip).
+/// The body [`spelling_selection_rect`] is about: the signature's being edited, else that of the
+/// message being written, in the window it is in. (Another one may be in the reading pane.)
+pub(crate) fn body_rect(app: &MailApp) -> Option<Rect> {
+    if app.session.signature_edit.is_some() {
+        return app.hit.rect("signatureBody", 0);
+    }
+    let window = app.session.compose_id().and_then(|c| app.windows.of_compose(c)).unwrap_or(0);
+    app.hit.rect_in(window, "composeBody", 0)
+}
+
+/// The part of that body on screen, where the Find box goes.
+pub(crate) fn shown_body(app: &MailApp, ctx: &egui::Context) -> Option<Rect> {
+    let which = if app.session.signature_edit.is_some() { Which::Signature } else { Which::Message };
+    let kept = store(ctx, which.id(app));
+    let visible = kept.lock().unwrap_or_else(|e| e.into_inner()).visible?;
+    Some(body_rect(app)?.intersect(visible)).filter(|r| r.is_positive())
+}
+
+/// Where `[from, to)` sits on screen, from the layout painted this frame: over the whole width of
+/// the body when it goes on over a line's end. `None` when that text is not on screen (a Subject
+/// word, the body has not been drawn yet, or the span is scrolled out of the body's visible clip).
 pub(crate) fn spelling_selection_rect(app: &MailApp, ctx: &egui::Context, from: usize, to: usize) -> Option<Rect> {
     if to <= from {
         return None;
     }
     let which = if app.session.signature_edit.is_some() { Which::Signature } else { Which::Message };
-    let hit = if which == Which::Message { "composeBody" } else { "signatureBody" };
-    let body = app.hit.rect(hit, 0)?;
+    let body = body_rect(app)?;
     let kept = store(ctx, which.id(app));
     let layout = kept.lock().unwrap_or_else(|e| e.into_inner());
-    let rect = layout.caret(from).union(layout.caret(to)).translate(body.min.to_vec2());
+    let (start, end) = (layout.caret(from), layout.caret(to));
+    let mut rect = start.union(end);
+    if end.center().y > start.max.y {
+        rect = Rect::from_x_y_ranges(0.0..=body.width(), rect.y_range());
+    }
+    let rect = rect.translate(body.min.to_vec2());
     let shown = rect.intersect(layout.visible?);
     (shown.height() >= 1.0).then_some(shown)
 }

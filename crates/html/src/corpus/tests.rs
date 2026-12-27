@@ -849,11 +849,13 @@ fn this_crate_has_no_way_to_fetch_anything() {
     let why = "a new dependency: can it reach the network?";
     assert_eq!(dependencies("mailcraft-html"), ["mailcraft-link", "mailcraft-names", "proptest", "serde", "serde_json"], "{why}");
     // `mailcraft-link` only reads an address and `mailcraft-names` only cleans text, and neither
-    // brings in a crate that could fetch. (`proptest` is a dev-dependency in each manifest, and
+    // brings in a crate that could fetch: `unicode-segmentation` is Unicode's tables of where a
+    // letter ends, and depends on nothing. (`proptest` is a dev-dependency in each manifest, and
     // `serde_json` one here, to weigh what the blocks come to written out; the lock lists both
     // kinds alike.)
     assert_eq!(dependencies("mailcraft-link"), ["mailcraft-names", "proptest"], "{why}");
-    assert_eq!(dependencies("mailcraft-names"), ["proptest"], "{why}");
+    assert_eq!(dependencies("mailcraft-names"), ["proptest", "unicode-segmentation"], "{why}");
+    assert!(dependencies("unicode-segmentation").is_empty(), "{why}");
     let mut files = vec![root.join("src")];
     let mut checked = 0;
     while let Some(path) = files.pop() {

@@ -65,7 +65,7 @@ fn has_graph_account(s: &Session) -> Option<&'static str> {
 pub fn graph_mail_request(s: &Session, account: Id) -> Result<GraphMailRequest, CmdError> {
     let a = s.mailbox.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if a.kind != AccountKind::Microsoft {
-        return Err(failed!("{name} isn't kept in step through Microsoft Graph", name = a.name));
+        return Err(failed!("{name} isn't kept in step through Microsoft Graph", name = a.shown_name(120)));
     }
     let shared = shared_mailbox(s, account)?;
     // A shared mailbox's changes, drafts and sends go up as its owner's do, at its own address
@@ -183,10 +183,10 @@ fn shared_mailbox(s: &Session, account: Id) -> Result<bool, CmdError> {
     let mb = &s.mailbox;
     let Some(a) = mb.account(account).filter(|a| a.is_shared()) else { return Ok(false) };
     if mb.owner_of(account).is_none() {
-        return Err(failed!("{name} is a shared mailbox whose account is gone: remove it and add it again", name = a.name));
+        return Err(failed!("{name} is a shared mailbox whose account is gone: remove it and add it again", name = a.shown_name(120)));
     }
     if mailcraft_model::mailbox_address(&a.email).is_none() {
-        return Err(failed!("{name} isn't an address a shared mailbox can be opened at", name = a.name));
+        return Err(failed!("{name} isn't an address a shared mailbox can be opened at", name = a.shown_name(120)));
     }
     Ok(true)
 }
@@ -299,7 +299,7 @@ fn request(s: &mut Session, v: &Value) -> CmdResult {
 pub fn graph_fetch_request(s: &Session, account: Id, message: Option<Id>, most: usize) -> Result<GraphFetchRequest, CmdError> {
     let a = s.mailbox.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if a.kind != AccountKind::Microsoft {
-        return Err(failed!("{name} isn't kept in step through Microsoft Graph", name = a.name));
+        return Err(failed!("{name} isn't kept in step through Microsoft Graph", name = a.shown_name(120)));
     }
     let ids = match message {
         Some(id) => {
@@ -307,7 +307,7 @@ pub fn graph_fetch_request(s: &Session, account: Id, message: Option<Id>, most: 
                 .mailbox
                 .message(id)
                 .filter(|m| m.account == account)
-                .ok_or_else(|| failed!("no message with id {id} in {name}", id, name = a.name))?;
+                .ok_or_else(|| failed!("no message with id {id} in {name}", id, name = a.shown_name(120)))?;
             // (Whole already, when Save Message As asks for the server's copy, #1561.)
             let asked = graph_down::still_to_fetch(&s.mailbox, m) || s.asked_for_save(id);
             m.server.as_ref().filter(|_| asked).map(|server| vec![server.id.clone()]).unwrap_or_default()
@@ -335,7 +335,7 @@ fn take_fetch(s: &mut Session, result: GraphFetchResult) -> CmdResult {
     let account = result.account;
     let a = s.mailbox.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if !result.email.is_empty() && !a.email.trim().eq_ignore_ascii_case(result.email.trim()) {
-        return Err(failed!("these messages were for another account, not for {name}", name = a.name));
+        return Err(failed!("these messages were for another account, not for {name}", name = a.shown_name(120)));
     }
     if s.file_is_current() {
         s.note_saved();
@@ -451,12 +451,12 @@ fn apply_graph_news(s: &mut Session, result: GraphMailResult) -> CmdResult {
     let account = result.account;
     let a = s.mailbox.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if a.kind != AccountKind::Microsoft {
-        return Err(failed!("{name} isn't kept in step through Microsoft Graph", name = a.name));
+        return Err(failed!("{name} isn't kept in step through Microsoft Graph", name = a.shown_name(120)));
     }
     // An answer for another account (the mailbox was replaced while the run was under way)
     // would tie this one's folders to a stranger's server.
     if !result.email.is_empty() && !a.email.trim().eq_ignore_ascii_case(result.email.trim()) {
-        return Err(failed!("this Send/Receive was for another account, not for {name}", name = a.name));
+        return Err(failed!("this Send/Receive was for another account, not for {name}", name = a.shown_name(120)));
     }
     if s.file_is_current() {
         s.note_saved();

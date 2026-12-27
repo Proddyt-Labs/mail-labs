@@ -28,17 +28,7 @@ fn the_first_close_explains_where_to_find_mailcraft_and_can_be_cancelled() {
         app.autosave = false;
         app.execute("ui.theme", json!({"value": theme})).unwrap();
         app.execute("ui.closeToTray", json!({"value": true})).unwrap();
-        let mut harness = egui_kittest::Harness::builder()
-            .with_accessibility_check(false)
-            .allow_missing_glyphs()
-            .with_size(egui::vec2(1280.0, 800.0))
-            .build_ui_state(
-                |ui, app: &mut MailApp| {
-                    app.logic(ui.ctx());
-                    app.ui(ui);
-                },
-                app,
-            );
+        let mut harness = crate::testing::TestWindow::new(1280.0, 800.0).show(app);
         let ctx = harness.ctx.clone();
         assert!(!crate::close_to_tray::confirm_hide(&ctx, harness.state()));
         harness.run_steps(4);
@@ -83,18 +73,7 @@ fn the_checkbox_works_in_general_in_light_and_dark() {
         app.autosave = false;
         app.execute("ui.theme", json!({"value": theme})).unwrap();
         app.execute("ui.backstage", json!({"value": true, "page": "options"})).unwrap();
-        let mut harness = egui_kittest::Harness::builder()
-            .with_accessibility_check(false)
-            .allow_missing_glyphs()
-            .with_size(egui::vec2(1280.0, 800.0))
-            .with_step_dt(1.0 / 60.0)
-            .build_ui_state(
-                |ui, app: &mut MailApp| {
-                    app.logic(ui.ctx());
-                    app.ui(ui);
-                },
-                app,
-            );
+        let mut harness = crate::testing::TestWindow::new(1280.0, 800.0).frame_time(1.0 / 60.0).show(app);
         harness.run_steps(4);
         assert!(!harness.state().ui.close_to_tray);
         harness.get_by_label("Close to system tray").click();

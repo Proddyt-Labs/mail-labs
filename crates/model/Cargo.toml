@@ -13,6 +13,8 @@ mailcraft-i18n = { workspace = true }
 mailcraft-time = { workspace = true }
 mailcraft-link = { workspace = true }
 mailcraft-names = { workspace = true }
+# Where a letter ends, to cut an address shown in a name's place (`Address::shown_name`).
+unicode-segmentation = { workspace = true }
 serde = { workspace = true }
 # An account of a kind this version doesn't know is kept as its file has it, field for field, to
 # be written back so (`Account::as_written`).

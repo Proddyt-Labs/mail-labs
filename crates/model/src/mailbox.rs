@@ -893,6 +893,14 @@ impl Account {
         if self.email.trim().is_empty() { "Mailbox".into() } else { self.email.clone() }
     }
 
+    /// The account as a name is shown (#454): its name through [`mailcraft_names::shown`], else
+    /// its address as one is shown in a name's place, each at most `max` characters; empty when
+    /// neither shows anything.
+    pub fn shown_name(&self, max: usize) -> String {
+        let name = mailcraft_names::shown(&self.name, max);
+        if name.is_empty() { crate::address::shown_address(&self.email, max) } else { name }
+    }
+
     /// Whether the account goes by its address in the folder pane, not a name the owner gave it
     /// (#1017). Addresses compare without regard to ASCII case.
     pub fn named_by_address(&self) -> bool {
@@ -1561,6 +1569,11 @@ pub enum Pending {
         /// carried over a renumbering.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seen: Option<MailIdentity>,
+        /// The end of a move the server could only make by a copy, no deletion the owner made: the
+        /// message is in its new mailbox, and `uid` is the original it left behind
+        /// ([`crate::sync::Moved::original_left`]).
+        #[serde(default, skip_serializing_if = "is_false")]
+        original: bool,
     },
 }
 
@@ -3137,7 +3150,7 @@ impl Mailbox {
                         let m = messages.get(message);
                         let message_id = m.map(|m| m.message_id.clone()).unwrap_or_default();
                         let seen = m.filter(|m| !m.message_id.is_empty()).map(|m| MailIdentity::of(m));
-                        *p = Pending::Delete { account: *account, from: std::mem::take(from), uid: *uid, message_id, seen };
+                        *p = Pending::Delete { account: *account, from: std::mem::take(from), uid: *uid, message_id, seen, original: false };
                     }
                 }
                 // A message kept as sent whose server's copy is still to be listed goes with them
@@ -3756,6 +3769,7 @@ impl Mailbox {
             uid: 0,
             message_id: m.message_id.clone(),
             seen: Some(MailIdentity::of(m)),
+            original: false,
         })
     }
 
@@ -3770,7 +3784,7 @@ impl Mailbox {
         let sent = self.folder_of_kind(account, FolderKind::Sent).and_then(|f| self.folder(f)).map(|f| f.remote.clone());
         let Some(sent) = sent.filter(|r| !r.is_empty()) else { return false };
         let ours = |p: &Pending| {
-            matches!(p, Pending::Delete { account: a, from, uid: 0, message_id, seen }
+            matches!(p, Pending::Delete { account: a, from, uid: 0, message_id, seen, .. }
                 if *a == account && *from == sent && *message_id == m.message_id && seen.as_ref().is_some_and(|s| s.fits(m)))
         };
         let before = self.pending.len();

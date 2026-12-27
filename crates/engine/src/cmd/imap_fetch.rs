@@ -37,7 +37,7 @@ fn imap_account(s: &Session, v: &Value) -> Result<Id, CmdError> {
         .ok_or_else(|| fail("no account is connected to an IMAP server"))?;
     let a = s.mailbox.account(id).ok_or_else(|| failed!("no account with id {id}", id))?;
     if a.kind != AccountKind::Imap {
-        return Err(failed!("{name} isn't connected to an IMAP server", name = a.name));
+        return Err(failed!("{name} isn't connected to an IMAP server", name = a.shown_name(120)));
     }
     Ok(id)
 }
@@ -53,7 +53,7 @@ pub fn imap_fetch_request(s: &Session, account: Id, message: Option<Id>, most: u
                 .mailbox
                 .message(id)
                 .filter(|m| m.account == account)
-                .ok_or_else(|| failed!("no message with id {id} in {name}", id, name = a.name))?;
+                .ok_or_else(|| failed!("no message with id {id} in {name}", id, name = a.shown_name(120)))?;
             s.mailbox.imap_key(m).filter(|_| super::graph_down::still_to_fetch(&s.mailbox, m)).map(|key| vec![key.write()]).unwrap_or_default()
         }
         None => fetch_queue(&s.mailbox, account, most.clamp(1, 100), s.now(), &s.graph_unfetchable, super::device_limits::whole_after(s, account)),
@@ -103,10 +103,10 @@ pub fn apply_imap_fetch(s: &mut Session, mut result: GraphFetchResult) -> CmdRes
     let account = result.account;
     let a = s.mailbox.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if a.kind != AccountKind::Imap {
-        return Err(failed!("{name} isn't connected to an IMAP server", name = a.name));
+        return Err(failed!("{name} isn't connected to an IMAP server", name = a.shown_name(120)));
     }
     if !result.email.is_empty() && !a.email.trim().eq_ignore_ascii_case(result.email.trim()) {
-        return Err(failed!("these messages were for another account, not for {name}", name = a.name));
+        return Err(failed!("these messages were for another account, not for {name}", name = a.shown_name(120)));
     }
     if s.file_is_current() {
         s.note_saved();

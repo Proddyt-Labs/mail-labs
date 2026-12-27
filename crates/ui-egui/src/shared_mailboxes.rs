@@ -101,7 +101,7 @@ impl MailApp {
             mail.sends.clear();
         }
         let (pieces, taken) = std::sync::mpsc::sync_channel(8);
-        let ask = GraphRequest {
+        let mut ask = GraphRequest {
             account: mailbox,
             oauth: self.effective_oauth(oauth),
             refresh: refresh.to_string(),
@@ -117,7 +117,7 @@ impl MailApp {
             favorites_scopes: false,
             mail: Some(mail),
             mail_pieces: Some(pieces),
-            cancel: self.services.sync_cancel.clone(),
+            cancel: Default::default(),
             // A renewed sign-in that isn't the owner's stops the run before the Outbox or
             // anything of the mail goes.
             signer: Some(owner.clone()),
@@ -130,7 +130,7 @@ impl MailApp {
         if self.services.graph.is_none() {
             return Err(tl!("This build can't connect to Microsoft").to_string());
         }
-        self.services.sync_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        ask.cancel = self.services.sync_cancel.begin();
         // What it sends is marked so, on disk, before it leaves (AU3-26).
         let opening = self.session.openings();
         let rx = self.hand_graph(account, ask)?;

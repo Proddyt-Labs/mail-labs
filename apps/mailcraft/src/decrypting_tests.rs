@@ -62,3 +62,34 @@ fn the_agents_refusals_are_told_apart_by_who_can_fix_them() {
     // Anything else is one more key tried, and nothing said of it.
     assert!(matches!(refusal(Some(ErrorKind::Other)), Step::Next(None)));
 }
+
+/// Review of #3222: a system's question the owner closed or never answered ends the opening. Were
+/// it a refusal, the message's next entry would ask again, and be waited for as long again.
+#[test]
+fn a_question_closed_or_not_answered_isnt_asked_again_for_the_same_message() {
+    use crate::decrypting::unwrapped;
+    use crate::key_holders::{HeldCertificate, KeyHolderError, KeyKind};
+    use mailcraft_smime::Unwrapped;
+    let certificate = HeldCertificate {
+        der: Vec::new(),
+        fingerprint: [0; 32],
+        subject: "CN=Ada Example".into(),
+        issuer: "CN=Example Root".into(),
+        emails: vec!["ada@example.org".into()],
+        not_before: 0,
+        not_after: u64::MAX,
+        in_date: true,
+        key: KeyKind::Rsa { bits: 2048 },
+        public_key: Vec::new(),
+        for_mail: true,
+        can_sign: true,
+        can_decrypt: true,
+        authority: false,
+    };
+    let held = crate::signing::Held { certificate, place: mailcraft_ui_egui::own_keys::KeyPlace::WindowsStore, token: None };
+    let host = crate::signing::host();
+    let answer = |error| unwrapped(&host, &held, Err(error));
+    assert_eq!(answer(KeyHolderError::Cancelled), Unwrapped::Stop(Failure::Cancelled));
+    assert_eq!(answer(KeyHolderError::NotAnswered), Unwrapped::Stop(Failure::Unavailable));
+    assert_eq!(answer(KeyHolderError::System("x".into())), Unwrapped::Refused);
+}

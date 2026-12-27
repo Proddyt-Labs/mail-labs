@@ -28,19 +28,7 @@ fn window(height: f32, saved: Option<&str>) -> Window {
         app.apply_prefs(serde_json::from_str::<UiState>(saved).unwrap());
     }
     app.execute("view.readingPane", json!({"value": "bottom"})).unwrap();
-    let mut harness = egui_kittest::Harness::builder()
-        .with_accessibility_check(false)
-        .allow_missing_glyphs()
-        .with_size(vec2(1280.0, height))
-        .with_step_dt(1.0 / 60.0)
-        .build_ui_state(
-            |ui, app: &mut MailApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut harness = crate::testing::TestWindow::new(1280.0, height).frame_time(1.0 / 60.0).show(app);
     harness.run_steps(4);
     let _ = harness.state_mut().execute("ui.dismissReminder", json!({"all": true}));
     harness.run_steps(3);

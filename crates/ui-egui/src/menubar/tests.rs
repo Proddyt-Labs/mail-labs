@@ -330,6 +330,55 @@ fn writing_commands_belong_to_the_window_that_writes() {
     }
 }
 
+/// ⌘F is a key equivalent, which AppKit takes before the window sees it, so the menu bar has to
+/// give it to the item the window would run (#3376): Find while the window with the keyboard writes
+/// a message, Forward otherwise.
+#[test]
+fn command_f_is_finds_while_writing_and_forwards_otherwise() {
+    use serde_json::json;
+    let f = || Some(Chord::new(false, false, "F"));
+    let writing = Some([(FORWARD, None), (FIND, f())]);
+    let reading = Some([(FIND, None), (FORWARD, f())]);
+    let (mut app, selected) = sample();
+    // As the menu bar is made, before a window has the keyboard.
+    let key = |app: &MailApp, id: &str| {
+        let bar = menus(app);
+        bar.iter().flat_map(items).find(|i| matches!(&i.action, Action::Command { id: i, .. } if *i == id)).map(|i| i.chord.clone())
+    };
+    assert_eq!((key(&app, FIND), key(&app, FORWARD)), (Some(None), Some(f())));
+
+    let shown = app.session.rows().iter().find(|row| row.id != selected).unwrap().id;
+    let pops = pops(&mut app, shown);
+    let shared = |app: &MailApp, focused: Option<egui::ViewportId>, main: bool| {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let mut input = raw(main);
+        for viewport in [pops.message, pops.writing, pops.file, pops.appointment, pops.reminders] {
+            input.viewports.entry(viewport).or_default().focused = Some(focused == Some(viewport));
+        }
+        let mut found = None;
+        let _ = ctx.run_logic(&input, |ctx| found = shared_key(app, ctx));
+        found
+    };
+    // The message is written in a window of its own: only there.
+    assert_eq!(shared(&app, None, true), reading);
+    assert_eq!(shared(&app, Some(pops.writing), false), writing);
+    for viewport in [pops.message, pops.file, pops.appointment, pops.reminders] {
+        assert_eq!(shared(&app, Some(viewport), false), reading);
+    }
+    // No window has the keyboard: the items stay as they are.
+    assert_eq!(shared(&app, None, false), None);
+    // One is written in the reading pane.
+    app.execute("mail.new", json!({})).unwrap();
+    crate::windows::compose_window::settle_pane(&mut app);
+    assert_eq!(shared(&app, None, true), writing);
+    assert_eq!(shared(&app, Some(pops.message), false), reading);
+    // It isn't on screen in Calendar; one in a window of its own still is.
+    app.execute("view.calendar", json!({})).unwrap();
+    assert_eq!(shared(&app, None, true), reading);
+    assert_eq!(shared(&app, Some(pops.writing), false), writing);
+}
+
 /// While the keyboard moves between windows (the main window reports none and no other has it
 /// yet), what could act on the wrong window is greyed and the rest runs as from the main window.
 #[test]

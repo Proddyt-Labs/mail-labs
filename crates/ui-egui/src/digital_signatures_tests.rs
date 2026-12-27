@@ -52,14 +52,7 @@ fn opened() -> (Harness<'static, MailApp>, u64) {
     let server = json!({"email": "owner@example.org", "incoming": {"host": "imap.example.org"}, "outgoing": {"host": "smtp.example.org"}});
     let id = app.execute("account.add", server).unwrap()["id"].as_u64().unwrap();
     app.execute("ui.dialog", json!({"name": "digitalSignatures", "account": id})).unwrap();
-    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 900.0)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = crate::testing::TestWindow::new(1280.0, 900.0).show(app);
     h.run_steps(6);
     assert!(h.query_by_label(KEY).is_some(), "the key is listed");
     (h, id)
@@ -160,14 +153,7 @@ fn the_pin_question_ignores_input_the_control_channel_injected() {
     app.session.driver.set_auto_sync(false);
     app.services.signing = Some(host.clone());
     app.ask_for_signing_pin();
-    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 900.0)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = crate::testing::TestWindow::new(1280.0, 900.0).show(app);
     h.run_steps(4);
     assert!(pin_open(&h), "the question is asked");
     let typed = |h: &Harness<'static, MailApp>| match &h.state().dialog {
@@ -264,14 +250,7 @@ fn an_injected_cancel_leaves_the_pin_question_open() {
     app.session.driver.set_auto_sync(false);
     app.services.signing = Some(host.clone());
     app.ask_for_signing_pin();
-    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 900.0)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = crate::testing::TestWindow::new(1280.0, 900.0).show(app);
     h.run_steps(4);
     assert!(pin_open(&h));
     h.state_mut().driven = true;

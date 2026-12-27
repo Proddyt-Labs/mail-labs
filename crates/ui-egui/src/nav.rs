@@ -808,7 +808,9 @@ fn drag_edge_scroll(ui: &mut Ui) {
 fn drag_ghost(app: &MailApp, ui: &Ui) {
     let name = if let Some(drag) = egui::DragAndDrop::payload::<AccountDrag>(ui.ctx()) {
         let Some(a) = app.session.mailbox.account(drag.0) else { return };
-        if a.name.trim().is_empty() { tl!("Mailbox").to_string() } else { a.name.clone() }
+        // (As its heading names it, #454.)
+        let name = a.shown_name(ACCOUNT_NAME);
+        if name.is_empty() { tl!("Mailbox").to_string() } else { name }
     } else if let Some(drag) = egui::DragAndDrop::payload::<FolderDrag>(ui.ctx()) {
         let Some(f) = app.session.mailbox.folder(drag.id) else { return };
         folder_name(f).to_string()
@@ -1848,21 +1850,28 @@ pub(crate) fn account_label(a: &Account) -> String {
     if a.is_archive() {
         return crate::i18n::fmt(tl!("Online Archive – {address}"), &[("address", a.email.trim())]);
     }
-    if a.name.trim().is_empty() { a.email.trim().to_string() } else { a.name.trim().to_string() }
+    // (Its name as names are shown, #454.)
+    a.shown_name(ACCOUNT_NAME)
 }
 
-/// An account's name where it is shown as it was given (a window's title, the problems of a
-/// run): its name, and an online archive's [`account_label`], so that the name it is kept under
-/// is never shown (#1818).
+/// Most characters of an account's name the window shows: all that Account Settings keeps
+/// (`account.edit` takes 254), since a folder search reads the same name (the window cuts a long
+/// one to its width).
+const ACCOUNT_NAME: usize = 254;
+
+/// An account's name where it is shown by itself (a window's title, the problems of a run):
+/// [`account_label`], its name as names are shown or its address (#454), and an online
+/// archive's as Outlook names it, never the name it is kept under (#1818).
 pub(crate) fn account_title(a: &Account) -> String {
-    if a.is_archive() { account_label(a) } else { a.name.clone() }
+    account_label(a)
 }
 
 /// The account as a folder row away from the pane names it: [`account_label`], and its address
 /// too when the owner named it, so that two mailboxes are told apart.
 pub(crate) fn account_name(a: &Account) -> String {
     let label = account_label(a);
-    let email = a.email.trim();
+    // (The address as the label shows it for an account without a name, so that it isn't said twice.)
+    let email = mailcraft_model::Address::new("", a.email.as_str()).shown_name(ACCOUNT_NAME);
     // (An archive's label has its address in it already.)
     if email.is_empty() || email == label || a.is_archive() { label } else { format!("{label} ({email})") }
 }
@@ -1872,8 +1881,9 @@ pub(crate) fn account_name(a: &Account) -> String {
 /// mailbox it is in, so that its Inbox is never taken for the owner's (#70).
 pub(crate) fn folder_label(mb: &Mailbox, f: &Folder) -> String {
     let Some(a) = mb.account(f.account).filter(|a| a.is_shared()) else { return folder_name(f).to_string() };
-    let mailbox = if a.name.trim().is_empty() { a.email.trim() } else { a.name.trim() };
-    crate::i18n::fmt(tl!("{folder} - {mailbox}"), &[("folder", folder_name(f)), ("mailbox", mailbox)])
+    // (The mailbox as names are shown, #454.)
+    let mailbox = a.shown_name(ACCOUNT_NAME);
+    crate::i18n::fmt(tl!("{folder} - {mailbox}"), &[("folder", folder_name(f)), ("mailbox", &mailbox)])
 }
 
 /// A folder's name on a row of a search of every mailbox (#195): [`folder_label`], and for a
@@ -1888,13 +1898,7 @@ pub(crate) fn result_folder_label(mb: &Mailbox, f: &Folder) -> String {
         Some(a) if !shared && twin() => {
             // (An online archive by the name the interface gives it, never the one it is kept
             // under, #1834 review.)
-            let account = if a.is_archive() {
-                account_label(a)
-            } else if a.name.trim().is_empty() {
-                a.email.trim().to_owned()
-            } else {
-                a.name.trim().to_owned()
-            };
+            let account = account_label(a);
             crate::i18n::fmt(tl!("{folder} - {mailbox}"), &[("folder", folder_name(f)), ("mailbox", &account)])
         }
         _ => folder_label(mb, f),
@@ -1926,7 +1930,9 @@ pub(crate) fn heading_name(app: &MailApp, a: &mailcraft_model::Account) -> Strin
     if a.is_archive() {
         return account_label(a);
     }
-    if app.shared_refused.contains_key(&a.id) { crate::i18n::fmt(tl!("{account} · No access"), &[("account", &a.name)]) } else { a.name.clone() }
+    // (Its name as names are shown, #454: the address when the name shows nothing.)
+    let name = a.shown_name(ACCOUNT_NAME);
+    if app.shared_refused.contains_key(&a.id) { crate::i18n::fmt(tl!("{account} · No access"), &[("account", &name)]) } else { name }
 }
 
 #[cfg(test)]

@@ -571,6 +571,7 @@ pub(crate) fn status(app: &MailApp, a: &Account) -> Option<String> {
             tl!("The address doesn't lead to calendars or contacts. Check it in Change….")
         }
         Some(DavProblem::ServerErrors) => tl!("The server answered some requests with errors. MailCraft asks again later."),
+        Some(DavProblem::CutShort) => tl!("The server gives only part of a calendar or an address book at a time: some of it is missing here."),
         Some(DavProblem::Full) => tl!("The mailbox holds as much from this server as it may."),
         Some(DavProblem::None | DavProblem::Limits) | None => {
             // (Address books only where they are read: an Exchange server's account has its contacts there.)

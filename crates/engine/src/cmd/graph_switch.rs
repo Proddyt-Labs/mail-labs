@@ -74,7 +74,7 @@ fn graph_switch(s: &mut Session, v: &Value) -> CmdResult {
     };
     let a = s.mailbox.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if !a.on_imap_with_microsoft() {
-        return Err(failed!("{name} isn't a Microsoft account kept in step by IMAP", name = a.name));
+        return Err(failed!("{name} isn't a Microsoft account kept in step by IMAP", name = a.shown_name(120)));
     }
     // `switchWithout`: the owner chose to switch without what still waits for an IMAP server
     // that can't be reached (it is in the backup).
@@ -242,7 +242,7 @@ fn on_imap(m: &Message) -> bool {
 pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
     let a = s.mailbox.account(account).cloned().ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if !a.on_imap_with_microsoft() {
-        return Err(failed!("{name} isn't a Microsoft account kept in step by IMAP", name = a.name));
+        return Err(failed!("{name} isn't a Microsoft account kept in step by IMAP", name = a.shown_name(120)));
     }
     let now = u64::try_from(s.now()).unwrap_or_default();
     let mb = &mut s.mailbox;

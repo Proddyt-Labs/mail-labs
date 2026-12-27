@@ -433,14 +433,7 @@ fn a_script_selecting_leaves_the_owners_message_alone() {
 // In the window.
 
 fn window(a: MailApp) -> Harness<'static, MailApp> {
-    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        a,
-    );
+    let mut h = crate::testing::TestWindow::new(1400.0, 900.0).show(a);
     h.run_steps(4);
     h
 }

@@ -885,7 +885,9 @@ pub(crate) fn rule_from_message(s: &Session, v: &Value) -> Result<(Rule, Id), Cm
     if m.from.email.trim().is_empty() {
         return Err(fail("the sender has no address to match"));
     }
-    let name = format!("{} to {target}", m.from.display());
+    // (The sender as names are shown, #454, and the whole as a rule's name is kept, as
+    // `rules.add` keeps one: a server's copy of it reads the same.)
+    let name = mailcraft_model::clean_name(&format!("{} to {target}", m.from.shown_name(mailcraft_model::MAX_NAME))).unwrap_or_default();
     let email = m.from.email.trim();
     // (Looked for whole, as `rules.add` takes a word: one cut short is found in more mail.)
     let from = if by_address(email) {
@@ -896,7 +898,7 @@ pub(crate) fn rule_from_message(s: &Session, v: &Value) -> Result<(Rule, Id), Cm
         return Err(failed!("the sender's address is longer than a rule looks for ({n} characters)", n = MAX_WORD));
     };
     let mut rule = Rule {
-        name: name.chars().take(mailcraft_model::MAX_NAME).collect(),
+        name,
         enabled: true,
         conditions: vec![from],
         actions: vec![Action::MoveTo(folder)],

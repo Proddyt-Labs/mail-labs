@@ -124,6 +124,37 @@ fn hostile_names_stay_on_one_line() {
     assert_eq!(one_line(&"x".repeat(1_000_000), 10), format!("{}…", "x".repeat(9)));
     assert_eq!(one_line("  a\r\nb\u{7}  ", 100), "a b");
     assert_eq!(one_line("\n\n", 100), "");
+    // A display name that shows nothing gives way to the company, which the second line and the
+    // card's then don't say again (#454).
+    let hidden = Contact {
+        display_name: "\u{200b}".into(),
+        company: "Harbor Books".into(),
+        emails: vec![Labeled::new("work", "hello@harborbooks.example")],
+        ..Default::default()
+    };
+    assert_eq!(
+        (shown_name(&hidden).as_str(), subtitle(&hidden).as_str(), role_line(&hidden).as_str()),
+        ("Harbor Books", "hello@harborbooks.example", "")
+    );
+    // So with a company or an address that the name shows otherwise than it is kept.
+    for company in ["Harbor  Books", "Harbor\u{200b} Books"] {
+        let org = Contact { company: company.into(), emails: hidden.emails.clone(), ..Default::default() };
+        assert_eq!((shown_name(&org).as_str(), subtitle(&org).as_str(), role_line(&org).as_str()), ("Harbor Books", "hello@harborbooks.example", ""));
+    }
+    let bare = Contact { emails: vec![Labeled::new("", "ann@example.org\u{200b}")], ..Default::default() };
+    assert_eq!((shown_name(&bare).as_str(), subtitle(&bare).as_str(), avatar_address(&bare).initials().as_str()), ("ann@example.org", "", "A"));
+    // A company or a title that shows nothing leaves no "·" behind.
+    let blank = Contact {
+        display_name: "Ann".into(),
+        company: "\u{200b}".into(),
+        title: "\u{200b}".into(),
+        department: "Orders".into(),
+        emails: vec![Labeled::new("", "ann@example.org")],
+        ..Default::default()
+    };
+    assert_eq!((subtitle(&blank).as_str(), role_line(&blank).as_str()), ("ann@example.org", "Orders"));
+    let first = Contact { display_name: "\u{202e}".into(), first: "Ada".into(), ..Default::default() };
+    assert_eq!(shown_name(&first), "Ada");
     let long = Contact { display_name: "n".repeat(100_000), company: "c".repeat(100_000), title: "t".repeat(100_000), ..Default::default() };
     assert!(shown_name(&long).chars().count() <= 200 && subtitle(&long).chars().count() <= 300 && role_line(&long).chars().count() <= 400);
 }

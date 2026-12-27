@@ -335,8 +335,9 @@ impl Mailbox {
             return 0;
         }
         let Some(from) = self.written_in() else {
-            // (A name nobody knows is left: a program that knows it can still read the times.)
-            if self.zone.is_empty() {
+            // (A name nobody knows is left while there are times: a program that knows it can still
+            // read them.)
+            if self.zone.is_empty() || !self.has_times() {
                 self.zone = to.id();
             }
             return 0;

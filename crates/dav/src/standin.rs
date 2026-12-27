@@ -46,6 +46,9 @@ pub struct Quirks {
     pub sogo_plain_in_home: bool,
     /// A sync answers at most this many changes, then `507` for the collection.
     pub page_size: Option<usize>,
+    /// A listing (`PROPFIND` Depth 1 of a collection, `calendar-query`) names at most this many
+    /// members, then `507` for the collection (RFC 4791 §7.8: `number-of-matches-within-limits`).
+    pub listing_size: Option<usize>,
     /// Every sync token but the empty one is unknown (`valid-sync-token`).
     pub token_expiry: bool,
     /// The 401 has no `DAV` header: a web front that is not a DAV server.
@@ -539,11 +542,20 @@ fn propfind(s: &mut State, layout: &Layout, request: &HttpRequest, path: &str) -
             Res::Root => vec![Res::Principal],
             _ => Vec::new(),
         };
-        for child in &children {
+        let limit = s.quirks.listing_size.filter(|_| matches!(res, Res::Coll(_))).unwrap_or(children.len());
+        for child in children.iter().take(limit) {
             out.push_str(&response_for(s, layout, child, &want));
+        }
+        if children.len() > limit {
+            out.push_str(&cut_short(s, layout, &res));
         }
     }
     multistatus(&out, "")
+}
+
+/// What an answer that is cut short ends with: `507` for the collection asked.
+fn cut_short(s: &State, layout: &Layout, res: &Res) -> String {
+    format!("<d:response><d:href>{}</d:href><d:status>{}</d:status></d:response>", escape(&href_for(s, &path_of(layout, res))), status_line(507))
 }
 
 fn hrefs_of(body: &Node) -> Vec<String> {
@@ -703,7 +715,8 @@ fn report_inner(s: &State, layout: &Layout, request: &HttpRequest, path: &str, v
         let bounds = match range {
             None => None,
             Some(r) => {
-                let a = r.attribute("start").and_then(utc);
+                // (Without a start: from the first there is.)
+                let a = r.attribute("start").or(r.attribute("end").map(|_| "00010101T000000Z")).and_then(utc);
                 let b = r.attribute("end").map(utc);
                 match (a, b) {
                     (Some(a), None) => Some((a, None)),
@@ -715,13 +728,19 @@ fn report_inner(s: &State, layout: &Layout, request: &HttpRequest, path: &str, v
                 }
             }
         };
+        let (mut named, limit) = (0usize, s.quirks.listing_size.unwrap_or(usize::MAX));
         for (n, m) in coll.members.iter().filter(|_| depth == "1" && events) {
             let fits = match (inner.is_some(), bounds) {
                 (true, Some((a, b))) => overlaps(&m.body, a, b),
                 (true, None) => has_event(&m.body),
                 (false, _) => true,
             };
+            if fits && named >= limit {
+                out.push_str(&cut_short(s, layout, &Res::Coll(coll)));
+                break;
+            }
             if fits {
+                named += 1;
                 out.push_str(&response_for(s, layout, &Res::Member(coll, n, m), &want));
             }
         }
@@ -790,11 +809,7 @@ fn sync(s: &State, layout: &Layout, coll: &Coll, body: &Node, want: &[(String, S
         }
     }
     if truncated {
-        out.push_str(&format!(
-            "<d:response><d:href>{}</d:href><d:status>{}</d:status></d:response>",
-            escape(&href_for(s, &path_of(layout, &Res::Coll(coll)))),
-            status_line(507)
-        ));
+        out.push_str(&cut_short(s, layout, &Res::Coll(coll)));
     }
     multistatus(&out, &format!("<d:sync-token>{}</d:sync-token>", token(end)))
 }

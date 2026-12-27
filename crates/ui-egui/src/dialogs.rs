@@ -734,12 +734,12 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
             if mailcraft_engine::cmd::contacts_remote::read_only(mb, c) {
                 return None;
             }
-            let name = c.name();
-            let name = name.trim();
+            // (Its name as names are shown, #454.)
+            let name = c.shown_name(80);
             let what = if name.is_empty() {
                 tl!("This contact will be permanently deleted.").to_string()
             } else {
-                crate::i18n::fmt(tl!("\"{name}\" will be permanently deleted."), &[("name", name)])
+                crate::i18n::fmt(tl!("\"{name}\" will be permanently deleted."), &[("name", &name)])
             };
             question(tl!("Delete Contact"), format!("{what} {}", tl!("Contacts don't go to Deleted Items.")), tl!("Delete"))
         }
@@ -911,12 +911,12 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
             let named = params.get("account").and_then(Value::as_u64).and_then(|id| mb.account(id));
             let account = named
                 .or_else(|| mb.accounts.iter().find(|a| a.oauth.as_ref().is_some_and(|o| o.provider == mailcraft_model::OAuthProvider::Microsoft)))?;
-            let whose = if account.email.trim().is_empty() { account.name.as_str() } else { account.email.as_str() };
+            let whose = if account.email.trim().is_empty() { account.shown_name(200) } else { account.email.clone() };
             let text = crate::i18n::fmt(
                 tl!(
                     "MailCraft will make one appointment called \"MailCraft connection check\" in the calendar of {account}, a year from today. It reads it back, changes its time twice (the second time said in this computer's time zone), reads it back each time, and deletes it again. Nothing else in your calendar is read or changed, nobody is invited or written to, and no reminder is set. Afterwards you see what the server answered at each step, and whether what was sent is what the server has."
                 ),
-                &[("account", whose)],
+                &[("account", &whose)],
             );
             question(tl!("Check Calendar Connection"), text, tl!("Check Now"))
         }
@@ -2134,7 +2134,7 @@ fn calendar_question(app: &MailApp, id: &str, params: &Value) -> Option<Question
     if !e.origin.guest {
         return None;
     }
-    let organizer = e.organizer.as_ref().map(|who| who.display().trim().chars().take(80).collect::<String>()).filter(|who| !who.is_empty());
+    let organizer = e.organizer.as_ref().map(|who| who.shown_name(80)).filter(|who| !who.is_empty());
     let who = organizer.unwrap_or_else(|| tl!("Somebody else").to_string());
     let lead = crate::i18n::fmt(tl!("{name} organizes this meeting; you are invited to it."), &[("name", &who)]);
     match id {
@@ -2484,6 +2484,30 @@ pub(crate) fn window(ctx: &egui::Context, title: &str, width: f32, add: impl FnO
 /// [`window`] under an id of its own, with or without the close button (without it the answer is
 /// always `true`).
 pub(crate) fn window_in(ctx: &egui::Context, id: egui::Id, closable: bool, title: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+    window_put(ctx, id, closable, title, width, |window| window.anchor(Align2::CENTER_CENTER, vec2(0.0, -40.0)), add)
+}
+
+/// [`window`] with its top left corner where `at` says, asked each frame with the window's size (no
+/// height in the first frame, which egui draws unseen to measure it).
+pub(crate) fn window_at(ctx: &egui::Context, title: &str, width: f32, at: impl FnOnce(egui::Vec2) -> egui::Pos2, add: impl FnOnce(&mut Ui)) -> bool {
+    let id = egui::Id::unique("dialog");
+    let size = ctx.memory(|m| m.area_rect(id)).map_or(vec2(width, 0.0), |r| r.size());
+    let at = at(size);
+    // (Not one to drag: egui 0.37 takes a place for a window dragged by its title bar in the first
+    // frame only, and leaves it there. The centred ones aren't dragged either.)
+    window_put(ctx, id, true, title, width, |window| window.movable(false).current_pos(at), add)
+}
+
+/// The frame of [`window_in`] and [`window_at`], put in its place by `put`.
+fn window_put(
+    ctx: &egui::Context,
+    id: egui::Id,
+    closable: bool,
+    title: &str,
+    width: f32,
+    put: impl for<'w> FnOnce(egui::Window<'w>) -> egui::Window<'w>,
+    add: impl FnOnce(&mut Ui),
+) -> bool {
     let mut open = true;
     // A click on the scrim lifts it to the top of its order, over the dialog, where it would take
     // every click after (Escape alone still answered): the dialog goes back above it each frame.
@@ -2492,10 +2516,10 @@ pub(crate) fn window_in(ctx: &egui::Context, id: egui::Id, closable: bool, title
         .id(id)
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, -40.0))
         .default_width(width)
         .min_width(width)
         .max_width(width);
+    let window = put(window);
     let window = if closable { window.open(&mut open) } else { window };
     window.show(ctx, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -3502,7 +3526,10 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
         Dialog::FindReplace(dialog) => {
             let mut done = false;
             let title = if dialog.replace { tl!("Replace") } else { tl!("Find") };
-            let open = window(ctx, title, crate::find_replace::WIDTH, |ui| done = dialog.show(app, ui, enter));
+            // Off the text it found (#3376).
+            let (found, pane) = (dialog.found_rect(app, ctx), crate::compose::editor::shown_body(app, ctx));
+            let at = dialog.stand(ctx, found, pane);
+            let open = window_at(ctx, title, crate::find_replace::WIDTH, at, |ui| done = dialog.show(app, ui, enter));
             close |= !open || done;
             // The keyboard goes back to the text.
             if close {

@@ -269,21 +269,12 @@ fn the_default_language_applies_until_the_message_chooses() {
 
 #[test]
 fn as_you_type_the_dictionary_and_ignore_all_drive_the_squiggles() {
-    use egui::vec2;
-
     let mut window = app();
     window.autosave = false;
     window.execute("ui.spelling", json!({"language": "it-IT", "ignoreUppercase": false, "ignoreNumbers": false})).unwrap();
     window.execute("mail.new", json!({})).unwrap();
     window.execute("compose.set", json!({"body": "sopratutto funziona."})).unwrap();
-    let mut harness =
-        egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(vec2(900.0, 600.0)).build_ui_state(
-            |ui, window: &mut MailApp| {
-                window.logic(ui.ctx());
-                window.ui(ui);
-            },
-            window,
-        );
+    let mut harness = crate::testing::TestWindow::new(900.0, 600.0).show(window);
     harness.run_steps(4);
     let ctx = harness.ctx.clone();
     // The counter is the last frame only. Once the paragraph is cached, later frames paint the

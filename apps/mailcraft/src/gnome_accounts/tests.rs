@@ -3,17 +3,17 @@
 //! Synthetic metadata and D-Bus services: no session accounts or provider credentials.
 
 use super::*;
-use zbus::zvariant::{OwnedObjectPath, Str};
+use zbus::{OwnedObjectPath, Str};
 
-fn string(value: &str) -> OwnedValue {
-    OwnedValue::from(Str::from(value))
+fn string(value: &str) -> OwnedVariant {
+    OwnedVariant::from(Str::from(value))
 }
 
 fn fixture(provider: &str, email: &str) -> zbus::fdo::ManagedObjects {
     let account = HashMap::from([
         ("ProviderType".into(), string(provider)),
         ("ProviderName".into(), string("Example provider")),
-        ("MailDisabled".into(), OwnedValue::from(false)),
+        ("MailDisabled".into(), OwnedVariant::from(false)),
     ]);
     let mail = HashMap::from([("EmailAddress".into(), string(email)), ("Name".into(), string("Example Owner"))]);
     HashMap::from([(
@@ -44,7 +44,7 @@ fn public_metadata_maps_supported_providers_and_keeps_unknown_ones_visible() {
 fn disabled_mail_is_respected_even_while_the_mail_interface_is_still_present() {
     let mut objects = fixture("google", "owner@example.org");
     for interfaces in objects.values_mut() {
-        interfaces.get_mut(ACCOUNT).unwrap().insert("MailDisabled".into(), OwnedValue::from(true));
+        interfaces.get_mut(ACCOUNT).unwrap().insert("MailDisabled".into(), OwnedVariant::from(true));
     }
     assert!(parse(objects).unwrap().is_empty());
 }
@@ -60,7 +60,7 @@ fn calendar_only_accounts_and_malformed_properties_are_not_imported() {
     }
     let mut objects = fixture("google", "owner@example.org");
     for interfaces in objects.values_mut() {
-        interfaces.get_mut(MAIL).unwrap().insert("EmailAddress".into(), OwnedValue::from(42u32));
+        interfaces.get_mut(MAIL).unwrap().insert("EmailAddress".into(), OwnedVariant::from(42u32));
     }
     assert!(parse(objects).unwrap().is_empty());
 }
@@ -134,7 +134,7 @@ fn linked_fixture(provider: &str, oauth: bool) -> zbus::fdo::ManagedObjects {
         interfaces.get_mut(ACCOUNT).unwrap().insert("Id".into(), string("account_1"));
         let mail = interfaces.get_mut(MAIL).unwrap();
         for key in ["ImapSupported", "SmtpSupported", "ImapUseSsl", "SmtpUseTls", "SmtpUseAuth"] {
-            mail.insert(key.into(), OwnedValue::from(true));
+            mail.insert(key.into(), OwnedVariant::from(true));
         }
         mail.insert(
             "ImapHost".into(),
@@ -158,7 +158,7 @@ fn linked_fixture(provider: &str, oauth: bool) -> zbus::fdo::ManagedObjects {
         );
         mail.insert("ImapUserName".into(), string("incoming@example.org"));
         mail.insert("SmtpUserName".into(), string("outgoing@example.org"));
-        mail.insert(if oauth { "SmtpAuthXoauth2" } else { "SmtpAuthPlain" }.into(), OwnedValue::from(true));
+        mail.insert(if oauth { "SmtpAuthXoauth2" } else { "SmtpAuthPlain" }.into(), OwnedVariant::from(true));
         interfaces.insert(if oauth { OAUTH } else { PASSWORD }.try_into().unwrap(), HashMap::new());
     }
     objects
@@ -180,14 +180,14 @@ fn linked_configuration_requires_secure_password_based_mail() {
     for key in ["ImapSupported", "SmtpSupported", "ImapUseSsl", "SmtpUseTls", "SmtpUseAuth", "SmtpAuthPlain"] {
         let mut objects = linked_fixture("imap_smtp", false);
         for interfaces in objects.values_mut() {
-            interfaces.get_mut(MAIL).unwrap().insert(key.into(), OwnedValue::from(false));
+            interfaces.get_mut(MAIL).unwrap().insert(key.into(), OwnedVariant::from(false));
         }
         assert!(parse(objects).unwrap()[0].linked.is_none(), "{key}");
     }
     for key in ["ImapAcceptSslErrors", "SmtpAcceptSslErrors"] {
         let mut objects = linked_fixture("imap_smtp", false);
         for interfaces in objects.values_mut() {
-            interfaces.get_mut(MAIL).unwrap().insert(key.into(), OwnedValue::from(true));
+            interfaces.get_mut(MAIL).unwrap().insert(key.into(), OwnedVariant::from(true));
         }
         assert!(parse(objects).unwrap()[0].linked.is_none());
     }
@@ -224,7 +224,7 @@ impl LinkedFixture {
         let mut objects = linked_fixture(if self.oauth { "google" } else { "imap_smtp" }, self.oauth);
         if !self.enabled.load(Ordering::Relaxed) {
             for interfaces in objects.values_mut() {
-                interfaces.get_mut(ACCOUNT).unwrap().insert("MailDisabled".into(), OwnedValue::from(true));
+                interfaces.get_mut(ACCOUNT).unwrap().insert("MailDisabled".into(), OwnedVariant::from(true));
             }
         }
         objects
@@ -384,24 +384,16 @@ fn serve_metadata(
     allowed: std::sync::Arc<AtomicBool>,
     smtp_state: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     token: &'static str,
-) -> zbus::blocking::Connection {
+) -> zbus::Connection {
     let oauth = metadata.oauth;
     let properties = metadata.objects().into_values().next().unwrap().remove(MAIL).unwrap();
     let path = "/org/gnome/OnlineAccounts/Accounts/account_1";
-    let builder = zbus::blocking::connection::Builder::session()
-        .unwrap()
+    let builder = zbus::connection::Builder::session()
         .name(SERVICE)
-        .unwrap()
         .serve_at(path, Credentials { metadata, calls: calls.clone(), allowed })
-        .unwrap()
-        .serve_at(path, MailMetadata { properties })
-        .unwrap();
-    let builder = if oauth {
-        builder.serve_at(path, AccessToken { token, calls }).unwrap()
-    } else {
-        builder.serve_at(path, Passwords { calls, smtp_state }).unwrap()
-    };
-    builder.build().unwrap()
+        .serve_at(path, MailMetadata { properties });
+    let builder = if oauth { builder.serve_at(path, AccessToken { token, calls }) } else { builder.serve_at(path, Passwords { calls, smtp_state }) };
+    block_on(builder.build()).unwrap()
 }
 
 static PRIVATE_BUS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -504,7 +496,7 @@ fn private_bus_linked_credentials_refresh_without_local_login_or_storage() {
         smtp_state.clone(),
         "synthetic-mail-token",
     );
-    let bus = zbus::blocking::connection::Builder::session().unwrap().method_timeout(Duration::from_secs(2)).build().unwrap();
+    let bus = block_on(zbus::connection::Builder::session().method_timeout(Duration::from_secs(2)).build()).unwrap();
     let accounts = read(&bus).unwrap();
     let mut request = SyncRequest { account: accounts[0].linked.clone().unwrap(), outbox: vec![Default::default()], ..Default::default() };
     request.account.display_name = "Local sender".into();

@@ -100,6 +100,16 @@ fn a_contacts_server_in_trouble_holds_up_its_own_reads_alone_and_is_said_once() 
     assert_eq!(jobs.lock().unwrap().last(), Some(&true));
 }
 
+/// The account is named as names are shown (#454): one line, without what shows nothing.
+#[test]
+fn a_contacts_server_in_trouble_names_its_account_as_names_are_shown() {
+    let (mut a, id, _) = app(CONTACTS, DavProblem::ServerErrors);
+    a.session.mailbox.account_mut(id).unwrap().name = "Home\n\u{200b}Mail".into();
+    turn(&mut a);
+    let said = a.status_msg.as_ref().map(|(text, _)| text.clone()).unwrap_or_default();
+    assert!(said.starts_with("The contacts server of Home Mail answered with errors"), "{said}");
+}
+
 #[test]
 fn a_refused_password_isnt_sent_again_to_the_same_server_by_either_turn() {
     let (mut a, _, jobs) = app(CALENDARS, DavProblem::WrongPassword);

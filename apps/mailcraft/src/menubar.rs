@@ -17,7 +17,7 @@ use mailcraft_ui_egui::MailApp;
 use mailcraft_ui_egui::i18n::{self, Lang};
 use mailcraft_ui_egui::menubar::{self, Action, Chord, Entry, Item};
 use muda::accelerator::{Accelerator, Code, Modifiers};
-use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use muda::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 
 /// An item's id is this and its place in [`MenuBar::items`].
 const ID_PREFIX: &str = "mailcraft.menu.";
@@ -59,8 +59,8 @@ const DIGITS: [Code; 10] =
 pub struct MenuBar {
     /// The installed menu: muda's items must outlive the native menu that shows them.
     _menu: Menu,
-    /// Every item that runs something, with what it runs and whether it was last shown enabled.
-    items: Vec<(MenuItem, Action, bool)>,
+    /// Every item that runs something.
+    items: Vec<Native>,
     events: Receiver<String>,
     lang: Lang,
 }
@@ -104,7 +104,7 @@ impl MenuBar {
             }
         }
         for id in self.events.try_iter().take(PER_FRAME) {
-            let action = id.strip_prefix(ID_PREFIX).and_then(|n| n.parse::<usize>().ok()).and_then(|n| self.items.get(n)).map(|(_, a, _)| a.clone());
+            let action = id.strip_prefix(ID_PREFIX).and_then(|n| n.parse::<usize>().ok()).and_then(|n| self.items.get(n)).map(|n| n.action.clone());
             let Some(action) = action else { continue };
             if let Some(action) = menubar::for_focus(app, ctx, &action)
                 && menubar::enabled(app, &action)
@@ -113,13 +113,51 @@ impl MenuBar {
                 ctx.request_repaint();
             }
         }
-        for (item, action, shown) in &mut self.items {
-            let on = menubar::for_focus(app, ctx, action).is_some_and(|action| menubar::enabled(app, &action));
-            if on != *shown {
-                item.set_enabled(on);
-                *shown = on;
+        for (id, chord) in menubar::shared_key(app, ctx).into_iter().flatten() {
+            for shown in self.items.iter_mut().filter(|n| matches!(&n.action, Action::Command { id: i, .. } if *i == id)) {
+                shown.rekey(chord.clone());
             }
         }
+        for shown in &mut self.items {
+            let on = menubar::for_focus(app, ctx, &shown.action).is_some_and(|action| menubar::enabled(app, &action));
+            if on != shown.on {
+                shown.item.set_enabled(on);
+                shown.on = on;
+            }
+        }
+    }
+}
+
+/// A native item, what it runs, and how it was last shown.
+struct Native {
+    item: MenuItem,
+    action: Action,
+    label: String,
+    on: bool,
+    chord: Option<Chord>,
+    /// The menu it stands in.
+    menu: Submenu,
+}
+
+impl Native {
+    fn item(id: MenuId, label: &str, on: bool, chord: Option<&Chord>) -> MenuItem {
+        MenuItem::with_id(id, escape(label), on, chord.and_then(accelerator))
+    }
+
+    /// Give the item another key, or none. It is made anew in its place, with the id it had: on
+    /// macOS muda leaves the key of an item asked to have none.
+    fn rekey(&mut self, chord: Option<Chord>) {
+        if self.chord == chord {
+            return;
+        }
+        let Some(at) = self.menu.items().iter().position(|i| i.id() == self.item.id()) else { return };
+        let item = Native::item(self.item.id().clone(), &self.label, self.on, chord.as_ref());
+        // (Out first: muda finds the item to take out by its id, which the new one has too.)
+        if let Err(e) = self.menu.remove(&self.item).and_then(|()| self.menu.insert(&item, at)) {
+            log::warn!("the menu bar's key for {} couldn't be changed: {e}", self.label);
+        }
+        self.item = item;
+        self.chord = chord;
     }
 }
 
@@ -131,7 +169,7 @@ fn clipboard_text() -> String {
 /// A menu bar that was made, not yet the application's.
 struct Built {
     menu: Menu,
-    items: Vec<(MenuItem, Action, bool)>,
+    items: Vec<Native>,
     /// The system's Window and Help menus, told to AppKit once the bar is in place.
     window: Option<Submenu>,
     help: Option<Submenu>,
@@ -165,7 +203,7 @@ impl Built {
 
 fn build(app: &MailApp) -> Result<Built, Box<dyn std::error::Error + Send + Sync>> {
     let words = menubar::app_text();
-    let mut items: Vec<(MenuItem, Action, bool)> = Vec::new();
+    let mut items: Vec<Native> = Vec::new();
     let menu = Menu::new();
     let (mut window_menu, mut help_menu) = (None, None);
 
@@ -174,7 +212,7 @@ fn build(app: &MailApp) -> Result<Built, Box<dyn std::error::Error + Send + Sync
     app_menu.append(&PredefinedMenuItem::about(Some(&words.about), None))?;
     app_menu.append(&PredefinedMenuItem::separator())?;
     for it in menubar::app_items() {
-        app_menu.append(&native(app, &it, &mut items))?;
+        app_menu.append(&native(app, &it, &app_menu, &mut items))?;
     }
     app_menu.append_items(&[
         &PredefinedMenuItem::separator(),
@@ -202,7 +240,7 @@ fn build(app: &MailApp) -> Result<Built, Box<dyn std::error::Error + Send + Sync
         for entry in &block.entries {
             match entry {
                 Entry::Separator => sub.append(&PredefinedMenuItem::separator())?,
-                Entry::Item(it) => sub.append(&native(app, it, &mut items))?,
+                Entry::Item(it) => sub.append(&native(app, it, &sub, &mut items))?,
             }
         }
         menu.append(&sub)?;
@@ -213,11 +251,11 @@ fn build(app: &MailApp) -> Result<Built, Box<dyn std::error::Error + Send + Sync
     Ok(Built { menu, items, window: window_menu, help: help_menu })
 }
 
-/// A native item for `it`, remembered in `items` under the id it carries.
-fn native(app: &MailApp, it: &Item, items: &mut Vec<(MenuItem, Action, bool)>) -> MenuItem {
+/// A native item for `it`, to go in `menu`, remembered in `items` under the id it carries.
+fn native(app: &MailApp, it: &Item, menu: &Submenu, items: &mut Vec<Native>) -> MenuItem {
     let on = menubar::enabled(app, &it.action);
-    let item = MenuItem::with_id(format!("{ID_PREFIX}{}", items.len()), escape(&it.label), on, it.chord.as_ref().and_then(accelerator));
-    items.push((item.clone(), it.action.clone(), on));
+    let item = Native::item(MenuId::new(format!("{ID_PREFIX}{}", items.len())), &it.label, on, it.chord.as_ref());
+    items.push(Native { item: item.clone(), action: it.action.clone(), label: it.label.clone(), on, chord: it.chord.clone(), menu: menu.clone() });
     item
 }
 

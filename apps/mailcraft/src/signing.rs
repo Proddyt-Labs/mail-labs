@@ -195,9 +195,14 @@ pub(crate) fn held_piece(account: Id, email: String, unsigned: Vec<Unsigned>) ->
 }
 
 /// Sign the Outbox messages of an IMAP or a Graph run that are to be signed; those that can't be
-/// are taken out of the run and said.
-pub(crate) fn sign_outbox(outbox: &mut Vec<Message>) -> Vec<Unsigned> {
-    sign_outbox_with(outbox, &|m| sign(&host(), m, now()), &|| false)
+/// are taken out of the run and said. Once `stopped`, no more is signed ([`sign_outbox_with`]).
+pub(crate) fn sign_outbox(outbox: &mut Vec<Message>, stopped: &dyn Fn() -> bool) -> Vec<Unsigned> {
+    sign_outbox_with(outbox, &|m| sign(&host(), m, now()), stopped)
+}
+
+/// Whether `m` goes only once the owner's key has signed it, or Encrypted.
+fn to_be_made(m: &Message) -> bool {
+    m.sign_with.is_some() || m.encrypt_with.is_some()
 }
 
 /// Sign the messages a Graph or an Exchange run sends as their own bytes; one that can't be is
@@ -209,7 +214,9 @@ pub(crate) fn sign_sends(sends: &mut Vec<SendUp>, stopped: &dyn Fn() -> bool) ->
 
 /// Sign each message of `outbox` that is to be signed with `sign`; one that can't be is taken out
 /// and said. Once `stopped` (the owner stopped the run), no more is signed: a message still to be
-/// signed is taken out of the run unsaid, and waits in the Outbox as it was, for the next run.
+/// signed is taken out of the run unsaid, and waits in the Outbox as it was, for the next run. So
+/// is one signed already: the system's question about its key may have been open when the owner
+/// stopped the run, and an answer to it doesn't take the Stop back (CodeRabbit on #3222).
 pub(crate) fn sign_outbox_with(
     outbox: &mut Vec<Message>,
     sign: &dyn Fn(&mut Message) -> Result<(), Refused>,
@@ -217,7 +224,7 @@ pub(crate) fn sign_outbox_with(
 ) -> Vec<Unsigned> {
     let mut unsigned = Vec::new();
     outbox.retain_mut(|m| {
-        if (m.sign_with.is_some() || m.encrypt_with.is_some()) && stopped() {
+        if to_be_made(m) && stopped() {
             return false;
         }
         match sign(m) {
@@ -228,6 +235,9 @@ pub(crate) fn sign_outbox_with(
             }
         }
     });
+    if stopped() {
+        outbox.retain(|m| !to_be_made(m));
+    }
     unsigned
 }
 
@@ -240,7 +250,7 @@ pub(crate) fn sign_sends_with(
     let mut unsigned = Vec::new();
     sends.retain_mut(|send| {
         let Some(m) = send.mime.as_deref_mut() else { return true };
-        if (m.sign_with.is_some() || m.encrypt_with.is_some()) && stopped() {
+        if to_be_made(m) && stopped() {
             return false;
         }
         match sign(m) {
@@ -251,6 +261,9 @@ pub(crate) fn sign_sends_with(
             }
         }
     });
+    if stopped() {
+        sends.retain(|send| !send.mime.as_deref().is_some_and(to_be_made));
+    }
     unsigned
 }
 
@@ -445,14 +458,23 @@ fn smime(host: &Host, entity: &[u8], key: &SigningKey, now: i64) -> Result<(Vec<
         scheme: cms_scheme,
         signing_time: now,
     };
-    let signature = mailcraft_smime::sign(&request, |digest| sign_digest(host, found, scheme, algorithm, digest)).map_err(|e| match e {
+    let signature = mailcraft_smime::sign(&request, |digest| sign_digest(host, found, scheme, algorithm, digest)).map_err(not_signed)?;
+    Ok((signature, cms_digest.micalg()))
+}
+
+/// Why a certificate's key didn't sign, in words: what the owner can do about it, or that they
+/// closed the system's question or didn't answer it. A message held for that waits for Send Again like any
+/// other, so that the question isn't asked again at every run.
+pub(crate) fn not_signed(error: mailcraft_smime::SignError<KeyHolderError>) -> String {
+    match error {
         mailcraft_smime::SignError::Holder(KeyHolderError::PinNeeded(token)) => {
             let name = if token.label.is_empty() { token.serial } else { token.label };
             format!("the smartcard {name} needs its PIN: type it when MailCraft asks, then Send Again")
         }
+        mailcraft_smime::SignError::Holder(KeyHolderError::Cancelled) => "the question about its key was cancelled".to_string(),
+        mailcraft_smime::SignError::Holder(KeyHolderError::NotAnswered) => "the question about its key wasn't answered".to_string(),
         other => other.to_string(),
-    })?;
-    Ok((signature, cms_digest.micalg()))
+    }
 }
 
 /// The SHA-256 a certificate is named by, from its hex.

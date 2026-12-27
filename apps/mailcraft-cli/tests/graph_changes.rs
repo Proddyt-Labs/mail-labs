@@ -8,82 +8,17 @@
 //! here leaves this machine; every message is invented.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod graph_rig;
+
 use std::sync::atomic::AtomicBool;
 
-use mailcraft_engine::Session;
-use mailcraft_engine::cmd::graph_mail::{apply_graph_fetch, apply_graph_mail, graph_fetch_request, graph_mail_request, unpushed};
-use mailcraft_model::{FlagStatus, FolderKind, Id, Importance, Mailbox};
-use mailcraft_net::graph::standin::{Fault, StandIn, TOKEN};
+use graph_rig::{NOW, Rig};
+use mailcraft_engine::cmd::graph_mail::{apply_graph_mail, graph_mail_request, unpushed};
+use mailcraft_model::{FlagStatus, FolderKind, Id, Importance};
+use mailcraft_net::graph::standin::{Fault, TOKEN};
 use serde_json::{Value, json};
 
-/// Friday 2027-01-15 08:00 UTC.
-const NOW: i64 = 1_800_000_000;
-
-/// A session with one Microsoft account kept in step through Graph, and a stand-in for its server.
-/// Each test has an address of its own: the gate that counts a mailbox's requests is the process's.
-struct Rig {
-    server: StandIn,
-    s: Session,
-    account: Id,
-}
-
 impl Rig {
-    fn new(address: &str) -> Rig {
-        let server = StandIn::start().unwrap();
-        let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
-        let account = s.run("account.add", &json!({"email": address, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
-        Rig { server, s, account }
-    }
-
-    /// One whole run (changes up, the folders, mail down), each piece taken in as it comes: what
-    /// taking in each piece answered.
-    fn run(&mut self) -> Vec<Value> {
-        let request = graph_mail_request(&self.s, self.account).unwrap();
-        let _routed = self.server.route();
-        let cancel = AtomicBool::new(false);
-        let s = &mut self.s;
-        let mut answers = Vec::new();
-        mailcraft_net::graph::sync_mail(TOKEN, &request, &cancel, &mut |piece| answers.push(apply_graph_mail(s, piece).unwrap()));
-        answers
-    }
-
-    /// Every message the account's server should fetch whole, fetched and taken in.
-    fn fetch(&mut self) -> Value {
-        let request = graph_fetch_request(&self.s, self.account, None, 100).unwrap();
-        let _routed = self.server.route();
-        let result = mailcraft_net::graph::fetch_messages(TOKEN, &request, &AtomicBool::new(false));
-        apply_graph_fetch(&mut self.s, result).unwrap()
-    }
-
-    /// The message here with this subject.
-    fn here(&self, subject: &str) -> Id {
-        self.s.mailbox.messages.values().find(|m| m.subject == subject).map(|m| m.id).unwrap_or_else(|| panic!("no message {subject} here"))
-    }
-
-    /// Run `command` on the message with this subject, with `more` params.
-    fn act(&mut self, command: &str, subject: &str, mut more: Value) -> Value {
-        more["ids"] = json!([self.here(subject)]);
-        self.s.run(command, &more).unwrap()
-    }
-
-    fn has(&self, subject: &str) -> bool {
-        self.s.mailbox.messages.values().any(|m| m.subject == subject)
-    }
-
-    fn folder(&self, kind: FolderKind) -> Id {
-        self.s.mailbox.folder_of_kind(self.account, kind).unwrap()
-    }
-
-    /// The stand-in's message with this subject (the first, when it has copies).
-    fn there(&self, subject: &str) -> Option<mailcraft_net::graph::standin::Message> {
-        self.server.state().mailbox.messages.values().find(|m| m.subject == subject).cloned()
-    }
-
-    /// How many requests the stand-in has had so far.
-    fn asked(&self) -> usize {
-        self.server.state().requests.len()
-    }
-
     /// The changes of messages among the requests since `from`: `PATCH`, `DELETE`, moves, copies.
     fn changes_since(&self, from: usize) -> Vec<(String, String)> {
         let state = self.server.state();
@@ -93,10 +28,6 @@ impl Rig {
             .filter(|r| matches!(r.method.as_str(), "PATCH" | "DELETE") || r.target.ends_with("/move") || r.target.ends_with("/copy"))
             .map(|r| (r.method.clone(), r.target.clone()))
             .collect()
-    }
-
-    fn errors(answers: &[Value]) -> Vec<Value> {
-        answers.iter().flat_map(|a| a["errors"].as_array().cloned().unwrap_or_default()).collect()
     }
 }
 

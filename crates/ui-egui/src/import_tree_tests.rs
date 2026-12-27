@@ -63,14 +63,7 @@ fn window() -> (Harness<'static, MailApp>, Jobs) {
         ..Default::default()
     };
     let app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), services);
-    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 900.0)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = crate::testing::TestWindow::new(1280.0, 900.0).show(app);
     h.run_steps(4);
     (h, jobs)
 }

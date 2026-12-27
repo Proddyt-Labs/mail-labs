@@ -134,15 +134,7 @@ fn window(a: MailApp) -> egui_kittest::Harness<'static, MailApp> {
 
 /// [`window`], `height` high.
 fn window_of(a: MailApp, height: f32) -> egui_kittest::Harness<'static, MailApp> {
-    let mut h =
-        egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, height)).build_ui_state(
-            |ui, app: &mut MailApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            a,
-        );
+    let mut h = crate::testing::TestWindow::new(1280.0, height).show(a);
     h.run_steps(3);
     h
 }

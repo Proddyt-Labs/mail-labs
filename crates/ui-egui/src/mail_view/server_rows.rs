@@ -225,7 +225,7 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
             Importance::Low => marker("lowImportance", t.icon),
             Importance::Normal => {}
         }
-        let who = m.from.display().to_string();
+        let who = m.from.shown_name(mailcraft_engine::columns::SHOWN_NAME);
         let who_font = if unread { semibold(SENDER_TEXT) } else { regular(SENDER_TEXT) };
         paint_clipped(p, pos2(left, line1), (text_end.min(x - 4.0) - left).max(0.0), &who, who_font, t.text);
         let date = crate::dates::mail_label(&app.session, m.account, mailcraft_engine::list::when(&m));
@@ -260,7 +260,9 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
     }
     // Read out as the row shows it, in columns or not: "(no subject)" for a message without one.
     let subject = if m.subject.trim().is_empty() { tl!("(no subject)") } else { m.subject.as_str() };
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}, {subject}", m.from.display())));
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}, {subject}", m.from.shown_name(mailcraft_engine::columns::SHOWN_NAME)))
+    });
     if resp.clicked() {
         app.open_server_result(index);
     }

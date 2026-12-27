@@ -6,10 +6,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mailcraft_model::Attachment;
 use mailcraft_model::shown::part_for;
+use mailcraft_model::{Attachment, Body, Message};
 
-use crate::drawn_parts;
+use crate::{WriteOptions, drawn_parts, parse, write};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
@@ -32,6 +32,18 @@ fn the_parts_drawn_are_the_ones_part_for_finds() {
         assert_eq!(part_for(&parts, src).map(|(i, _)| i), want, "{src}");
         let drawn = drawn_parts(&format!("<p>Hi</p><img src=\"{src}\">"), &parts);
         assert_eq!(drawn.into_iter().collect::<Vec<_>>(), want.into_iter().collect::<Vec<_>>(), "{src}");
+    }
+}
+
+/// Sent as a picture of the body or labelled a file, it is the body's when the HTML draws it.
+#[test]
+fn a_picture_a_message_shows_is_no_attachment_of_it_once_it_is_read() {
+    let drawn = "<p>Hi</p><img src=\"cid:logo@a.example\">";
+    for (html, inline, listed) in [(drawn, true, false), (drawn, false, false), ("<p>Hi</p>", true, true)] {
+        let logo = Attachment { inline, ..part("logo@a.example") };
+        let m = Message { body: Body { text: "Hi".into(), html: Some(html.into()) }, attachments: vec![logo], ..Message::default() };
+        let back = parse(&write(&m, &WriteOptions::default()));
+        assert_eq!((back.attachments.len(), back.has_attachments()), (1, listed), "{html}, inline: {inline}");
     }
 }
 

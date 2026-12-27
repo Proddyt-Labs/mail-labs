@@ -6,7 +6,7 @@
 //! Microsoft's and Google's values are built in ([`OAuthProvider::defaults`]): they are shown as
 //! they are used and only the client id, Microsoft's tenant and the redirect port can change. To
 //! use other addresses, scopes or a mechanism the account becomes one with its own identity
-//! provider, after a question, starting from the values it had: so that what may be sent to
+//! provider, after a question, with none of those addresses or scopes: so that what may be sent to
 //! Microsoft's and Google's servers is never loosened from here.
 //!
 //! An own identity provider (Keycloak, Authentik and the like, in front of the owner's own IMAP
@@ -93,7 +93,9 @@ impl OwnFields {
 
     /// Nothing typed yet, with the identity provider the domain's document named offered.
     pub(super) fn offering(issuer: String) -> OwnFields {
-        OwnFields { offered: issuer, ..OwnFields::default() }
+        // (One that would be refused isn't offered.)
+        let offered = if mailcraft_model::oauth::is_providers_own_sign_in(&issuer) { String::new() } else { issuer };
+        OwnFields { offered, ..OwnFields::default() }
     }
 
     /// The client secret typed, if any.
@@ -178,6 +180,9 @@ impl AccountSetup {
         }
         if self.own.discovering.is_some() {
             return Some(tl!("Wait for your identity provider's addresses").to_string());
+        }
+        if let Err(why) = oauth.check_addresses_are_the_owners() {
+            return Some(why.to_string());
         }
         if !self.own.outside_in_use(&oauth).is_empty() && !self.own.agreed {
             return Some(tl!("Agree to the addresses outside your identity provider's domain, or enter others").to_string());
@@ -369,7 +374,7 @@ impl AccountSetup {
         }
         let question = fmt(
             tl!(
-                "These settings will no longer be {provider}'s: MailCraft will treat this account as one with your own identity provider, starting from the values above, and you'll sign in again."
+                "These settings will no longer be {provider}'s: MailCraft will treat this account as one with your own identity provider. Enter its addresses, and sign in again."
             ),
             &[("provider", provider.label())],
         );
@@ -380,29 +385,9 @@ impl AccountSetup {
             no = button(ui, tl!("Keep the built-in settings"), false, true).clicked();
         });
         if yes {
-            let mut oauth = self.oauth_now().unwrap_or_default();
-            let used = oauth.effective();
-            let extra = used
-                .scopes
-                .split_ascii_whitespace()
-                .filter(|s| !mailcraft_model::oauth::CUSTOM_SCOPE.split(' ').any(|c| c == *s))
-                .collect::<Vec<_>>()
-                .join(" ");
-            oauth = OAuth {
-                provider: OAuthProvider::Custom,
-                client_id: used.client_id.clone(),
-                issuer: used.issuer,
-                authorize: used.authorize,
-                token: used.token,
-                revoke: used.revoke,
-                scopes: extra,
-                mechanism: used.mechanism,
-                client_auth: used.client_auth,
-                redirect_port: oauth.redirect_port,
-                ..OAuth::default()
-            };
-            self.client_id = used.client_id;
-            self.oauth = Some(oauth);
+            // (None of the built-in addresses or scopes: an own identity provider's are never
+            // Microsoft's or Google's, #3074.)
+            self.oauth = Some(OAuth::custom());
             (self.own.as_custom, self.own.asking) = (true, false);
         } else if no {
             self.own.asking = false;
@@ -441,7 +426,9 @@ impl AccountSetup {
             (self.own.discovered, self.own.found, self.own.agreed) = (None, String::new(), false);
             self.own.outside.clear();
         }
-        let can_discover = app.services.oauth_discover.is_some() && !oauth.issuer.trim().is_empty() && self.own.discovering.is_none();
+        // (An issuer that would be refused is never asked anything.)
+        let refused = mailcraft_model::oauth::is_providers_own_sign_in(&oauth.issuer);
+        let can_discover = app.services.oauth_discover.is_some() && !oauth.issuer.trim().is_empty() && !refused && self.own.discovering.is_none();
         let mut discover = false;
         ui.horizontal(|ui| {
             discover = button(ui, tl!("Discover"), false, can_discover)
@@ -460,7 +447,11 @@ impl AccountSetup {
             note(ui, &self.own.found, t.text_dim);
         }
         let outside = self.oauth.as_ref().map(|o| self.own.outside_in_use(o)).unwrap_or_default();
-        if !outside.is_empty() {
+        // (Nor is the owner asked to trust addresses that would be refused: why is said instead.)
+        let refused = self.oauth.as_ref().and_then(|o| o.check_addresses_are_the_owners().err());
+        if let Some(why) = refused {
+            note(ui, &why.to_string(), t.orange);
+        } else if !outside.is_empty() {
             let hosts = outside.join(", ");
             note(ui, &fmt(tl!("These addresses are outside your identity provider's domain: {hosts}"), &[("hosts", &hosts)]), t.orange);
             ui.checkbox(&mut self.own.agreed, tl!("I trust these addresses"));

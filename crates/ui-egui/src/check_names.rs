@@ -337,9 +337,10 @@ impl NameChoice {
     }
 }
 
-/// The name and address of a person of a choice.
-fn first_line(person: &Value) -> String {
+/// The name and address of a person of a choice, the name as names are shown (#454).
+pub(crate) fn first_line(person: &Value) -> String {
     let (name, email) = (person["name"].as_str().unwrap_or(""), person["email"].as_str().unwrap_or(""));
+    let name = crate::forms::kit::shown(name, 200);
     if name.is_empty() { email.to_string() } else { format!("{name} <{email}>") }
 }
 

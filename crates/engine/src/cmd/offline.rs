@@ -53,7 +53,7 @@ fn account_of(s: &Session, v: &Value, required: bool) -> Result<Option<Id>, crat
     if !a.kind.keeps_offline_window() {
         return Err(failed!(
             "{name} keeps all its mail on this computer: only a Microsoft, an Exchange server or an IMAP account keeps a window of it",
-            name = a.name
+            name = a.shown_name(120)
         ));
     }
     if a.is_shared() {

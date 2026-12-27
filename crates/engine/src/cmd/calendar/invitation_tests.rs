@@ -532,11 +532,15 @@ fn a_message_that_isnt_downloaded_yet_is_not_said_to_carry_no_invitation() {
     let message = std::sync::Arc::make_mut(s.mailbox.messages.get_mut(&invited).unwrap());
     let whole = std::mem::take(&mut message.attachments);
     message.unfetched = true;
-    for (command, params) in
-        [("calendar.invitation", json!({"message": invited})), ("calendar.respond", json!({"message": invited, "response": "accept", "send": true}))]
-    {
+    // (Said the same whatever was asked for: to read it, answer it, take it off or show it.)
+    for (command, params) in [
+        ("calendar.invitation", json!({"message": invited})),
+        ("calendar.respond", json!({"message": invited, "response": "accept", "send": true})),
+        ("calendar.removeCancelled", json!({"message": invited})),
+        ("calendar.showInvitation", json!({"message": invited})),
+    ] {
         let said = s.run(command, &params).unwrap_err().to_string();
-        assert!(said.contains("isn't downloaded yet"), "{command}: {said}");
+        assert_eq!(said, "this message isn't downloaded yet: open it once you're online, then try again", "{command}");
     }
     let message = std::sync::Arc::make_mut(s.mailbox.messages.get_mut(&invited).unwrap());
     (message.attachments, message.unfetched) = (whole, false);

@@ -148,6 +148,16 @@ impl Session {
         GateStep::Open(gate.account)
     }
 
+    /// The program closes while a run waits for the saver: it never goes to the host, so nothing of
+    /// it is in doubt.
+    pub fn send_gate_left(&mut self) {
+        if let Some(gate) = self.driver.sending.gate.take()
+            && gate.opening == self.openings()
+        {
+            self.sending_answered(gate.account);
+        }
+    }
+
     /// The run that waited for the saver `went` to the host or was called off while it waited:
     /// called off, nothing went, so nothing is in doubt.
     pub fn send_gate_went(&mut self, account: Id, went: bool) {

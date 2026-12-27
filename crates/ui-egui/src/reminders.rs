@@ -226,7 +226,13 @@ fn mail_rows(app: &MailApp) -> Vec<MailRow> {
             let m = mb.message(id)?;
             let f = m.follow_up?;
             let sent = mb.folder(m.folder).is_some_and(|x| matches!(x.kind, mailcraft_model::FolderKind::Sent | mailcraft_model::FolderKind::Outbox));
-            let who = if sent { m.to.iter().chain(&m.cc).map(|a| a.display()).collect::<Vec<_>>().join(", ") } else { m.from.display().to_string() };
+            // As names are shown (#454); the first fifty people fill more than the row.
+            let shown = |a: &mailcraft_model::Address| a.shown_name(mailcraft_engine::columns::SHOWN_NAME);
+            let who = if sent {
+                m.to.iter().chain(&m.cc).take(50).map(shown).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ")
+            } else {
+                shown(&m.from)
+            };
             Some(MailRow {
                 id,
                 subject: m.subject.clone(),

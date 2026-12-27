@@ -487,6 +487,9 @@ pub enum DavProblem {
     /// The server answered some requests with errors (or answers that are none): what it holds
     /// may be out of date here. Asked again at the next run.
     ServerErrors,
+    /// The server names only part of what a calendar or an address book holds at a time, and the
+    /// rest couldn't be had: some of it is missing here.
+    CutShort,
     /// The mailbox holds as much from this server as it may (events, their text, or calendars):
     /// what is over is not taken in. Said by the engine, never by a host.
     Full,

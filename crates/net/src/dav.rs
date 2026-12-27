@@ -44,20 +44,26 @@
 //!   are the only things that ever remove an event here. No time range is asked for, so nothing
 //!   depends on how the server or this program places a recurrence or a floating time.
 //!
+//! A server may name only so many members at once and end the listing with a 507 for the collection
+//! ([`Run::in_parts`]). The rest is then had by a first `sync-collection`, page by page (RFC 6578
+//! §3.6), which names every member as a listing does; or, of a calendar on a server without it,
+//! stretch of time by stretch of time (RFC 4791 §7.8), which is never proof that an event is gone.
+//! What still can't be had is said ([`DavProblem::CutShort`]).
+//!
 //! Each run is told what is here already ([`DavAskCollection::known`]), so one that stopped short
 //! (on its limits, its changes or a document that couldn't be had) goes on where it stopped: every
 //! run takes in at least one document or ends for a reason it says.
 //!
 //! Nothing of an address, a name, a user name or a password is logged.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use mailcraft_dav::answer::{Collections, Entry, Multistatus};
 use mailcraft_dav::href::{Origin, TrustedOrigin};
 use mailcraft_dav::http::{HttpExchange, HttpRequest, HttpResponse, Secret, TransportError};
-use mailcraft_dav::request::{Endpoint, Kind, MAX_MULTIGET, MAX_PAGE, RequestError};
+use mailcraft_dav::request::{Endpoint, Kind, MAX_MULTIGET, MAX_PAGE, RequestError, Stamp};
 use mailcraft_dav::status::{self, Verdict};
 use mailcraft_model::dav_down::{MAX_READ, MAX_RESOURCES, MAX_RUN_CHANGES, MAX_RUN_RAW};
 use mailcraft_model::{
@@ -283,6 +289,8 @@ struct Run<'a> {
     unsure: bool,
     /// A collection stopped at a limit of its own: there is more of it to read.
     more: bool,
+    /// The server named only part of a collection, and the rest couldn't be had.
+    cut_short: bool,
 }
 
 /// Read what `ask` says through `x`. The passwords are asked for by origin, and only when that
@@ -308,6 +316,7 @@ pub fn run(ask: &DavAsk, passwords: Passwords<'_>, x: &dyn HttpExchange, now: i6
         changes: 0,
         raw: 0,
         more: false,
+        cut_short: false,
         signed_in: Vec::new(),
         refused: Vec::new(),
         skipped: 0,
@@ -353,6 +362,8 @@ pub fn run(ask: &DavAsk, passwords: Passwords<'_>, x: &dyn HttpExchange, now: i6
         out.problem = DavProblem::ServerErrors;
     } else if run.more {
         out.problem = DavProblem::Limits;
+    } else if run.cut_short {
+        out.problem = DavProblem::CutShort;
     }
     out.wait = run.wait;
     out.signed_in = run.signed_in;
@@ -911,7 +922,7 @@ impl Run<'_> {
                 }
             }
         }
-        self.full(site, coll, &known, if sync { token } else { None }, out)?;
+        self.full(site, coll, &known, sync, if sync { token } else { None }, out)?;
         if out.complete {
             out.ctag = ctag.unwrap_or_default();
         }
@@ -933,13 +944,14 @@ impl Run<'_> {
     /// Every member of a collection (`PROPFIND`, Depth 1), and then each one that is new or
     /// changed. `out.members` is set only from a listing that is whole; `out.complete` (and the
     /// token, `token`, taken before the listing) only when every member that can be held was
-    /// fetched.
+    /// fetched. `sync`: the server may do `sync-collection`.
     fn full(
         &mut self,
         site: usize,
         coll: &DavAskCollection,
         known: &HashMap<&str, &str>,
-        token: Option<String>,
+        sync: bool,
+        mut token: Option<String>,
         out: &mut DavRead,
     ) -> Result<(), Fail> {
         out.complete = false;
@@ -993,6 +1005,12 @@ impl Run<'_> {
             }
             members.push((entry.href.clone(), usable(entry.etag.as_deref())));
         }
+        if ms.truncated && !ms.capped {
+            let parts = self.in_parts(site, coll, sync, members, known, out)?;
+            (whole, all, token) = (parts.whole, parts.all, parts.token);
+            members = parts.members.into_iter().collect();
+            self.cut_short |= !all;
+        }
         if whole {
             out.members = Some(members.iter().map(|(h, _)| h.clone()).collect());
         }
@@ -1004,6 +1022,157 @@ impl Run<'_> {
             out.sync_token = token.unwrap_or_default();
         }
         Ok(())
+    }
+
+    /// The members of a collection whose listing the server cut short after `first`, had another
+    /// way: from the start by `sync-collection`, or a calendar's by stretches of time. At worst what
+    /// came, which is not `all`.
+    fn in_parts(
+        &mut self,
+        site: usize,
+        coll: &DavAskCollection,
+        sync: bool,
+        first: Vec<(String, String)>,
+        known: &HashMap<&str, &str>,
+        out: &mut DavRead,
+    ) -> Result<Parts, Fail> {
+        if sync
+            && let Some(parts) = self.by_first_sync(site, coll)?
+            // (A server that names less this way than in its listing is not taken at its word.)
+            && first.iter().all(|(href, _)| parts.members.contains_key(href))
+        {
+            return Ok(parts);
+        }
+        let mut parts = Parts { members: first.into_iter().collect(), ..Default::default() };
+        if self.kind != Kind::Calendar {
+            return Ok(parts);
+        }
+        parts.all = self.by_stretches(site, coll, &mut parts.members)?;
+        if parts.all {
+            // (What is here and wasn't named may be gone, be no event, or be on a day that wasn't asked
+            // for: it is asked for by name. One the server doesn't answer for leaves the read unfinished.)
+            let mut missing: Vec<&str> = known.keys().copied().filter(|href| !parts.members.contains_key(*href)).collect();
+            missing.sort_unstable();
+            parts.all = missing.len() <= MAX_MULTIGET * MAX_STRETCHES;
+            for batch in missing.chunks(MAX_MULTIGET).take(MAX_STRETCHES) {
+                let kind = self.kind;
+                let response = match self.call(site, &coll.href, &|ep, url| ep.multiget(kind, url, batch)) {
+                    Err(Fail::Skip | Fail::TooLarge) => {
+                        parts.all = false;
+                        continue;
+                    }
+                    other => other?,
+                };
+                let Some(ms) = self.multistatus(site, &response, &coll.href).ok().filter(|_| !self.redirected) else {
+                    parts.all = false;
+                    continue;
+                };
+                let (mut gone, mut answered) = (Vec::new(), HashSet::new());
+                for entry in ms.entries.into_iter().filter(|e| batch.contains(&e.href.as_str())) {
+                    if entry.is_gone() {
+                        answered.insert(entry.href.clone());
+                        gone.push(entry.href);
+                    } else if (200..300).contains(&entry.status) {
+                        answered.insert(entry.href.clone());
+                        parts.members.insert(entry.href, usable(entry.etag.as_deref()));
+                    }
+                }
+                parts.all &= answered.len() == batch.len();
+                self.push_gone(out, gone)?;
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Every member of a collection by a first `sync-collection` (RFC 6578 §3.4), from the token
+    /// that comes with each answer that is cut short on to the next (§3.6). `None` when the server
+    /// won't, or can't to the end.
+    fn by_first_sync(&mut self, site: usize, coll: &DavAskCollection) -> Result<Option<Parts>, Fail> {
+        let mut parts = Parts { whole: true, all: true, ..Default::default() };
+        for _ in 0..self.limits.pages.max(1) {
+            let asked = parts.token.clone();
+            let response = match self.call(site, &coll.href, &|ep, url| ep.sync_collection(url, asked.as_deref(), Some(MAX_PAGE))) {
+                Err(Fail::TooLarge) => return Ok(None),
+                other => other?,
+            };
+            if self.redirected {
+                return Ok(None);
+            }
+            let Some(ms) = self.multistatus(site, &response, &coll.href).ok().filter(|ms| !ms.capped) else { return Ok(None) };
+            self.skip(ms.skipped);
+            parts.whole &= ms.skipped == 0;
+            for entry in ms.entries.iter().filter(|e| !e.is_base) {
+                if !self.inside(site, &coll.href, &entry.href) {
+                    self.skip(1);
+                    parts.whole = false;
+                } else if entry.is_gone() {
+                    // (Gone since an earlier page named it.)
+                    parts.members.remove(&entry.href);
+                } else if !(200..300).contains(&entry.status) {
+                    (parts.whole, parts.all) = (false, false);
+                } else if parts.members.len() < MAX_RESOURCES || parts.members.contains_key(&entry.href) {
+                    parts.members.insert(entry.href.clone(), usable(entry.etag.as_deref()));
+                } else {
+                    (parts.whole, parts.all) = (false, false);
+                    return Ok(Some(parts));
+                }
+            }
+            match ms.sync_token {
+                Some(next) if Some(&next) != parts.token.as_ref() => parts.token = Some(next),
+                // (Nothing to go on from.)
+                _ if ms.truncated => return Ok(None),
+                _ => {}
+            }
+            if !ms.truncated {
+                return Ok(Some(parts));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The events of a calendar by `calendar-query`, into `members`: a stretch of time the server cuts
+    /// short is asked for again in two halves. Whether every one came whole.
+    fn by_stretches(&mut self, site: usize, coll: &DavAskCollection, members: &mut BTreeMap<String, String>) -> Result<bool, Fail> {
+        const DAY: i64 = 86_400;
+        // 1900 to 2200, with the years around now by themselves: most of a calendar is there.
+        let (first, last) = (-2_208_988_800, 7_258_118_400);
+        let near = |years: i64| self.now.saturating_add(years * 366 * DAY).clamp(first + DAY, last - DAY);
+        // (And all before and all after it: the outermost ones have no start, or no end.)
+        let (earliest, latest) = (-62_135_596_800, 253_402_300_799);
+        let mut left = vec![(last, latest), (earliest, first), (near(2), last), (first, near(-2)), (near(-2), near(2))];
+        let mut all = true;
+        for _ in 0..MAX_STRETCHES {
+            let Some((from, to)) = left.pop() else { return Ok(all) };
+            let (start, end) = (stamp(from).filter(|_| from > earliest), stamp(to).filter(|_| to < latest));
+            let response = match self.call(site, &coll.href, &|ep, url| ep.calendar_query(url, start.as_ref(), end.as_ref())) {
+                Err(Fail::TooLarge) => return Ok(false),
+                other => other?,
+            };
+            if self.redirected {
+                return Ok(false);
+            }
+            let Ok(ms) = self.multistatus(site, &response, &coll.href) else { return Ok(false) };
+            self.skip(ms.skipped);
+            all &= !ms.capped;
+            for entry in ms.entries.iter().filter(|e| !e.is_base && !e.is_gone()) {
+                if !self.inside(site, &coll.href, &entry.href) {
+                    self.skip(1);
+                } else if !(200..300).contains(&entry.status) {
+                    all = false;
+                } else if members.len() < MAX_RESOURCES || members.contains_key(&entry.href) {
+                    members.insert(entry.href.clone(), usable(entry.etag.as_deref()));
+                } else {
+                    return Ok(false);
+                }
+            }
+            if ms.truncated && to.saturating_sub(from) > DAY {
+                let half = from.saturating_add(to.saturating_sub(from) / 2);
+                left.extend([(half, to), (from, half)]);
+            } else if ms.truncated {
+                all = false;
+            }
+        }
+        Ok(all && left.is_empty())
     }
 
     /// Reads a collection's changes by `sync-collection` (RFC 6578) from its token, page by page.
@@ -1238,6 +1407,29 @@ fn changed(known: &HashMap<&str, &str>, href: &str, etag: &str) -> bool {
 /// An ETag as the server wrote it, or none when it wrote none that can be compared.
 fn usable(etag: Option<&str>) -> String {
     etag.map(str::trim).filter(|e| !e.is_empty()).unwrap_or_default().to_string()
+}
+
+/// An instant as a time range is written (RFC 4791 §9.9).
+fn stamp(at: i64) -> Option<Stamp> {
+    let at = mailcraft_time::DateTime::from_timestamp(at, 0);
+    let text = format!("{:04}{:02}{:02}T{:02}{:02}{:02}Z", at.date.year, at.date.month, at.date.day, at.hour, at.minute, at.second);
+    Stamp::parse(&text).ok()
+}
+
+/// Most stretches of time one calendar is asked for in a run ([`Run::by_stretches`]).
+const MAX_STRETCHES: usize = 100;
+
+/// The members of a collection that the server doesn't list in one answer ([`Run::in_parts`]).
+#[derive(Default)]
+struct Parts {
+    /// Each one's address and ETag.
+    members: BTreeMap<String, String>,
+    /// What isn't among them is gone.
+    whole: bool,
+    /// None is known to be missing.
+    all: bool,
+    /// Where the collection's changes go on from.
+    token: Option<String>,
 }
 
 struct Listed {

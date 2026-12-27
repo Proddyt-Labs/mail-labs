@@ -250,9 +250,11 @@ pub fn keeper<'a>(mailbox: &'a Mailbox, origin: &Origin) -> Option<&'a Account> 
     if origin.is_local() { None } else { mailbox.account(origin.account) }
 }
 
-/// What an account is called when something is said about its server.
-pub(crate) fn who(account: &Account) -> &str {
-    [account.name.trim(), account.email.trim()].into_iter().find(|name| !name.is_empty()).unwrap_or("its account")
+/// What an account is called when something is said about its server: its name as names are
+/// shown (#454), else its address.
+pub(crate) fn who(account: &Account) -> String {
+    let name = account.shown_name(120);
+    if name.is_empty() { "its account".into() } else { name }
 }
 
 /// Refuse to change `what` ("calendar") when an account's server keeps it: the change
@@ -536,7 +538,7 @@ pub(super) fn owner<'a>(mailbox: &'a Mailbox, account: Id, email: &str) -> Resul
     // A download for another account (the mailbox was replaced while it was under way) would fill
     // this one's calendar with a stranger's.
     if !email.trim().is_empty() && !owner.email.trim().eq_ignore_ascii_case(email.trim()) {
-        return Err(failed!("this download was for another account, not for {name}", name = owner.name));
+        return Err(failed!("this download was for another account, not for {name}", name = owner.shown_name(120)));
     }
     Ok(owner)
 }

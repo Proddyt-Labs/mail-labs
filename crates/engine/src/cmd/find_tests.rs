@@ -34,6 +34,26 @@ fn writing(text: &str) -> Session {
     s
 }
 
+/// Which of the places was selected, from 1 (#3376): the Find box says it.
+#[test]
+fn find_and_replace_say_which_place_they_selected() {
+    let mut s = writing("one two two\nthree two");
+    let mut place = |id: &str, params: Value| {
+        let r = run(&mut s, id, params);
+        (r["place"].as_u64(), r["count"].as_u64())
+    };
+    assert_eq!(place("edit.find", json!({"text": "two"})), (Some(1), Some(3)));
+    assert_eq!(place("edit.find", json!({"text": "two"})), (Some(2), Some(3)));
+    assert_eq!(place("edit.find", json!({"text": "two"})), (Some(3), Some(3)));
+    // Round to the first, and back to the last.
+    assert_eq!(place("edit.find", json!({"text": "two"})), (Some(1), Some(3)));
+    assert_eq!(place("edit.find", json!({"text": "two", "backward": true})), (Some(3), Some(3)));
+    assert_eq!(place("edit.find", json!({"text": "two", "backward": true})), (Some(2), Some(3)));
+    // The second is replaced: what was the third is the second of the two left.
+    assert_eq!(place("edit.replace", json!({"text": "two", "with": "2"})), (Some(2), Some(2)));
+    assert_eq!(place("edit.find", json!({"text": "four"})), (None, Some(0)));
+}
+
 #[test]
 fn find_selects_the_next_place_and_goes_round() {
     let mut s = writing("one Two two\nthree two");

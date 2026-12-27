@@ -146,6 +146,13 @@ fn sent_items_name_who_mail_went_to() {
     let sent = app.session.mailbox.folder_of_kind(account, mailcraft_model::FolderKind::Sent).unwrap();
     let m = app.session.mailbox.messages.values().find(|m| m.folder == sent && !m.to.is_empty()).expect("the sample has sent mail").clone();
     assert_eq!(super::super::who(&app.session, &m, false), m.to.iter().map(|a| a.display()).collect::<Vec<_>>().join("; "));
+    // (#454) A sender whose name shows nothing is named by address, and a name on one line.
+    let named = |name: &str| mailcraft_model::Message {
+        from: mailcraft_model::Address { name: name.into(), email: "billing@pay.example".into() },
+        ..Default::default()
+    };
+    assert_eq!(super::super::who(&app.session, &named("\u{200b}\u{202e}"), false), "billing@pay.example");
+    assert_eq!(super::super::who(&app.session, &named("Pay\nDesk\u{200b}"), false), "Pay Desk");
     assert!(!outgoing(app));
     assert_eq!(label(Column::From, outgoing(app)), "From");
     w.state_mut().execute("folder.select", json!({"id": sent})).unwrap();
