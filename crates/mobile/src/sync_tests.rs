@@ -9,6 +9,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use mailcraft_engine::Session;
+use mailcraft_engine::sync_driver::waiting_to_go;
 use mailcraft_host::graph::{GraphRequest, GraphResult};
 use mailcraft_host::secrets::secret_key;
 use mailcraft_host::sync::SendReceive;
@@ -173,11 +174,13 @@ fn sync_now_brings_mail_in_and_the_app_learns_through_events() {
     let told: Vec<_> = second
         .iter()
         .filter_map(|e| match e {
-            Event::Notification { notification } => Some(notification.clone()),
+            Event::Notification { notification } if notification.message.is_some() => Some(notification.clone()),
             _ => None,
         })
         .collect();
     assert_eq!(told.len(), 1, "{second:?}");
+    // The account's group says it stands for that one message.
+    assert!(second.iter().any(|e| matches!(e, Event::Notification { notification } if notification.group.as_ref().is_some_and(|g| g.summary) && notification.body == "1 new message")));
     assert_eq!((told[0].topic, told[0].title.as_str(), told[0].body.as_str()), (NotificationTopic::Mail, "Ada Lovelace", "Budget review"));
     // One message told of names it, for the notification's buttons: the one the inbox now has.
     let budget = block_on(core.call(|s| Ok(s.mailbox.messages.values().find(|m| m.subject == "Budget review").map(|m| (m.id, m.folder))))).unwrap();
@@ -306,7 +309,7 @@ fn what_the_owner_does_goes_to_the_server_within_seconds_nobody_asking() {
 }
 
 /// A runner whose first run brings two messages and whose later ones make every change they are
-/// given; the second waits until the test lets it go on.
+/// given; the second waits until the test lets it go on, and again between what it brings and its end.
 fn making_changes() -> (Arc<Runner>, Arc<Mutex<Vec<usize>>>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
     let carried = Arc::new(Mutex::new(Vec::new()));
     let log = carried.clone();
@@ -341,6 +344,9 @@ fn making_changes() -> (Arc<Runner>, Arc<Mutex<Vec<usize>>>, std::sync::mpsc::Re
         if let Some(pieces) = &req.mail_pieces {
             let _ = pieces.send(GraphMailResult { account: req.account.id, partial: false, ..piece });
         }
+        if n == 2 {
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }
         GraphResult { account: req.account.id, ..Default::default() }
     });
     (runner, carried, begun, go_on)
@@ -363,6 +369,7 @@ fn what_is_done_during_a_run_goes_right_after_it_and_then_nothing_runs() {
     begun.recv_timeout(Duration::from_secs(10)).unwrap();
     mark(1);
     go_on.send(()).unwrap();
+    go_on.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while carried.lock().unwrap().len() < 3 {
         assert!(Instant::now() < deadline, "the second change was left behind: {:?}", carried.lock().unwrap());
@@ -372,6 +379,53 @@ fn what_is_done_during_a_run_goes_right_after_it_and_then_nothing_runs() {
     std::thread::sleep(Duration::from_secs(4));
     assert_eq!(*carried.lock().unwrap(), [0, 1, 1]);
     assert!(!block_on(core.changes_waiting()).unwrap());
+}
+
+#[test]
+fn a_change_made_during_a_run_goes_within_seconds_of_its_end_however_the_looks_fall() {
+    let (runner, carried, begun, go_on) = making_changes();
+    let (core, _, account) = signed_in(runner);
+    block_on(core.background_sync(10_000)).unwrap();
+    let mark = |n: usize| {
+        block_on(core.call(move |s| {
+            let mut ids: Vec<u64> = s.mailbox.messages.keys().copied().collect();
+            ids.sort_unstable();
+            s.run("mail.markRead", &json!({ "ids": [ids[n]] })).map(|_| ()).map_err(Into::into)
+        }))
+        .unwrap();
+    };
+    mark(0);
+    begun.recv_timeout(Duration::from_secs(10)).unwrap();
+    mark(1);
+    // What the run brings is taken in: the change it carried waits no more, the later one does.
+    go_on.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while block_on(core.call(move |s| Ok(waiting_to_go(s, account)))).unwrap() != 1 {
+        assert!(Instant::now() < deadline, "what the run brought was never taken in");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // (A job behind the one that took it in: the driver has been told of that change too.)
+    block_on(core.call(|_| Ok(()))).unwrap();
+    // The driver wakes while the run goes on, and the run ends a moment after a look.
+    assert!(core.sync.wait_after_wake() < Duration::from_secs(1), "a run is under way");
+    let sync = core.sync.clone();
+    block_on(core.call(move |s| {
+        go_on.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sync.lock().sr.busy() {
+            assert!(Instant::now() < deadline, "the run never ended");
+            s.driver.round.push_checked = sync.now_ms();
+            sync.tick(s);
+        }
+        Ok(())
+    }))
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while carried.lock().unwrap().len() < 3 {
+        assert!(Instant::now() < deadline, "the second change was left behind: {:?}", carried.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(*carried.lock().unwrap(), [0, 1, 1]);
 }
 
 #[test]

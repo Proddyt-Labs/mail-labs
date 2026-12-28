@@ -31,6 +31,9 @@ pub enum Event {
     PermissionQuestion { account: u64, permission: Permission },
     /// Raise this notification now.
     Notification { notification: NotificationRecord },
+    /// Take away the new-mail notification about `message` of the account's group, or with no
+    /// message the whole group (#3401): what it told of was read, moved or deleted.
+    NoticeCancelled { account: u64, message: Option<u64> },
     /// The reminders to schedule changed: ask for the schedule again.
     ReminderScheduleChanged,
     /// The mailbox couldn't be saved (once per run of failures; it is tried again): `reason` is
@@ -71,7 +74,9 @@ impl Shed for Event {
             | Event::StorageNotice { .. }
             | Event::SaveFailed { .. }
             | Event::MessageFetched { .. }
-            | Event::FetchFailed { .. } => Weight::Actionable,
+            | Event::FetchFailed { .. }
+            // (Said once: a notification whose end is lost would stay on the screen.)
+            | Event::NoticeCancelled { .. } => Weight::Actionable,
         }
     }
 }

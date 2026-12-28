@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9e396c63865c5941f5bd2f5c4aea8c3f7c56100a7b444b0095b70f1db3bf3d49 # shrinks to pieces = ["<", "x", "<img hidden src=\"cid:a@x\">", "<img src=\"cid:a@x\">"]

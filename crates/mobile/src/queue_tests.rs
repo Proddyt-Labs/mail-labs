@@ -6,7 +6,7 @@ use crate::{Event, NotificationRecord, NotificationTopic, Permission};
 
 fn notice(key: u64) -> Event {
     Event::Notification {
-        notification: NotificationRecord { key, topic: NotificationTopic::Mail, title: "t".into(), body: "b".into(), message: None },
+        notification: NotificationRecord { key, topic: NotificationTopic::Mail, title: "t".into(), body: "b".into(), message: None, group: None },
     }
 }
 

@@ -5,18 +5,21 @@
 //! pictures a reply carries with its quote, the parts brought in with a body for a reply, and a
 //! `.pst` file's inline pictures.
 //!
-//! A part is shown in place only when an `<img>` of the HTML asks for it by its `Content-ID`
-//! (`src="cid:…"`, [`shown_ids`]) and it is a picture the reading pane draws, a PNG, JPEG, GIF or
-//! WebP by its own bytes ([`is_picture`]). A `cid:` written anywhere else shows nothing in place:
+//! A part is shown in place only when an `<img>` of the HTML that some look of the message has a
+//! place for asks for it by its `Content-ID` (`src="cid:…"`, [`shown_ids`]) and it is a picture
+//! the reading pane draws, a PNG, JPEG, GIF or WebP by its own bytes ([`is_picture`]). A `cid:` written anywhere else shows nothing in place:
 //! in text, a comment, a link, a script, an `<img>` written inside another tag's attribute value,
-//! and behind a box (#601) too, a picture the pane draws there but that stays listed. A file of
-//! any other kind is listed whatever the HTML says of it.
+//! in an `<img>` hidden in every look of the message (#2806), and behind a box (#601) too, a
+//! picture the pane draws there but that stays listed. A file of any other kind is listed
+//! whatever the HTML says of it.
 //!
-//! The HTML is the sender's: it is read once, as far as the reading pane reads it and as its
-//! tokenizer reads it, with caps on the tokens read and the ids kept.
+//! The HTML is the sender's: it is read as far as the reading pane reads it and as it reads it,
+//! with caps on the tokens read and the ids kept, and what it came to is remembered
+//! (`remembered_ids`).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::{Attachment, Message};
 
@@ -29,27 +32,41 @@ pub(crate) const MAX_TOKENS: usize = 500_000;
 /// Longest content id read.
 const MAX_ID_BYTES: usize = 998;
 
-/// The content ids the `<img>` elements of an HTML body ask for, each as the reading pane reads
-/// its address (without `cid:` and any angle brackets) and with `%xx` decoded, in lower case; and
-/// whether a cap was met, so that it may ask for others too.
+/// The content ids the `<img>` elements of an HTML body ask for ([`shown_ids`]), each as the
+/// reading pane reads its address (without `cid:` and any angle brackets) and with `%xx` decoded,
+/// in lower case; and whether a cap was met, so that it may ask for others too.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ShownIds(HashSet<String>, bool);
+pub struct ShownIds {
+    /// Those some look of the message has a place for.
+    shown: Arc<HashSet<String>>,
+    /// The others, when not every look was read: one that wasn't may have a place for them.
+    unsettled: Arc<HashSet<String>>,
+    /// A cap cut the reading of the addresses short.
+    cut: bool,
+}
 
 impl ShownIds {
     /// Whether `content_id` is one of them, without regard to letter case (as [`part_for`] finds
     /// the part a `cid:` address names).
     pub fn shows(&self, content_id: &str) -> bool {
-        !content_id.is_empty() && self.0.contains(&content_id.to_ascii_lowercase())
+        !content_id.is_empty() && self.shown.contains(&content_id.to_ascii_lowercase())
+    }
+
+    /// Whether the pane may draw the part `content_id` names: it is one of them, or an `<img>`
+    /// asks for it that only a look not read may have a place for. For what is brought in for the
+    /// pane to draw; never a part no `<img>` asks for.
+    pub fn may_show(&self, content_id: &str) -> bool {
+        self.shows(content_id) || (!self.unsettled.is_empty() && self.unsettled.contains(&content_id.to_ascii_lowercase()))
     }
 
     /// Whether these are all of them: no cap cut the reading short.
     pub fn is_whole(&self) -> bool {
-        !self.1
+        !self.cut
     }
 
     /// Whether any `<img>` asks for a part by `cid:`.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.shown.is_empty()
     }
 }
 
@@ -87,6 +104,12 @@ pub fn is_picture_part(a: &Attachment) -> bool {
 pub fn declares_picture(a: &Attachment) -> bool {
     let mime = a.mime.trim().to_ascii_lowercase();
     matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/gif" | "image/webp")
+}
+
+/// Whether some HTML may show `a` in place: it is marked inline, has a `Content-ID` and is a
+/// picture ([`is_picture_part`]). Any other part is listed whatever the HTML says.
+pub(crate) fn may_be_shown(a: &Attachment) -> bool {
+    a.inline && !a.content_id.is_empty() && is_picture_part(a)
 }
 
 /// Whether the HTML whose ids are `ids` shows `a` in place: an `<img>` asks for its `Content-ID`
@@ -146,31 +169,83 @@ impl<'a> PartIndex<'a> {
 /// reads as text or passes over (in a comment, a doctype, another tag's attribute value, or the
 /// content of `<script>`, `<style>`, `<title>`, `<textarea>` and the like) asks for nothing.
 ///
-/// An `<img>` the pane leaves out by its layout of the whole message still counts. Which ones
-/// those are can differ from one look of the message to another (a style under `@media` hides a
-/// picture in the wide pane that the narrow one draws), and these ids also choose the parts
-/// brought in for the pane to draw, in any look; a picture of two pixels or less is a spacer, no
-/// file to list. This reading doesn't tell apart the pictures left out the same way in every look
-/// either (in a `<template>`, hidden by the `hidden` attribute or a style, past the most blocks
-/// the pane lays out): they count too.
+/// Of those, the ones some look of the message has a place for ([`mailcraft_html::cids_shown`]).
+/// One look may draw a picture another leaves out (a style under `@media` hides it in the wide
+/// pane, the narrow one draws it), and these ids also choose the parts brought in for the pane to
+/// draw, in any look; a picture of two pixels or less is a spacer, no file to list: both count. A
+/// picture every look leaves out (in a `<template>`, hidden by the `hidden` attribute or a style,
+/// past the most blocks the pane lays out) doesn't, so that its file is listed (#2806). With more
+/// looks than are read, a picture none of those read has a place for doesn't count, but the pane
+/// may still draw it ([`ShownIds::may_show`]).
+///
+/// Asked every frame of the message shown: worked out once for a body and remembered
+/// (`remembered_ids`).
 pub fn shown_ids(html: &str) -> ShownIds {
-    let mut out = HashSet::new();
-    let mut sources = mailcraft_html::cid_sources(html, MAX_TOKENS);
+    shown_ids_within(html, &mut ShownBudget::of(u64::MAX)).unwrap_or_default()
+}
+
+/// [`shown_ids`], when they are remembered, or there are none, or working them out fits in
+/// `budget` (which it then spends, as [`Message::shown_within`] does); `None`: not worked out. For
+/// those who ask of many bodies at once (a search) and must stop in time.
+pub fn shown_ids_within(html: &str, budget: &mut ShownBudget<'_>) -> Option<ShownIds> {
+    let sources = mailcraft_html::cid_sources(html, MAX_TOKENS);
+    // (No `<img>`: told without a look at the rest.)
+    if sources.is_done() {
+        return Some(ShownIds::default());
+    }
+    let key = remembered::key("", html, std::iter::empty());
+    if let Some(ids) = remembered_ids::get(&key) {
+        return Some(ids);
+    }
+    let read = html.len().min(mailcraft_html::MAX_INPUT_WITH_PICTURES) as u64;
+    if read > budget.work || (budget.out_of_time)() {
+        return None;
+    }
+    let (ids, looks) = ids_of(html, sources);
+    budget.work = budget.work.saturating_sub(read.saturating_mul(looks.max(1) as u64));
+    remembered_ids::put(key, ids.clone());
+    Some(ids)
+}
+
+/// The content ids the `<img>` elements of `html` ask for, whether or not a look of it has a place
+/// for them, with the caps of [`shown_ids`]: for the quote of a reply, which keeps only the
+/// pictures the original shows and in which each one kept needs its part, though the quote's own
+/// header lines may push it past what the pane lays out.
+pub fn asked_ids(html: &str) -> ShownIds {
+    let (_, ids, cut) = asked(mailcraft_html::cid_sources(html, MAX_TOKENS));
+    ShownIds { shown: Arc::new(ids), unsettled: Arc::default(), cut }
+}
+
+/// The addresses `sources` gives, as written, for the layout to find; the ids they name, which are
+/// capped (however many ways one id is written, it is one); and whether a cap was met.
+fn asked(mut sources: mailcraft_html::CidSources<'_>) -> (HashSet<String>, HashSet<String>, bool) {
+    let (mut asked, mut ids) = (HashSet::new(), HashSet::new());
     for src in sources.by_ref() {
-        if out.len() >= MAX_SHOWN_IDS {
+        if ids.len() >= MAX_SHOWN_IDS {
             break;
         }
-        let Some(id) = content_id(src.as_bytes()) else { continue };
-        let decoded = percent_decode(&id);
-        if decoded != id && out.len() < MAX_SHOWN_IDS {
-            out.insert(decoded.to_ascii_lowercase());
-        }
-        if out.len() < MAX_SHOWN_IDS {
-            out.insert(id.to_ascii_lowercase());
-        }
+        let Some(names) = names(&src) else { continue };
+        ids.extend(names);
+        asked.insert(src);
     }
-    let capped = sources.cut() || out.len() >= MAX_SHOWN_IDS;
-    ShownIds(out, capped)
+    let cut = sources.cut() || ids.len() >= MAX_SHOWN_IDS;
+    (asked, ids, cut)
+}
+
+/// [`shown_ids`], worked out: `sources` are the addresses `html` asks for. With how many looks it
+/// was laid out in.
+fn ids_of(html: &str, sources: mailcraft_html::CidSources<'_>) -> (ShownIds, usize) {
+    let (asked, ids, cut) = asked(sources);
+    let (found, every, looks) = mailcraft_html::cids_shown(html, &asked);
+    let shown: HashSet<String> = found.iter().filter_map(|src| names(src)).flatten().collect();
+    let unsettled = if every { HashSet::new() } else { ids.difference(&shown).cloned().collect() };
+    (ShownIds { shown: Arc::new(shown), unsettled: Arc::new(unsettled), cut }, looks)
+}
+
+/// The id a picture's address `src` names, as written and with `%xx` decoded, in lower case.
+fn names(src: &str) -> Option<[String; 2]> {
+    let id = content_id(src.as_bytes())?;
+    Some([percent_decode(&id).to_ascii_lowercase(), id.to_ascii_lowercase()])
 }
 
 /// The content id a `src` value names, when it is a `cid:` address.
@@ -211,7 +286,8 @@ pub fn part<'a>(m: &'a Message, src: &str) -> Option<&'a Attachment> {
     part_for(&m.attachments, src).map(|(_, a)| a)
 }
 
-/// How much work reading what bodies show may take ([`Message::shown_within`]): a body's HTML is
+/// How much work reading what bodies show may take ([`Message::shown_within`],
+/// [`shown_ids_within`]): a body's HTML is
 /// read only while `work` holds its bytes and time is left; each reading spends its bytes times
 /// the looks it was read in (`mailcraft_html::shown_counted`), which only reading it tells, so the
 /// last body read may take the work (and the time) past what was given, by its other looks.
@@ -507,6 +583,95 @@ pub mod remembered {
             if let Ok(mut c) = cache().lock() {
                 c.end(self.0);
             }
+        }
+    }
+}
+
+/// The parts the bodies read lately show in place ([`shown_ids`]): they are asked for every frame
+/// for the message shown, and by each search and rule, and take laying the message out. One cache
+/// for the program, by a digest of the HTML ([`remembered::key`]), at most
+/// [`remembered_ids::BUDGET`] bytes, the least lately used going first.
+pub(crate) mod remembered_ids {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use super::ShownIds;
+    use super::remembered::Key;
+
+    /// Most bytes of ids remembered, with [`ENTRY`] more for each body and [`ID`] for each id:
+    /// those of some 50,000 messages with a picture in place (half as many in the browser). More
+    /// than the ids of any one body, which are of HTML the pane reads.
+    pub const BUDGET: usize = if cfg!(target_arch = "wasm32") { 8 } else { 16 } * 1024 * 1024;
+
+    /// What one remembered body costs besides its ids, and an id besides its text.
+    const ENTRY: usize = 160;
+    const ID: usize = 48;
+
+    /// Bodies' ids, each with when it was last used: the program's ([`get`], [`put`]), or one of
+    /// a test's own.
+    #[derive(Default)]
+    pub struct Cache {
+        map: HashMap<Key, (ShownIds, u64)>,
+        bytes: usize,
+        tick: u64,
+    }
+
+    impl Cache {
+        pub fn get(&mut self, key: &Key) -> Option<ShownIds> {
+            self.tick = self.tick.wrapping_add(1);
+            let entry = self.map.get_mut(key)?;
+            entry.1 = self.tick;
+            Some(entry.0.clone())
+        }
+
+        /// Remember `ids` for `key`; past the budget, the least lately used of the others go
+        /// until three quarters is left.
+        pub fn put(&mut self, key: Key, ids: ShownIds) {
+            self.tick = self.tick.wrapping_add(1);
+            let size = cost(&ids);
+            if let Some(old) = self.map.insert(key, (ids, self.tick)) {
+                self.bytes = self.bytes.saturating_sub(cost(&old.0));
+            }
+            self.bytes = self.bytes.saturating_add(size);
+            if self.bytes <= BUDGET {
+                return;
+            }
+            let mut by_use: Vec<(u64, Key, usize)> = self.map.iter().filter(|(k, _)| **k != key).map(|(k, v)| (v.1, *k, cost(&v.0))).collect();
+            by_use.sort_unstable_by_key(|(used, _, _)| *used);
+            for (_, k, size) in by_use {
+                if self.bytes <= BUDGET / 4 * 3 {
+                    break;
+                }
+                self.map.remove(&k);
+                self.bytes = self.bytes.saturating_sub(size);
+            }
+        }
+
+        /// How many bytes it holds, with [`ENTRY`] and [`ID`].
+        #[cfg(test)]
+        pub fn bytes(&self) -> usize {
+            self.bytes
+        }
+    }
+
+    fn cost(ids: &ShownIds) -> usize {
+        ids.shown.iter().chain(ids.unsettled.iter()).fold(ENTRY, |n, id| n.saturating_add(id.len()).saturating_add(ID))
+    }
+
+    fn cache() -> &'static Mutex<Cache> {
+        static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(Cache::default()))
+    }
+
+    /// [`Cache::get`] of the program's cache.
+    pub fn get(key: &Key) -> Option<ShownIds> {
+        cache().lock().ok()?.get(key)
+    }
+
+    /// [`Cache::put`] into the program's cache.
+    pub fn put(key: Key, ids: ShownIds) {
+        if let Ok(mut c) = cache().lock() {
+            c.put(key, ids);
         }
     }
 }

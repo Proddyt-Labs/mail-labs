@@ -361,7 +361,10 @@ fn keyed_scroll(app: &mut MailApp, ui: &mut Ui, place: Place) {
 
 /// What the reading pane says of a message of which only the headers and a preview are here.
 pub(crate) fn unfetched_said(app: &MailApp, m: &Message) -> &'static str {
-    if app.fetching.fetching(m.id) {
+    if m.never_coming() {
+        // Larger than MailCraft takes (#3129): it isn't coming.
+        tl!("This message is too large to download. Read it in another mail program or on the web.")
+    } else if app.fetching.fetching(m.id) {
         tl!("Downloading the whole message…")
     } else if app.jmap_refused.contains(&m.account)
         || (app.shown_waits_for_sign_in(m.account) && app.session.sign_in_trouble(m.account, false).is_some())

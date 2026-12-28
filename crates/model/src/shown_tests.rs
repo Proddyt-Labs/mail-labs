@@ -127,7 +127,7 @@ fn past_the_cap_any_picture_may_be_shown() {
         let html: String = (0..pictures).map(|i| format!("<img src=\"cid:{i}\">")).collect();
         let waiting = crate::RulesWaiting { deferred: true, ..Default::default() };
         let m = crate::Message { rules_waiting: Some(Box::new(waiting)), attachments: vec![kept.clone()], ..two_faced(&html, "") };
-        mb.rule_parts_shown(&m).wants(&kept)
+        mb.rule_parts_shown(&m, &mut ShownBudget::of(u64::MAX)).wants(&kept)
     };
     assert!(!wants(2));
     assert!(wants(MAX_SHOWN_IDS + 1));
@@ -522,20 +522,21 @@ fn a_body_is_worked_out_only_within_its_budget() {
 
 #[test]
 fn a_search_says_when_it_could_not_read_a_body() {
-    use crate::search::Query;
+    use crate::search::{Query, Read};
     let mut m = sized(64, "invoice", "budget-2");
     m.subject = "Quarterly figures".into();
-    let unread = || None;
-    let within =
-        |q: &str, m: &crate::Message, body: Option<&str>| Query::parse(q).matches_within(m, |_| 0, |_| None, || body.map(std::borrow::Cow::Borrowed));
+    let unread = |_| Read::default();
+    let within = |q: &str, m: &crate::Message, body: Option<&str>| {
+        Query::parse(q).matches_within(m, |_| 0, |_| None, |_| Read { files: None, text: body.map(std::borrow::Cow::Borrowed) })
+    };
     // The body decides it, and isn't read: not known.
     assert_eq!(Query::parse("invoice").matches_within(&m, |_| 0, |_| None, unread), None);
     assert_eq!(within("-invoice", &m, None), None);
     // The rest of the message decides it: the body isn't asked for.
     let asked = std::cell::Cell::new(false);
-    let ask = || {
+    let ask = |_| {
         asked.set(true);
-        None
+        Read::default()
     };
     assert_eq!(Query::parse("quarterly").matches_within(&m, |_| 0, |_| None, ask), Some(true));
     assert_eq!(within("invoice is:flagged", &m, None), Some(false));

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! HTML mail to display blocks, HTML pasted into the composer, and the original under a reply or
+//! HTML mail to display blocks, HTML pasted into the composer (its `data:` pictures given
+//! addresses), a draft read back with its pictures in the text, and the original under a reply or
 //! forward, which must never carry what runs or embeds. What the blocks repeat of the links and
 //! fonts they name stays a small multiple of the input.
 #![no_main]
@@ -33,6 +34,8 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let held = held(&blocks, 0);
     assert!(held <= 8 * html.len() + 64 * 1024, "{held} bytes held from {} of input", html.len());
     let _ = mailcraft_mime_model::rich::from_html(&html);
+    let _ = mailcraft_mime_model::rich::from_html_with_pictures(&html, &mut |_| Some(mailcraft_model::pictures::FIRST_ID));
+    let _ = mailcraft_mime_model::rich::data_pictures_as_cid(&html);
     let quoted = mailcraft_html::quotable(&html).to_ascii_lowercase();
     for tag in ["<script", "<style", "<iframe", "<object", "<embed"] {
         assert!(!quoted.contains(tag), "{tag} carried");

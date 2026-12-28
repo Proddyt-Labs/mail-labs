@@ -333,7 +333,7 @@ pub(crate) fn show_in(app: &mut MailApp, ui: &mut Ui, window: Option<u64>, keybo
             ),
         );
     }
-    if app.session.compose.as_ref().is_some_and(|c| c.format == BodyFormat::Plain && c.has_pictures()) {
+    if app.session.compose.as_ref().is_some_and(|c| c.format == BodyFormat::Plain && c.omits_pictures_in_plain_text()) {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(t.orange, tl!("Pictures are not included in plain-text messages. Switch to HTML to include them."));
             if ui.button(tl!("Switch to HTML")).clicked() {

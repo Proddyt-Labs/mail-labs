@@ -287,9 +287,10 @@ impl Mailbox {
     }
 
     /// Whether `m` is not fetched whole yet and its server can give it: by its server id, or by
-    /// its UID ([`Mailbox::imap_key`]).
+    /// its UID ([`Mailbox::imap_key`]). Not one that never comes
+    /// ([`Message::never_coming`]).
     pub fn fetchable(&self, m: &Message) -> bool {
-        m.unfetched && (m.server.is_some() || self.imap_key(m).is_some())
+        m.unfetched && !m.never_coming() && (m.server.is_some() || self.imap_key(m).is_some())
     }
 
     /// Once a mailbox (#653): IMAP accounts added before they kept a window keep all their mail,

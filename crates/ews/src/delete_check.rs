@@ -145,7 +145,12 @@ impl<E: HttpExchange> Run<'_, E> {
         if unchecked.contains("") || !self.place_unlisted(id, &under, &mut above, &mut unchecked).await? {
             return Ok(Found::Unknown);
         }
+        // One that went with it here and lies elsewhere there, moved out by another program: it comes back
+        // here, and a list that goes on from where it was may not name what lies in it, so the list is read
+        // afresh.
+        let elsewhere = |seen: &HashSet<String>| known.iter().any(|f| !seen.contains(f) && shown_folders.contains(&Shown::key(f)));
         if gone {
+            self.reread_folders |= elsewhere(&HashSet::new());
             // (Not when a folder lies in it: one of the list, or one that the list names and doesn't have.)
             return Ok(if under.contains_key(id) || unchecked.contains(id) { Found::Unknown } else { Found::Gone });
         }
@@ -180,6 +185,7 @@ impl<E: HttpExchange> Run<'_, E> {
         if !level.is_empty() {
             return Ok(Found::Unknown);
         }
+        self.reread_folders |= elsewhere(&seen);
         // A folder in it that can't be looked into: what it holds, and what lies under it, can't be told,
         // and the deletion would take it unseen.
         if walked.iter().any(|f| unchecked.contains(f)) {

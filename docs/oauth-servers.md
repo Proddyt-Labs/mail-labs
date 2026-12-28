@@ -64,7 +64,7 @@ provider's address, to check the name against.
 
 1. **File › Add Account**, type the address, **Connect**.
 2. On the page with the servers, check the incoming and outgoing servers, then choose
-   **Sign in with your identity provider (OAuth 2.0) instead**. (When your domain's autoconfig
+   **Sign in with OAuth 2.0 instead**. (When your domain's autoconfig
    document says its mail signs in with OAuth 2.0 and names a provider, MailCraft offers that
    provider's address: **Use it**, also when the domain's SRV records name its servers.)
 3. Enter the provider's address and press **Discover**, or enter the sign-in and token

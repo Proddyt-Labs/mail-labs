@@ -173,11 +173,11 @@ fn what_is_changed_here_goes_up_as_the_difference_from_the_server() {
         request.changes,
         // Parents before what lies in them.
         [
-            FolderChange::Move { folder: sales, id: "sa".into(), parent: String::new() },
+            FolderChange::Move { folder: sales, id: "sa".into(), name: "Sales/Marketing".into(), parent: String::new() },
             FolderChange::Rename { folder: projects, id: "pr".into(), name: "Projects 2026".into() },
             FolderChange::Create { folder: made, name: "Receipts/2026".into(), parent: String::new(), parent_folder: None },
             // Delete Folder is a move into Deleted Items, as Outlook does.
-            FolderChange::Move { folder: ab, id: "ab".into(), parent: "de".into() },
+            FolderChange::Move { folder: ab, id: "ab".into(), name: "A\\B".into(), parent: "de".into() },
             FolderChange::Create { folder: under, name: "Q1".into(), parent: String::new(), parent_folder: Some(made) },
         ]
     );

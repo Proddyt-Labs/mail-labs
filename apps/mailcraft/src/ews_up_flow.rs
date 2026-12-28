@@ -543,3 +543,93 @@ fn what_a_server_without_a_flag_lacks_is_left_as_it_is() {
     send_receive(&mut app, json!({"account": account}));
     assert_eq!(server.standin.state().requests.iter().filter(|r| r.operation == "UpdateItem").count(), asked);
 }
+
+/// Whether the server has a folder of this id.
+fn has_folder(server: &Server, id: &str) -> bool {
+    server.standin.state().folders.iter().any(|f| f.id == id)
+}
+
+/// Clients is moved into Old, which is deleted for good before the server hears of either: both are
+/// gone from the server too, not Old alone (#3343).
+#[test]
+fn both_folders_are_gone_from_the_server_after_deleting_the_one_that_took_the_other() {
+    let server = serve(Mode::Basic);
+    let (clients, old) = {
+        let mut state = server.standin.state();
+        let folders = (state.add_folder("Clients"), state.add_folder("Old"));
+        state.deliver(&folders.0, "Kickoff", false);
+        folders
+    };
+    let (mut app, account) = window(&server);
+    first_run(&mut app, account);
+    let id = |app: &MailApp, there: &str| app.session.mailbox.folder_by_server(account, there);
+    // (`execute`, as the owner's yes to each question runs it.)
+    let (clients_here, old_here) = (id(&app, &clients).unwrap(), id(&app, &old).unwrap());
+    app.run("folder.move", json!({"id": clients_here, "parent": old_here})).unwrap();
+    app.execute("folder.delete", json!({"id": old_here})).unwrap();
+    app.execute("folder.delete", json!({"id": old_here})).unwrap();
+    send_receive(&mut app, json!({"account": account}));
+    assert!(app.session.sync_status.starts_with("Up to date"), "{}", app.session.sync_status);
+    assert_eq!((has_folder(&server, &clients), has_folder(&server, &old)), (false, false));
+    assert_eq!((id(&app, &clients), id(&app, &old)), (None, None));
+    assert!(here(&app, account, "Kickoff").is_none());
+}
+
+/// Clients is deleted for good while the run that moved it into Deleted Items was under way: the
+/// next folder list names it, as it moved, and it stays gone here and goes there (#3362).
+#[test]
+fn a_folder_deleted_for_good_while_it_is_listed_stays_gone_and_goes_on_the_server() {
+    let server = serve(Mode::Basic);
+    let clients = server.standin.state().add_folder("Clients");
+    let (mut app, account) = window(&server);
+    first_run(&mut app, account);
+    let clients_here = app.session.mailbox.folder_by_server(account, &clients).unwrap();
+    app.execute("folder.delete", json!({"id": clients_here})).unwrap();
+    // The run is on its way, with the move alone; the owner deletes the folder for good meanwhile.
+    app.execute("ui.sync", json!({"account": account})).unwrap();
+    app.execute("folder.delete", json!({"id": clients_here})).unwrap();
+    for _ in 0..6_000 {
+        app.poll_sync();
+        assert!(app.session.mailbox.folder_by_server(account, &clients).is_none(), "it came back");
+        if !app.syncing() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    send_receive(&mut app, json!({"account": account}));
+    assert!(!has_folder(&server, &clients));
+    assert!(app.session.mailbox.folder_by_server(account, &clients).is_none());
+}
+
+/// A mailbox saved with two folders in each other (#3304), opened again: the next run moves nothing
+/// on the server.
+#[test]
+fn a_saved_loop_of_folders_moves_nothing_on_the_server() {
+    let server = serve(Mode::Basic);
+    let ids: Vec<String> = {
+        let mut state = server.standin.state();
+        let ids: Vec<String> = ["Projects", "Clients", "Old", "Invoices"].iter().map(|name| state.add_folder(name)).collect();
+        for (at, parent) in [(1, 0), (2, 0), (3, 1)] {
+            let parent = ids[parent].clone();
+            state.folders.iter_mut().find(|f| f.id == ids[at]).unwrap().parent = parent;
+        }
+        ids
+    };
+    let lie = |server: &Server| -> Vec<String> {
+        let state = server.standin.state();
+        ids.iter().map(|id| state.folders.iter().find(|f| f.id == *id).unwrap().parent.clone()).collect()
+    };
+    let before = lie(&server);
+    let (mut app, account) = window(&server);
+    first_run(&mut app, account);
+    let id = |app: &MailApp, n: usize| app.session.mailbox.folder_by_server(account, &ids[n]).unwrap();
+    let (projects, clients) = (id(&app, 0), id(&app, 1));
+    app.session.mailbox.folder_mut(projects).unwrap().set_parent(Some(clients));
+    app.session.mailbox.repair();
+    let paths = |app: &MailApp| -> Vec<String> { (0..4).map(|n| app.session.mailbox.folder_path(id(app, n))).collect() };
+    assert_eq!(paths(&app), ["Projects", "Projects/Clients", "Projects/Old", "Projects/Clients/Invoices"]);
+    send_receive(&mut app, json!({"account": account}));
+    assert_eq!(server.standin.state().requests.iter().filter(|r| r.operation == "MoveFolder").count(), 0);
+    assert_eq!(lie(&server), before);
+    assert_eq!(paths(&app), ["Projects", "Projects/Clients", "Projects/Old", "Projects/Clients/Invoices"]);
+}

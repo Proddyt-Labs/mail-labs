@@ -69,7 +69,7 @@ const MAX_OLD_BYTES: usize = 16 << 20;
 /// again is made from its own card.
 // lean: for the session only, as Undo is; after a restart one that went meanwhile is made again
 // from what is shown here of it (no photo), and that is said. Keep them beside the mailbox if it shows.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct OldCards {
     cards: HashMap<Id, String>,
     bytes: usize,

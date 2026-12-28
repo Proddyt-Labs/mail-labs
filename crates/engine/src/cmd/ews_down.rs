@@ -32,7 +32,8 @@ use mailcraft_model::sync::{
 use mailcraft_model::{Action, FolderKind, Id, Mailbox, Pending, Queued};
 
 use super::graph_down::{self, Down, ServerIndex};
-use super::jmap_down::{MAX_BATCH, MAX_BUSY, MAX_FETCHED, MAX_MESSAGE, MAX_PREVIEW, MAX_TEXT, line, lines, people, person};
+pub(crate) use super::jmap_down::MAX_MESSAGE;
+use super::jmap_down::{MAX_BATCH, MAX_BUSY, MAX_FETCHED, MAX_PREVIEW, MAX_TEXT, line, lines, people, person};
 
 /// Longest name of a folder kept, in characters.
 const MAX_NAME: usize = 255;
@@ -185,6 +186,9 @@ pub(crate) fn bounded_fetch(mut result: GraphFetchResult) -> GraphFetchResult {
             return false;
         }
         if f.mime.is_empty() || f.mime.len() > MAX_MESSAGE {
+            if !f.mime.is_empty() {
+                result.too_large.push(f.id.clone());
+            }
             refused.push(f.id.clone());
             return false;
         }
@@ -192,9 +196,13 @@ pub(crate) fn bounded_fetch(mut result: GraphFetchResult) -> GraphFetchResult {
         brought = brought.saturating_add(f.mime.len());
         !full
     });
-    for ids in [&mut result.missing, &mut result.failed] {
+    for ids in [&mut result.missing, &mut result.failed, &mut result.too_large, &mut result.past_limit] {
         ids.retain(|id| is_id(id));
         ids.truncate(MAX_FETCHED);
+    }
+    // (One that came is not too large, whatever else is said of it.)
+    for ids in [&mut result.failed, &mut result.too_large, &mut result.past_limit] {
+        ids.retain(|id| !result.fetched.iter().any(|f| f.id == *id));
     }
     result.failed.extend(refused);
     result.errors = lines(&result.errors);
@@ -333,11 +341,13 @@ pub(crate) fn take_folders(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDelt
             .collect();
         folders.extend(stubs);
     }
-    // (A folder in one that goes is at the top here; still said to lie in that one, it would go up as moved.)
+    // (A folder in one that goes is at the top here; still said to lie in that one, it would go up as moved. One
+    // whose deletion waits here is told apart in the listing: a folder moved out of it keeps its move, #3362.)
     let listed: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
+    let going = super::graph_mail::Going::of(mb, account);
     for f in &mut folders {
         f.well_known |= own.contains(&f.id);
-        if !listed.contains(&f.parent) {
+        if !listed.contains(&f.parent) && !going.has(&f.parent) {
             f.parent.clear();
         }
     }
@@ -348,6 +358,8 @@ pub(crate) fn take_folders(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDelt
     let listing = FolderListing { folders, complete: true };
     let removed = super::jmap_down::keep_what_is_only_here(mb, account, &listing);
     super::graph_mail::take_listing(mb, account, &listing, taken);
+    // (A list that goes on may not name what lies in a folder that came back: read afresh, once.)
+    let lost = lost || (taken.came_back && !deltas.afresh);
     let joined = join_archive(mb, account, deltas);
     taken.updated += usize::from(joined.is_some());
     FoldersTaken { removed, lost, kept, joined }

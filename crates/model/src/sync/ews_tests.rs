@@ -257,3 +257,15 @@ fn absorbing_keeps_the_sends_held_unsigned() {
     all.absorb(EwsMailResult { unsigned: vec![held(2)], ..Default::default() });
     assert_eq!(all.unsigned, vec![held(1), held(2)]);
 }
+
+/// That a folder list is one in part (#3144) stays said whatever pieces come before or after it.
+#[test]
+fn a_folder_list_in_part_stays_so_with_the_other_pieces() {
+    let list = |in_part| EwsMailResult { folders: Some(EwsFolderDeltas { in_part, ..Default::default() }), ..Default::default() };
+    for order in [[true, false], [false, true]] {
+        let mut all = EwsMailResult::default();
+        order.into_iter().for_each(|in_part| all.absorb(list(in_part)));
+        all.absorb(EwsMailResult::default());
+        assert!(all.folders.unwrap().in_part, "{order:?}");
+    }
+}

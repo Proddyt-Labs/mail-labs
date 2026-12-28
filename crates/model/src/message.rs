@@ -489,7 +489,10 @@ pub struct Message {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
     pub synced: Option<RemoteFlags>,
     /// For an IMAP message too large to download, of which only the header is here: its size on
-    /// the server in bytes, as the server gave it (`RFC822.SIZE`); 0 for every other message.
+    /// the server in bytes, as the server gave it (`RFC822.SIZE`); 0 for every other message. For
+    /// an Exchange server account's, found too large when it was fetched (#3129): the size its
+    /// server lists, or just past the most that is taken when that is less; it stays
+    /// [`Message::unfetched`], so that nothing takes it for whole, and isn't asked for again.
     /// A synchronisation sets it from what the server says; unlike the header [`NOT_DOWNLOADED`],
     /// which any sender can write into a message, nothing in a message's MIME can. A mailbox file
     /// (one opened from elsewhere too) or a synchronisation result given to `sync.apply` can hold
@@ -935,6 +938,13 @@ impl Message {
         self.held_unsent = false;
     }
 
+    /// Whether it isn't fetched and never will be: too large to take ([`Message::not_downloaded`]), of
+    /// an account whose server knows it by an id (#3129). An IMAP message with that mark may be asked
+    /// for again: its server says anew how large it is.
+    pub fn never_coming(&self) -> bool {
+        self.unfetched && self.not_downloaded > 0 && (self.server.is_some() || self.moving_out.is_some())
+    }
+
     /// Whether the message waits for its Send time (#950) at the clock's `now`: it has one and it
     /// has not come. The one test every run asks before it sends from an Outbox, so that nothing
     /// delayed goes early, whatever the account; a clock set back only makes it wait longer.
@@ -987,13 +997,32 @@ impl Message {
     /// `false` too for one whose server can't say ([`Message::parts_sealed`]): it shows no paperclip, but a
     /// rule or a search must not take that for "has none".
     pub fn has_attachments(&self) -> bool {
-        !self.parts_sealed && ((self.unfetched && self.attachments_on_server) || self.listed_attachments().next().is_some())
+        self.has_attachments_within(&mut crate::shown::ShownBudget::of(u64::MAX)).unwrap_or(false)
+    }
+
+    /// [`Message::has_attachments`], when telling needs no HTML read, or what its HTML shows in
+    /// place is remembered or fits in `budget` ([`crate::shown::shown_ids_within`]); `None`: not
+    /// told. For a search, which asks it of many messages and must stop in time.
+    pub fn has_attachments_within(&self, budget: &mut crate::shown::ShownBudget<'_>) -> Option<bool> {
+        // (A part no HTML can show in place answers without the HTML being read.)
+        if self.parts_sealed {
+            return Some(false);
+        }
+        if (self.unfetched && self.attachments_on_server) || self.attachments.iter().any(|a| !crate::shown::may_be_shown(a)) {
+            return Some(true);
+        }
+        if self.attachments.is_empty() || self.html_not_here() {
+            return Some(false);
+        }
+        let ids = crate::shown::shown_ids_within(self.body.html.as_deref().unwrap_or(""), budget)?;
+        Some(self.attachments.iter().any(|a| !crate::shown::shown_in_place(&ids, a)))
     }
 
     /// The attachments the attachment list shows, with their index: everything except pictures
-    /// the HTML body shows in place ([`crate::shown`]: an `<img>` asks for it by `cid:`, and it is
-    /// a PNG, JPEG, GIF or WebP by its bytes) and that is marked inline. A part the body draws
-    /// is marked inline when the message is read in, however its sender labelled it
+    /// the HTML body shows in place ([`crate::shown`]: an `<img>` asks for it by `cid:` where some
+    /// look of the message has a place for it, and it is a PNG, JPEG, GIF or WebP by its bytes)
+    /// and that is marked inline. A picture the HTML hides in every look is listed (#2806). A part
+    /// the body draws is marked inline when the message is read in, however its sender labelled it
     /// (`mailcraft_mime_model::mark_drawn`: a signature picture sent as `Content-Disposition:
     /// attachment`, or one Graph calls `isInline: false`), so the mark goes with the body to disk.
     /// A file merely marked "inline" by the sending program, which no `<img>` of the body asks
@@ -1002,16 +1031,20 @@ impl Message {
     /// `Content-ID` is taken to be one it shows, until the HTML is read and says; a file that is
     /// no picture is listed all the same.
     pub fn listed_attachments(&self) -> impl Iterator<Item = (usize, &Attachment)> {
-        let html_kept = self.body.html.is_none() && self.kept.as_ref().is_some_and(|k| k.html.is_some() && !k.failed);
+        let html_kept = self.html_not_here();
         // Read only when some part may be one it shows.
-        let may_show = self.attachments.iter().any(|a| a.inline && !a.content_id.is_empty());
+        let may_show = self.attachments.iter().any(crate::shown::may_be_shown);
         let ids = if may_show && !html_kept { crate::shown::shown_ids(self.body.html.as_deref().unwrap_or("")) } else { Default::default() };
-        self.attachments.iter().enumerate().filter(move |(_, a)| {
-            let shown = a.inline
-                && !a.content_id.is_empty()
-                && if html_kept { crate::shown::is_picture_part(a) } else { crate::shown::shown_in_place(&ids, a) };
-            !shown
-        })
+        self.attachments
+            .iter()
+            .enumerate()
+            .filter(move |(_, a)| !(crate::shown::may_be_shown(a) && (html_kept || crate::shown::shown_in_place(&ids, a))))
+    }
+
+    /// Whether its HTML is kept outside memory and may still be brought in: what it shows in place
+    /// is not told yet ([`Message::listed_attachments`]).
+    fn html_not_here(&self) -> bool {
+        self.body.html.is_none() && self.kept.as_ref().is_some_and(|k| k.html.is_some() && !k.failed)
     }
 
     /// The subject without `Re:` / `Fw:` prefixes: what a conversation is about.

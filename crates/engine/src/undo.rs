@@ -2039,6 +2039,8 @@ fn tidy(out: &mut Mailbox, now: &Mailbox, g: &BTreeSet<Id>) {
             f.parent = now.folder(f.id).and_then(|c| c.parent).filter(|p| folders.contains(p));
         }
     }
+    // (The server may have moved a folder's old parent into it since.)
+    out.untangle_folders();
     let lies_nowhere = |m: &Message| relevant(m, g) && !folders.contains(&m.folder);
     // A message as it is now lies in a folder there is now: while every folder there is now is
     // here too, only the others can lie in none (one walk of a few hundred thousand messages

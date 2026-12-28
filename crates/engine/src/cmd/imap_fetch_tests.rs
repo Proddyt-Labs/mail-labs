@@ -449,3 +449,33 @@ fn attach_item_refuses_a_preview() {
     s.run("compose.attachItem", &json!({"id": recent})).unwrap();
     assert_eq!(s.compose.as_ref().unwrap().attachments.len(), 1);
 }
+
+/// An IMAP message marked too large may be asked for again, unlike an Exchange server account's
+/// (#3129): its server says its size anew, and one it now gives is taken and no longer marked.
+#[test]
+fn an_imap_message_marked_too_large_can_still_be_fetched() {
+    let (mut s, account, ids) = aged("all", &[1]);
+    let m = s.mailbox.message_mut(ids[0]).unwrap();
+    (m.unfetched, m.not_downloaded) = (true, 61 << 20);
+    assert!(s.mailbox.fetchable(s.mailbox.message(ids[0]).unwrap()));
+    let request = super::imap_fetch::imap_fetch_request(&s, account, None, 10).unwrap();
+    assert_eq!(request.ids, [key(1)]);
+    let fetched = vec![GraphFetched { id: key(1), mime: mime("Day 1") }];
+    super::imap_fetch::apply_imap_fetch(&mut s, GraphFetchResult { account, fetched, ..Default::default() }).unwrap();
+    let m = s.mailbox.message(ids[0]).unwrap();
+    assert!(!m.partly_here() && m.body.text.contains("fetched again"));
+    s.run("mail.forward", &json!({"id": ids[0]})).unwrap();
+}
+
+/// Too large and here only as the note that says so, it isn't forwarded: the note would go out as
+/// the message. A reply quotes the note.
+#[test]
+fn an_imap_message_too_large_is_not_forwarded_as_its_note() {
+    let (mut s, _, ids) = aged("all", &[1]);
+    let m = s.mailbox.message_mut(ids[0]).unwrap();
+    m.body.text = format!("{} it is 61 MB on the server.", mailcraft_model::NOT_DOWNLOADED_NOTE);
+    m.not_downloaded = 61 << 20;
+    s.run("mail.reply", &json!({"id": ids[0]})).unwrap();
+    let why = s.run("mail.forward", &json!({"id": ids[0]})).unwrap_err().to_string();
+    assert!(why.contains("Day 1") && why.contains("25.0 MB"), "{why}");
+}

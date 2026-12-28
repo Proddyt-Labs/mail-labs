@@ -354,7 +354,9 @@ fn a_flood_of_elements_with_a_wide_namespace_costs_a_small_multiple_of_the_body(
     assert_eq!(xml::parse(flood.as_bytes()).unwrap_err(), xml::Malformed);
     // The budget is a small multiple of the body, and has an end.
     assert!(xml::budget(flood.len()) < 30 * 1024 * 1024);
-    assert_eq!(xml::budget(usize::MAX), 64 * 1024 * 1024);
+    assert_eq!(xml::budget(60 * 1024 * 1024), 64 * 1024 * 1024);
+    // (A message whole in one text costs what it weighs, #3129: the most an answer may, and no more.)
+    assert_eq!(xml::budget(usize::MAX), http::MAX_RESPONSE_LIMIT + 256 * 1024);
     // What fits holds the namespace once: the nodes point to the one copy.
     let fits = format!("<a xmlns=\"{}\">{}</a>", "n".repeat(2_000), "<b>x</b>".repeat(1_000));
     let tree = xml::parse(fits.as_bytes()).unwrap();

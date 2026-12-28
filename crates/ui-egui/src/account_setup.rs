@@ -527,6 +527,9 @@ pub struct AccountSetup {
     /// What the lookup found when it named no provider this program knows: kept while the
     /// Autodiscover answer is awaited, and for IMAP when the owner says it isn't Exchange.
     discovered: Option<Discovered>,
+    /// The hosts an Exchange server's Autodiscover is at, when the domain names its own IMAP
+    /// servers too and the owner wasn't asked: the IMAP page offers Exchange. Empty otherwise.
+    exchange_too: Vec<String>,
     /// Whether the servers took the password, once the host knows.
     check: Option<Receiver<Result<(), mailcraft_i18n::Text>>>,
     /// The owner is in the browser, signing in for this wizard.
@@ -711,6 +714,7 @@ impl AccountSetup {
             lookup: None,
             autodiscover: None,
             discovered: None,
+            exchange_too: Vec::new(),
             check: None,
             waiting: false,
             reconnecting_google: false,
@@ -1373,6 +1377,7 @@ impl AccountSetup {
 
     /// Connect on the first page: find out whose the address is, or ask, and move on.
     fn connect(&mut self, app: &mut MailApp) {
+        self.exchange_too.clear();
         if let Some((_, kind)) = self.imported_kind.take().filter(|(email, _)| !self.manual && email.eq_ignore_ascii_case(self.email.trim())) {
             self.pick(app, kind);
             return;
@@ -1402,7 +1407,8 @@ impl AccountSetup {
         }
         // A domain nobody here has heard of: the servers are a guess for the owner to check,
         // unless the domain's mail exchangers say whose it is, or its Autodiscover records name
-        // a host: Microsoft 365's, or one the owner is asked about (an Exchange server or IMAP).
+        // a host: Microsoft 365's, or one the owner is asked about (an Exchange server or IMAP),
+        // unless the domain names its IMAP server itself.
         // Only the domain is asked about.
         (self.guessed, self.settings_open) = (true, true);
         let Some(domain) = address(&self.email).map(|(_, domain)| domain.to_ascii_lowercase()) else {
@@ -1977,8 +1983,9 @@ impl AccountSetup {
     }
 
     /// The exchangers first: a provider they name is the answer. Else the Autodiscover records:
-    /// Microsoft 365, or an Exchange server the owner is asked about; else the servers the
-    /// domain's own records name (#1063), or the guess.
+    /// Microsoft 365, or an Exchange server the owner is asked about, unless the domain names its
+    /// IMAP server itself (#3231); else the servers the domain's own records name (#1063), or the
+    /// guess.
     fn poll_lookup(&mut self, app: &mut MailApp) {
         if self.lookup.is_some() {
             let answer = match self.lookup.as_ref().map(Receiver::try_recv) {
@@ -2012,10 +2019,24 @@ impl AccountSetup {
         self.autodiscover = None;
         match provider::by_autodiscover(&hosts) {
             provider::Autodiscover::Microsoft => self.microsoft_by_autodiscover(app),
+            // The domain names its IMAP server itself: nothing to ask the owner (#3231). That page
+            // offers the Exchange server.
+            provider::Autodiscover::Exchange if self.domain_names_imap() => {
+                self.exchange_too = hosts;
+                self.imap_from_discovered(app);
+            }
             provider::Autodiscover::Exchange => self.exchange_or_imap(hosts),
             // What the domain's own records name (#1063), else the guess made from the domain.
             provider::Autodiscover::Nothing => self.imap_from_discovered(app),
         }
+    }
+
+    /// Whether the domain itself says where its mail is read over IMAP: in its SRV records
+    /// (RFC 6186) or in the document it publishes for mail programs. A database's word isn't the
+    /// domain's, and an outgoing server says nothing of where the mail is.
+    fn domain_names_imap(&self) -> bool {
+        let incoming = self.discovered.as_ref().and_then(|found| found.incoming.as_ref());
+        incoming.is_some_and(|found| matches!(found.via, Via::Srv | Via::Autoconfig))
     }
 
     /// IMAP at a domain whose exchangers name no provider this program knows: the servers its
@@ -2525,6 +2546,23 @@ impl AccountSetup {
                         change_method = Some(Action::PasswordInstead);
                     }
                 } else if asks {
+                    // Above the password: a domain that names an Exchange server too (#3231).
+                    if !self.exchange_too.is_empty() {
+                        crate::reading::remote::notice(t.accent, &t).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            note(
+                                ui,
+                                tl!(
+                                    "Your domain names a server for Exchange's automatic setup too. With Exchange, your calendar and contacts come along with your mail."
+                                ),
+                                t.text,
+                            );
+                            if button(ui, tl!("Use Exchange instead"), false, true).clicked() {
+                                change_method = Some(Action::Pick(Kind::Exchange));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
                     self.password_field(ui, pass, app.secret_watch(), "");
                     note(ui, kept_where(app), t.text_dim);
                 } else {
@@ -2539,17 +2577,18 @@ impl AccountSetup {
                         name.scroll_to_me(None);
                     }
                 }
-                if can_own && !own && app.services.sign_in.is_some() {
-                    if !self.own.offered.is_empty() {
-                        note(
-                            ui,
-                            &fmt(tl!("{domain} says its mail signs in with an identity provider (OAuth 2.0)."), &[("domain", &domain)]),
-                            t.text_dim,
-                        );
-                    }
-                    if button(ui, tl!("Sign in with your identity provider (OAuth 2.0) instead"), false, true).clicked() {
-                        change_method = Some(Action::OwnProvider);
-                    }
+                let own_provider = can_own && !own && app.services.sign_in.is_some();
+                if own_provider && !self.own.offered.is_empty() {
+                    note(ui, &fmt(tl!("{domain} says its mail signs in with an identity provider (OAuth 2.0)."), &[("domain", &domain)]), t.text_dim);
+                }
+                // The other way in, on one line (a language with longer words takes a second).
+                if own_provider {
+                    ui.horizontal_wrapped(|ui| {
+                        let why = tl!("Sign in with your identity provider (OAuth 2.0) instead");
+                        if button(ui, tl!("Sign in with OAuth 2.0 instead"), false, true).on_hover_text(why).clicked() {
+                            change_method = Some(Action::OwnProvider);
+                        }
+                    });
                 }
             }
             ui.add_space(2.0);

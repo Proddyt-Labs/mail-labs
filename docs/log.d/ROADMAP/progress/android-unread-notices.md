@@ -1,0 +1,1 @@
+| 2026-12-27 | Android: unread rows in the mail list stand out (dot, bold, accent time; read rows softer), and new-mail notifications are one group for each account, updated in place and kept in step with what is read, moved or deleted (#3400, #3401) |

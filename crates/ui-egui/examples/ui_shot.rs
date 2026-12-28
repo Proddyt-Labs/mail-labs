@@ -35,7 +35,9 @@
 //! address at a company's own domain is one whose mail Microsoft 365 takes. Nobody is signed
 //! in, no browser is opened and nothing leaves this machine. (Except a domain under
 //! `hoster.example`: its mail exchangers are nobody's this program knows, and its DNS names an
-//! Exchange server's Autodiscover, so Add Account finds an Exchange server for it.) The same host answers a check for a
+//! Exchange server's Autodiscover, so Add Account finds an Exchange server for it. One under
+//! `imap.hoster.example` names its own IMAP and SMTP servers as well, and one under
+//! `onlyimap.hoster.example` those and no Autodiscover.) The same host answers a check for a
 //! new version (`{"host": {"update": …}}`): `"0.9.0"` (that is the newest release), `"0.9.0
 //! security"` (and it fixes a security problem), `"same"` (the running version), or `"fails"`.
 //! The stand-in host is a copy that updates itself, whose downloads are checked at once (nothing
@@ -125,7 +127,9 @@ use std::sync::{Arc, Mutex};
 
 use mailcraft_engine::Session;
 use mailcraft_engine::io::{BackgroundSave, SaveProgress, SaveReport, SaveStage};
+use mailcraft_model::provider::{FoundServer, Via};
 use mailcraft_model::sync::{SyncResult, Tokens};
+use mailcraft_model::{Security, Server};
 use mailcraft_ui_egui::approval::{NEEDS_APPROVAL, NO_BROWSER, SIGN_IN_DECLINED, SIGN_IN_TIMED_OUT};
 use mailcraft_ui_egui::ews_setup::{EwsCertificate, EwsCertificateFault, EwsConsentReason, EwsSetupEnd, EwsSetupEvent, EwsSetupFailure};
 use mailcraft_ui_egui::{AdminConsentAnswer, ControlRequest, GraphResult, MailApp, Services};
@@ -137,6 +141,9 @@ const NOW: i64 = 1_791_993_600;
 
 /// The end of a domain whose mail a hoster's Exchange server takes (see the header).
 const HOSTER: &str = ".hoster.example";
+/// Such a domain that names its own IMAP servers as well, and one that names nothing else.
+const IMAP_TOO: &str = ".imap.hoster.example";
+const ONLY_IMAP: &str = ".onlyimap.hoster.example";
 
 /// A stand-in for the host's part in signing in with Microsoft: it answers what the script
 /// last told it to, and holds on to what is still waited for. Every id in it is invented.
@@ -494,10 +501,22 @@ fn stand_in(host: &Arc<Mutex<Host>>) -> Services {
         microsoft_client_id: "11111111-2222-3333-4444-555555555555".into(),
         discover: Some(Box::new(|domain: String| {
             let mx = if domain.ends_with(HOSTER) { format!("mxpool{HOSTER}") } else { "example-org.mail.protection.outlook.com".to_string() };
-            answered(Ok(mailcraft_model::provider::Discovered::from_exchangers(vec![mx])))
+            let mut found = mailcraft_model::provider::Discovered::from_exchangers(vec![mx]);
+            if domain.ends_with(IMAP_TOO) || domain.ends_with(ONLY_IMAP) {
+                let server = |name: &str, port| {
+                    let server = Server { host: format!("{name}.{domain}"), port, security: Security::Tls };
+                    Some(FoundServer { server, via: Via::Srv })
+                };
+                (found.incoming, found.outgoing) = (server("imap", 993), server("smtp", 465));
+            }
+            answered(Ok(found))
         })),
         lookup_autodiscover: Some(Box::new(|domain: String| {
-            answered(Ok(if domain.ends_with(HOSTER) { vec![format!("autodiscover.de2{HOSTER}")] } else { Vec::new() }))
+            answered(Ok(if domain.ends_with(HOSTER) && !domain.ends_with(ONLY_IMAP) {
+                vec![format!("autodiscover.de2{HOSTER}")]
+            } else {
+                Vec::new()
+            }))
         })),
         ews_setup: Some(Box::new(move |_job| {
             let (tx, rx) = channel();

@@ -673,9 +673,19 @@ pub struct GraphFetchResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
     /// Of `failed`, those larger than the request's [`GraphFetchRequest::most_bytes`] (or the
-    /// host's own cap): they wait until the owner opens them on a device that takes them.
+    /// host's own cap): they wait until the owner opens them on a device that takes them. An
+    /// Exchange server account's are not asked for again ([`crate::Message::not_downloaded`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub too_large: Vec<String>,
+    /// Of `failed`, an Exchange server account's whose answer passed what is read of one (#3129): too
+    /// large to download when the server lists them as such too, else only not given.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub past_limit: Vec<String>,
+    /// The change key each draft had when it was asked for, by its id, as the request gave them
+    /// ([`EwsFetchRequest::versions`], #3129): what comes of a version that isn't the one here any
+    /// more, whole or not, says nothing of the one that is.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub versions: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
     /// The server could not be reached: whatever wasn't fetched waits until it can.
@@ -1476,10 +1486,13 @@ pub enum FolderChange {
     /// The folder `folder`, which the server calls `id`, is called `name` now.
     Rename { folder: Id, id: String, name: String },
     /// The folder `folder`, which the server calls `id`, lies in `parent` now. (Delete Folder is
-    /// one of these: into Deleted Items, as Outlook does.)
+    /// one of these: into Deleted Items, as Outlook does.) `name`: what it is called here, for
+    /// what is said of it should it be deleted for good here before the server answers.
     Move {
         folder: Id,
         id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         parent: String,
     },
@@ -1528,11 +1541,14 @@ impl Shown {
             out.dedup();
             out
         }
-        Shown {
-            name: name.chars().filter(|c| !c.is_control()).take(MAX_SHOWN_NAME).collect(),
-            folders: keys(folders.into_iter(), MAX_SHOWN_FOLDERS),
-            messages: keys(messages.into_iter(), MAX_SHOWN_MESSAGES),
-        }
+        let (folders, messages) = (keys(folders.into_iter(), MAX_SHOWN_FOLDERS), keys(messages.into_iter(), MAX_SHOWN_MESSAGES));
+        Shown { name: String::new(), folders, messages }.named(name)
+    }
+
+    /// The same, for the deletion of the folder called `name`: each folder asked for is said by its
+    /// own name, whatever went with it.
+    pub fn named(self, name: &str) -> Self {
+        Shown { name: name.chars().filter(|c| !c.is_control()).take(MAX_SHOWN_NAME).collect(), ..self }
     }
 
     pub fn is_empty(&self) -> bool {

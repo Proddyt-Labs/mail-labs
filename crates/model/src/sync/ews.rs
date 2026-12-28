@@ -587,6 +587,10 @@ pub struct EwsFetchRequest {
     pub trusted: String,
     /// The server ids of the messages to fetch, in the order they are wanted.
     pub ids: Vec<String>,
+    /// The change key each draft among `ids` has here, by its id (#3129): the answer says it back
+    /// ([`GraphFetchResult::versions`](super::GraphFetchResult::versions)).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub versions: std::collections::BTreeMap<String, String>,
     /// Nobody is waiting: it gets the share of requests background work has.
     #[serde(skip_serializing_if = "is_false")]
     pub background: bool,
@@ -631,6 +635,10 @@ pub struct EwsFolderDeltas {
     /// are here aren't removed. The place of a folder in `changed` is among them when the list doesn't have it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub named_only: Vec<String>,
+    /// The server has more folders than are listed, and these are some of them (#3144): a delta that
+    /// ends in no state. The next run reads the list from its start, whatever state was kept.
+    #[serde(skip_serializing_if = "is_false")]
+    pub in_part: bool,
     /// The ids of the server's own folders (its distinguished ones: the Inbox and the other
     /// special folders, Conversation History, Sync Issues and the like, #779), whether or not the
     /// delta brings them: such a folder is never renamed, moved or deleted
@@ -734,6 +742,11 @@ pub struct EwsMailResult {
     /// with `folders`, and empty when this piece read none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hierarchy: String,
+    /// What was asked of the folders needs the folder list read from its start: a list that goes on
+    /// from where it was wouldn't name all of what the server has. The run reads it so itself; when
+    /// it stops before that, the next one that lists the folders does.
+    #[serde(skip_serializing_if = "is_false")]
+    pub reread_folders: bool,
     /// The pages of messages read, in the order they came: each is taken in by itself.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<EwsMessagePage>,
@@ -974,11 +987,13 @@ impl EwsMailResult {
             folders.unreadable_in.extend(more.unreadable_in);
             folders.unreadable_anywhere |= more.unreadable_anywhere;
             folders.named_only.extend(more.named_only);
+            folders.in_part |= more.in_part;
             folders.well_known.extend(more.well_known);
         }
         if !piece.hierarchy.is_empty() {
             self.hierarchy = piece.hierarchy;
         }
+        self.reread_folders |= piece.reread_folders;
         self.pages.extend(piece.pages);
         self.blocked.extend(piece.blocked);
         self.threads.extend(piece.threads);

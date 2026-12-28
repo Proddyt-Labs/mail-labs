@@ -180,11 +180,24 @@ fn fetched(app: &MailApp, kind: AccountKind) -> bool {
 /// waits for them, [`mailcraft_engine::Session::fetch_now_answered`]). A rule's desktop alert for
 /// one of them comes once the download is over.
 fn take_in(app: &mut MailApp, result: GraphFetchResult) -> Result<Value, mailcraft_engine::CmdError> {
+    let account = result.account;
     let said = take_in_fetch(&mut app.session, result);
     if let Ok(said) = &said {
         crate::alerts::downloaded(app, said);
+        too_large(app, account, said);
     }
     said
+}
+
+/// Messages of `account` found too large to download (#3129): said in the status bar and among the
+/// account's Send/Receive problems, once, as the engine names each once.
+fn too_large(app: &mut MailApp, account: Id, said: &Value) {
+    let lines: Vec<String> =
+        said.get("tooLarge").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    if let Some(first) = lines.first() {
+        app.status(first.clone());
+        app.keep_sync_problems(account, &lines);
+    }
 }
 
 impl MailApp {
@@ -394,6 +407,7 @@ impl MailApp {
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => GraphFetchResult { offline: true, ..Default::default() },
         };
+        let account = result.account;
         let messages = self.fetching.now.take().map(|(messages, ..)| messages).unwrap_or_default();
         self.fetch_sign_in_refused(&result, SignInFor::Owner);
         // What came is taken in, and what the command that waits does next is the engine's to say.
@@ -404,6 +418,7 @@ impl MailApp {
         // A rule's desktop alert for one of them comes once the download is over.
         if let Some(said) = &answered.taken {
             crate::alerts::downloaded(self, said);
+            too_large(self, account, said);
         }
         match answered.next {
             NowNext::Nothing => {}
@@ -571,6 +586,9 @@ fn asked<R>(messages: &[Id], request: impl Fn(Option<Id>) -> Option<R>, ids: fn(
 
 #[cfg(test)]
 mod ews_round_tests;
+
+#[cfg(test)]
+mod ews_too_large_tests;
 
 #[cfg(test)]
 mod forward_several_tests;

@@ -15,6 +15,41 @@ import uniffi.mailcraft_mobile.NotifiedMessage
 /** The broadcast of a new-mail notification's button that acts without opening the app. */
 internal const val ACTION_NOTICE_BUTTON = "work.mailcraft.android.notice.BUTTON"
 
+/** The broadcast of an account's group being swept away: what it stood for is not counted in it again. */
+internal const val ACTION_NOTICE_DISMISS = "work.mailcraft.android.notice.DISMISS"
+
+private const val EXTRA_ACCOUNT = "account"
+/** A message of the group swept away (absent: the whole group). */
+private const val EXTRA_SWEPT = "swept"
+/** Which state of the group a swept summary showed ([stateMark]). */
+private const val EXTRA_STOOD = "stood"
+
+/** The group's own number, from a dismissal's intent. */
+internal fun readDismissedGroup(action: String?, account: Long?): ULong? =
+    if (action == ACTION_NOTICE_DISMISS && account != null && account >= 0L) account.toULong() else null
+
+/**
+ * What a swipe of the account's group summary (or of one [message] of it) tells [NoticeActionReceiver].
+ * The request code is the notification's own number, a message's folded apart from the summary's.
+ */
+internal fun noticeDismissIntent(
+    context: Context,
+    account: ULong,
+    message: ULong? = null,
+    stood: Int = 0,
+): PendingIntent {
+    val intent = Intent(context, NoticeActionReceiver::class.java)
+        .setAction(ACTION_NOTICE_DISMISS)
+        // (Another state, another address: a later summary never changes what a swipe of this one says.)
+        .setData(Uri.fromParts(NOTICE_SCHEME, "group/$account/${message ?: "all/$stood"}", null))
+        .putExtra(EXTRA_ACCOUNT, account.toLong())
+        .putExtra(EXTRA_STOOD, stood)
+    if (message != null) intent.putExtra(EXTRA_SWEPT, message.toLong())
+    val code = if (message == null) notificationId(account) else notificationId(message) xor 1
+    val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    return PendingIntent.getBroadcast(context, code, intent, flags)
+}
+
 /** The window's action for a new-mail notification's Reply. */
 internal const val ACTION_NOTICE_REPLY = "work.mailcraft.android.notice.REPLY"
 
@@ -150,6 +185,26 @@ internal fun confirmMailNotice(context: Context, message: ULong, said: String) {
  */
 class NoticeActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == ACTION_NOTICE_DISMISS) dismissed(context, intent) else pressed(context, intent)
+    }
+
+    /** A swipe of a group's summary, or of one message of it: the core stops counting what was swept. */
+    private fun dismissed(context: Context, intent: Intent) {
+        val account = try {
+            val sent = if (intent.hasExtra(EXTRA_ACCOUNT)) intent.getLongExtra(EXTRA_ACCOUNT, -1L) else null
+            readDismissedGroup(intent.action, sent)
+        } catch (_: RuntimeException) {
+            null
+        }
+        val sweptId = if (intent.hasExtra(EXTRA_SWEPT)) intent.getLongExtra(EXTRA_SWEPT, -1L) else -1L
+        val swept = sweptId.takeIf { it >= 0L }?.toULong()
+        val app = context.applicationContext as? MailCraftApplication
+        if (account == null || app == null) return
+        val pending = goAsync()
+        app.forgetNoticeGroup(account, swept, intent.getIntExtra(EXTRA_STOOD, 0)) { pending.finish() }
+    }
+
+    private fun pressed(context: Context, intent: Intent) {
         val ask = noticeAskOf(intent) ?: return
         val triage = noticeTriage(ask, context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked) ?: return
         val app = context.applicationContext as? MailCraftApplication ?: return

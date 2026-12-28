@@ -493,6 +493,39 @@ fn a_reply_carries_a_picture_only_the_pane_it_was_read_in_shows() {
     }
 }
 
+/// With more looks than are read, only the parts an `<img>` asks for are brought in: a file no
+/// `<img>` names, gone from the disk, keeps neither a reply nor the pane from the message.
+#[test]
+fn past_the_most_looks_a_file_no_img_asks_for_is_not_read() {
+    let tmp = Temp::new("reply-many-looks");
+    let path = tmp.file();
+    let mut mb = mailbox(4);
+    let inbox = mb.inbox().unwrap();
+    let mut m = Message { folder: inbox, subject: "Many looks".into(), from: Address::new("Ada", "ada@example.org"), ..Default::default() };
+    let looks: String = (0..40).map(|i| format!("@media (max-width:{}px){{.x{i}{{color:red}}}}", 300 + i * 10)).collect();
+    m.body.html = Some(format!(
+        "<html><head><style>.h{{display:none}}{looks}</style></head><body><p>{}</p><p class=h><img src=\"cid:logo@pic.example\"></p></body></html>",
+        long_text(4)
+    ));
+    m.attachments.push(Attachment {
+        content_id: "logo@pic.example".into(),
+        ..Attachment::new("logo.png", "image/png", [b"\x89PNG\r\n\x1a\n".to_vec(), noise(31, 2_993)].concat())
+    });
+    let report = noise(32, 9_003);
+    m.attachments.push(Attachment { content_id: "report@pic.example".into(), ..Attachment::new("report.pdf", "application/pdf", report.clone()) });
+    let id = mb.add_message(m).unwrap();
+    save(&path, &mb).unwrap();
+    clear_cache();
+    fs::remove_file(blob_file(&path, &report)).unwrap();
+    let mut s = session_without_bodies(&path);
+    s.run("mail.reply", &json!({"id": id})).unwrap();
+    s.compose = None;
+    s.load_for_display(id).unwrap();
+    let m = s.mailbox.message(id).unwrap();
+    assert!(m.attachments[0].is_loaded(), "a look not read may draw it");
+    assert!(!m.attachments[1].is_loaded() && !s.needs_load_for_display(id));
+}
+
 #[test]
 fn run_rules_now_reads_an_invitation_but_not_a_calendar_part_too_large_to_be_shown() {
     let tmp = Temp::new("rules-calendar");

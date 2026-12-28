@@ -771,13 +771,13 @@ fn text_art_in_the_fixed_width_font_keeps_its_shape_and_its_font() {
 }
 
 #[test]
-fn a_cid_written_into_pasted_html_is_dropped_and_never_stands_for_a_picture() {
+fn a_cid_written_into_pasted_html_never_stands_for_a_picture() {
     let html = "<p>a<img src=\"CID:pasted-0\" alt=\"x\">b<img src=\"data:image/png;base64,AAAA\">c</p>";
     let (out, found) = data_pictures_as_cid(html);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].cid, "pasted-0");
-    assert_eq!(out.to_ascii_lowercase().matches("cid:").count(), 1, "{out}");
-    assert!(!out.contains("CID:") && out.contains("<p>ab<img src=\"cid:pasted-0\""), "{out}");
+    assert_eq!(out.to_ascii_lowercase().matches("cid:pasted-").count(), 1, "{out}");
+    assert!(!out.contains("CID:") && out.contains("<p>a<img src=\"cid:not-pasted\" alt=\"x\">b<img src=\"cid:pasted-0\""), "{out}");
 }
 
 #[test]

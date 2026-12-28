@@ -211,7 +211,8 @@ proptest! {
     }
 }
 
-/// Rough cost of [`shown_ids`] on one large body and on many small ones
+/// Rough cost of [`shown_ids`] on one large body and on many small ones, the first time and once
+/// it is remembered
 /// (`cargo test -p mailcraft-model --release shown_ids_cost -- --ignored --nocapture`).
 #[test]
 #[ignore = "a timing note, not a check"]
@@ -250,9 +251,24 @@ fn shown_ids_cost() {
     }
     let bytes: usize = corpus.iter().map(|(_, html)| html.len()).sum();
     println!("the corpus: {} messages, {bytes} bytes, {:?} for all of them", corpus.len(), t.elapsed() / 1_000);
-    for (name, html, times) in
-        [("a newsletter", &large, 20), ("a reply", &reply, 1_000), ("a mail with a signature picture", &small, 10_000), ("no <img>", &plain, 10_000)]
-    {
+    // The most a sender can ask for: as many looks as are told apart, and a hidden picture none draws.
+    let looks: String = (0..40).map(|i| format!("@media (max-width: {}px) {{ .x{i} {{ color: red }} }}", 300 + i * 10)).collect();
+    let hostile = format!("<style>{looks}</style><p hidden><img src=cid:a></p>{}", "<p>x</p>".repeat(mailcraft_html::MAX_INPUT / 9));
+    let written = format!("<img src=\"data:image/png;base64,{}\">{small}", "A".repeat(8 << 20));
+    for (name, html, times) in [
+        ("a hostile mail", &hostile, 20),
+        ("8 MB written into it", &written, 20),
+        ("a newsletter", &large, 20),
+        ("a reply", &reply, 1_000),
+        ("a mail with a signature picture", &small, 10_000),
+        ("no <img>", &plain, 10_000),
+    ] {
+        // (Each a body of its own.)
+        let others: Vec<String> = (0..20).map(|i| format!("{html}<!--{i}-->")).collect();
+        let t = Instant::now();
+        others.iter().for_each(|html| drop(shown_ids(html)));
+        println!("{name}: {:?} the first time", t.elapsed() / 20);
+        let _ = shown_ids(html);
         let t = Instant::now();
         let mut n = 0;
         for _ in 0..times {

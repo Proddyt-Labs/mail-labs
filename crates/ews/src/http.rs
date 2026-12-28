@@ -17,11 +17,12 @@
 use std::fmt;
 use std::future::Future;
 
-/// The most an answer may weigh, in octets. (Messages come down in pieces, never as one
-/// answer of this size.)
+/// The most an ordinary answer may weigh, in octets.
 pub const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
-/// The most an answer may ever weigh: [`HttpRequest::with_response_limit`] can't go past it.
-pub const MAX_RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
+/// The most an answer may ever weigh, and what one that carries a message whole is given
+/// ([`HttpRequest::with_larger_response_limit`]): room for the largest message taken
+/// ([`crate::run::MAX_MESSAGE`]) in the base64 it comes in, its lines broken or not (#3129).
+pub const MAX_RESPONSE_LIMIT: usize = 72 * 1024 * 1024;
 /// The longest address a request goes to.
 const MAX_ADDRESS: usize = 2_048;
 /// The longest header field value the response keeps; longer ones are dropped.
@@ -161,6 +162,8 @@ pub struct HttpRequest {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     max_response: usize,
+    /// Its answer carries a message whole ([`HttpRequest::carries_whole_message`]).
+    whole_message: bool,
     /// Doing it twice is the same as doing it once (a read, a set of a property). False for a
     /// request that makes or sends something: if its answer is lost after it went out, it may
     /// have happened, and it is never sent again.
@@ -179,7 +182,7 @@ impl HttpRequest {
             .take(MAX_FIELDS)
             .map(|(name, value)| ((*name).to_owned(), value.chars().filter(|c| !c.is_control()).collect()))
             .collect();
-        Ok(Self { method, url: url.to_owned(), headers, body, max_response: RESPONSE_LIMIT, repeatable: true })
+        Ok(Self { method, url: url.to_owned(), headers, body, max_response: RESPONSE_LIMIT, whole_message: false, repeatable: true })
     }
 
     /// A `POST` of the SOAP document `body` to `url`, with `authorization` in its `Authorization`
@@ -200,7 +203,14 @@ impl HttpRequest {
     #[must_use]
     pub fn with_larger_response_limit(mut self, bytes: usize) -> Self {
         self.max_response = bytes.min(MAX_RESPONSE_LIMIT);
+        self.whole_message = true;
         self
+    }
+
+    /// Whether its answer carries a message whole, however much of one it has room for
+    /// ([`HttpRequest::with_larger_response_limit`]): it has longer to come than any other.
+    pub fn carries_whole_message(&self) -> bool {
+        self.whole_message
     }
 
     /// Marks the request as one that is never sent twice: when its answer is lost after it went

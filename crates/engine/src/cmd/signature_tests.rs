@@ -314,8 +314,9 @@ fn reopened_draft_signature_parts_over_the_caps_fall_back_without_a_big_part() {
         assert_eq!(kept, if restored { count } else { 0 });
         assert!(c.signature.iter().flat_map(|sig| &sig.parts).all(|p| p.data.len() <= mailcraft_html::MAX_DATA_PICTURE_BYTES));
         assert!(c.pictures.iter().all(|p| p.data.len() <= mailcraft_model::pictures::MAX_PICTURE_BYTES));
-        // Refused as the signature's own, they stay the draft's files: nothing is lost.
-        assert_eq!(c.attachments.len(), if restored { 0 } else { count });
+        // Refused as the signature's own, they stay the draft's files or, as any part the text
+        // shows (#2579), come back as pictures of the text: nothing is lost.
+        assert_eq!(c.attachments.len() + c.pictures.len(), if restored { 0 } else { count });
         assert!(c.body.plain().contains("Visible message"));
         run(&mut s, "compose.saveDraft", json!({}));
     }

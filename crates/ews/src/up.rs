@@ -172,6 +172,7 @@ impl<E: HttpExchange> Run<'_, E> {
         }
         let mut piece = EwsMailResult { partial: true, ..base(request) };
         let outcome = self.push_into(request, &mut piece, emit).await;
+        piece.reread_folders = self.reread_folders;
         log::info!(
             "ews up: {} folder changes, {} message changes, {} drafts, {} messages sent of those asked",
             piece.changes.len(),

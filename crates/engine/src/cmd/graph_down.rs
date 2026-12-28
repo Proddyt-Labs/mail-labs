@@ -719,6 +719,8 @@ fn update(mb: &mut Mailbox, account: Id, id: Id, folder: Id, server_folder: &str
             m.from = there.from.clone();
         }
         m.stale = true;
+        // (Too large before; what it is now is found out by asking, #3129.)
+        m.not_downloaded = 0;
         m.attachments_on_server = there.has_attachments.unwrap_or(m.attachments_on_server);
         if let Some(sd) = m.server_draft.as_mut() {
             sd.synced = None;
@@ -734,7 +736,10 @@ fn update(mb: &mut Mailbox, account: Id, id: Id, folder: Id, server_folder: &str
     let (thread, thread_asked, thread_tries) =
         if now.thread.is_empty() { (last.thread.clone(), last.thread_asked, last.thread_tries) } else { (now.thread.clone(), false, 0) };
     let read = now.read.or(last.read);
-    m.server = Some(ServerMessage { folder: server_folder.to_string(), gone: false, size, thread, thread_asked, thread_tries, read, ..now.clone() });
+    // So is a draft's version: the next that differs from it is a new one (#3129).
+    let change_key = if m.draft && now.change_key.is_empty() { last.change_key } else { now.change_key.clone() };
+    let folder = server_folder.to_string();
+    m.server = Some(ServerMessage { folder, gone: false, size, thread, thread_asked, thread_tries, read, change_key, ..now.clone() });
     *m != before
 }
 
@@ -938,7 +943,8 @@ pub fn take_fetched_as(mb: &mut Mailbox, index: &mut ServerIndex, account: Id, i
     // Only while it is still what it was when it was asked for (AU3-16): headers only, no change
     // of the owner's waiting to go up, not queued to be sent. An answer that comes after it was
     // fetched another way, edited or sent is dropped, so that it never undoes what was done here.
-    if !mb.message(here).is_some_and(|m| still_to_fetch(mb, m) || wants_from_source(m)) {
+    // (One marked too large meanwhile is taken: here it is, so it isn't, #3129.)
+    if !mb.message(here).is_some_and(|m| may_take(mb, m) || wants_from_source(m)) {
         return None;
     }
     // Whole, not only the bytes it came as: a draft as the server has it now, what a change made
@@ -953,6 +959,44 @@ pub fn take_fetched_as(mb: &mut Mailbox, index: &mut ServerIndex, account: Id, i
             sd.synced = Some(state);
         }
     }
+    Some(here)
+}
+
+/// The ids among `versions` (each draft's change key when it was asked for, by its id) of the drafts
+/// `account` has in another version by now, or as a message that was sent (#3129): what a fetch says
+/// of them is of the older one.
+pub(crate) fn outdated(mb: &Mailbox, index: &mut ServerIndex, account: Id, versions: &BTreeMap<String, String>) -> HashSet<String> {
+    let mut old = |id: &str, asked: &str| {
+        let Some(m) = index.find(mb, account, id).and_then(|id| mb.message(id)) else { return false };
+        let now = m.server.as_ref().map_or("", |s| s.change_key.as_str());
+        !m.draft || (!now.is_empty() && !asked.is_empty() && now != asked)
+    };
+    versions.iter().filter(|(id, asked)| old(id, asked)).map(|(id, _)| id.clone()).collect()
+}
+
+/// Marks the message `id` of `account`, found to be larger than the `most` that is taken (#3129,
+/// [`Message::not_downloaded`]): its headers and preview stay, still not fetched, and it isn't asked
+/// for again. When only its answer was too large (`measured` is false), the size its server lists has
+/// to say so as well. Not a draft in a version that isn't known (`versioned`), which the next may not
+/// be, nor a message that is whole here and asks for the bytes it came as alone (#30). Which message
+/// it was, when it is marked now.
+// lean: a version that takes larger messages has to clear the marks its limit covers.
+pub(crate) fn mark_too_large(
+    mb: &mut Mailbox,
+    index: &mut ServerIndex,
+    account: Id,
+    id: &str,
+    (measured, versioned): (bool, bool),
+    most: u64,
+) -> Option<Id> {
+    let here = index.find(mb, account, id).or_else(|| moving_out(mb, account, id))?;
+    let m = mb.message(here).filter(|m| still_to_fetch(mb, m))?;
+    let listed = m.server.as_ref().map_or(0, |s| s.size);
+    if !(measured || listed > most) || (m.draft && !versioned) || (m.original_wanted && !m.stale) {
+        return None;
+    }
+    // (A server may list less than the message weighs written out.)
+    mb.message_mut(here).ok()?.not_downloaded = listed.max(most.saturating_add(1));
     Some(here)
 }
 
@@ -1001,7 +1045,7 @@ pub(crate) fn take_mime(mb: &mut Mailbox, here: Id, account: Id, mime: &[u8], al
             }
             // (What it shows stays, and may be less than came, #3139. A draft is the owner's own.)
             m.parts_cut |= read.parts_cut && !m.draft;
-            (m.unfetched, m.attachments_on_server) = (false, false);
+            (m.unfetched, m.not_downloaded, m.attachments_on_server) = (false, 0, false);
             return Some(false);
         }
     }
@@ -1080,7 +1124,7 @@ pub(crate) fn take_mime(mb: &mut Mailbox, here: Id, account: Id, mime: &[u8], al
     }
     // What it is now is all of it: nothing the mailbox kept on disk of its preview is its body.
     m.kept = None;
-    m.unfetched = false;
+    (m.unfetched, m.not_downloaded) = (false, 0);
     m.stale = false;
     m.attachments_on_server = false;
     // Its size is that of the MIME brought (#300), which the fetch caps and which is measured
@@ -1165,9 +1209,16 @@ pub(crate) fn wants_from_source(m: &Message) -> bool {
 }
 
 /// Whether `m` is one to fetch whole, and may take what was fetched: it is still only its headers
-/// here, has no change of the owner's waiting to go up, and isn't in an Outbox. Only such a message
+/// here, isn't known to be too large to take, has no change of the owner's waiting to go up, and
+/// isn't in an Outbox. Only such a message
 /// is asked for, so that one whose answer would be dropped is never asked for again and again.
 pub(crate) fn still_to_fetch(mb: &Mailbox, m: &Message) -> bool {
+    !m.never_coming() && may_take(mb, m)
+}
+
+/// Whether `m` takes what was fetched of it, asked for or not: [`still_to_fetch`], but also of one
+/// marked too large since it was asked for.
+pub(crate) fn may_take(mb: &Mailbox, m: &Message) -> bool {
     // (The cheap tests first: the folder is looked up by a walk over the folders, and this is asked
     // of every message of the mailbox, most of them whole: tens of milliseconds for a large one.)
     m.unfetched && !m.server_draft.as_ref().is_some_and(|d| d.pending) && !mb.folder(m.folder).is_some_and(|f| f.kind == FolderKind::Outbox)
@@ -1176,7 +1227,7 @@ pub(crate) fn still_to_fetch(mb: &Mailbox, m: &Message) -> bool {
 /// [`still_to_fetch`] for a walk over many messages, `outboxes` being the mailbox's Outboxes,
 /// found once for all of them.
 fn waits_to_be_fetched(m: &Message, outboxes: &[Id]) -> bool {
-    m.unfetched && !m.server_draft.as_ref().is_some_and(|d| d.pending) && !outboxes.contains(&m.folder)
+    m.unfetched && !m.never_coming() && !m.server_draft.as_ref().is_some_and(|d| d.pending) && !outboxes.contains(&m.folder)
 }
 
 /// Back to its headers and `preview` (#143): what [`take_fetched_as`] brought in goes, and the

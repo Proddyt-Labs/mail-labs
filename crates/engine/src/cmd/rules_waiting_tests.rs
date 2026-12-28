@@ -1601,7 +1601,7 @@ Content-Disposition: attachment; filename=\"plan.pdf\"\r\nContent-Transfer-Encod
                 && m.read_header.contains("carl@"),
             "sent {sent}: {m:?}"
         );
-        let how = Matching { addresses_only: false, me: ME, zone: s.zone(), shown: None };
+        let how = Matching { addresses_only: false, me: ME, zone: s.zone(), shown: None, files: None };
         for c in &conditions {
             assert!(!c.holds_in(m, &how) && c.unread_in(m), "sent {sent}: {c:?}");
             let when = Rule { enabled: true, conditions: vec![c.clone()], actions: vec![Action::MarkRead], ..Default::default() };

@@ -696,8 +696,10 @@ fn shown_html(m: &Message) -> Option<&str> {
     envs.iter().any(shows).then_some(html)
 }
 
+/// The pictures of `m` that `html`, its quote in a reply, refers to. (The quote has left out those
+/// the original hides; every one it kept goes with it.)
 fn shown_pictures(m: &Message, html: &str) -> Vec<Attachment> {
-    let ids = mailcraft_model::shown::shown_ids(html);
+    let ids = mailcraft_model::shown::asked_ids(html);
     m.attachments.iter().filter(|a| mailcraft_model::shown::shown_in_place(&ids, a)).cloned().collect()
 }
 
@@ -845,6 +847,11 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
     // answered from its preview before, and its own download goes on as it did.
     if m.unfetched && s.mailbox.account(m.account).is_some_and(|a| a.kind == mailcraft_model::AccountKind::Imap) {
         return Err(fail("this message isn't downloaded yet: open it once you're online, then reply to it or forward it"));
+    }
+    // Too large to download, so that only a preview is here, or an IMAP message's note that says so
+    // (#3129): a forward would send that as the message, without its files. A reply quotes it.
+    if mode == ComposeMode::Forward && m.not_downloaded > 0 {
+        return Err(fail(super::ews_mail::too_large_said(s, &m)));
     }
     // (Answered from the account that sends: the copy here is this command's own. Its quoted
     // date is still by the clock of the account it is in, an online archive's too.)
@@ -1113,7 +1120,7 @@ pub fn forward_check(s: &Session, ids: &[Id], fetched_first: bool) -> Result<(),
         if m.incomplete {
             return Err(failed!("only the headers of “{subject}” are here, so it can't be forwarded as an attachment", subject = subject_of(m)));
         }
-        if m.unfetched && !fetched_first {
+        if m.unfetched && !fetched_first && !m.never_coming() {
             return Err(failed!(
                 "“{subject}” isn't downloaded yet: open it once you're online, then forward it as an attachment",
                 subject = subject_of(m)
@@ -1203,7 +1210,7 @@ fn eml_attachment(s: &Session, id: Id) -> Result<Attachment, CmdError> {
             subject = subject_of(&m)
         ));
     }
-    if not_downloaded(&m) {
+    if m.not_downloaded > 0 || not_downloaded(&m) {
         return Err(too_large_to_download(&m));
     }
     // Kept as Encrypted with no bytes of it here (a draft kept Encrypted, or a message sent
@@ -1332,6 +1339,9 @@ fn edit_draft(s: &mut Session, v: &Value) -> CmdResult {
     if m.sealed_draft {
         return Err(fail(SEALED_DRAFT));
     }
+    if m.never_coming() {
+        return Err(fail(super::ews_mail::too_large_said(s, &m)));
+    }
     // Only its headers are here: written over, the server's whole draft would be lost.
     if m.unfetched {
         return Err(fail("this draft isn't downloaded yet: open it once you're online, then edit it"));
@@ -1361,6 +1371,9 @@ fn resend(s: &mut Session, v: &Value) -> CmdResult {
     // here until decrypting is built (part 6), and a new message made of it would be empty.
     if super::encrypting::was_encrypted(&m) {
         return Err(fail("this message was Encrypted when it was sent, and can't be sent again from here until MailCraft can decrypt"));
+    }
+    if m.never_coming() {
+        return Err(fail(super::ews_mail::too_large_said(s, &m)));
     }
     if m.unfetched || m.incomplete || not_downloaded(&m) {
         return Err(fail("this message isn't downloaded: open it once you're online, then send it again"));
@@ -1564,64 +1577,129 @@ fn reopened(s: &Session, m: &Message) -> Result<Compose, CmdError> {
     };
     // The pictures the owner put in the text come back where they were (#547), once each, checked
     // as a new one is; they are the text's, no longer attachments.
-    let mut pictures: Vec<Picture> = Vec::new();
-    let mut taken: Vec<String> = Vec::new();
-    // A picture refused once is refused again, without its bytes copied and checked again for
-    // each time the HTML shows it, and each Content-ID is found without going through the
-    // attachments again (#2414): the HTML may show one picture millions of times.
-    let mut refused: HashSet<String> = HashSet::new();
     let mut inline: HashMap<&str, &Attachment> = HashMap::new();
     for a in m.attachments.iter().filter(|a| a.inline) {
         inline.entry(a.content_id.as_str()).or_insert(a);
     }
-    let mut claim = |img: &mailcraft_mime_model::rich::ImgRef| {
-        if let Some(at) = taken.iter().position(|cid| *cid == img.cid) {
-            return pictures.get(at).map(|p| p.id);
-        }
-        if refused.contains(&img.cid) {
-            return None;
-        }
-        let picture = (|| {
-            let a = inline.get(img.cid.as_str())?;
-            // Signature pictures become ordinary body pictures on reopen. Allocate above every
-            // existing pic- id so a signature id cannot collide with one later in the document.
-            let id = if let Some(id) = img.cid.strip_prefix(PICTURE_CID) {
-                id.split('.').next()?.parse().ok()?
-            } else {
-                img.cid.strip_prefix("sig-")?.split('.').next()?.parse::<u32>().ok()?;
-                let highest = m
-                    .attachments
-                    .iter()
-                    .filter_map(|a| a.content_id.strip_prefix(PICTURE_CID)?.split('.').next()?.parse::<u32>().ok())
-                    .chain(pictures.iter().map(|p| p.id))
-                    .max();
-                highest.map_or(Some(mailcraft_model::pictures::FIRST_ID), |id| id.checked_add(1))?
-            };
-            mailcraft_model::pictures::take(&pictures, id, &a.name, a.data.to_vec(), &img.alt, img.width)
-        })();
-        let Some(picture) = picture else {
-            refused.insert(img.cid.clone());
-            return None;
-        };
-        let id = picture.id;
-        pictures.push(picture);
-        taken.push(img.cid.clone());
-        Some(id)
-    };
-    let rich = own_html.as_deref().map(|html| match &restored {
-        Some((before, signature, after)) => {
-            let before = mailcraft_mime_model::rich::from_html_with_pictures(before, &mut claim);
-            let after = mailcraft_mime_model::rich::from_html_with_pictures(after, &mut claim);
-            let mut paragraphs = before.paragraphs().to_vec();
-            paragraphs.extend(signature.text.paragraphs().iter().map(|p| mailcraft_model::rich::Paragraph { signature: true, ..p.clone() }));
-            if !after.is_empty() {
-                paragraphs.extend_from_slice(after.paragraphs());
+    let own_id = |cid: &str| cid.strip_prefix(PICTURE_CID)?.split('.').next()?.parse::<u32>().ok();
+    let signature_id = |cid: &str| cid.strip_prefix("sig-").and_then(|id| id.split('.').next()).is_some_and(|id| id.parse::<u32>().is_ok());
+    let read_pictures = |omitted: &HashMap<String, bool>| {
+        let eligible = |img: &mailcraft_mime_model::rich::ImgRef| omitted.get(&img.cid) != Some(&img.small);
+        let mut pictures: Vec<Picture> = Vec::new();
+        let mut taken: Vec<(String, bool)> = Vec::new();
+        // A picture refused once is refused again, without its bytes copied and checked again for
+        // each time the HTML shows it, and each Content-ID is found without going through the
+        // attachments again (#2414): the HTML may show one picture millions of times.
+        let mut refused: HashSet<String> = HashSet::new();
+        let mut claim = |img: &mailcraft_mime_model::rich::ImgRef| {
+            // Only the `<img>`s the text shows are asked about (`mark_pictures`, by the reading of the
+            // text: none hidden, in a comment or a `<template>`), and one the reading leaves out for
+            // being two pixels or less, as a tracker is (`ImgRef::small`). Such a small one of this
+            // program's (a picture's `pic-` or a signature's `sig-` Content-ID) is the owner's: they
+            // may have made it that small. One of another program's is no picture of the text. It is
+            // refused here, before anything is noted of it, so that an `<img>` of the same part that
+            // the text does show is still taken.
+            if img.small && own_id(&img.cid).is_none() && !signature_id(&img.cid) {
+                return None;
             }
-            RichText::from_paragraphs(paragraphs)
+            if let Some(at) = taken.iter().position(|(cid, _)| *cid == img.cid) {
+                return pictures.get(at).map(|p| p.id);
+            }
+            if refused.contains(&img.cid) {
+                return None;
+            }
+            let picture = (|| {
+                // (Refused before its bytes are copied: past the cap, `take` refuses it.)
+                if pictures.len() >= mailcraft_model::pictures::MAX_PICTURES {
+                    return None;
+                }
+                let a = inline.get(img.cid.as_str())?;
+                // Never a part that another part shares its Content-ID with, under this program's own
+                // form as under any other, nor one with no Content-ID (as every ordinary file): the
+                // parts taken leave the attachments by Content-ID, and the others would go too.
+                // A picture this program put in the text comes back under its own id. Any other
+                // inline part the HTML shows, a signature's or one another program wrote (Outlook's
+                // `image001.png@…`, #2579), becomes an ordinary picture of the text under a new id:
+                // above every `pic-` id of the draft's and every id taken so far, so it meets none
+                // later in the text, and never below the first id a picture may have.
+                let (mut highest, mut sharing) = (pictures.iter().map(|p| p.id).max(), 0usize);
+                for part in &m.attachments {
+                    highest = highest.max(own_id(&part.content_id));
+                    sharing += usize::from(part.content_id == img.cid);
+                }
+                if img.cid.is_empty() || sharing > 1 {
+                    return None;
+                }
+                let id = match own_id(&img.cid) {
+                    Some(id) => id,
+                    None => {
+                        let first = mailcraft_model::pictures::FIRST_ID;
+                        highest.map_or(Some(first), |id| id.checked_add(1))?.max(first)
+                    }
+                };
+                mailcraft_model::pictures::take(&pictures, id, &a.name, a.data.to_vec(), &img.alt, img.width)
+            })();
+            let Some(picture) = picture else {
+                refused.insert(img.cid.clone());
+                return None;
+            };
+            let id = picture.id;
+            pictures.push(picture);
+            taken.push((img.cid.clone(), img.small));
+            Some(id)
+        };
+        let rich = own_html.as_deref().map(|html| match &restored {
+            Some((before, signature, after)) => {
+                let before = mailcraft_mime_model::rich::from_html_with_selected_pictures(before, &eligible, &mut claim);
+                let after = mailcraft_mime_model::rich::from_html_with_selected_pictures(after, &eligible, &mut claim);
+                let mut paragraphs = before.paragraphs().to_vec();
+                paragraphs.extend(signature.text.paragraphs().iter().map(|p| mailcraft_model::rich::Paragraph { signature: true, ..p.clone() }));
+                if !after.is_empty() {
+                    paragraphs.extend_from_slice(after.paragraphs());
+                }
+                RichText::from_paragraphs(paragraphs)
+            }
+            None => mailcraft_mime_model::rich::from_html_with_selected_pictures(html, &eligible, &mut claim),
+        });
+        (rich, pictures, taken)
+    };
+    let (mut rich, mut pictures, mut taken) = read_pictures(&HashMap::new());
+    // The in-place read can stop before a candidate or leave it out. Give its
+    // place to the following pictures, or to an earlier tiny copy of that part.
+    let held: HashSet<u32> = rich.as_ref().map(RichText::pictures).unwrap_or_default().into_iter().collect();
+    let omitted: HashMap<_, _> = pictures.iter().zip(&taken).filter(|(p, _)| !held.contains(&p.id)).map(|(_, candidate)| candidate.clone()).collect();
+    if !omitted.is_empty() {
+        // The HTML is untrusted. At most one replay, and only keep it if it
+        // preserves the pictures that already made it into the draft text.
+        let (retry, retry_pictures, retry_taken) = read_pictures(&omitted);
+        let retry_held: HashSet<u32> = retry.as_ref().map(RichText::pictures).unwrap_or_default().into_iter().collect();
+        let retry_cids: HashSet<&str> =
+            retry_pictures.iter().zip(&retry_taken).filter(|(p, _)| retry_held.contains(&p.id)).map(|(_, (cid, _))| cid.as_str()).collect();
+        if pictures.iter().zip(&taken).all(|(p, (cid, _))| !held.contains(&p.id) || retry_cids.contains(cid.as_str())) {
+            (rich, pictures, taken) = (retry, retry_pictures, retry_taken);
         }
-        None => mailcraft_mime_model::rich::from_html_with_pictures(html, &mut claim),
-    });
+    }
     let picture_seq = pictures.iter().map(|p| p.id.saturating_sub(mailcraft_model::pictures::FIRST_ID).saturating_add(1)).max().unwrap_or(0);
+    // A picture whose `<img>` the text then left out (in an element the text hides, as one with
+    // `display:none`, or past what a text holds) would be neither shown nor sent: its part stays
+    // the attachment it was.
+    let held: HashSet<u32> = rich.as_ref().map(RichText::pictures).unwrap_or_default().into_iter().collect();
+    let (pictures, taken): (Vec<Picture>, Vec<String>) =
+        pictures.into_iter().zip(taken).filter(|(p, _)| held.contains(&p.id)).map(|(p, (cid, _))| (p, cid)).unzip();
+    // A saved draft uses generated Content-IDs for these pictures too. Keep the
+    // distinction when it is opened again, including a draft saved in Plain Text.
+    let pictures_as_files = pictures
+        .iter()
+        .zip(&taken)
+        .filter(|(_, cid)| {
+            if own_id(cid).is_some() {
+                cid.strip_suffix("@mailcraft.invalid").and_then(|local| local.split('.').nth(1)) == Some(PICTURE_AS_FILE_MARK)
+            } else {
+                !signature_id(cid)
+            }
+        })
+        .map(|(p, _)| p.id)
+        .collect();
     let attachments = quoted_files.unwrap_or_else(|| m.attachments.clone());
     let mut attachments: Vec<Attachment> = attachments.into_iter().filter(|a| !taken.contains(&a.content_id)).collect();
     // Cleaning the combined body can truncate even a signature that fitted on its own.
@@ -1652,6 +1730,7 @@ fn reopened(s: &Session, m: &Message) -> Result<Compose, CmdError> {
             None => RichBody::from_plain(&m.body.text),
         },
         pictures,
+        pictures_as_files,
         picture_seq,
         signature,
         format: if m.body.html.is_some() && !(m.draft && m.draft_plain) { BodyFormat::Html } else { BodyFormat::Plain },
@@ -2421,8 +2500,11 @@ fn body_of(c: &Compose, message_id: &str, signature_html: Option<&str>) -> Body 
     let quote_text = c.quote.as_ref().map_or("", |q| q.text.as_str());
     let quote_html = c.quote.as_ref().map(|q| q.html.as_str());
     // The pictures the owner put in the text (#547): `<img>`s of the HTML, `[picture]` in words.
-    let img = |id: u32| c.pictures.iter().find(|p| p.id == id).map(|p| Img::of(p, picture_cid(p, message_id)));
+    let img = |id: u32| c.pictures.iter().find(|p| p.id == id).map(|p| Img::of(p, picture_cid(c, p, message_id)));
     let say = |id: u32| {
+        if c.format == BodyFormat::Plain && c.pictures_as_files.contains(&id) {
+            return None;
+        }
         c.pictures
             .iter()
             .find(|p| p.id == id)
@@ -2469,30 +2551,33 @@ fn signature_cid(p: &Picture, message_id: &str) -> String {
 
 /// A picture the owner put in the text: its Content-ID, unique to the message and naming nothing
 /// of the owner. (A draft reads it back by the `pic-<id>.` it starts with.)
-fn picture_cid(p: &Picture, message_id: &str) -> String {
+fn picture_cid(c: &Compose, p: &Picture, message_id: &str) -> String {
     let local = message_id.split('@').next().unwrap_or("");
+    if c.pictures_as_files.contains(&p.id) {
+        return format!("{PICTURE_CID}{}.{PICTURE_AS_FILE_MARK}.{local}@mailcraft.invalid", p.id);
+    }
     format!("{PICTURE_CID}{}.{local}@mailcraft.invalid", p.id)
 }
 
 /// What a Content-ID of a picture the owner put in the text starts with.
 const PICTURE_CID: &str = "pic-";
+const PICTURE_AS_FILE_MARK: &str = "file";
 
-/// What goes with the message: the attachments, and in HTML the pictures of the text, of the
-/// signature and of the quoted original (a forward's, in Plain Text, as ordinary files).
+/// What goes with the message: the attachments and the pictures in the text, signature and
+/// quoted original. Plain Text keeps a forward's pictures and reopened foreign pictures as files.
 fn attachments_of(c: &Compose, message_id: &str) -> Vec<Attachment> {
     let mut all = Vec::new();
-    if c.format == BodyFormat::Html {
-        // Only the pictures the text shows (one that was deleted stays for undo, not for sending).
-        let held: std::collections::HashSet<u32> = c.body.text().pictures().into_iter().collect();
-        all.extend(c.pictures.iter().filter(|p| held.contains(&p.id)).map(|p| Attachment {
-            name: if p.name.is_empty() { format!("picture.{}", p.mime.rsplit('/').next().unwrap_or("png")) } else { p.name.clone() },
-            mime: p.mime.clone(),
-            content_id: picture_cid(p, message_id),
-            inline: true,
-            data: p.data.clone(),
-            ..Default::default()
-        }));
-    }
+    // A picture deleted from the text stays for undo, not for sending.
+    let held: HashSet<u32> = c.body.text().pictures().into_iter().collect();
+    let inline = c.format == BodyFormat::Html;
+    all.extend(c.pictures.iter().filter(|p| held.contains(&p.id) && (inline || c.pictures_as_files.contains(&p.id))).map(|p| Attachment {
+        name: if p.name.is_empty() { format!("picture.{}", p.mime.rsplit('/').next().unwrap_or("png")) } else { p.name.clone() },
+        mime: p.mime.clone(),
+        content_id: if inline { picture_cid(c, p, message_id) } else { String::new() },
+        inline,
+        data: p.data.clone(),
+        ..Default::default()
+    }));
     if c.format == BodyFormat::Html
         && let Some((_, sig, _)) = sent_signature(c)
     {
@@ -2732,7 +2817,7 @@ fn save_draft(s: &mut Session, _: &Value) -> CmdResult {
     m.agent_started = c.agent_started || old.as_ref().is_some_and(|o| o.agent_started);
     // A draft is editable state, not the outgoing plain-text representation. Keep its pictures,
     // its horizontal lines and their positions without changing the format chosen by the owner.
-    // Send always uses build_as with the original Compose, so draft-only pictures never leak into a plain-text send.
+    // Send uses the original format and its attachment rules.
     if c.format == BodyFormat::Plain && (c.has_pictures() || c.body.text().has_rules()) {
         let html = Compose { format: BodyFormat::Html, ..c.clone() };
         (m.body, m.attachments) = body_and_attachments(&html, &m.message_id, false);

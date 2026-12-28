@@ -184,6 +184,9 @@ impl Session {
     /// out, which a print or a PDF would do.
     pub fn print_ids(&self, ids: &[Id]) -> Result<Vec<Id>, CmdError> {
         let ids = self.print_targets(ids)?;
+        if let Some(m) = ids.iter().filter_map(|id| self.mailbox.message(*id)).find(|m| m.never_coming()) {
+            return Err(fail(crate::cmd::ews_mail::too_large_said(self, m)));
+        }
         if ids.iter().filter_map(|id| self.mailbox.message(*id)).any(|m| m.unfetched && m.server.is_some()) {
             return Err(fail(NOT_HERE));
         }

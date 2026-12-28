@@ -30,11 +30,7 @@ pub(super) struct WentUp<'a> {
 /// Take in what became of what went up from `account`. What the server refused is added to
 /// `errors`, and kept for the status at the end of the run. How many messages were sent.
 pub(super) fn take_in(s: &mut Session, account: Id, up: &WentUp, taken: &mut Taken, errors: &mut Vec<String>) -> usize {
-    for done in up.changes {
-        if let Some(said) = graph_mail::change_done(&mut s.mailbox, account, &done.change, &done.outcome, s.interface_language, taken) {
-            errors.push(said);
-        }
-    }
+    errors.extend(graph_mail::changes_done(&mut s.mailbox, account, up.changes, s.interface_language, taken));
     // The changes of messages (R3.3): a refusal is said once per kind of change and reason, and
     // the status says it at the end of the run.
     let mut refusals = Refusals::default();

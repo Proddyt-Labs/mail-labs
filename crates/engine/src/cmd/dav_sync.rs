@@ -58,6 +58,7 @@ use mailcraft_model::{
 use serde_json::{Value, json};
 
 use super::{bad, fail};
+use crate::dav_aside::LetGo;
 use crate::{CmdError, CmdResult, CommandSpec, Session};
 
 /// What the commands that send changes up say while they have nothing to do yet.
@@ -956,9 +957,8 @@ pub(super) fn forget_account(s: &mut Session, account: Id, collections: &[String
     }
     s.mailbox.calendars.retain(|c| !followed_set.contains(&c.id) || stays.contains(&c.id));
     let books = super::dav_contacts::forget_books(s, account, &hrefs);
-    #[cfg(not(target_arch = "wasm32"))]
-    if some_stay && let Some(file) = s.path.clone() {
-        sweep(s, account, Some(&file));
+    if some_stay {
+        s.let_dav_go(LetGo::Events(account));
     }
     if !followed.is_empty() || books || !lost.is_empty() {
         s.dirty = true;
@@ -977,7 +977,8 @@ pub(super) fn calendars_here(mailbox: &Mailbox, account: Id) -> Vec<String> {
 /// What the session knows of the account's calendar server goes, whatever becomes of what it gave:
 /// a read asked for before this is not taken in (even when the settings come back as they were),
 /// when it was listed, asked and what it was seen to have are forgotten, and the documents kept
-/// as they came are dropped. Every path that drops an account's settings comes here (#2419).
+/// as they came are dropped, once the command has gone through ([`crate::dav_aside`]). Every path
+/// that drops an account's settings comes here (#2419).
 pub(super) fn forget_server(s: &mut Session, account: Id) {
     forget_asked(s, account);
     if let Ok(wanted) = s.dav_wanted.get_mut() {
@@ -987,12 +988,13 @@ pub(super) fn forget_server(s: &mut Session, account: Id) {
     s.dav_contacts.forget(account);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(place) = s.mailbox_place() {
-        crate::dav_raw::drop_all(&place, account);
+        s.let_dav_go(LetGo::All(place, account));
     }
 }
 
 /// A read asked for before this is not taken in, and the homes are listed afresh at the next one.
 fn forget_asked(s: &mut Session, account: Id) {
+    s.put_dav_aside();
     let generation = s.dav_generation.entry(account).or_default();
     *generation = generation.wrapping_add(1);
     s.dav_listed.remove(&account);
@@ -2096,7 +2098,7 @@ fn ends_of(s: &Session, account: Id, offset_at: &dyn Fn(i64) -> i32) -> HashMap<
 
 /// Lets go of the documents no event names any more, nor a deletion that waits (undone, its event
 /// is put again, into its document).
-fn sweep(s: &Session, account: Id, file: Option<&std::path::Path>) {
+pub(crate) fn sweep(s: &Session, account: Id, file: Option<&std::path::Path>) {
     let Some(file) = file else { return };
     let named: HashSet<String> = s
         .mailbox

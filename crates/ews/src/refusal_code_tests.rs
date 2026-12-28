@@ -279,7 +279,7 @@ fn a_folder_change_refused_with_a_code_of_no_words_here_names_the_code() {
     let changes = [
         (FolderChange::Create { folder: 10, name: TITLE.into(), parent: String::new(), parent_folder: None }, "CreateFolder", "Create"),
         (FolderChange::Rename { folder: 10, id: "folder-1".into(), name: TITLE.into() }, "UpdateFolder", "Rename"),
-        (FolderChange::Move { folder: 10, id: "folder-1".into(), parent: String::new() }, "MoveFolder", "Move"),
+        (FolderChange::Move { folder: 10, id: "folder-1".into(), name: String::new(), parent: String::new() }, "MoveFolder", "Move"),
         (FolderChange::Delete { id: empty.id.clone(), shown: Default::default() }, "DeleteFolder", "Delete"),
     ];
     for (change, operation, doing) in changes {

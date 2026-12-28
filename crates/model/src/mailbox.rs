@@ -12,6 +12,8 @@ use bulk::Removal;
 
 #[path = "mailbox_bulk.rs"]
 mod bulk;
+#[path = "folder_tree.rs"]
+mod folder_tree;
 #[path = "mailbox_followup.rs"]
 mod followup;
 #[path = "mailbox_snooze.rs"]
@@ -3111,18 +3113,24 @@ impl Mailbox {
                 let gone = self.subtree(id);
                 let remotes: Vec<String> =
                     self.folders.iter().filter(|f| gone.contains(&f.id) && !f.remote.is_empty()).map(|f| f.remote.clone()).collect();
-                // The server deletes what it has of them: each folder it has whose parent it
-                // doesn't have among them (deleting that takes what is under it along).
+                // The server deletes what it has of them: each folder it has that doesn't lie there
+                // in another of them (deleting that one takes it along). Where it lies here says
+                // nothing of that while a move waits (#3343). One whose move waits always, and before
+                // the one it lay in there: that move may be on its way, and the answer to it be lost.
                 if self.names_may_hold_slashes(f.account) {
-                    let on_server = |p: Id| gone.contains(&p) && self.folder(p).is_some_and(|parent| parent.server.is_some());
-                    let shown = self.shown_of(f.account, &f.name, &gone);
-                    let deletes: Vec<Queued> = self
-                        .folders
-                        .iter()
-                        .filter(|g| gone.contains(&g.id) && (g.id == id || !g.parent.is_some_and(on_server)))
-                        .filter_map(|g| {
-                            g.server.as_ref().map(|server| Queued::DeleteFolder { account: f.account, id: server.id.clone(), shown: shown.clone() })
-                        })
+                    let theirs = || self.folders.iter().filter(|g| gone.contains(&g.id)).filter_map(|g| Some((g, g.server.as_ref()?)));
+                    let going: HashSet<&str> = theirs().map(|(_, s)| s.id.as_str()).collect();
+                    let shown = self.shown_of(f.account, &gone);
+                    let lies_in = |g: &Folder| g.parent.and_then(|p| self.folder(p)).and_then(|p| p.server.as_ref()).map(|s| s.id.as_str());
+                    let mut roots: Vec<_> = theirs()
+                        .filter(|(g, server)| !going.contains(server.parent.as_str()) || lies_in(g) != Some(server.parent.as_str()))
+                        .collect();
+                    let above: HashMap<&str, &str> = theirs().map(|(_, s)| (s.id.as_str(), s.parent.as_str())).collect();
+                    let depth = |id: &str| std::iter::successors(above.get(id), |p| above.get(**p)).take(MAX_DEPTH + 1).count();
+                    roots.sort_by_cached_key(|(_, server)| std::cmp::Reverse(depth(&server.id)));
+                    let deletes: Vec<Queued> = roots
+                        .into_iter()
+                        .map(|(g, server)| Queued::DeleteFolder { account: f.account, id: server.id.clone(), shown: shown.clone().named(&g.name) })
                         .collect();
                     self.queued.extend(deletes);
                 }
@@ -3191,9 +3199,8 @@ impl Mailbox {
 
     /// What the owner has of the folders `gone` of `account` as they are deleted for good (AU3-H7):
     /// the server's ids of those folders and of the messages in them, and of the messages of the
-    /// account already waiting to be deleted on the server (the owner deleted those too). `name`
-    /// is the folder's, for the line that says when the server kept it.
-    fn shown_of(&self, account: Id, name: &str, gone: &[Id]) -> crate::sync::Shown {
+    /// account already waiting to be deleted on the server (the owner deleted those too).
+    fn shown_of(&self, account: Id, gone: &[Id]) -> crate::sync::Shown {
         let gone: HashSet<Id> = gone.iter().copied().collect();
         let folders = self.folders.iter().filter(|g| gone.contains(&g.id)).filter_map(|g| g.server.as_ref()).map(|s| s.id.as_str());
         let held = self.messages.values().filter(|m| gone.contains(&m.folder)).filter_map(|m| m.server.as_ref()).map(|s| s.id.as_str());
@@ -3201,7 +3208,7 @@ impl Mailbox {
             Queued::DeleteMessage { account: a, id, .. } if *a == account => Some(id.as_str()),
             _ => None,
         });
-        crate::sync::Shown::of(name, folders, held.chain(deleting))
+        crate::sync::Shown::of("", folders, held.chain(deleting))
     }
 
     // ---- messages ----
@@ -4544,7 +4551,7 @@ impl Mailbox {
     /// account's address (for a rule for every account, the account the message is in).
     pub fn rule_matching(&self, rule: &Rule, account: Id, zone: crate::time::Zone) -> crate::Matching<'_> {
         let me = self.account(account).map_or("", |a| a.email.as_str());
-        crate::Matching { addresses_only: self.rule_reads_addresses(rule), me, zone, shown: None }
+        crate::Matching { addresses_only: self.rule_reads_addresses(rule), me, zone, shown: None, files: None }
     }
 
     /// Whether the rules act on the mail of `account` at all: not on a shared mailbox's, whose
@@ -4619,31 +4626,20 @@ impl Mailbox {
         // what is left of [`Mailbox::rule_work`]. Past that, none of its rules runs yet: they all
         // wait, in order, for a later turn ([`Mailbox::run_rules_due`]), and run then as they
         // would have now.
-        let reads = |r: &Rule| r.conditions.iter().chain(&r.exceptions).any(crate::Condition::reads_text);
-        let text = if order.iter().any(reads) {
-            match self.rules_text(id) {
-                Some(text) => Some(text),
-                None => {
-                    let binned = self.in_deleted_items(id);
-                    if let Ok(m) = self.message_mut(id) {
-                        let rules = order.iter().map(|r| crate::RuleWaiting { rule: r.id, delete_only: false }).collect();
-                        let found = matches!(ruling, Ruling::Found | Ruling::Renumbered);
-                        let marked = Some(crate::Marks::of(m));
-                        m.rules_waiting = Some(Box::new(crate::RulesWaiting {
-                            folder: m.folder,
-                            rules,
-                            marked,
-                            binned,
-                            deferred: true,
-                            found,
-                            ..Default::default()
-                        }));
-                    }
-                    return (ran, problems);
+        let reads = |what: fn(&crate::Condition) -> bool| order.iter().any(|r| r.conditions.iter().chain(&r.exceptions).any(what));
+        let (text, files) = match self.rules_read(id, reads(crate::Condition::reads_text), reads(crate::Condition::reads_files)) {
+            Some(read) => read,
+            None => {
+                let binned = self.in_deleted_items(id);
+                if let Ok(m) = self.message_mut(id) {
+                    let rules = order.iter().map(|r| crate::RuleWaiting { rule: r.id, delete_only: false }).collect();
+                    let found = matches!(ruling, Ruling::Found | Ruling::Renumbered);
+                    let marked = Some(crate::Marks::of(m));
+                    m.rules_waiting =
+                        Some(Box::new(crate::RulesWaiting { folder: m.folder, rules, marked, binned, deferred: true, found, ..Default::default() }));
                 }
+                return (ran, problems);
             }
-        } else {
-            None
         };
         let mut alert = false;
         // A rule that can't tell yet, which may apply after all (and stop the rest), or one that
@@ -4668,7 +4664,7 @@ impl Mailbox {
             if let Some(server) = rule.server.as_ref().filter(|s| !now && !s.id.is_empty()) {
                 rule.enabled = server.synced_enabled;
             }
-            let how = crate::Matching { shown: text.as_deref(), ..self.rule_matching(&rule, account, clock.zone) };
+            let how = crate::Matching { shown: text.as_deref(), files, ..self.rule_matching(&rule, account, clock.zone) };
             if !rule.matches_in(m, &how) {
                 let undecided = rule.undecided_in(m, &how);
                 unsure |= undecided;
@@ -4759,15 +4755,13 @@ impl Mailbox {
         }
         // What the pane shows of it, within what is left of [`Mailbox::rule_work`], when a rule
         // that waits reads it: one that doesn't fit waits on, whole, for a later turn.
-        let reads = |r: &crate::RuleWaiting| {
-            self.rules.iter().any(|rule| rule.id == r.rule && rule.conditions.iter().chain(&rule.exceptions).any(crate::Condition::reads_text))
+        let reads = |what: fn(&crate::Condition) -> bool| {
+            let read_by =
+                |w: &crate::RuleWaiting| self.rules.iter().any(|rule| rule.id == w.rule && rule.conditions.iter().chain(&rule.exceptions).any(what));
+            self.message(id).and_then(|m| m.rules_waiting.as_deref()).is_some_and(|w| w.rules.iter().any(read_by))
         };
-        let wants_text = self.message(id).and_then(|m| m.rules_waiting.as_deref()).is_some_and(|w| w.rules.iter().any(reads));
-        let text = match wants_text.then(|| self.rules_text(id)) {
-            Some(None) => return ran,
-            Some(text) => text,
-            None => None,
-        };
+        let (wants_text, wants_files) = (reads(crate::Condition::reads_text), reads(crate::Condition::reads_files));
+        let Some((text, files)) = self.rules_read(id, wants_text, wants_files) else { return ran };
         let deleted = self.in_deleted_items(id);
         let Ok(m) = self.message_mut(id) else { return ran };
         let Some(waiting) = m.rules_waiting.take() else { return ran };
@@ -4796,7 +4790,7 @@ impl Mailbox {
             if let Some(server) = rule.server.as_ref().filter(|s| !s.id.is_empty()) {
                 rule.enabled = server.synced_enabled;
             }
-            let how = crate::Matching { shown: text.as_deref(), ..self.rule_matching(&rule, account, clock.zone) };
+            let how = crate::Matching { shown: text.as_deref(), files, ..self.rule_matching(&rule, account, clock.zone) };
             if !rule.matches_in(m, &how) {
                 cant_tell |= rule.undecided_in(m, &how);
                 continue;
@@ -4837,24 +4831,35 @@ impl Mailbox {
         ran
     }
 
-    /// What the reading pane shows of message `id`'s body, for the rules that read it: worked out
+    /// What the rules read of message `id` that is worked out from its HTML: what the reading pane
+    /// shows of its body, with `text`, and whether it has attachments, with `files`. Worked out
     /// within what is left of [`Mailbox::rule_work`], which it takes from (the first of a period
     /// whatever it costs); with no `rule_work`, as it is. `None` while it can't be read now: it
     /// may not fit ([`Mailbox::rules_may_read`]: the reading goes on with others, and it has its
     /// turn in a later period), or its body is kept on disk and isn't brought in (which reads as
     /// nothing, never as the words it has).
-    pub fn rules_text(&mut self, id: Id) -> Option<String> {
+    pub fn rules_read(&mut self, id: Id, text: bool, files: bool) -> Option<(Option<String>, Option<bool>)> {
         let m = self.message(id)?;
-        let Some(work) = self.rule_work else { return Some(m.shown_text().into_owned()) };
-        if m.body_is_kept() || !self.rules_may_read(id) {
+        // (Mostly told with nothing laid out: it has no file, or one no HTML can show in place.)
+        let told = if files { m.has_attachments_within(&mut crate::shown::ShownBudget::none()) } else { None };
+        let files = files && told.is_none();
+        if !text && !files {
+            return Some((None, told));
+        }
+        let Some(work) = self.rule_work else {
+            return Some((text.then(|| m.shown_text().into_owned()), if files { Some(m.has_attachments()) } else { told }));
+        };
+        if (text && m.body_is_kept()) || !self.rules_may_read(id) {
             return None;
         }
         let start = if work.fresh { u64::MAX } else { work.left };
         let mut budget = crate::shown::ShownBudget::of(start);
-        let text = m.shown_within(&mut budget).map(|shown| shown.text.into_owned());
+        let shown = if text { m.shown_within(&mut budget).map(|shown| shown.text.into_owned()) } else { None };
+        let listed = if files { m.has_attachments_within(&mut budget) } else { told };
         let spent = start.saturating_sub(budget.work);
         self.rule_work = Some(crate::rule::RuleWork { left: work.left.saturating_sub(spent), fresh: work.fresh && spent == 0 });
-        text
+        // (What was worked out is remembered, so that the rest fits at its next turn.)
+        ((!text || shown.is_some()) && (!files || listed.is_some())).then_some((shown, listed))
     }
 
     /// Whether what message `id`'s body shows may be worked out for the rules now: the first body
@@ -4884,10 +4889,11 @@ impl Mailbox {
     }
 
     /// [`Mailbox::rule_parts`] of `m` with its body in memory: of its pictures, those its HTML asks
-    /// for, as no other changes what a rule reads (any, when it names too many to tell).
-    pub fn rule_parts_shown(&self, m: &Message) -> crate::RuleParts {
-        let shown = crate::shown::shown_ids(m.body.html.as_deref().unwrap_or(""));
-        crate::RuleParts::of(m, &self.rules_to_tell(m), shown.is_whole().then_some(shown))
+    /// for, as no other changes what a rule reads (any, when it names too many to tell, or telling
+    /// doesn't fit in `budget`).
+    pub fn rule_parts_shown(&self, m: &Message, budget: &mut crate::shown::ShownBudget<'_>) -> crate::RuleParts {
+        let shown = crate::shown::shown_ids_within(m.body.html.as_deref().unwrap_or(""), budget);
+        crate::RuleParts::of(m, &self.rules_to_tell(m), shown.filter(crate::shown::ShownIds::is_whole))
     }
 
     /// The rules that wait for message `m` and may turn on what is kept of it outside memory: not
@@ -7047,27 +7053,14 @@ impl Mailbox {
         if saved_searches {
             fixed.push("saved searches tidied".to_string());
         }
-        // Parents must exist, be in the same account and not loop.
-        let mut snapshot: HashMap<Id, (Id, Option<Id>)> = HashMap::with_capacity(self.folders.len());
-        for f in &self.folders {
-            snapshot.entry(f.id).or_insert((f.account, f.parent));
+        // Parents must exist, be in the same account and not loop; and no deletion waits for a
+        // folder that is here. (Nothing put right here is asked of a server, #3304.)
+        fixed.extend(self.repair_folder_places());
+        let called_off = self.repair_folder_deletions();
+        if called_off > 0 {
+            fixed.push(format!("{called_off} deletion(s) of folders that are here called off"));
         }
         for f in &mut self.folders {
-            let mut cur = f.parent;
-            let mut steps = 0;
-            let ok = loop {
-                let Some(p) = cur else { break true };
-                let Some(&(parent_account, grandparent)) = snapshot.get(&p) else { break false };
-                steps += 1;
-                if parent_account != f.account || p == f.id || steps > MAX_DEPTH {
-                    break false;
-                }
-                cur = grandparent;
-            };
-            if !ok {
-                f.set_parent(None);
-                fixed.push(format!("folder \"{}\" moved to the top level", f.name));
-            }
             // A nested or duplicate standard folder is an ordinary one.
             if f.kind != FolderKind::Custom && f.parent.is_some() {
                 f.kind = FolderKind::Custom;

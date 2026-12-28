@@ -446,6 +446,7 @@ fn run_session(
             last = now;
             sink.push(Event::RevChanged { rev: now });
             sync.mailbox_changed();
+            let _ = catch_unwind(AssertUnwindSafe(|| sync.settle_notices(&session)));
             if catch_unwind(AssertUnwindSafe(|| reminders.changed(&session))).unwrap_or(false) {
                 sink.push(Event::ReminderScheduleChanged);
             }

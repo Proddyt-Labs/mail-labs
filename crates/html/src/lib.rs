@@ -35,6 +35,7 @@ mod data;
 mod entities;
 pub mod fonts;
 mod grid;
+mod imgs;
 mod look;
 mod media;
 mod preview;
@@ -46,15 +47,20 @@ mod text;
 mod tokenizer;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub use bg::{BgOffset, BgPicture, BgRepeat, BgSize, MAX_BG_OFFSET_PX, MAX_BG_SIZE_PX};
 pub use bidi::{MAX_LTR_RUNS, has_right_to_left, ltr_runs};
-pub use blocks::{MAX_HIDDEN_TEXT, Read, parse, parse_in, parse_text, parse_text_own, parse_text_with_tables};
+pub use blocks::{
+    InPlace, MAX_HIDDEN_TEXT, Read, parse, parse_in, parse_text, parse_text_in_place, parse_text_own, parse_text_with_tables,
+    parse_text_with_tables_in_place,
+};
 pub use copied::{COPIED_CELL_MARK, CopiedCells, copied_cells};
 pub use data::{MAX_DATA_PICTURE_BYTES, MAX_DATA_PICTURES, MAX_DATA_PICTURES_BYTES, Picture, looks_like_svg};
 pub use entities::{escape, unescape};
 pub use grid::{Grid, Place, grid};
+pub use imgs::{ImgTag, TextImg, img_tags, text_imgs};
 pub use media::{Env, MAX_ENVS as MAX_MEDIA_ENVS, envs as media_envs, verdicts as media_verdicts};
 
 /// The media lists of a message's style sheets and `<style media>` attributes, each once, in the
@@ -652,6 +658,40 @@ pub fn cid_sources(html: &str, most_tokens: usize) -> CidSources<'_> {
     CidSources { tokens: tokenizer::Tokenizer::new(html), read: 0, most: most_tokens, pictures: 0, cut: false, done: !any }
 }
 
+/// Of the `cid:` addresses `asked` ([`cid_sources`]), those some look of the message has a place
+/// for: it draws a picture for the address, or leaves it out for its size alone (a spacer of two
+/// pixels or less). Not one every look leaves out: in a `<template>`, hidden by an attribute or a
+/// style, or past what the pane lays out ([`MAX_BLOCKS`], a table's caps). And whether every look
+/// was asked: when the message has more than are told apart ([`MAX_MEDIA_ENVS`]), or a long one
+/// has more than are laid out (`MAX_LAID_OUT` bytes in all), another may still draw the others.
+/// Last, how many looks it was laid out in: what it cost, for a caller with a budget.
+///
+/// The message is laid out once for each look its `@media` gives it ([`media_envs`]), the wide
+/// light one first, until each address has its place: once, for most mail.
+pub fn cids_shown(html: &str, asked: &HashSet<String>) -> (HashSet<String>, bool, usize) {
+    if asked.is_empty() {
+        return (HashSet::new(), true, 0);
+    }
+    let (mut shown, mut looks) = (HashSet::new(), 0usize);
+    let mut place = |env: &Env| {
+        looks = looks.saturating_add(1);
+        shown.extend(blocks::cid_pictures(html, env).into_iter().filter(|src| asked.contains(src)));
+        shown.len() >= asked.len()
+    };
+    if place(&Env::default()) {
+        return (shown, true, looks);
+    }
+    let (envs, every) = media::envs(&media_lists(html));
+    let most = MAX_LAID_OUT / html.len().clamp(1, MAX_INPUT);
+    // (The first is the wide light one.)
+    let all = envs.iter().take(most).skip(1).any(&mut place);
+    (shown, all || (every && envs.len() <= most), looks)
+}
+
+/// Most bytes of HTML [`cids_shown`] lays out in all: two looks of the longest message, every one
+/// of an ordinary one.
+const MAX_LAID_OUT: usize = 2 * MAX_INPUT;
+
 /// The addresses [`cid_sources`] gives.
 pub struct CidSources<'a> {
     tokens: tokenizer::Tokenizer<'a>,
@@ -668,6 +708,12 @@ pub struct CidSources<'a> {
 }
 
 impl CidSources<'_> {
+    /// Whether there is nothing more to give: told at once, before anything is read, of HTML with
+    /// no `<img>`.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
     /// Whether it stopped at the most tokens it may read, short of the end of the HTML. (Where
     /// the pane stops reading, at [`MAX_INPUT`], it stops too, and that is the end.)
     pub fn cut(&self) -> bool {
@@ -791,6 +837,8 @@ mod bg_tests;
 #[cfg(test)]
 mod cid_sources_tests;
 #[cfg(test)]
+mod cids_shown_tests;
+#[cfg(test)]
 mod comment_tests;
 #[cfg(test)]
 mod copied_tests;
@@ -802,6 +850,8 @@ mod data_tests;
 mod float_tests;
 #[cfg(test)]
 mod grid_tests;
+#[cfg(test)]
+mod imgs_tests;
 #[cfg(test)]
 mod inline_tests;
 #[cfg(test)]

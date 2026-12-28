@@ -64,6 +64,8 @@ pub mod dav_account;
 #[cfg(test)]
 mod dav_account_tests;
 #[cfg(test)]
+mod dav_aside_tests;
+#[cfg(test)]
 mod dav_beside_tests;
 pub mod dav_contacts;
 #[cfg(test)]
@@ -114,9 +116,13 @@ mod folder_new_tests;
 mod folder_order_tests;
 #[cfg(test)]
 mod folder_properties_tests;
+#[cfg(test)]
+mod folder_sync_tests;
 pub mod followup;
 #[cfg(test)]
 mod followup_tests;
+#[cfg(test)]
+mod foreign_picture_cid_tests;
 pub mod format;
 #[cfg(test)]
 mod format_tests;
@@ -527,14 +533,17 @@ fn rules_held(s: &Session, m: &Message) -> bool {
 /// pictures count. An error when some of it can't be read (why, for the log): the rules wait then.
 /// Not for a calendar part that is gone for good: it stays out, and the rules that read it can't
 /// tell ([`mailcraft_model::Condition::unread_in`]), while the others act. Answers what
-/// `rules::let_go_of_header` takes, once they have run.
-fn bring_in_for_rules(s: &mut Session, id: Id, words: bool) -> Result<Option<rules::Brought>, String> {
+/// `rules::let_go_of_header` takes, once they have run. Which pictures count is told by laying the
+/// HTML out: `laid_out` gets what that took of the rules' work, to be charged.
+fn bring_in_for_rules(s: &mut Session, id: Id, words: bool, laid_out: &mut u64) -> Result<Option<rules::Brought>, String> {
     // (A body comes in without hidden text that can't be read, as if it had none.)
     if words {
         s.content(id, crate::session::Part::Hidden).map_err(|e| e.to_string())?;
     }
     s.load_where(id, |_| false).map_err(|e| e.to_string())?;
-    let Some(parts) = s.mailbox.message(id).map(|m| s.mailbox.rule_parts_shown(m)) else { return Ok(None) };
+    let mut budget = mailcraft_model::shown::ShownBudget::of(u64::MAX);
+    let Some(parts) = s.mailbox.message(id).map(|m| s.mailbox.rule_parts_shown(m, &mut budget)) else { return Ok(None) };
+    *laid_out = u64::MAX - budget.work;
     if parts.files > mailcraft_model::MAX_RULE_FILES {
         return Err("its files are too large".into());
     }
@@ -578,7 +587,8 @@ fn rules_due(s: &mut Session) -> Vec<Id> {
         else {
             continue;
         };
-        let brought = bring_in_for_rules(s, id, parts.words);
+        let mut laid_out = 0;
+        let brought = bring_in_for_rules(s, id, parts.words, &mut laid_out);
         let loaded = brought.is_ok();
         match brought {
             Ok(header) => {
@@ -601,8 +611,9 @@ fn rules_due(s: &mut Session) -> Vec<Id> {
         // with pictures the body turned out not to show: never less than was read. Charge it after the
         // rules have run so the first message still has its turn whatever its body costs.
         if let Some(work) = &mut s.mailbox.rule_work {
-            work.left = work.left.saturating_sub(parts.bytes);
-            work.fresh &= parts.bytes == 0;
+            let bytes = parts.bytes.saturating_add(laid_out);
+            work.left = work.left.saturating_sub(bytes);
+            work.fresh &= bytes == 0;
         }
         if !loaded {
             continue;

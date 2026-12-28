@@ -701,6 +701,11 @@ impl State {
         if self.folders.iter().any(|f| f.id != id && f.parent == parent.id && f.name.eq_ignore_ascii_case(&name)) {
             return no("MoveFolder", "ErrorMoveCopyFailed");
         }
+        // (Nor into itself, or into one that lies in it.)
+        let above = |id: &String| self.folders.iter().find(|f| f.id == *id).map(|f| f.parent.clone()).filter(|p| !p.is_empty());
+        if std::iter::successors(Some(parent.id.clone()), above).take(self.folders.len().saturating_add(1)).any(|up| up == id) {
+            return no("MoveFolder", "ErrorMoveCopyFailed");
+        }
         self.rev = self.rev.saturating_add(1);
         let rev = self.rev;
         let Some(folder) = self.folders.iter_mut().find(|f| f.id == id) else { return no("MoveFolder", "ErrorFolderNotFound") };

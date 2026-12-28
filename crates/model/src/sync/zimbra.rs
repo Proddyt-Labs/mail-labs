@@ -384,7 +384,9 @@ impl ZimbraMailResult {
         let folder_change_ok = |change: &super::FolderChange| match change {
             super::FolderChange::Create { name, parent, .. } => name.len() <= MAX_TEXT && (parent.is_empty() || zimbra_id_ok(parent)),
             super::FolderChange::Rename { id, name, .. } => zimbra_id_ok(id) && name.len() <= MAX_TEXT,
-            super::FolderChange::Move { id, parent, .. } => zimbra_id_ok(id) && (parent.is_empty() || zimbra_id_ok(parent)),
+            super::FolderChange::Move { id, name, parent, .. } => {
+                zimbra_id_ok(id) && name.len() <= MAX_TEXT && (parent.is_empty() || zimbra_id_ok(parent))
+            }
             super::FolderChange::Delete { id, shown } => {
                 zimbra_id_ok(id)
                     && shown.name.len() <= MAX_TEXT

@@ -114,6 +114,23 @@ fn an_answer_past_the_size_limit_is_told_apart_from_an_unreachable_server() {
     assert_eq!(transport.judged(said("the server's answer is garbled")), TransportError::Other);
 }
 
+/// An answer that didn't come in its time is told as that (#3129): a message that never comes whole
+/// is passed over, not taken for a server out of reach. A message whole has longer to come.
+#[test]
+fn an_answer_too_slow_is_told_apart_and_a_message_whole_has_longer() {
+    let slow = || NetError::Proto(mailcraft_proto::ProtoError::Io("the server took too long to answer".into()));
+    assert!(mailcraft_net::https::is_too_slow(&slow()));
+    let transport = Transport::new(" ");
+    assert_eq!(transport.judged(slow()), TransportError::TimedOut);
+    let request = HttpRequest::soap("https://mail.example.org/EWS/Exchange.asmx", &Secret::new("x"), String::new()).unwrap();
+    // (One that is never sent twice may have been done all the same.)
+    assert_eq!(transport.judged_for(slow(), &request.clone().once()), TransportError::Lost);
+    assert_eq!(patience_for(&request), mailcraft_net::https::PATIENCE);
+    assert_eq!(patience_for(&request.clone().with_larger_response_limit(usize::MAX)), WHOLE_PATIENCE);
+    // (Also with no more room than any other answer: a batch has less left for its later messages.)
+    assert_eq!(patience_for(&request.with_larger_response_limit(mailcraft_ews::http::RESPONSE_LIMIT)), WHOLE_PATIENCE);
+}
+
 #[test]
 fn the_count_of_requests_stops_at_the_most_it_holds() {
     let transport = Transport::new(" ");

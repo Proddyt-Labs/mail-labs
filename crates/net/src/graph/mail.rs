@@ -1007,7 +1007,7 @@ fn make_change(graph: &Graph<'_>, known: &Known, made: &HashMap<u64, String>, ch
                 _ => outcome_of(graph, &reply, &body),
             }
         }
-        FolderChange::Move { folder: _, id, parent } => {
+        FolderChange::Move { id, parent, .. } => {
             let id = checked(id)?;
             let to = if parent.is_empty() { known.root.clone() } else { checked(parent)? };
             let body = json!({"destinationId": to}).to_string();

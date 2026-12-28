@@ -414,6 +414,44 @@ mod in_step {
         assert_eq!((s.rows().len(), s.unsearched), (12, 0), "the background read the rest");
     }
 
+    /// With the index on, a search for attachments works out the newest messages first too, though
+    /// it meets them in the order they were added (#2806 review).
+    #[test]
+    fn a_search_for_attachments_from_the_index_works_out_the_newest_first() {
+        let tmp = Temp::new("files-newest");
+        let (path, first, _) = kept(&tmp);
+        let mut s = session(&path);
+        s.wait_for_word_index();
+        let folder = s.mailbox.folders.iter().find(|f| f.account == first && f.kind == FolderKind::Inbox).unwrap().id;
+        let filler = "<p>Autumn offers on everything in store, this week only.</p>".repeat(500);
+        // The later a message was added, the newer it is: the order of ids is the wrong one.
+        let ids: Vec<Id> = (0..6)
+            .map(|i| {
+                let mut m = message(0, &format!("Hidden {i}"), "Shop", "");
+                (m.folder, m.account, m.date, m.received) = (folder, first, 2_000_000_000 + 3600 * i, 0);
+                m.body.html = Some(format!("<p>Hidden picture, indexed {i}</p>{filler}<p hidden><img src=\"cid:logo@a.example\"></p>"));
+                let logo = mailcraft_model::Attachment::new("logo.png", "image/png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec());
+                m.attachments = vec![mailcraft_model::Attachment { content_id: "logo@a.example".into(), inline: true, ..logo }];
+                (m.date, s.mailbox.add_message(m).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_values()
+            .rev()
+            .collect();
+        let each = s.mailbox.message(ids[0]).unwrap().body.html.as_deref().unwrap().len() as u64;
+        s.view.scope = crate::Scope::Everywhere;
+        // Every one of them in the index first.
+        s.search_work = u64::MAX;
+        s.view.search = "hidden".into();
+        s.wait_for_word_index();
+        assert_eq!(s.rows().len(), 6);
+        s.search_work = 2 * each + each / 2;
+        s.view.search = "has:attachment subject:hidden".into();
+        let found: Vec<Id> = s.rows().iter().map(|r| r.id).collect();
+        assert!((2..=4).contains(&found.len()) && found.len() + s.unsearched == 6, "{found:?}, {} unsearched", s.unsearched);
+        assert_eq!(found, ids[..found.len()], "the newest");
+    }
+
     /// #301: a whole address after `from:` finds that sender's mail alone, answered from the word
     /// index: its words narrow the messages, and the address is looked at on each.
     #[test]

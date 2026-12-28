@@ -36,11 +36,11 @@ use mailcraft_model::sync::Tokens;
 use mailcraft_model::{AccountKind, Id};
 use mailcraft_time::Zone;
 
+use crate::CoreError;
 use crate::events::{Event, EventSink};
 use crate::keep::Keep;
 use crate::platform::Platform;
 use crate::queue::{Queue, Shed, Weight};
-use crate::{CoreError, NotificationRecord, NotificationTopic, NotifiedMessage};
 
 /// The application id the build was made with (`MAILCRAFT_MS_CLIENT_ID`): an identifier, not a secret.
 pub(crate) const MS_CLIENT_ID: &str = match option_env!("MAILCRAFT_MS_CLIENT_ID") {
@@ -111,10 +111,8 @@ const MOST_ERRORS: usize = 20;
 /// calendar, then its to-dos, a few accounts over): more go on between rounds.
 const MOST_TAIL_STARTS: u32 = 8;
 const LONGEST_ERROR: usize = 200;
-/// How many new messages get a notification each; beyond that, one notification counts them.
-const AT_ONCE: usize = 3;
-const NAME_CHARS: usize = 64;
-const SUBJECT_CHARS: usize = 120;
+pub(crate) const NAME_CHARS: usize = 64;
+pub(crate) const SUBJECT_CHARS: usize = 120;
 /// The most pulls to refresh that wait for their mail at once; one past it is answered at once.
 const MOST_MAIL_WAITERS: usize = 16;
 
@@ -250,8 +248,8 @@ pub(crate) struct Inner {
     /// The store's word on a notice still to give (`NOTICE_KEY`) has been read, or written, in
     /// this run: it isn't read again.
     notice_checked: bool,
-    /// The app's own number for the next notification that counts mail.
-    next_key: u64,
+    /// The groups of new-mail notifications, one for each account (#3401).
+    notices: crate::notices::Notices,
     /// Alerts of rules that waited, still to be told of, and what was told of while rules waited.
     rule_alerts: RuleAlerts,
     /// Keeping the mailbox within the phone's limits (MB3.16).
@@ -450,10 +448,16 @@ impl SyncHost {
 
     /// How long the driver waits after a wake: [`SyncHost::next_wait`], and once after a change no
     /// longer than the time between two looks for something to push. The wake the change itself
-    /// caused may have come too soon after the look before it.
+    /// caused may have come too soon after the look before it. While a round is under way the change
+    /// is kept for the wait after it: the round may not carry it, and may end just after a look.
     pub(crate) fn wait_after_wake(&self) -> Duration {
+        // (Taken before it is asked whether a round is under way: a change made in one is seen with it.)
+        let again = self.look_again.swap(false, Ordering::AcqRel);
         let wait = self.next_wait();
-        if self.look_again.swap(false, Ordering::AcqRel) { wait.min(LOOK_WAIT) } else { wait }
+        if again && wait < LOOK_WAIT {
+            self.look_again.store(true, Ordering::Release);
+        }
+        if again { wait.min(LOOK_WAIT) } else { wait }
     }
 
     /// Whether something done here waits to go to the server of an account the phone runs (not the
@@ -1318,8 +1322,38 @@ impl SyncHost {
         let waits = |id: &Id| session.mailbox.message(*id).is_some_and(|m| m.rules_waiting.is_some());
         alerts.told.retain(waits);
         alerts.told.extend(told.iter().map(|a| a.message).filter(waits));
-        for n in plan_notifications(session, &told, &mut inner.next_key, self.notify_new_mail_only.load(Ordering::Relaxed)) {
-            self.sink.push(Event::Notification { notification: n });
+        for event in inner.notices.add(session, &told, self.notify_new_mail_only.load(Ordering::Relaxed)) {
+            self.sink.push(event);
+        }
+    }
+
+    /// The mailbox changed: what a group of new-mail notifications stands for that was read,
+    /// moved or deleted leaves it (#3401).
+    pub(crate) fn settle_notices(&self, session: &Session) {
+        let mut inner = self.lock();
+        for event in inner.notices.settle(session, self.notify_new_mail_only.load(Ordering::Relaxed)) {
+            self.sink.push(event);
+        }
+    }
+
+    pub(crate) fn dismiss_notice(&self, session: &Session, account: u64, message: u64) {
+        let mut inner = self.lock();
+        for event in inner.notices.dismiss(session, account, message, self.notify_new_mail_only.load(Ordering::Relaxed)) {
+            self.sink.push(event);
+        }
+    }
+
+    pub(crate) fn resume_notices(&self, account: u64, state: &str) {
+        let mut inner = self.lock();
+        for event in inner.notices.resume(account, state) {
+            self.sink.push(event);
+        }
+    }
+
+    pub(crate) fn forget_notices(&self, session: &Session, account: u64, state: &str) {
+        let mut inner = self.lock();
+        for event in inner.notices.forget(session, account, state, self.notify_new_mail_only.load(Ordering::Relaxed)) {
+            self.sink.push(event);
         }
     }
 
@@ -1389,52 +1423,6 @@ pub(crate) fn primary_only(mailbox: &mailcraft_model::Mailbox, found: &[Arrival]
         .iter()
         .filter(|a| mailbox.message(a.message).is_none_or(|m| m.gmail_category.is_none_or(|c| c == mailcraft_model::GmailCategory::Primary)))
         .cloned()
-        .collect()
-}
-
-/// The notifications for new mail (and for a rule's alerts): one each for up to [`AT_ONCE`], else
-/// one that counts them. What they say of a message is its own text, hostile, made plain and short
-/// as a name is shown. With `only_new_mail` (the owner's privacy switch) one notification says
-/// "New mail" and nothing else: no sender, no subject, no count, whatever the lock screen shows.
-fn plan_notifications(session: &Session, found: &[Arrival], next_key: &mut u64, only_new_mail: bool) -> Vec<NotificationRecord> {
-    let lang = session.interface_language;
-    if found.is_empty() {
-        return Vec::new();
-    }
-    if only_new_mail {
-        *next_key = next_key.wrapping_add(1);
-        return vec![NotificationRecord {
-            key: *next_key,
-            topic: NotificationTopic::Mail,
-            title: lang.t("New mail").to_string(),
-            body: String::new(),
-            message: None,
-        }];
-    }
-    if found.len() > AT_ONCE {
-        *next_key = next_key.wrapping_add(1);
-        let body = mailcraft_i18n::fmt(lang.tn(found.len() as u64, "{n} new message", "{n} new messages"), &[("n", &found.len().to_string())]);
-        return vec![NotificationRecord {
-            key: *next_key,
-            topic: NotificationTopic::Mail,
-            title: lang.t("New mail").to_string(),
-            body,
-            message: None,
-        }];
-    }
-    found
-        .iter()
-        .map(|a| {
-            let sender = mailcraft_names::shown(&a.sender, NAME_CHARS);
-            let subject = mailcraft_names::shown(&a.subject, SUBJECT_CHARS);
-            NotificationRecord {
-                key: a.message,
-                topic: NotificationTopic::Mail,
-                title: if sender.is_empty() { lang.t("New message").to_string() } else { sender },
-                body: if subject.is_empty() { lang.t("(no subject)").to_string() } else { subject },
-                message: Some(NotifiedMessage { id: a.message, folder: a.folder }),
-            }
-        })
         .collect()
 }
 

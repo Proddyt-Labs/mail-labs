@@ -632,7 +632,7 @@ fn folders_are_made_renamed_moved_and_deleted_softly() {
     assert!(matches!(&again.changes[0].outcome, ChangeOutcome::Refused { why } if why.contains("already")));
     let changes = vec![
         FolderChange::Rename { folder: 10, id: projects.id.clone(), name: "Work".into() },
-        FolderChange::Move { folder: 11, id: apollo.id.clone(), parent: String::new() },
+        FolderChange::Move { folder: 11, id: apollo.id.clone(), name: String::new(), parent: String::new() },
         FolderChange::Delete { id: apollo.id.clone(), shown: Default::default() },
         FolderChange::Delete { id: apollo.id.clone(), shown: Default::default() },
     ];
@@ -662,7 +662,8 @@ fn a_special_folder_the_server_wont_move_is_said_to_be_its_own() {
     let standin = StandIn::new();
     let junk = standin.state().folder_id("junkemail").unwrap();
     let deleted = standin.state().folder_id("deleteditems").unwrap();
-    let result = run(&standin, &EwsMailRequest { changes: vec![FolderChange::Move { folder: 9, id: junk, parent: deleted }], ..base() });
+    let result =
+        run(&standin, &EwsMailRequest { changes: vec![FolderChange::Move { folder: 9, id: junk, name: String::new(), parent: deleted }], ..base() });
     assert!(matches!(&result.changes[0].outcome, ChangeOutcome::OwnFolder { why } if why.contains("moved")), "{:?}", result.changes);
 }
 
