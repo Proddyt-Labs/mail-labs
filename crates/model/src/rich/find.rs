@@ -118,13 +118,13 @@ impl RichText {
 }
 
 /// `p` with `with` in place of each of `places` (offsets in it, in order, apart); `None` when a
-/// place holds a picture or table.
+/// place holds a picture, a table or a horizontal line.
 fn replaced(p: &Paragraph, places: &[Place], with: &str) -> Option<Paragraph> {
     let mut runs: Vec<Run> = Vec::with_capacity(p.runs.len() + places.len() * 2);
     let mut places = places.iter().peekable();
     let mut seen = 0usize;
     for run in &p.runs {
-        if run.picture.is_some() || run.table.is_some() {
+        if run.is_object() {
             if places.peek().is_some_and(|(a, b)| seen >= *a && seen < *b) {
                 return None;
             }

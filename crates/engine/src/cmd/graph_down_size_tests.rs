@@ -43,7 +43,7 @@ fn size(mb: &Mailbox, id: Id) -> u64 {
 fn the_size_fetched_whole_outlasts_the_preview_and_the_delta() {
     let (mut mb, account, id) = mailbox(false);
     let mut index = ServerIndex::default();
-    assert!(take_fetched(&mut mb, &mut index, account, "AAkA1", MIME));
+    assert!(take_fetched_as(&mut mb, &mut index, account, "AAkA1", MIME).is_some());
     assert_eq!(size(&mb, id), MIME.len() as u64);
     // Outside the mail to keep offline: back to its preview, and its size is still the whole's.
     thin_message(mb.message_mut(id).unwrap(), "All of the text".into());
@@ -72,7 +72,7 @@ fn a_size_the_server_gives_is_taken_and_one_it_doesnt_keeps_the_last() {
     take_page(&mut mb, &mut index, account, &delta("AAkA1", "CK1"), &mut Down::default());
     assert_eq!(size(&mb, id), 30 << 20);
     // Fetched whole, it is the size of what was fetched, measured here.
-    assert!(take_fetched(&mut mb, &mut index, account, "AAkA1", MIME));
+    assert!(take_fetched_as(&mut mb, &mut index, account, "AAkA1", MIME).is_some());
     assert_eq!(size(&mb, id), MIME.len() as u64);
 }
 
@@ -82,7 +82,7 @@ fn a_size_the_server_gives_is_taken_and_one_it_doesnt_keeps_the_last() {
 fn a_draft_fetched_again_has_its_new_size() {
     let (mut mb, account, id) = mailbox(true);
     let mut index = ServerIndex::default();
-    assert!(take_fetched(&mut mb, &mut index, account, "AAkA1", MIME));
+    assert!(take_fetched_as(&mut mb, &mut index, account, "AAkA1", MIME).is_some());
     assert_eq!(size(&mb, id), MIME.len() as u64);
     // Larger than the background fetch takes (10 MB), with an attachment since taken off on the web.
     mb.message_mut(id).unwrap().server.as_mut().unwrap().size = 15 << 20;
@@ -97,7 +97,7 @@ fn a_draft_fetched_again_has_its_new_size() {
     assert_eq!(fetch_queue(&mb, account, 10, 0), ["AAkA1"]);
     assert_eq!(m.list_size(), Some(m.size()));
     let longer = [MIME, b"A paragraph added on the web.\r\n".as_slice()].concat();
-    assert!(take_fetched(&mut mb, &mut index, account, "AAkA1", &longer));
+    assert!(take_fetched_as(&mut mb, &mut index, account, "AAkA1", &longer).is_some());
     assert_eq!(size(&mb, id), longer.len() as u64);
     // Changed elsewhere once more and fetched again, as it is after the paragraph was taken out
     // again: a size already known gives way to the one measured.
@@ -105,7 +105,7 @@ fn a_draft_fetched_again_has_its_new_size() {
     page.messages[0].draft = Some(true);
     take_page(&mut mb, &mut index, account, &page, &mut Down::default());
     assert!(mb.message(id).unwrap().unfetched);
-    assert!(take_fetched(&mut mb, &mut index, account, "AAkA1", MIME));
+    assert!(take_fetched_as(&mut mb, &mut index, account, "AAkA1", MIME).is_some());
     assert_eq!(size(&mb, id), MIME.len() as u64);
 }
 
@@ -117,7 +117,7 @@ fn a_message_being_moved_out_is_given_no_server_state() {
     let m = mb.message_mut(id).unwrap();
     m.server = None;
     m.moving_out = Some(mailcraft_model::sync::MovingOut { account, id: "AAkA1".into(), ..Default::default() });
-    assert!(take_fetched(&mut mb, &mut ServerIndex::default(), account, "AAkA1", MIME));
+    assert!(take_fetched_as(&mut mb, &mut ServerIndex::default(), account, "AAkA1", MIME).is_some());
     let m = mb.message(id).unwrap();
     assert!(m.server.is_none() && !m.unfetched);
     assert_eq!(m.list_size(), Some(m.size()));

@@ -139,7 +139,7 @@ pub fn calendar_groups(s: &Session) -> Vec<CalendarGroup> {
             let mut calendars: Vec<&Calendar> = own.iter().copied().filter(|c| holds(&name, c)).collect();
             // The main calendar at the top; the rest as the mailbox has them.
             calendars.sort_by_key(|c| !c.origin.id.is_empty());
-            let whose: String = remote::who(account).chars().take(100).collect();
+            let whose = mailcraft_names::shown(&remote::who(account), 100);
             let title = if accounts.len() > 1 { format!("{name} ({whose})") } else { name };
             groups.push(CalendarGroup { title, account: account.id, calendars: calendars.iter().map(|c| c.id).collect() });
         }

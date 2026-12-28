@@ -11,7 +11,10 @@
 //!   the `existingId`, and octets uploaded again keep their blob's id (unless
 //!   [`Data::blob_per_upload`](super::Data::blob_per_upload) gives every upload an id of its own).
 //! - **`Identity/get`** lists the identities the test gave ([`Data::identity`](super::Data::identity); one
-//!   for [`USER`](super::USER) is there from the start).
+//!   for [`USER`](super::USER) is there from the start), with a state of their own that changes when
+//!   they do. **`Identity/changes`** (RFC 8620 §5.2) says which changed since a state `Identity/get`
+//!   gave; another state, or any with [`Data::forget_identity_states`](super::Data::forget_identity_states),
+//!   is `cannotCalculateChanges`.
 //! - **`EmailSubmission/set`** makes submissions and nothing else. `emailId` may name an email made earlier
 //!   in the request by `#` and its creation id. The envelope is the one given, or made of the message's
 //!   own fields. Who it is from must be the identity's address, or of the domain a `*@domain` identity is
@@ -198,7 +201,7 @@ impl Data {
     }
 
     /// `Identity/get` (RFC 8621 §6.1).
-    pub(super) fn identity_get(&self, args: &Map<String, Value>) -> Outcome<Value> {
+    pub(super) fn identity_get(&mut self, args: &Map<String, Value>) -> Outcome<Value> {
         allow_only(args, &["accountId", "ids", "properties"])?;
         account(args)?;
         let wanted = ids(args, self.max_get)?;
@@ -231,7 +234,35 @@ impl Data {
                 }
             }
         }
-        Ok(json!({"accountId": ACCOUNT, "state": self.state(), "list": list, "notFound": not_found}))
+        let state = self.identity_state();
+        self.identity_states.insert(state.clone(), self.identities.clone());
+        Ok(json!({"accountId": ACCOUNT, "state": state, "list": list, "notFound": not_found}))
+    }
+
+    /// The state of the identities: it changes when they do.
+    fn identity_state(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for identity in &self.identities {
+            (&identity.id, &identity.name, &identity.email).hash(&mut hasher);
+        }
+        format!("i{:x}", hasher.finish())
+    }
+
+    /// `Identity/changes` (RFC 8620 §5.2): the ids created, updated and destroyed since a state
+    /// `Identity/get` gave.
+    pub(super) fn identity_changes(&self, args: &Map<String, Value>) -> Outcome<Value> {
+        allow_only(args, &["accountId", "sinceState", "maxChanges"])?;
+        account(args)?;
+        let since = args.get("sinceState").and_then(Value::as_str).ok_or_else(|| invalid("sinceState is a string"))?;
+        let then = self.identity_states.get(since).filter(|_| !self.forget_identity_states);
+        let Some(then) = then else { return Err(refuse("cannotCalculateChanges", "that state is not known")) };
+        let created: Vec<&str> = self.identities.iter().filter(|now| !then.iter().any(|was| was.id == now.id)).map(|i| i.id.as_str()).collect();
+        let updated: Vec<&str> =
+            self.identities.iter().filter(|now| then.iter().any(|was| was.id == now.id && was != *now)).map(|i| i.id.as_str()).collect();
+        let destroyed: Vec<&str> = then.iter().filter(|was| !self.identities.iter().any(|now| now.id == was.id)).map(|i| i.id.as_str()).collect();
+        Ok(json!({"accountId": ACCOUNT, "oldState": since, "newState": self.identity_state(), "hasMoreChanges": false,
+            "created": created, "updated": updated, "destroyed": destroyed}))
     }
 
     /// `EmailSubmission/set` (RFC 8621 §7.5): submissions are made, and what is to become of their emails

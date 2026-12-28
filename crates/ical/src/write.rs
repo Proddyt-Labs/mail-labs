@@ -206,6 +206,14 @@ fn series_day(name: &str, e: &Event, day: Date, zoned: Option<&(Zone, Zoned)>) -
 /// a day of `e` is written as such an instance, and so isn't skipped.
 fn write_event(out: &mut String, e: &Event, stamp: &str, zone: Option<Zone>, of: Option<(&Event, Date)>, changed: &dyn Fn(Date) -> bool) {
     fold(out, "BEGIN:VEVENT");
+    // A program that reads it counts the start as an occurrence, on whatever day it is.
+    let moved = match zone {
+        Some(here) => e.from_first_day(&|instant| here.offset_at(instant)),
+        // (Without a zone to write in, its days are those of its times as they are.)
+        None if e.recurrence.is_some() => Event { start_zone: String::new(), ..e.clone() }.from_first_day(&|_| 0),
+        None => None,
+    };
+    let e = moved.as_ref().unwrap_or(e);
     let uid = of.map_or(&e.uid, |(series, _)| &series.uid).trim();
     if uid.is_empty() {
         text(out, "UID", &format!("mailcraft-{}@mailcraft.local", e.id));

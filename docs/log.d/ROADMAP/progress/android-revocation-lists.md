@@ -1,0 +1,1 @@
+| 2026-12-26 | Android: servers whose certificate comes from Google Trust Services or Let's Encrypt (Gmail, Fastmail and many others) are no longer refused as revoked: the phone may fetch those two authorities' signed revocation lists, which are published over plain `http` alone |

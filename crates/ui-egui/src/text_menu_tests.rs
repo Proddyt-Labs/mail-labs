@@ -250,6 +250,8 @@ fn the_bodys_menu_cuts_copies_and_pastes_as_its_keys_do() {
     assert_eq!(plain(&h), "Bold for Friday");
     let body = h.state().session.compose.as_ref().unwrap().body.clone();
     assert!(body.text().paragraphs()[0].runs.iter().any(|r| r.style.bold && r.text == "Bold"));
+    // (A paste that brings a look of its own puts a bar under the Subject, which moves the body down.)
+    let start = body_start(&h);
     // Else its text. A right click away from the selection puts the caret where it was.
     {
         let mut held = board.0.borrow_mut();

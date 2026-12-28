@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # The release gate (docs/releasing.md): the first step of every job that holds signing material,
 # and of release.yml's `version` job. It stops the job unless the run is a release started by hand
 # (workflow_dispatch, kind=release) on main by someone on the allow-list below, and was not re-run

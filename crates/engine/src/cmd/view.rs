@@ -334,7 +334,9 @@ fn remove_favorite(s: &mut Session, v: &Value) -> CmdResult {
 /// (#308): keywords, the mailbox's categories, what `is:` and `has:` take, and after `from:`, `to:`
 /// and `cc:` the people a new message's recipients are suggested from, apart from the owner's own
 /// addresses ([`compose::suggest_excluding_own`](super::compose::suggest_excluding_own)): the
-/// contacts and the mail on this computer, nothing asked of a server. The owner's own addresses,
+/// contacts and the mail on this computer, nothing asked of a server, in the same order, and with
+/// an address a delivery report says doesn't exist, whose mail is still there to find. The owner's
+/// own addresses,
 /// and each account's aliases (#1313: not its send-as addresses), come after everyone else, once each (`from:` one finds
 /// what was sent from it, `to:` what came to it). The window's list and `view.searchSuggestions`
 /// both ask this. With nothing typed, the searches run lately (`view.recentSearches`).
@@ -583,7 +585,8 @@ fn collapse(s: &mut Session, groups: Vec<String>, trim: bool) -> CmdResult {
     // A heading too long to be kept would be stored and then skipped, and would take one of the
     // places all the same (#929). Named, it is refused, so that nobody is told a group collapsed
     // that didn't; from Collapse All it stays open and is counted with the rest that didn't fit,
-    // because one sender's name of 255 characters would otherwise refuse the whole list (#1318).
+    // rather than refusing the whole list (#1318). (A sender's heading is cut to fit a row since
+    // #454, so the list's own headings are never that long.)
     let long = |g: &String| crate::Prefs::split_group_key(g).1.chars().count() > crate::Prefs::GROUP_CHARS;
     if !trim && let Some(name) = groups.iter().find(|g| long(g)) {
         let name = crate::Prefs::split_group_key(name).1;
@@ -808,6 +811,8 @@ fn task_account(s: &mut Session, v: &Value) -> CmdResult {
     s.view.task_account = value;
     // The selected task stays selected only where it is listed.
     s.sel.task = s.sel.task.filter(|id| s.mailbox.task(*id).is_some_and(|t| value.shows(&t.origin)));
+    // And the selected flagged message (#2369).
+    s.sel.todo_message = s.sel.todo_message.filter(|id| super::todo::shows_message(s, *id));
     Ok(json!({"value": value.code()}))
 }
 

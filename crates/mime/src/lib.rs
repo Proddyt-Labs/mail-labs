@@ -56,7 +56,7 @@ mod tnef_tests;
 #[cfg(test)]
 mod write_tests;
 
-pub use mailto::{Mailto, is_mailto, parse_mailto};
+pub use mailto::{Mailto, parse_mailto};
 
 /// The header in which a message opened from a file keeps that file's SHA-256 (#505), so that
 /// opening the file again finds it. MailCraft's own: never read from a message (a sender could

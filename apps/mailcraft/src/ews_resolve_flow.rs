@@ -5,6 +5,7 @@
 //! server that answers with the strict stand-in. Nothing here leaves the machine; every name and
 //! address is invented.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use mailcraft_engine::Session;
@@ -94,6 +95,26 @@ fn a_password_the_server_turns_down_is_said_and_nothing_is_put_in() {
     let said = app.status_msg.as_ref().map(|(text, _)| text.clone()).unwrap_or_default();
     assert!(said.contains("turned the password down"), "{said}");
     assert!(!said.contains(&server.url) && !said.contains(USER));
+}
+
+/// A server that takes the sign-in and then refuses the address book's file (401) has not turned
+/// the password down: it is never forgotten for that, and the file is not asked for again the
+/// next minute. A password that is wrong is still said to be.
+#[test]
+fn an_address_book_the_server_wont_show_is_not_a_password_turned_down() {
+    let server = serve();
+    server.standin.state().oab.refuse = Some(("OAB file", 401));
+    let (app, account) = window(&server.url, "");
+    let request = mailcraft_engine::cmd::ews_mail::ews_address_list_request(&app.session, account).unwrap();
+    let download = |password: &str| crate::ews_runner::run_resolve_with(&request, password, &Arc::default());
+    let result = download(PASSWORD);
+    assert!(!result.auth_refused && result.address_list_lasting && result.address_list.is_none());
+    let said = result.error.unwrap_or_default();
+    assert!(said.ends_with("the server doesn't let this account read it"), "{said}");
+    let asked: Vec<String> = server.standin.state().requests.iter().map(|r| r.operation.clone()).filter(|o| !o.is_empty()).collect();
+    assert_eq!(asked, ["Autodiscover", "oab.xml", "OAB file"]);
+    let result = download("not the password");
+    assert!(result.auth_refused && !result.address_list_lasting);
 }
 
 /// People's Address Book of a server that publishes no Offline Address Book: what is typed in the

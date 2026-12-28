@@ -7,43 +7,11 @@
 //! this machine; every message is invented.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::sync::atomic::AtomicBool;
+mod graph_rig;
 
-use mailcraft_engine::Session;
-use mailcraft_engine::cmd::graph_mail::{apply_graph_mail, graph_mail_request};
-use mailcraft_model::{Id, Mailbox};
-use mailcraft_net::graph::standin::{StandIn, TOKEN};
-use serde_json::{Value, json};
-
-/// Friday 2027-01-15 08:00 UTC.
-const NOW: i64 = 1_800_000_000;
-
-/// A session with one Microsoft account kept in step through Graph, and a stand-in for its server.
-struct Rig {
-    server: StandIn,
-    s: Session,
-    account: Id,
-}
+use graph_rig::{NOW, Rig};
 
 impl Rig {
-    fn new(address: &str) -> Rig {
-        let server = StandIn::start().unwrap();
-        let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
-        let account = s.run("account.add", &json!({"email": address, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
-        Rig { server, s, account }
-    }
-
-    /// One whole run, each piece taken in as it comes: what taking in each piece answered.
-    fn run(&mut self) -> Vec<Value> {
-        let request = graph_mail_request(&self.s, self.account).unwrap();
-        let _routed = self.server.route();
-        let cancel = AtomicBool::new(false);
-        let s = &mut self.s;
-        let mut answers = Vec::new();
-        mailcraft_net::graph::sync_mail(TOKEN, &request, &cancel, &mut |piece| answers.push(apply_graph_mail(s, piece).unwrap()));
-        answers
-    }
-
     /// The name of the folder the message with this subject is in here, if it is here.
     fn folder_of(&self, subject: &str) -> Option<String> {
         let m = self.s.mailbox.messages.values().find(|m| m.account == self.account && m.subject == subject)?;

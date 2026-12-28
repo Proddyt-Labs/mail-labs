@@ -267,6 +267,11 @@ impl MailApp {
                 return;
             }
         };
+        // Which of its events aren't on all their days: the engine says it once of each.
+        let messages: Vec<&str> = applied.get("messages").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        if !messages.is_empty() {
+            self.status(messages.join(" "));
+        }
         // Said once, when it begins: not at every look.
         if let Some(why) = applied.get("failure").and_then(Value::as_str)
             && !was_failing

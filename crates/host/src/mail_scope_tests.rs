@@ -58,7 +58,7 @@ fn ctx(store: &Store, now_s: i64) -> Context<'_> {
 fn a_held_token_that_doesnt_cover_mail_is_renewed_not_handed_to_a_mail_job() {
     let (s, account) = session();
     let store = Store::default();
-    let mut sr = SendReceive::new().graph_only();
+    let mut sr = SendReceive::new().own_kinds_only();
     let calendar_only =
         Tokens { access: "calendar-access".into(), refresh: "calendar-refresh".into(), expires_at: 1_000 + 3_600, ..Default::default() };
     assert_eq!(sr.adopt_tokens_covering(&s, &ctx(&store, 1_000), account, calendar_only, false), Adopted::Kept);

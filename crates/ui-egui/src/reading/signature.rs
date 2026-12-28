@@ -72,9 +72,28 @@ fn why_said(why: Why) -> &'static str {
     }
 }
 
+/// Who signed, as Details says it: the name as names are shown (#454) beside the first four
+/// addresses that show something, each whole (#2842: the line wraps), the addresses alone when
+/// the name shows nothing.
+pub(super) fn signed_by(s: &mailcraft_model::digital_signature::Signer) -> String {
+    let addresses: Vec<String> = s.addresses.iter().map(|a| whole(a)).filter(|a| !a.is_empty()).take(4).collect();
+    let name = short(&s.name);
+    match (name.is_empty(), addresses.is_empty()) {
+        (false, false) => format!("{name} <{}>", addresses.join(", ")),
+        (true, false) => addresses.join(", "),
+        _ => name,
+    }
+}
+
+/// Who signed, as the bar's one line says it: the first address that shows something, its end
+/// kept (#2842), else the name, as names are shown (#454).
+pub(super) fn signer_said(s: &mailcraft_model::digital_signature::Signer) -> String {
+    s.addresses.iter().map(|a| short_address(a)).find(|a| !a.is_empty()).unwrap_or_else(|| short(&s.name))
+}
+
 /// The bar's lead and its hue for `d`.
 fn lead(d: &DigitalSignature, t: &Tokens) -> (String, Color32) {
-    let signer = d.signer.as_ref().map(|s| s.addresses.first().map_or_else(|| short(&s.name), |a| short_address(a))).unwrap_or_default();
+    let signer = d.signer.as_ref().map(signer_said).unwrap_or_default();
     let fill = |template: &str| crate::i18n::fmt(template, &[("signer", &signer)]);
     match d.verdict {
         Verdict::Verified => (fill(tl!("Digitally signed by {signer}, and verified.")), t.green),
@@ -199,13 +218,7 @@ fn details(app: &mut MailApp, ui: &mut Ui, d: &DigitalSignature, m: &Message, t:
         });
     };
     if let Some(s) = &d.signer {
-        let addresses: Vec<String> = s.addresses.iter().take(4).map(|a| whole(a)).collect();
-        let who = match (s.name.is_empty(), addresses.is_empty()) {
-            (false, false) => format!("{} <{}>", short(&s.name), addresses.join(", ")),
-            (true, false) => addresses.join(", "),
-            _ => short(&s.name),
-        };
-        line(ui, tl!("Signed by:"), &who);
+        line(ui, tl!("Signed by:"), &signed_by(s));
         if !s.issuer.is_empty() {
             line(ui, tl!("Issued by:"), &short(&s.issuer));
         }

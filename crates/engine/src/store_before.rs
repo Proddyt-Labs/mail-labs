@@ -164,6 +164,12 @@ mod tests {
         crate::sample::mailbox(1_791_993_600, 0)
     }
 
+    /// Take the first message out of `mb`.
+    fn remove_first(mb: &mut Mailbox) {
+        let first = *mb.messages.keys().next().unwrap();
+        assert!(mb.messages.remove(&first).is_some());
+    }
+
     /// The file at `path` replaced by one with `bytes`, as the store replaces it: written beside
     /// and renamed over.
     fn put(path: &Path, bytes: &[u8]) {
@@ -179,7 +185,7 @@ mod tests {
         store::save(&path, &mailbox()).unwrap();
         assert_eq!(format_on_disk(&path), Some(INDEX_VERSION));
         let mut opened = store::open(&path).unwrap();
-        opened.mailbox.messages.pop_first();
+        remove_first(&mut opened.mailbox);
         store::save(&path, &opened.mailbox).unwrap();
         assert!(kept_beside(&path, BEFORE).is_empty());
         // The JSON file of the forms before: kept as `.format1` by the store, and only so.
@@ -187,7 +193,7 @@ mod tests {
         fs::write(&json, crate::io::write_mailbox(&mailbox()).unwrap()).unwrap();
         assert_eq!(format_on_disk(&json), Some(SPLIT_VERSION));
         let mut opened = store::open(&json).unwrap();
-        opened.mailbox.messages.pop_first();
+        remove_first(&mut opened.mailbox);
         store::save(&json, &opened.mailbox).unwrap();
         assert!(dir.join("old.mailcraft.format1").is_file());
         assert!(kept_beside(&json, BEFORE).is_empty());

@@ -20,6 +20,7 @@ fn server() -> DavServer {
             ..Default::default()
         }],
         documents_by_etag: true,
+        reader: 1,
         other: Default::default(),
     }
 }

@@ -10,7 +10,7 @@
 
 use mailcraft_model::outlook_colors::{OUTLOOK_COLORS, outlook_preset};
 use mailcraft_model::sync::same_category;
-use mailcraft_model::{GREY_CATEGORY, Id, Mailbox, Rgb, category_key, remote::category_name};
+use mailcraft_model::{GREY_CATEGORY, Id, MAX_MADE_CATEGORIES, Mailbox, Rgb, category_key, remote::category_name};
 use serde_json::{Value, json};
 
 use super::{bad, done};
@@ -40,9 +40,6 @@ pub fn list_account(s: &Session, v: &Value) -> Result<Id, CmdError> {
         Some(_) => s.mailbox.account(p::req_id(v, "account")?).map(|a| a.id).ok_or_else(|| bad("`account` isn't an account")),
     }
 }
-
-/// Most categories the owner makes on one list.
-const MAX_MADE: usize = 200;
 
 fn set(s: &mut Session, v: &Value) -> CmdResult {
     let color = Rgb::parse(p::req_str(v, "color")?).ok_or_else(|| bad("`color` looks like #2E8B57"))?;
@@ -178,7 +175,7 @@ fn check_room(s: &Session, account: Id) -> Result<(), CmdError> {
 }
 
 fn room_in(mb: &Mailbox, account: Id) -> Result<(), CmdError> {
-    if mb.categories_read_only(account).is_none() && mb.categories_of(account).len() >= MAX_MADE {
+    if mb.categories_read_only(account).is_none() && mb.categories_of(account).len() >= MAX_MADE_CATEGORIES {
         return Err(super::fail("there are too many categories"));
     }
     Ok(())

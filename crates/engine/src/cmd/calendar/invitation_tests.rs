@@ -522,3 +522,31 @@ fn an_answered_request_outside_the_inbox_stays_where_it_is() {
     let removed = run(&mut s, "calendar.removeCancelled", json!({"message": cancel}));
     assert_eq!((removed["deleted"].as_bool(), s.mailbox.message(cancel).map(|m| m.folder)), (Some(false), Some(filed)));
 }
+
+/// Of a message of which only the headers and the server's preview are here, nobody knows yet
+/// whether it carries an invitation: it isn't said to carry none.
+#[test]
+fn a_message_that_isnt_downloaded_yet_is_not_said_to_carry_no_invitation() {
+    let (mut s, a) = session();
+    let invited = mail(&mut s, a, "bob@example.org", "REQUEST", "review-1", "bob@example.org");
+    let message = std::sync::Arc::make_mut(s.mailbox.messages.get_mut(&invited).unwrap());
+    let whole = std::mem::take(&mut message.attachments);
+    message.unfetched = true;
+    // (Said the same whatever was asked for: to read it, answer it, take it off or show it.)
+    for (command, params) in [
+        ("calendar.invitation", json!({"message": invited})),
+        ("calendar.respond", json!({"message": invited, "response": "accept", "send": true})),
+        ("calendar.removeCancelled", json!({"message": invited})),
+        ("calendar.showInvitation", json!({"message": invited})),
+    ] {
+        let said = s.run(command, &params).unwrap_err().to_string();
+        assert_eq!(said, "this message isn't downloaded yet: open it once you're online, then try again", "{command}");
+    }
+    let message = std::sync::Arc::make_mut(s.mailbox.messages.get_mut(&invited).unwrap());
+    (message.attachments, message.unfetched) = (whole, false);
+    assert_eq!(run(&mut s, "calendar.invitation", json!({"message": invited}))["title"], "Design review");
+    let message = std::sync::Arc::make_mut(s.mailbox.messages.get_mut(&invited).unwrap());
+    message.attachments.clear();
+    let said = s.run("calendar.invitation", &json!({"message": invited})).unwrap_err().to_string();
+    assert_eq!(said, "This message carries no invitation.");
+}

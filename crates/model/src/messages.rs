@@ -91,9 +91,10 @@ impl Messages {
     }
 
     /// The chunks, in order: for an index of the messages that follows the map chunk by chunk
-    /// (the engine's conversations, the known correspondents of the sender warnings, the mail
-    /// whose rules wait): one that is the same allocation as before holds the same messages, and
-    /// no chunk is ever empty.
+    /// (the engine's conversations, the mail whose rules wait): one that is the same allocation
+    /// as before holds the same messages, and no chunk is ever empty. A new one follows them with
+    /// a [`crate::chunk_follower::ChunkFollower`], as the known correspondents of the sender
+    /// warnings and the word index do.
     pub fn chunks(&self) -> &BTreeMap<Id, Arc<Chunk>> {
         &self.chunks
     }
@@ -257,17 +258,8 @@ impl Messages {
         })
     }
 
-    pub fn first_key_value(&self) -> Option<(&Id, &Arc<Message>)> {
-        self.chunks.values().next().and_then(|c| c.first_key_value())
-    }
-
     pub fn last_key_value(&self) -> Option<(&Id, &Arc<Message>)> {
         self.chunks.values().next_back().and_then(|c| c.last_key_value())
-    }
-
-    pub fn pop_first(&mut self) -> Option<(Id, Arc<Message>)> {
-        let id = *self.first_key_value()?.0;
-        self.remove(&id).map(|m| (id, m))
     }
 
     /// Put `new` in place of message `id` where this map has `old` itself (the same allocation),

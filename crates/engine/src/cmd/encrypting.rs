@@ -127,11 +127,6 @@ pub fn will_encrypt(s: &Session, c: &Compose) -> Will {
     plan_with(&s.mailbox, account, &recipients, &blind, sign.as_ref(), c.encrypt, s.now())
 }
 
-/// The addresses a message being written goes to.
-pub fn recipients_of(c: &Compose) -> Vec<String> {
-    addresses_of(&[&Address::parse_list(&c.to), &Address::parse_list(&c.cc), &Address::parse_list(&c.bcc)])
-}
-
 /// [`plan_with`] for a message with no Bcc recipients.
 pub fn plan(mb: &Mailbox, account: &Account, recipients: &[String], sign: Option<&SigningKey>, choice: Option<bool>, now: i64) -> Will {
     plan_with(mb, account, recipients, &[], sign, choice, now)

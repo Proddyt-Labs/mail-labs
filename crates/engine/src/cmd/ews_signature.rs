@@ -79,7 +79,7 @@ fn shows_parts(html: &str) -> bool {
 /// Whether `html` shows anything at all: words, or a picture of any kind. HTML that shows
 /// nothing (empty paragraphs, a bare `&nbsp;`) would go out as a blank signature.
 fn shows_anything(html: &str, rich: &RichText) -> bool {
-    if !rich.to_plain().trim().is_empty() {
+    if rich.has_words() {
         return true;
     }
     let blocks = mailcraft_html::parse_text(html);
@@ -116,7 +116,8 @@ pub(crate) fn take(mb: &mut Mailbox, account: Id, found: &EwsSignature) -> Optio
     // descriptions, as `signature.html` does.
     let body = match rich {
         None => RichText::from_plain(text),
-        Some(rich) if rich.to_plain().trim().is_empty() => {
+        Some(rich) if !rich.has_words() && text.chars().any(char::is_alphanumeric) => RichText::from_plain(text),
+        Some(rich) if !mailcraft_mime_model::rich::stands_for(&rich, html) => {
             RichText::from_plain(if text.is_empty() { mailcraft_html::to_text(html) } else { text.to_owned() }.trim())
         }
         Some(rich) => rich,

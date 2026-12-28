@@ -150,7 +150,7 @@ fn a_step_that_takes_mail_and_reverts_the_accounts_is_described_with_the_account
     if let Some(step) = s.history.last_mut() {
         step.mailbox.accounts.pop();
     }
-    assert!(s.undo_takes_mail(false));
+    assert!(!s.undo_taken(false).is_empty());
     assert!(matches!(check(&s, "edit.undo", &json!({}), &[]), Verdict::Ask(Class::Accounts, _)));
     let d = describe(&s, "edit.undo", &json!({}));
     assert!(d.contains("accounts") && d.contains("takes away"), "{d}");
@@ -223,7 +223,7 @@ fn the_gate_agrees_with_what_the_undo_drops() {
             if redo && !s.undo() {
                 continue;
             }
-            let says = s.undo_takes_mail(redo);
+            let says = !s.undo_taken(redo).is_empty();
             let before: Vec<Id> = s.mailbox.messages.keys().copied().collect();
             assert!(if redo { s.redo() } else { s.undo() }, "{name}");
             let dropped = before.iter().any(|k| !s.mailbox.messages.contains_key(k));
@@ -513,7 +513,7 @@ fn an_account_list_of_categories_the_step_lacks_is_taken_away_and_asked_about() 
     assert!(!s.mailbox.account_categories.contains_key(&account));
     let fresh = mailcraft_model::Category { name: "Fresh".into(), color: mailcraft_model::GREY_CATEGORY };
     s.mailbox.account_categories.insert(account, vec![fresh]);
-    assert!(s.undo_removes_items(false));
+    assert!(!s.undo_removed_items(false).is_empty());
     assert!(asks_delete(&s, "edit.undo"));
     accounts_changed_since(&mut s);
     assert_eq!(also(&s, "edit.undo", &json!({}), Class::Accounts), vec![Class::Delete]);

@@ -329,3 +329,12 @@ fn ctrl_k_in_the_to_line_checks_names() {
     h.run_steps(4);
     assert_eq!(asked.lock().unwrap().len(), 1, "looked up; status {:?}", status(h.state()));
 }
+
+/// #454: a choice names the person as names are shown, beside the address; the address alone when
+/// the name shows nothing.
+#[test]
+fn a_choice_names_the_person_as_names_are_shown() {
+    let first = |name: &str| crate::check_names::first_line(&json!({"name": name, "email": "ada@example.org"}));
+    assert_eq!(first("Ada\n\u{200b}Byron"), "Ada Byron <ada@example.org>");
+    assert_eq!(first("\u{200b}\u{202e}"), "ada@example.org");
+}

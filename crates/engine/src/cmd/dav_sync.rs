@@ -642,11 +642,32 @@ fn changed_while_out(s: &mut Session, account: Id, id: Id, origin: Origin, offse
 /// the old one). It is what an earlier try of the change sent, whose answer was lost: the server
 /// took that, and what was changed here since goes up over it. Neither, and the change had no ETag
 /// to go with: it is given up and the owner told, and `true` says the server's version is taken
-/// in. One that has an ETag keeps it, and its server says whether it changed (412).
+/// in. One that has an ETag keeps it, and its server says whether it changed (412). How it repeats is
+/// no change of the server's when the document is read again and only that differs: a newer reader
+/// makes other days of the same rule ([`mailcraft_ical::READER`]).
 fn settle_update(s: &mut Session, account: Id, id: Id, theirs: &Event, offset_at: &dyn Fn(i64) -> i32, took: &mut Took) -> bool {
     let waiting = |c: &EventChange| c.account == account && c.kind == EventChangeKind::Update && c.event == id;
     let Some(at) = s.mailbox.event_changes.iter().position(waiting) else { return false };
     let has = |e: &Event| super::remote::changed_fields(&tidied(e), theirs, offset_at).is_empty();
+    let anew = |e: &Event| Event {
+        recurrence: theirs.recurrence.clone(),
+        exceptions: theirs.exceptions.clone(),
+        first_only: theirs.first_only,
+        ..e.clone()
+    };
+    if let Some(base) = s.mailbox.event_changes.get_mut(at).and_then(|c| c.base.as_deref_mut())
+        && base.origin.change_key.is_empty()
+        && !has(base)
+        && has(&anew(base))
+    {
+        let was = std::mem::replace(base, anew(base));
+        // (Unless how it repeats is what was changed here.)
+        if let Ok(e) = s.mailbox.event_mut(id)
+            && (&e.recurrence, &e.exceptions) == (&was.recurrence, &was.exceptions)
+        {
+            *e = anew(e);
+        }
+    }
     let same_here = s.mailbox.event(id).is_some_and(has);
     let Some(change) = s.mailbox.event_changes.get_mut(at) else { return false };
     let Some(base) = change.base.as_deref_mut() else { return false };
@@ -1347,6 +1368,8 @@ pub(super) struct Took {
     reread: Vec<String>,
     /// What the owner should hear, a line each.
     pub messages: Vec<String>,
+    /// The new and changed events that repeat in a way that can't be kept.
+    short: super::repeats::Short,
 }
 
 /// Whether `href` is a resource inside `collection` on the same origin: the collection's address
@@ -1530,6 +1553,8 @@ fn take_in(s: &mut Session, download: &DavDownload) -> Result<Took, CmdError> {
     if took.told {
         s.forget_history();
     }
+    let short = took.short.lines();
+    took.messages.extend(short);
     if changed || took.added + took.updated + took.removed + took.calendars > 0 {
         s.dirty = true;
         s.mailbox_changed();
@@ -1542,11 +1567,14 @@ fn take_in(s: &mut Session, download: &DavDownload) -> Result<Took, CmdError> {
 }
 
 /// The documents an earlier version kept don't say which ETag they came with, so none is answered
-/// for: once, each event of the account loses its ETag, and is read again with its document.
-/// Whether that was now.
+/// for; and an earlier version of the reader may have made something else of them
+/// ([`mailcraft_ical::READER`]). Once for each, every event of the account loses its ETag, and is
+/// read again with its document. Whether that was now.
 fn documents_by_etag(s: &mut Session, account: Id, took: &mut Took) -> bool {
-    let Some(dav) = s.mailbox.account_mut(account).ok().and_then(|a| a.dav.as_mut()).filter(|d| !d.documents_by_etag) else { return false };
+    let current = |d: &&mut DavServer| d.documents_by_etag && d.reader >= mailcraft_ical::READER;
+    let Some(dav) = s.mailbox.account_mut(account).ok().and_then(|a| a.dav.as_mut()).filter(|d| !current(d)) else { return false };
     dav.documents_by_etag = true;
+    dav.reader = dav.reader.max(mailcraft_ical::READER);
     let collections: Vec<String> = dav.collections.iter().filter(|c| !c.contacts).map(|c| c.href.clone()).collect();
     let theirs = |o: &Origin| o.account == account && collections.iter().any(|c| within(c, resource_of(&o.id)));
     let ids: Vec<Id> = s.mailbox.events.values().filter(|e| theirs(&e.origin)).map(|e| e.id).collect();
@@ -1862,7 +1890,8 @@ fn take_read(
                 remember(s, account, collection, change, now, true);
                 continue;
             };
-            let events = mailcraft_ical::parse(raw, offset_at).events;
+            let file = mailcraft_ical::parse(raw, offset_at);
+            let events = file.events;
             let parsed = events.len();
             fresh = keyed(&change.href, events);
             // (Each event the document holds came out of it: a part the reader couldn't make out is
@@ -1929,12 +1958,16 @@ fn take_read(
                         all = false;
                         partly = true;
                     } else if let Ok(slot) = s.mailbox.event_mut(id) {
+                        if !super::repeats::known(slot, &event) {
+                            took.short.add(&event);
+                        }
                         *slot = event;
                         room.text = room.text.saturating_sub(old).saturating_add(size);
                         took.updated += 1;
                     }
                 }
                 None if room.total < MAX_ACCOUNT_RESOURCES && room.text.saturating_add(size) <= MAX_ACCOUNT_TEXT => {
+                    took.short.add(&event);
                     if let Ok(id) = s.mailbox.add_event(event) {
                         of_resource.entry(change.href.clone()).or_default().push(key.clone());
                         here.insert(key, id);

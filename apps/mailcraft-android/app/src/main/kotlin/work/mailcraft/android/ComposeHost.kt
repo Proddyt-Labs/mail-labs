@@ -21,10 +21,10 @@ import androidx.compose.runtime.collectAsState
 import uniffi.mailcraft_mobile.ComposeStart
 import uniffi.mailcraft_mobile.Core
 
-/** What is said when a message is done with: it is queued (not yet sent from the phone), filed as sent, or kept as a draft. */
+/** What is said when a message is done with: it is queued (the next Send/Receive sends it), filed as sent, or kept as a draft. */
 internal fun doneText(texts: Texts, done: ComposeDone): String? = when (done) {
     is ComposeDone.Sent ->
-        if (done.queued) texts.t("Message queued. Sending from this phone is not available yet.") else texts.t("Message sent.")
+        if (done.queued) texts.t("Message queued. It will be sent at the next Send/Receive.") else texts.t("Message sent.")
     ComposeDone.Saved -> texts.t("Draft saved.")
     ComposeDone.Discarded, ComposeDone.Closed -> null
 }

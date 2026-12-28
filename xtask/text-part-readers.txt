@@ -16,7 +16,8 @@
 
 # Storage: the body kept outside memory, brought in, let go of, hashed, written whole.
 crates/engine/src/cmd/gone_folders.rs 2  # whether a gone folder's message and its copy are the same: the text part byte for byte or by its kept SHA-256, an unfetched copy's kept preview
-crates/engine/src/session.rs 20  # kept body in and out (text_hash, Part::Text), body sizes; a draft's or signature's rich body lent; a draft's rich body lent to the editor
+crates/engine/src/lib.rs 1  # whether it is what a message says in place of a text that could not be read (store_placeholder)
+crates/engine/src/session.rs 25  # kept body in and out (text_hash, Part::Text), body sizes; a draft's or signature's rich body lent; a draft's rich body lent to the editor
 crates/engine/src/store.rs 13  # mailbox file: what is kept on disk, placeholders, text_hash
 crates/engine/src/store_stream.rs 3  # long texts kept on disk
 crates/engine/src/words.rs 4  # fingerprint by the text's SHA-256; the text given to shown_text_of
@@ -107,7 +108,7 @@ crates/model/src/search/advanced.rs 2  # the Advanced Find form's body field (th
 crates/net/src/autoconfig.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
 crates/net/src/dns.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
 crates/net/src/dns_srv.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
-crates/net/src/graph.rs 11  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph.rs 12  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/graph/auto_replies.rs 1  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/graph/categories.rs 1  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/graph/check.rs 2  # a Graph request's or reply's body (JSON), not a message's

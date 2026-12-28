@@ -323,7 +323,17 @@ fn cells_are_read_without_a_copy_of_the_pictures_to_take() {
     let html = format!(r#"<table data-mailcraft-grid="1">{}</table>"#, row.repeat(MAX_PASTED_CELLS / 8));
     let blocks = mailcraft_html::parse_text_with_tables(&html, Some(super::safe_link));
     let claimed: super::Claimed = (0..1_000_000).map(|id| (id, 1)).collect();
-    let mut reader = super::Reader { out: Vec::new(), claimed, copies: usize::MAX, tables: true, short: false, keep_breaks: true, lines: 0 };
+    let mut reader = super::Reader {
+        out: Vec::new(),
+        claimed,
+        copies: usize::MAX,
+        tables: true,
+        short: false,
+        keep_breaks: true,
+        lines: 0,
+        in_cell: false,
+        after_h: false,
+    };
     let started = std::time::Instant::now();
     reader.blocks(&blocks);
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());

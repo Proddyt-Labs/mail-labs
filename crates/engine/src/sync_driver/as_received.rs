@@ -201,7 +201,7 @@ pub fn partial(m: &Message) -> Option<CmdError> {
     if m.not_downloaded > 0 {
         return Some(failed!("“{subject}” was too large to download: only its header is here, so it can't be saved as a message", subject));
     }
-    if m.kept.as_deref().is_some_and(|k| k.failed) {
+    if m.kept.as_deref().is_some_and(|k| k.failed) || crate::says_unavailable(m) {
         return Some(failed!("the text of “{subject}” can't be read on this computer, so it can't be saved as a message", subject));
     }
     None

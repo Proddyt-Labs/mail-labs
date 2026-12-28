@@ -135,7 +135,7 @@ fn remove(s: &mut Session, v: &Value) -> CmdResult {
     };
     let account = s.mailbox.account(id).ok_or_else(|| failed!("no account with id {id}", id))?;
     if !account.is_shared() {
-        return Err(failed!("{name} isn't a shared mailbox: remove it with account.remove", name = account.name));
+        return Err(failed!("{name} isn't a shared mailbox: remove it with account.remove", name = account.shown_name(120)));
     }
     let left = super::account::remove_with_content(s, id)?;
     if s.mailbox.folder(s.view.folder).is_none() {

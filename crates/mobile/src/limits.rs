@@ -3,10 +3,11 @@
 //! What the phone keeps of a mailbox (MB3.16): a phone can't hold years of a work mailbox, so it
 //! keeps less than a computer does, and its owner can change how much.
 //!
-//! - **The phone's defaults.** A Microsoft account added on the phone keeps one month of mail in
+//! - **The phone's defaults.** An account added on the phone keeps one month of mail in
 //!   full ([`PHONE_KEEP`]), fetches a message whole in the background only up to 1 MB
 //!   ([`PHONE_DOWNLOAD`]; attachments come when opened), and its mail older than the month isn't
-//!   listed at all, not even its headers ([`mailcraft_model::Mailbox::listed_since`]).
+//!   listed at all, not even its headers ([`mailcraft_model::Mailbox::listed_since`]); an IMAP
+//!   account's older mail is listed as headers and a preview, as far as Send/Receive reads a folder.
 //! - **Caps.** At most 500 MB of mail on the phone's disk, and a number of messages worked out
 //!   from what the platform says the app may hold in memory ([`DeviceLimits::phone`]).
 //! - **Once.** A mailbox kept on a phone before these defaults (its accounts at a computer's 12
@@ -97,7 +98,8 @@ impl From<KeepOffline> for KeepWindow {
 /// What the phone keeps of an account's mail: chosen in Add Account, changed later in Settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct DownloadSettings {
-    /// How far back the account's mail is on the phone, kept in full. Older mail isn't listed.
+    /// How far back the account's mail is on the phone, kept in full. Older mail isn't listed (an
+    /// IMAP account's is, as headers and a preview).
     pub window: KeepWindow,
     /// The most megabytes of mail the phone keeps, all accounts together.
     pub storage_mb: u64,
@@ -190,9 +192,10 @@ impl Trimming {
     }
 }
 
-/// The Microsoft account `account` of the mailbox, not a shared mailbox (it follows its owner's).
+/// The account `account` of the mailbox, of a kind that keeps a window of its mail here and not a
+/// shared mailbox (it follows its owner's).
 fn own_account(session: &Session, account: u64) -> Result<(), crate::CoreError> {
-    let found = session.mailbox.accounts.iter().any(|a| a.id == account && a.kind == AccountKind::Microsoft && !a.is_shared());
+    let found = session.mailbox.accounts.iter().any(|a| a.id == account && a.kind.keeps_offline_window() && !a.is_shared());
     if found { Ok(()) } else { Err(crate::CoreError::BadRequest { reason: "there is no such account".to_string() }) }
 }
 

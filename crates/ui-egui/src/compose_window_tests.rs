@@ -354,6 +354,10 @@ fn ui_close_window_says_save_or_discard_for_a_message_being_written() {
     let w = window_of(&h, compose);
     script(&mut h, "ui.closeWindow", json!({"window": w, "discard": true}));
     assert_eq!((drafts(&h, "Thrown away"), h.state().windows.len()), (0, 0));
+    // Several at once are each counted, though a window goes with its message before the next closes.
+    new_window(&mut h);
+    new_window(&mut h);
+    assert_eq!(script(&mut h, "ui.closeWindow", json!({"all": true, "discard": true})), json!({"closed": 2, "open": 0}));
 }
 
 #[test]
@@ -776,6 +780,52 @@ fn at_the_bound_an_agents_message_is_refused_and_the_owners_reading_pane_stays_t
         assert_eq!(pane(&h), Some(mine), "{command}");
     }
     assert!(text_of(&h, mine).starts_with("Mine, not saved"));
+}
+
+/// An agent's command with no frame drawn after it: its result.
+fn say(h: &mut Harness, command: &str, params: Value) -> Value {
+    let said = agent(h.state_mut(), command, params, Class::ALL.to_vec()).expect("answered at once");
+    assert_eq!(said["ok"], true, "{command}: {said}");
+    said["result"].clone()
+}
+
+#[test]
+fn messages_sent_while_no_frame_is_drawn_leave_room_for_the_next() {
+    // Hidden or behind other programs, the window draws nothing between an agent's commands.
+    let mut h = window(app());
+    let message = h.state().session.mailbox.messages.values().find(|m| !m.draft).map(|m| m.id).unwrap();
+    for _ in 0..2 {
+        let written: Vec<Value> = (0..MAX_WINDOWS).map(|_| say(&mut h, "mail.reply", json!({"id": message}))["compose"].clone()).collect();
+        for compose in written {
+            say(&mut h, "compose.send", json!({"compose": compose}));
+        }
+    }
+    say(&mut h, "ui.openWindow", json!({"message": message}));
+    assert_eq!(h.state().windows.len(), 1);
+    // Windows of messages still being written count, as ever.
+    for _ in 1..MAX_WINDOWS {
+        say(&mut h, "mail.reply", json!({"id": message}));
+    }
+    let said = agent(h.state_mut(), "mail.reply", json!({"id": message}), Class::ALL.to_vec()).expect("answered at once");
+    assert_eq!(said["ok"], false, "{said}");
+    assert_eq!(h.state().windows.len(), MAX_WINDOWS);
+}
+
+#[test]
+fn a_message_file_opens_in_the_room_a_sent_message_left_while_no_frame_is_drawn() {
+    let path = std::env::temp_dir().join(format!("mailcraft-window-room-{}.eml", std::process::id()));
+    std::fs::write(&path, "From: maya@lumen.example\r\nSubject: Handed over\r\n\r\nHello.\r\n").unwrap();
+    let mut h = window(app());
+    let message = h.state().session.mailbox.messages.values().find(|m| !m.draft).map(|m| m.id).unwrap();
+    let written: Vec<Value> = (0..MAX_WINDOWS).map(|_| say(&mut h, "mail.reply", json!({"id": message}))["compose"].clone()).collect();
+    let files = |a: &MailApp| crate::windows::inspect(a).as_array().unwrap().iter().filter(|w| w["kind"] == "file").count();
+    // All of them still being written, there is no room for it.
+    h.state_mut().open_from_system(&path.to_string_lossy());
+    assert_eq!((files(h.state()), h.state().windows.len()), (0, MAX_WINDOWS));
+    say(&mut h, "compose.send", json!({"compose": written[0]}));
+    h.state_mut().open_from_system(&path.to_string_lossy());
+    assert_eq!((files(h.state()), h.state().windows.len()), (1, MAX_WINDOWS));
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

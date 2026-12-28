@@ -48,14 +48,7 @@ fn app() -> (MailApp, Id) {
 }
 
 fn window(app: MailApp) -> Harness<'static, MailApp> {
-    let mut harness = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut harness = crate::testing::TestWindow::new(1280.0, 800.0).show(app);
     harness.run_steps(3);
     harness
 }

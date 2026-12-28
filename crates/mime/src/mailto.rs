@@ -24,11 +24,6 @@ const MAX_ADDRESSES: usize = 200;
 /// The longest subject taken (a header line's limit in RFC 5322).
 const MAX_SUBJECT: usize = 998;
 
-/// Whether `text` is a `mailto:` link (by its scheme, whatever its case).
-pub fn is_mailto(text: &str) -> bool {
-    rest_of(text).is_some()
-}
-
 /// What follows the scheme, when `text` is a `mailto:` link.
 fn rest_of(text: &str) -> Option<&str> {
     let text = text.trim();
@@ -183,10 +178,10 @@ mod tests {
 
     #[test]
     fn knows_a_link_from_anything_else() {
-        assert!(is_mailto("  MailTo:someone@example.org "));
-        assert!(!is_mailto("mailbox.mailcraft"));
-        assert!(!is_mailto("mail"));
-        assert!(!is_mailto("https://example.org/?mailto:x"));
+        assert_eq!(parse_mailto("  MailTo:someone@example.org ").unwrap().to, s(&["someone@example.org"]));
+        assert_eq!(parse_mailto("mailbox.mailcraft"), None);
+        assert_eq!(parse_mailto("mail"), None);
+        assert_eq!(parse_mailto("https://example.org/?mailto:x"), None);
         assert_eq!(parse_mailto("C:\\mail\\mailto.eml"), None);
         assert_eq!(parse_mailto("mailto:"), Some(Mailto::default()));
         assert_eq!(parse_mailto("MAILTO:a@example.org#top").unwrap().to, s(&["a@example.org"]));

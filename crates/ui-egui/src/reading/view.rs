@@ -170,6 +170,8 @@ fn in_pieces(blocks: Vec<Block>) -> (Vec<Block>, Vec<Option<Glue>>) {
                 inset: block.inset,
                 image_padding: block.image_padding,
                 line: block.line,
+                item: block.item,
+                leads: block.leads.clone(),
             });
             cuts.push((n > 0).then_some(glue));
         }

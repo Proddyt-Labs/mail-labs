@@ -57,6 +57,11 @@ mod rules_tests;
 pub mod sending;
 #[cfg(test)]
 mod sending_tests;
+pub mod sign_in;
+#[cfg(test)]
+mod sign_in_tests;
+pub use sign_in::SignInFor;
+pub(crate) use sign_in::keep_waits;
 pub mod tasks;
 #[cfg(test)]
 mod tasks_tests;
@@ -221,19 +226,9 @@ impl JobBook {
         self.checked.get(&account).copied()
     }
 
-    /// Forget when every account was last asked for.
-    pub fn forget_all_checked(&mut self) {
-        self.checked.clear();
-    }
-
     /// Forget the failures of `account`: the next look is not made to wait for them.
     pub fn forget_failures(&mut self, account: Id) {
         self.failures.remove(&account);
-    }
-
-    /// Forget every account's failures.
-    pub fn forget_all_failures(&mut self) {
-        self.failures.clear();
     }
 
     /// A job for `account` was started at `now`.
@@ -442,6 +437,8 @@ pub struct Driver {
     pub sending: SendingDriver,
     /// The Send/Receive round: who waits their turn, when the next round is due.
     pub round: RoundDriver,
+    /// The watch for new mail that was turned away, and what the jobs under way sign in with.
+    pub sign_ins: sign_in::SignInDriver,
     /// The host turned automatic checking off (a host that starts jobs only when asked, a test).
     /// A setting of the host, not of a mailbox: it outlives [`Driver::reset`].
     auto_sync_off: bool,
@@ -470,6 +467,7 @@ impl Driver {
         self.free_busy.forget_accounts(gone);
         self.sending.forget_accounts(gone);
         self.round.forget_accounts(gone);
+        self.sign_ins.forget_accounts(gone);
     }
 
     /// Whether jobs start by themselves: on unless the host turned it off ([`Driver::set_auto_sync`]).

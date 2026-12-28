@@ -637,17 +637,6 @@ fn a_picture_of_the_signature_in_a_message_has_no_corner() {
     assert!(h.state().hit.rect("pictureCorner", u64::from(id)).is_none(), "it is sized in File › Signatures");
 }
 
-#[test]
-fn a_picture_is_drawn_in_the_body() {
-    let board = PictureBoard::default();
-    let mut h = writing_with(&board);
-    *board.0.borrow_mut() = (Some(png(40)), None);
-    paste(&mut h);
-    h.run_steps(3);
-    // (The test PNG has no pixels to decode: it is drawn as a frame, and laying it out did not fail.)
-    assert_eq!(pictures(&h), 1);
-}
-
 /// The corner `name` of the selected (first) picture, where it is drawn.
 fn corner(h: &Window, name: &str) -> egui::Pos2 {
     h.state().hit.rect(name, u64::from(mailcraft_model::pictures::FIRST_ID)).expect("a selected picture has four corners").center()

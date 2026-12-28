@@ -156,7 +156,7 @@ fn reveal(s: &mut Session, origin: &Origin) {
 }
 
 /// Where a task or a contact lives, as an answer says it.
-pub(super) fn kept_at(mailbox: &Mailbox, origin: &Origin) -> String {
+pub(crate) fn kept_at(mailbox: &Mailbox, origin: &Origin) -> String {
     mailbox.account(origin.account).map_or_else(|| "this computer".to_string(), |a| a.email.trim().to_string())
 }
 
@@ -180,7 +180,7 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
     reveal(s, &t.origin);
     let (account, kept_at) = (t.origin.account, kept_at(&s.mailbox, &t.origin));
     let id = s.mailbox.add_task(t);
-    s.sel.task = Some(id);
+    (s.sel.task, s.sel.todo_message) = (Some(id), None);
     Ok(json!({"id": id, "account": account, "keptAt": kept_at}))
 }
 
@@ -262,10 +262,14 @@ fn select(s: &mut Session, v: &Value) -> CmdResult {
         Some(id) => Some(s.mailbox.task(id).map(|t| t.id).ok_or_else(|| failed!("no task with id {id}", id))?),
         None => None,
     };
+    // One row of the To-Do List is selected: a task or a flagged message (#2369).
+    if s.sel.task.is_some() {
+        s.sel.todo_message = None;
+    }
     done()
 }
 
-fn task_json(s: &Session, t: &Task) -> Value {
+pub(super) fn task_json(s: &Session, t: &Task) -> Value {
     json!({
         "id": t.id, "title": t.title, "notes": t.notes, "due": t.due.map(Date::iso), "start": t.start.map(Date::iso),
         "complete": t.is_complete(), "completed": t.completed.map(mailcraft_time::format_iso_utc), "overdue": t.is_overdue(s.today()),
@@ -318,7 +322,9 @@ fn arrange(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"by": s.view.task_sort}))
 }
 
-fn list(s: &mut Session, v: &Value) -> CmdResult {
+/// The `filter` and `account` of a listing (`tasks.list`, `todo.list`), each the view's own when
+/// it isn't given.
+pub(crate) fn list_params(s: &Session, v: &Value) -> Result<(TaskFilter, AccountChoice), crate::CmdError> {
     let filter = match p::str(v, "filter") {
         Some(f) => crate::session::parse_enum::<TaskFilter>(f).ok_or_else(|| bad("`filter` is active, today, overdue, completed or all"))?,
         None => s.view.task_filter,
@@ -327,6 +333,11 @@ fn list(s: &mut Session, v: &Value) -> CmdResult {
         Some(a) => AccountChoice::parse(a).ok_or_else(|| bad("`account` is all, here or an account's id"))?,
         None => shown_account(s),
     };
+    Ok((filter, account))
+}
+
+fn list(s: &mut Session, v: &Value) -> CmdResult {
+    let (filter, account) = list_params(s, v)?;
     // As `view.taskAccount`: an account with no to-dos of its own is refused, not listed as empty.
     if matches!(account, AccountChoice::Account(id) if !keeps_tasks(&s.mailbox, id)) {
         return Err(bad("that account doesn't keep its to-dos with Microsoft"));
@@ -367,14 +378,16 @@ fn from_message(s: &mut Session, v: &Value) -> CmdResult {
     let m = s.mailbox.message(mid).ok_or_else(|| failed!("no message with id {id}", id = mid))?;
     // One to-do per message.
     if let Some(existing) = s.mailbox.tasks.values().find(|t| t.message == Some(mid)).cloned() {
-        s.sel.task = Some(existing.id);
+        (s.sel.task, s.sel.todo_message) = (Some(existing.id), None);
         reveal(s, &existing.origin);
         return Ok(json!({"id": existing.id, "existing": true}));
     }
     let place = place_of_message(s, m);
     let mut task = Task {
         title: m.topic(),
-        notes: format!("From {}: {}", m.from.display(), crate::list::shown_preview(s, m, 300)),
+        // (The sender as names are shown, #454; an address in the name's place whole, as long as
+        // an address can be, since the notes keep it.)
+        notes: format!("From {}: {}", m.from.shown_name(mailcraft_model::MAX_ADDRESS), crate::list::shown_preview(s, m, 300)),
         due,
         message: Some(mid),
         importance: m.importance,
@@ -389,7 +402,7 @@ fn from_message(s: &mut Session, v: &Value) -> CmdResult {
     if m.flag == mailcraft_model::FlagStatus::None {
         m.flag = mailcraft_model::FlagStatus::Flagged;
     }
-    s.sel.task = Some(id);
+    (s.sel.task, s.sel.todo_message) = (Some(id), None);
     s.view.module = Module::Tasks;
     Ok(json!({"id": id, "existing": false}))
 }

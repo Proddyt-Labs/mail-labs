@@ -71,10 +71,10 @@ fn named_account(s: &Session, v: &Value) -> Result<Id, CmdError> {
 fn zimbra_account(mb: &Mailbox, account: Id) -> Result<&Account, CmdError> {
     let a = mb.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if a.kind != AccountKind::Zimbra {
-        return Err(failed!("{name} isn't a Zimbra account", name = a.name));
+        return Err(failed!("{name} isn't a Zimbra account", name = a.shown_name(120)));
     }
     if a.zimbra.as_ref().is_none_or(|server| server.problem().is_some()) {
-        return Err(failed!("{name} has no Zimbra server address that can be used", name = a.name));
+        return Err(failed!("{name} has no Zimbra server address that can be used", name = a.shown_name(120)));
     }
     Ok(a)
 }

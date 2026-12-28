@@ -1481,3 +1481,62 @@ fn a_kept_address_stays_kept_when_the_server_lets_two_places_go_at_once() {
     let op = upload(&mut s, account).ops.remove(0);
     assert!(op.values.emails.iter().any(|e| e.value == addresses[3]), "{:?}", op.values.emails);
 }
+
+/// What Microsoft Graph's list of changes brings from where Cy's folder was read up to: the first
+/// read brought `c-cy` and ended at position 1; another device changed Cy after it (position 2).
+/// Only what changed since the position is listed, so Cy comes from position 1 and not from 2.
+fn changes_of_cy(s: &mut Session, account: Id) {
+    let main = s.mailbox.main_contact_folder(account).unwrap();
+    let newer = RemoteContact { change_key: "ck-c-cy-2".into(), last: "Marsh".into(), ..person("c-cy", "Cy") };
+    let contacts = if s.mailbox.contact_folder(main).unwrap().delta == position(2) { vec![] } else { vec![newer] };
+    let changes = ContactsDownload { complete: false, delta: position(2), ..download(account, contacts) };
+    run(s, "sync.applyContacts", json!({"download": changes}));
+}
+
+fn position(n: u32) -> String {
+    format!("https://graph.microsoft.com/v1.0/me/contactFolders/f/contacts/delta?$deltatoken={n}")
+}
+
+/// A contact deleted here and changed on another device: Graph lists it as changed once, while the
+/// deletion waits, and it is passed over. Where the folder is read up to stays before that change,
+/// so that it is listed again, and Cy is as the server has it, once the deletion is refused or
+/// taken back here; and moves on again after that.
+#[test]
+fn a_contact_changed_elsewhere_comes_back_so_once_its_deletion_is_refused_or_undone() {
+    for refused in [true, false] {
+        let (mut s, account) = session();
+        let main = s.mailbox.main_contact_folder(account).unwrap();
+        let first = ContactsDownload { delta: position(1), ..download(account, vec![person("c-bo", "Bo"), person("c-cy", "Cy")]) };
+        run(&mut s, "sync.applyContacts", json!({"download": first}));
+        let cy = called(&s, "Cy");
+        run(&mut s, "people.delete", json!({"id": cy}));
+        // The server can't be told now, and the changes are read all the same.
+        let op = upload(&mut s, account).ops.remove(0);
+        answer(&mut s, account, &op, ContactResult::Failed, "");
+        changes_of_cy(&mut s, account);
+        assert!(s.mailbox.contacts.values().all(|c| c.first != "Cy"), "deleted here still");
+        if refused {
+            answer(&mut s, account, &op, ContactResult::Refused, "");
+        } else {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        changes_of_cy(&mut s, account);
+        let here = s.mailbox.contact(called(&s, "Cy")).unwrap();
+        assert_eq!((here.last.as_str(), here.origin.change_key.as_str()), ("Marsh", "ck-c-cy-2"), "refused: {refused}");
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta, position(2), "refused: {refused}");
+        assert!(s.mailbox.contact_changes.is_empty(), "refused: {refused}");
+    }
+}
+
+/// A contact deleted here that is listed as it was when it was deleted holds nothing: where the
+/// folder is read up to moves on.
+#[test]
+fn a_deleted_contact_that_didnt_change_elsewhere_holds_no_position() {
+    let (mut s, account) = session();
+    let main = s.mailbox.main_contact_folder(account).unwrap();
+    let cy = called(&s, "Cy");
+    run(&mut s, "people.delete", json!({"id": cy}));
+    let list = ContactsDownload { delta: position(1), ..download(account, vec![person("c-bo", "Bo"), person("c-cy", "Cy")]) };
+    run(&mut s, "sync.applyContacts", json!({"download": list}));
+    assert_eq!(s.mailbox.contact_folder(main).unwrap().delta, position(1));
+}

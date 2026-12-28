@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Put gitleaks (MIT; the secret scan of the security baseline) on a Linux x64 runner's PATH: the
 # program itself, pinned by its SHA-256. (Its GitHub action needs a licence key.)
 set -euo pipefail

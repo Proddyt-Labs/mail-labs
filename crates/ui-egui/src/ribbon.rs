@@ -629,6 +629,7 @@ fn home_mail(app: &MailApp) -> Tab {
                 Item::small("open", "View Source", "", "mail.viewSource", no()).under("mail.forward"),
                 Item::small("meeting", "Meeting", "Reply with Meeting", "calendar.fromMessage", no()).at(5, 6),
                 Item::small("newContact", "Add Sender", "Add to Contacts", "people.fromMessage", no()).at(5, 7),
+                Item::small("print", "Print", "Print", "file.print", no()).at(5, 6),
             ],
         ),
         g(

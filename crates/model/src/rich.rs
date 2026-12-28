@@ -13,7 +13,8 @@
 //! A picture is a run of its own holding one [`OBJECT`] character and the picture's id
 //! ([`Run::picture`]); the picture itself (its bytes, width and description) is kept beside the
 //! text by whatever holds it (a signature, R4.5). Typed or pasted text never holds the object
-//! character, so only that holder can put a picture in.
+//! character, so only that holder can put a picture in. A horizontal line is such a character too
+//! ([`Run::rule`]).
 //!
 //! A position is a count of characters into [`RichText::text`]: the paragraphs' text joined by
 //! one `\n` each. That is also the text a plain editor shows, so a position means the same in
@@ -26,6 +27,7 @@
 //! character takes, and undo inside the message.
 
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
 use crate::ModelError;
 
@@ -53,7 +55,7 @@ pub const MAX_LINK: usize = 2048;
 /// The deepest a list item may be indented: levels 0 (the outermost) to this, eight in all.
 pub const MAX_LEVEL: u8 = 7;
 
-/// The character a picture stands as in the text (U+FFFC OBJECT REPLACEMENT CHARACTER).
+/// The character a picture, a table or a horizontal line stands as in the text (U+FFFC OBJECT REPLACEMENT CHARACTER).
 pub const OBJECT: char = '\u{fffc}';
 
 /// A line break inside a paragraph (Shift+Enter in the composer). It is not a new paragraph:
@@ -238,12 +240,6 @@ impl<'de> Deserialize<'de> for Font {
 }
 
 impl Font {
-    /// The six families MailCraft has fallbacks for, as fonts: what a menu offers before it lists
-    /// what is installed on this computer.
-    pub fn built_fonts() -> Vec<Font> {
-        Built::ALL.iter().copied().map(Built::font).collect()
-    }
-
     /// From a menu's name, a command's (`"arial"`, `"Fira Code"`) or a whole list
     /// (`"Fira Code, monospace"`): the names kept whole, lower case, at most [`MAX_FONT_NAMES`]
     /// of them. A name that is one of the six of [`Built`] gives that one and its fallbacks.
@@ -447,6 +443,17 @@ impl Style {
         self
     }
 
+    /// Whether the text has a look of its own (bold, italic, underline, a colour, a highlight, a
+    /// font or a size). A link is where the text leads, not a look.
+    pub fn has_look(&self) -> bool {
+        self.bold || self.italic || self.underline || self.color.is_some() || self.highlight.is_some() || self.font.is_some() || self.size.is_some()
+    }
+
+    /// The same text written plainly, as the rest of the message is: only the link stays.
+    pub fn without_look(self) -> Style {
+        Style { link: self.link, ..Style::default() }
+    }
+
     /// No formatting at all.
     pub fn is_plain(&self) -> bool {
         *self == Style::default()
@@ -490,12 +497,16 @@ pub fn safe_link(url: &str) -> Option<String> {
 }
 
 /// Text as a body may hold it: no control characters but the tab, no line breaks (they split
-/// paragraphs, see [`lines`]), and no [`OBJECT`] (only a picture run holds one). A manual line
+/// paragraphs, see [`lines`]), and no [`OBJECT`] (only a picture, a table and a line hold one). A manual line
 /// break is named beside the tab so it is obvious that it stays. It is not a control character,
 /// so the filter would keep it without that name. It is one character of the paragraph, not a
 /// new paragraph.
 fn clean_line(s: &str) -> String {
-    s.chars().filter(|c| (*c == '\t' || *c == LINE_BREAK || !c.is_control()) && *c != OBJECT).collect()
+    s.chars().filter(|c| is_kept(*c) && *c != OBJECT).collect()
+}
+
+fn is_kept(c: char) -> bool {
+    c == '\t' || c == LINE_BREAK || !c.is_control()
 }
 
 /// The lines of `text`, whatever ends them (`\r\n`, `\r`, `\n`), each cleaned.
@@ -503,7 +514,7 @@ fn lines(text: &str) -> Vec<String> {
     text.replace("\r\n", "\n").split(['\n', '\r']).map(clean_line).collect()
 }
 
-/// Text that looks one way, or one picture.
+/// Text that looks one way, or one picture, table or horizontal line.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Run {
@@ -516,6 +527,9 @@ pub struct Run {
     /// A table occupies one character in the editor, like an inline picture.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_pasted_table")]
     pub table: Option<std::sync::Arc<PastedTable>>,
+    /// A horizontal line across the text (`<hr>`), one character like a table.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rule: bool,
 }
 
 pub const MAX_PASTED_ROWS: usize = 256;
@@ -571,6 +585,25 @@ pub struct CellText {
 }
 
 impl PastedTable {
+    /// Whether a cell has a background or text with a look of its own ([`Style::has_look`]).
+    pub fn has_look(&self) -> bool {
+        self.rows.iter().flatten().any(|cell| cell.background.is_some() || cell.lines.iter().flatten().any(|piece| piece.style.has_look()))
+    }
+
+    /// The table with no cell background and every cell's text written plainly
+    /// ([`Style::without_look`]): links keep their addresses, and the grid stays. (A background goes with the text colour, or pale text on a dark cell would leave dark
+    /// text on it.)
+    pub fn without_look(&self) -> Self {
+        let mut table = self.clone();
+        for cell in table.rows.iter_mut().flatten() {
+            cell.background = None;
+            for piece in cell.lines.iter_mut().flatten() {
+                piece.style = std::mem::take(&mut piece.style).without_look();
+            }
+        }
+        table
+    }
+
     /// What this table costs against [`MAX_CHARS`] when rich text keeps it: its grid and the
     /// bytes of its cells.
     pub fn size(&self) -> usize {
@@ -859,16 +892,26 @@ fn same_address(a: &str, b: &str, authority: bool) -> bool {
 
 impl Run {
     pub fn new(text: impl Into<String>, style: Style) -> Run {
-        Run { text: text.into(), style, picture: None, table: None }
+        Run { text: text.into(), style, picture: None, table: None, rule: false }
     }
 
     /// The picture `id`, as it stands in the text.
     pub fn picture(id: u32, style: Style) -> Run {
-        Run { text: OBJECT.to_string(), style, picture: Some(id), table: None }
+        Run { picture: Some(id), ..Run::new(OBJECT, style) }
     }
 
     pub fn table(table: std::sync::Arc<PastedTable>) -> Run {
         Run { table: Some(table), ..Run::plain(OBJECT.to_string()) }
+    }
+
+    /// A horizontal line.
+    pub fn rule() -> Run {
+        Run { rule: true, ..Run::plain(OBJECT) }
+    }
+
+    /// Whether it is one thing that isn't text: a picture, a table or a horizontal line.
+    pub fn is_object(&self) -> bool {
+        self.picture.is_some() || self.table.is_some() || self.rule
     }
 
     pub fn plain(text: impl Into<String>) -> Run {
@@ -953,6 +996,11 @@ impl Paragraph {
         self.runs.iter().all(|r| r.text.is_empty())
     }
 
+    /// An empty paragraph of the same kind.
+    fn same_kind(&self) -> Paragraph {
+        Paragraph { runs: Vec::new(), list: self.list, level: self.level, align: self.align, signature: self.signature }
+    }
+
     /// Drop empty runs and join neighbours that look the same.
     fn normalize(&mut self) {
         let mut out: Vec<Run> = Vec::with_capacity(self.runs.len());
@@ -961,11 +1009,7 @@ impl Paragraph {
                 continue;
             }
             match out.last_mut() {
-                Some(last)
-                    if last.style == run.style && last.picture.is_none() && run.picture.is_none() && last.table.is_none() && run.table.is_none() =>
-                {
-                    last.text.push_str(&run.text)
-                }
+                Some(last) if last.style == run.style && !last.is_object() && !run.is_object() => last.text.push_str(&run.text),
                 _ => out.push(run),
             }
         }
@@ -1026,6 +1070,22 @@ impl Paragraph {
         let b = self.split_at(to);
         for run in self.runs.iter_mut().take(b).skip(a) {
             f(&mut run.style);
+        }
+        self.normalize();
+    }
+
+    /// The tables between two offsets, their cells' text written plainly.
+    fn plain_tables(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let a = self.split_at(from);
+        let b = self.split_at(to);
+        for run in self.runs.iter_mut().take(b).skip(a) {
+            let plain = run.table.as_ref().filter(|t| t.has_look()).map(|t| std::sync::Arc::new(t.without_look()));
+            if plain.is_some() {
+                run.table = plain;
+            }
         }
         self.normalize();
     }
@@ -1151,10 +1211,18 @@ impl RichText {
                 }
                 if let Some(id) = run.picture {
                     if budget == 0 {
-                        break 'all;
+                        break;
                     }
                     budget -= 1;
                     cur.runs.push(Run::picture(id, style));
+                    continue;
+                }
+                if run.rule {
+                    if budget == 0 {
+                        break;
+                    }
+                    budget -= 1;
+                    cur.runs.push(Run::rule());
                     continue;
                 }
                 for (i, line) in lines(&run.text).into_iter().enumerate() {
@@ -1204,13 +1272,23 @@ impl RichText {
         self.len() == 0
     }
 
+    /// Whether it says anything in words: a picture or a horizontal line has none.
+    pub fn has_words(&self) -> bool {
+        self.paragraphs.iter().flat_map(|p| &p.runs).any(|r| match &r.table {
+            Some(table) => !table.plain().trim().is_empty(),
+            None => !r.is_object() && !r.text.trim().is_empty(),
+        })
+    }
+
+    /// Whether it holds a horizontal line.
+    pub fn has_rules(&self) -> bool {
+        self.paragraphs.iter().flat_map(|p| &p.runs).any(|r| r.rule)
+    }
+
     /// Whether anything in it is more than plain text.
     pub fn has_formatting(&self) -> bool {
         self.paragraphs.iter().any(|p| {
-            p.list != ListKind::None
-                || p.level != 0
-                || p.align != Align::Left
-                || p.runs.iter().any(|r| !r.style.is_plain() || r.picture.is_some() || r.table.is_some())
+            p.list != ListKind::None || p.level != 0 || p.align != Align::Left || p.runs.iter().any(|r| !r.style.is_plain() || r.is_object())
         })
     }
 
@@ -1220,7 +1298,8 @@ impl RichText {
     }
 
     /// The text as it goes in a plain-text part: bullets as `- `, numbers as `1. `, and a link's
-    /// address after its text when the text doesn't say it. Pictures are left out.
+    /// address after its text when the text doesn't say it, a horizontal line as `----------`.
+    /// Pictures are left out.
     pub fn to_plain(&self) -> String {
         self.to_plain_with(|_| None)
     }
@@ -1243,9 +1322,18 @@ impl RichText {
                 ListKind::Bullet => out.push_str("- "),
                 ListKind::Numbered => out.push_str(&format!("{}. ", numbers.get(i).copied().unwrap_or(1))),
             }
-            for run in &p.runs {
+            for (n, run) in p.runs.iter().enumerate() {
+                // (A horizontal line has a line of its own.)
+                if n > 0 && !out.ends_with('\n') && (run.rule || p.runs.get(n - 1).is_some_and(|r| r.rule)) {
+                    out.push('\n');
+                }
                 if let Some(table) = &run.table {
                     out.push_str(&table.plain());
+                    continue;
+                }
+                if run.rule {
+                    // (As a message's own line reads in text, `mailcraft_html::to_text`.)
+                    out.push_str("----------");
                     continue;
                 }
                 if let Some(id) = run.picture {
@@ -1660,6 +1748,26 @@ impl RichText {
         Ok(())
     }
 
+    /// Whether some text here has a look of its own ([`Style::has_look`]: bold, italic, underline,
+    /// a colour, a highlight, a font or a size), or a table a cell background. A link alone is not one.
+    pub fn has_look(&self) -> bool {
+        self.paragraphs.iter().flat_map(|p| &p.runs).any(|run| match &run.table {
+            Some(table) => table.has_look(),
+            None => run.picture.is_none() && run.style.has_look(),
+        })
+    }
+
+    /// Take the look off the cells of every table `[from, to)` touches ([`PastedTable::without_look`]):
+    /// no background, the text written plainly; links, the cells, their lines and the grid stay.
+    pub fn plain_tables(&mut self, from: usize, to: usize) -> Result<(), ModelError> {
+        for (i, a, b) in self.pieces(from, to)? {
+            if let Some(p) = self.paragraphs.get_mut(i) {
+                p.plain_tables(a, b);
+            }
+        }
+        Ok(())
+    }
+
     /// Change how `[from, to)` looks. A link must be to an address [`safe_link`] accepts.
     pub fn format(&mut self, from: usize, to: usize, change: &Format) -> Result<(), ModelError> {
         if let Format::Link(Some(url)) = change
@@ -1734,31 +1842,101 @@ impl RichText {
     /// starts a paragraph. A paragraph break already in the text keeps a newline of its own: a
     /// manual break beside it is not what an unchanged newline matches.
     pub fn set_text(&mut self, text: &str) -> Result<(), ModelError> {
-        let new: Vec<char> = lines(text).join("\n").chars().collect();
+        // (An [`OBJECT`] stays while the two are compared: a picture, a table or a line that is
+        // still where it was stays, and the text around it keeps its look. One in what is new is
+        // left out when it is put in.)
+        let new: Vec<char> = text.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| *c == '\n' || is_kept(*c)).collect();
         let old: Vec<char> = self.text().chars().collect();
         let (old_nl, new_nl) = (newline_counts(&old), newline_counts(&new));
-        let mut prefix = 0;
-        while prefix < old.len() && prefix < new.len() && same_char(&old, prefix, &new, prefix, &old_nl, &new_nl) {
-            prefix += 1;
-        }
-        let max_suffix = old.len().min(new.len()) - prefix;
-        let mut suffix = 0;
-        while suffix < max_suffix {
-            let (oi, ni) = (old.len() - 1 - suffix, new.len() - 1 - suffix);
-            if oi < prefix || ni < prefix || !same_char(&old, oi, &new, ni, &old_nl, &new_nl) {
-                break;
+        // The part of `old` in `a` and of `new` in `b` without what they share at their ends.
+        let changed = |mut a: Range<usize>, mut b: Range<usize>| {
+            while !a.is_empty() && !b.is_empty() && same_char(&old, a.start, &new, b.start, &old_nl, &new_nl) {
+                (a.start, b.start) = (a.start + 1, b.start + 1);
             }
-            suffix += 1;
+            while !a.is_empty() && !b.is_empty() && same_char(&old, a.end - 1, &new, b.end - 1, &old_nl, &new_nl) {
+                (a.end, b.end) = (a.end - 1, b.end - 1);
+            }
+            (a, b)
+        };
+        let (was, now) = changed(0..old.len(), 0..new.len());
+        // The objects between two changes stay as well, in their order. With fewer of them than
+        // there were nothing says which one went, so none of them stays.
+        let objects = |chars: &[char], r: &Range<usize>| -> Vec<usize> { r.clone().filter(|i| chars.get(*i) == Some(&OBJECT)).collect() };
+        let (stood, stand) = (objects(&old, &was), objects(&new, &now));
+        let kept = if stand.len() < stood.len() { 0 } else { stood.len() };
+        let mut edits = Vec::with_capacity(kept + 1);
+        let (mut a, mut b) = (was.start, now.start);
+        for (o, n) in stood.iter().zip(&stand).take(kept) {
+            edits.push(changed(a..*o, b..*n));
+            (a, b) = (o + 1, n + 1);
         }
-        let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
-        let typed: String = new.get(prefix..new_end).map(|s| s.iter().collect()).unwrap_or_default();
-        let mut style = self.style_at(prefix);
-        style.link = None;
-        let mut next = self.clone();
-        next.delete(prefix, old_end)?;
-        next.insert(prefix, &typed, &style)?;
+        edits.push(changed(a..was.end, b..now.end));
+        let next = self.edited(&old, &new, &edits)?;
         *self = next;
         Ok(())
+    }
+
+    /// The text with the characters of `new` in place of those of `old` (its own), for each pair of
+    /// ranges, in order. Built in one pass, however many there are. A paragraph break that goes
+    /// joins the paragraphs on either side, and one that is new starts a paragraph of the same kind.
+    fn edited(&self, old: &[char], new: &[char], edits: &[(Range<usize>, Range<usize>)]) -> Result<RichText, ModelError> {
+        // The run each character is of; `None` for a paragraph break.
+        let mut source: Vec<Option<&Run>> = Vec::with_capacity(old.len());
+        for (i, p) in self.paragraphs.iter().enumerate() {
+            if i > 0 {
+                source.push(None);
+            }
+            for run in &p.runs {
+                source.extend(std::iter::repeat_n(Some(run), run.chars()));
+            }
+        }
+        let run_at = |i: usize| source.get(i).copied().flatten();
+        let mut kinds = self.paragraphs.iter().map(Paragraph::same_kind);
+        let mut cur = kinds.next().unwrap_or_default();
+        let mut out = Vec::with_capacity(self.paragraphs.len());
+        let (mut at, mut typed) = (0, false);
+        for (was, now) in edits.iter().cloned().chain([(old.len()..old.len(), 0..0)]) {
+            let mut last: Option<&Run> = None;
+            for i in at..was.start {
+                let Some(run) = run_at(i) else {
+                    out.push(std::mem::replace(&mut cur, kinds.next().unwrap_or_default()));
+                    last = None;
+                    continue;
+                };
+                match (cur.runs.last_mut(), old.get(i)) {
+                    (Some(end), Some(c)) if !run.is_object() && last.is_some_and(|l| std::ptr::eq(l, run)) => end.text.push(*c),
+                    (_, Some(c)) if !run.is_object() => cur.runs.push(Run::new(*c, run.style.clone())),
+                    _ => cur.runs.push(run.clone()),
+                }
+                last = Some(run);
+            }
+            if let Some(text) = new.get(now).filter(|t| !t.is_empty()) {
+                // (As [`RichText::style_at`]: of the character before it, or of its paragraph's first.)
+                let mut style = was.start.checked_sub(1).and_then(run_at).or_else(|| run_at(was.start)).map(|r| r.style.clone()).unwrap_or_default();
+                style.link = None;
+                // (What alone is over the caps is cut to them.)
+                let text = Paragraph::new(vec![Run::new(text.iter().collect::<String>(), style)], ListKind::None);
+                for (n, line) in RichText::from_paragraphs(vec![text]).paragraphs.into_iter().enumerate() {
+                    if n > 0 {
+                        let next = Paragraph { signature: false, ..cur.same_kind() };
+                        out.push(std::mem::replace(&mut cur, next));
+                    }
+                    cur.runs.extend(line.runs);
+                }
+                typed = true;
+            }
+            for _ in was.clone().filter(|i| run_at(*i).is_none()) {
+                kinds.next();
+            }
+            at = was.end;
+        }
+        out.push(cur);
+        out.iter_mut().for_each(Paragraph::normalize);
+        let next = RichText { paragraphs: out };
+        if typed && (next.storage_len() > MAX_CHARS || next.paragraphs.len() > MAX_PARAGRAPHS) {
+            return Err(ModelError::Invalid("the message can't hold that much text".into()));
+        }
+        Ok(next)
     }
 }
 

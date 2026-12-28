@@ -153,8 +153,7 @@ impl SpellingDialog {
 
     /// The compose body (or the signature being edited), where the dialog sits when the word is not on screen.
     pub(crate) fn pane_rect(&self, app: &MailApp) -> Option<Rect> {
-        let kind = if app.session.signature_edit.is_some() { "signatureBody" } else { "composeBody" };
-        app.hit.rect(kind, 0)
+        crate::compose::editor::body_rect(app)
     }
 
     /// The dialog's contents. `true` when it should close.

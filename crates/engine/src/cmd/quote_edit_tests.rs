@@ -299,6 +299,274 @@ fn a_hostile_original_is_edited_without_hanging_or_copying_what_can_t_go() {
     assert_eq!(c.pictures.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["logo.png"]);
 }
 
+/// Opening a reply converts the original into body text without an edit: not dirty, no undo step,
+/// and undo does not put the read-only original back. A forward's inline picture becomes a
+/// picture of the text; its file stays, and a draft keeps that text without the quote mark.
+#[test]
+fn opening_edit_quote_puts_the_original_in_text_without_dirtying_or_adding_undo() {
+    let mut s = session();
+    let id = thread(&mut s, THREAD, Vec::new());
+    run(&mut s, "mail.reply", json!({"id": id}));
+    assert!(compose(&s).quote.is_some() && !compose(&s).dirty);
+
+    run(&mut s, "compose.editQuote", json!({"opening": true}));
+    let plain = {
+        let c = compose(&s);
+        assert!(c.quote.is_none());
+        assert!(!c.dirty);
+        assert_eq!(c.body.undo_len(), 0);
+        let plain = c.body.plain();
+        for words in ["Latest news first", "Older part of the thread", "Oldest part with a link"] {
+            assert!(plain.contains(words), "{words}: {plain}");
+        }
+        plain
+    };
+    let _ = s.run("compose.undo", &json!({}));
+    assert!(compose(&s).quote.is_none());
+    assert!(!compose(&s).dirty);
+    assert_eq!(compose(&s).body.undo_len(), 0);
+    assert_eq!(compose(&s).body.plain(), plain);
+
+    run(&mut s, "compose.close", json!({"discard": true}));
+    run(&mut s, "mail.forward", json!({"id": id}));
+    // A picture the original draws lives on the quote (#1632), not among the files.
+    assert_eq!(names(&compose(&s).attachments), ["notes.pdf"]);
+    assert_eq!(names(&compose(&s).quote.as_ref().unwrap().pictures), ["logo.png"]);
+    run(&mut s, "compose.editQuote", json!({"opening": true}));
+    {
+        let c = compose(&s);
+        assert!(!c.dirty && c.quote.is_none());
+        assert_eq!(c.body.undo_len(), 0);
+        assert_eq!(names(&c.attachments), ["notes.pdf"], "the picture is the text's now, not a file too");
+        assert_eq!(c.pictures.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["logo.png"]);
+    }
+    let d = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    let (html, text) = {
+        let saved = s.mailbox.message(d).unwrap();
+        (saved.body.html.clone().unwrap_or_default(), saved.body.text.clone())
+    };
+    assert!(!html.contains(QUOTE_MARK), "{html}");
+    assert!(text.contains("Latest news first") && text.contains("Older part of the thread"), "{text}");
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": d}));
+    let c = compose(&s);
+    assert!(c.quote.is_none());
+    let plain = c.body.plain();
+    assert!(plain.contains("Latest news first") && plain.contains("Older part of the thread") && !plain.contains(QUOTE_MARK), "{plain}");
+}
+
+/// Opening a forward folds the original in without an edit, and a picture past the caps still
+/// goes with the message, as a file.
+#[test]
+fn opening_a_forward_keeps_an_over_cap_picture_as_a_file() {
+    let mut s = session();
+    let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+    big.resize(6 * 1024 * 1024, 0);
+    let big = Attachment { content_id: "big@thread.example".into(), inline: true, ..Attachment::new("big.png", "image/png", big) };
+    let html = "<html><body><p>Kept words</p><img src=\"cid:big@thread.example\"></body></html>";
+    let id = thread(&mut s, html, vec![big]);
+    run(&mut s, "mail.forward", json!({"id": id}));
+    run(&mut s, "compose.editQuote", json!({"opening": true}));
+    let c = compose(&s);
+    assert!(!c.dirty && c.quote.is_none() && c.body.undo_len() == 0);
+    assert!(c.attachments.iter().any(|a| a.name == "big.png"), "{:?}", names(&c.attachments));
+    assert!(c.pictures.iter().all(|p| p.name != "big.png"));
+}
+
+/// Once the owner has typed, opening must not fold the original in: that would drop the undo
+/// steps already taken. A value that is not true or false is refused too.
+#[test]
+fn opening_edit_quote_is_refused_once_the_message_was_edited() {
+    let mut s = session();
+    let id = thread(&mut s, THREAD, Vec::new());
+    run(&mut s, "mail.reply", json!({"id": id}));
+    run(&mut s, "compose.select", json!({"from": 0}));
+    run(&mut s, "compose.type", json!({"text": "Thanks"}));
+    assert!(compose(&s).dirty && compose(&s).quote.is_some());
+    assert!(compose(&s).body.undo_len() > 0);
+
+    assert!(s.run("compose.editQuote", &json!({"opening": true})).is_err());
+    assert!(compose(&s).quote.is_some());
+    assert!(s.run("compose.editQuote", &json!({"opening": "yes"})).is_err());
+    assert!(compose(&s).quote.is_some());
+}
+
+/// Save Draft clears the changed mark and leaves Redo. Opening must still refuse to fold the
+/// original in: Redo then puts the typed text back, and the original is still carried below it.
+#[test]
+fn opening_edit_quote_is_refused_when_body_has_redo_history() {
+    let mut s = session();
+    let id = thread(&mut s, THREAD, Vec::new());
+    run(&mut s, "mail.reply", json!({"id": id}));
+    run(&mut s, "compose.select", json!({"from": 0}));
+    run(&mut s, "compose.type", json!({"text": "Thanks"}));
+    run(&mut s, "compose.undo", json!({}));
+    assert_eq!(compose(&s).body.undo_len(), 0);
+    assert!(compose(&s).body.can_redo());
+    assert!(!compose(&s).body.plain().contains("Thanks"));
+
+    run(&mut s, "compose.saveDraft", json!({}));
+    {
+        let c = compose(&s);
+        assert!(!c.dirty);
+        assert_eq!(c.body.undo_len(), 0);
+        assert!(c.body.can_redo());
+        assert!(c.quote.is_some());
+    }
+
+    let err = s.run("compose.editQuote", &json!({"opening": true}));
+    assert!(err.is_err(), "{err:?}");
+    assert!(compose(&s).quote.is_some());
+
+    run(&mut s, "compose.redo", json!({}));
+    let plain = compose(&s).body.plain();
+    assert!(plain.contains("Thanks"), "{plain}");
+    assert!(compose(&s).quote.is_some());
+}
+
+/// Opening has no undo, so a web picture that folding would drop leaves the original as it is.
+/// With the original kept, a forward still sends that picture in the quoted HTML.
+#[test]
+fn opening_leaves_the_original_when_a_web_picture_would_be_lost() {
+    let mut s = session();
+    let html = "<html><body><p>The chart</p><img src=\"https://pics.example/chart.png\" alt=\"chart\"></body></html>";
+    let id = thread(&mut s, html, Vec::new());
+    run(&mut s, "mail.forward", json!({"id": id}));
+    assert!(compose(&s).quote.as_ref().is_some_and(|q| q.html.contains("https://pics.example/chart.png")));
+    let err = s.run("compose.editQuote", &json!({"opening": true}));
+    assert!(err.is_err(), "{err:?}");
+    assert_eq!(err.unwrap_err().to_string(), "a picture of the original would be left out");
+    assert!(compose(&s).quote.is_some());
+    assert!(!compose(&s).dirty);
+    assert_eq!(compose(&s).body.undo_len(), 0);
+
+    run(&mut s, "compose.set", json!({"to": "maya@lumen.example"}));
+    let sent = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+    let html = s.mailbox.message(sent).unwrap().body.html.clone().unwrap_or_default();
+    assert!(html.contains("https://pics.example/chart.png"), "{html}");
+    assert!(html.contains(QUOTE_MARK), "{html}");
+
+    run(&mut s, "mail.reply", json!({"id": id}));
+    assert!(s.run("compose.editQuote", &json!({"opening": true})).is_err());
+    assert!(compose(&s).quote.is_some());
+}
+
+/// Text in `alt` that looks like `src=cid:…` is not a picture's source: opening still leaves
+/// the original when the real `src` is a web picture.
+#[test]
+fn opening_does_not_credit_a_cid_written_in_another_attribute() {
+    let mut s = session();
+    let html = "<html><body><p>The chart</p><img alt=\"src=cid:logo@thread.example\" src=\"https://pics.example/chart.png\"></body></html>";
+    let id = thread(&mut s, html, Vec::new());
+    run(&mut s, "mail.forward", json!({"id": id}));
+    let err = s.run("compose.editQuote", &json!({"opening": true}));
+    assert!(err.is_err(), "{err:?}");
+    assert_eq!(err.unwrap_err().to_string(), "a picture of the original would be left out");
+    assert!(compose(&s).quote.as_ref().is_some_and(|q| q.html.contains("https://pics.example/chart.png")));
+}
+
+/// Content-IDs that differ only in letter case are different parts: a picture already in the
+/// body must not credit the other part and hide a web picture that would be lost.
+#[test]
+fn opening_does_not_credit_a_cid_that_differs_only_in_case() {
+    let mut s = session();
+    let other = Attachment {
+        content_id: "Logo@thread.example".into(),
+        inline: true,
+        ..Attachment::new("Logo.png", "image/png", b"\x89PNG\r\n\x1a\n".to_vec())
+    };
+    let html = "<html><body><p>The chart</p><img src=\"cid:Logo@thread.example\"><img src=\"https://pics.example/chart.png\"></body></html>";
+    let id = thread(&mut s, html, vec![other]);
+    run(&mut s, "mail.forward", json!({"id": id}));
+    let err = s.run("compose.editQuote", &json!({"opening": true}));
+    assert!(err.is_err(), "{err:?}");
+    assert_eq!(err.unwrap_err().to_string(), "a picture of the original would be left out");
+    assert!(compose(&s).quote.as_ref().is_some_and(|q| q.html.contains("https://pics.example/chart.png")));
+}
+
+/// Opening a Plain Text forward would put pictures in the body, which Plain Text send leaves out.
+/// A reopened draft is clean, so the format check is what refuses it.
+#[test]
+fn opening_is_refused_on_a_plain_text_forward() {
+    let mut s = session();
+    let id = thread(&mut s, THREAD, Vec::new());
+    run(&mut s, "mail.forward", json!({"id": id}));
+    run(&mut s, "compose.set", json!({"to": "maya@lumen.example"}));
+    run(&mut s, "compose.formatPlain", json!({}));
+    let draft = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+    run(&mut s, "compose.close", json!({}));
+    run(&mut s, "mail.editDraft", json!({"id": draft}));
+    assert_eq!(compose(&s).format, crate::BodyFormat::Plain);
+    assert!(!compose(&s).dirty);
+    let err = s.run("compose.editQuote", &json!({"opening": true}));
+    assert!(err.is_err(), "{err:?}");
+    assert_eq!(err.unwrap_err().to_string(), "the message is plain text; switch it to HTML first");
+    assert!(compose(&s).quote.is_some());
+}
+
+/// A draft an agent started keeps that on the saved message, including when close saves it.
+/// Headless, the engine marks it: there is no window to do that afterwards.
+#[test]
+fn a_draft_an_agent_started_keeps_that_when_it_is_saved() {
+    let mut s = session();
+    let id = thread(&mut s, THREAD, Vec::new());
+    s.agent = Some(vec![crate::agent::Class::Send]);
+    run(&mut s, "mail.forward", json!({"id": id}));
+    s.agent = None;
+    assert!(compose(&s).agent_started);
+    run(&mut s, "compose.set", json!({"to": "maya@lumen.example"}));
+    run(&mut s, "compose.close", json!({}));
+    let draft = s.mailbox.messages.values().find(|m| m.draft && m.subject == "FW: Thread").map(|m| m.id).unwrap();
+    assert!(s.mailbox.message(draft).unwrap().agent_started);
+    run(&mut s, "mail.editDraft", json!({"id": draft}));
+    assert!(compose(&s).agent_started);
+    assert!(compose(&s).quote.is_some());
+}
+
+/// The CLI runs as the owner, with no agent allow list, and still marks a forward it starts.
+#[test]
+fn a_scripted_forward_keeps_that_when_it_is_saved() {
+    let mut s = session();
+    let id = thread(&mut s, THREAD, Vec::new());
+    s.scripted = true;
+    run(&mut s, "mail.forward", json!({"id": id}));
+    s.scripted = false;
+    assert!(compose(&s).agent_started);
+    run(&mut s, "compose.set", json!({"to": "maya@lumen.example"}));
+    run(&mut s, "compose.close", json!({}));
+    let draft = s.mailbox.messages.values().find(|m| m.draft && m.subject == "FW: Thread").map(|m| m.id).unwrap();
+    assert!(s.mailbox.message(draft).unwrap().agent_started);
+}
+
+/// Content-IDs `a&b` and the literal `a&amp;b` are different parts. The picture's `src` is
+/// written with the character reference, as HTML writes it: conversion and the retention
+/// check must read the same id, or a web picture can be lost.
+#[test]
+fn opening_does_not_credit_a_cid_whose_character_reference_was_not_decoded() {
+    let mut s = session();
+    let real = Attachment { content_id: "a&b".into(), inline: true, ..Attachment::new("real.png", "image/png", b"\x89PNG\r\n\x1a\n".to_vec()) };
+    let decoy = Attachment { content_id: "a&amp;b".into(), inline: true, ..Attachment::new("decoy.png", "image/png", b"\x89PNG\r\n\x1a\n".to_vec()) };
+    let html = "<html><body><p>The chart</p><img src=\"cid:a&amp;b\"><img src=\"https://pics.example/chart.png\"></body></html>";
+    let id = thread(&mut s, html, vec![real, decoy]);
+    run(&mut s, "mail.forward", json!({"id": id}));
+    let err = s.run("compose.editQuote", &json!({"opening": true}));
+    assert!(err.is_err(), "{err:?}");
+    assert_eq!(err.unwrap_err().to_string(), "a picture of the original would be left out");
+    assert!(compose(&s).quote.as_ref().is_some_and(|q| q.html.contains("https://pics.example/chart.png")));
+}
+
+/// File › Options › Mail: edit the original in a reply or forward. Off unless the owner turns it on.
+#[test]
+fn edit_original_option_defaults_off_and_can_be_toggled() {
+    let mut s = session();
+    let res = run(&mut s, "file.options", json!({}));
+    assert_eq!(res["editOriginal"], json!(false));
+    let res = run(&mut s, "file.options", json!({"editOriginal": true}));
+    assert_eq!(res["editOriginal"], json!(true));
+    let res = run(&mut s, "file.options", json!({"editOriginal": false}));
+    assert_eq!(res["editOriginal"], json!(false));
+}
+
 #[test]
 fn a_forward_s_picture_the_text_can_t_take_goes_as_an_ordinary_file() {
     let mut s = session();

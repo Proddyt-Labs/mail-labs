@@ -217,6 +217,10 @@ impl MailApp {
         }
         self.unconfirmed = true;
         self.hold_services();
+        // What its file says the servers said is nobody's word: they are asked first (#2804).
+        for a in &mut self.session.mailbox.accounts {
+            a.sign_in_waits.clear();
+        }
     }
 
     fn hold_services(&mut self) {

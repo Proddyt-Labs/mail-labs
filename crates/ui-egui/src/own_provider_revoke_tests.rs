@@ -155,6 +155,22 @@ fn only_an_imap_account_gives_a_refresh_token_back_to_an_own_provider() {
     }
 }
 
+#[test]
+fn what_the_host_is_handed_follows_the_settings() {
+    const GOOGLE: &str = "https://oauth2.googleapis.com/revoke";
+    for (token, revoke, expected) in
+        [("https://id.example.org/token", AUTHOR_REVOKE, 1), ("https://oauth2.googleapis.com/token", AUTHOR_REVOKE, 0), (GOOGLE, GOOGLE, 1)]
+    {
+        let mut a = MailApp::new(Session::at(Mailbox::with_local_account("", ""), NOW, 0), Services::default());
+        let revoked = recorder(&mut a);
+        let oauth = OAuth { token: token.into(), revoke: revoke.into(), ..own_provider() };
+        let gone = Account { id: 7001, kind: AccountKind::Imap, email: OWNER.into(), oauth: Some(oauth), ..Default::default() };
+        a.secret_cache.insert(MailApp::secret_key("refresh", &gone), FILE_REFRESH.into());
+        a.revoke_own_sign_in(&gone);
+        assert_eq!(revoked.lock().unwrap().len(), expected, "{token} {revoke}");
+    }
+}
+
 /// Who the entry under the old name belongs to: the owner's own account in their own mailbox takes
 /// it along; one with an own provider, or one in a mailbox from a file, leaves it. Forgetting
 /// everything still takes it, whichever mailbox is open.

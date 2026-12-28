@@ -1,0 +1,1 @@
+- When a message you send is queued, MailCraft says that it goes at the next Send/Receive. It said that sending from the phone wasn't available yet, though the message was sent ([#3372](https://github.com/UCSLabs/mailcraft/pull/3372)).

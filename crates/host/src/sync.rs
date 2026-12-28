@@ -9,7 +9,8 @@
 //!   ([`Taken`]), and ends the run when its answer is in.
 //!
 //! [`SendReceive::run_due`] is the two together, in the order a front end calls them every
-//! second or so. Only accounts kept in step through Microsoft Graph are run here for now
+//! second or so. Accounts kept in step through Microsoft Graph are run here, and those kept in
+//! step over IMAP and SMTP ([`crate::imap`]) with a password or an access token
 //! ([`Step::Unsupported`] says so for the others, which a front end runs its own way).
 //! Secrets come from the platform's credential store and from memory, are never logged and never
 //! appear in an error's text. Nothing of a message is logged.
@@ -24,7 +25,11 @@
 //! reported once by [`SendReceive::take_written_keys`], for the binding to note in its own index
 //! so that removing all data finds it. A first sign-in is the binding's (open
 //! [`Platform::open_sign_in_page`], exchange the code) and is handed in with
-//! [`SendReceive::adopt_tokens`].
+//! [`SendReceive::adopt_tokens`]; a password the owner typed, once the servers took it, with
+//! [`SendReceive::adopt_password`] (kept under [`mail_password_key`]`("password", account)`, the
+//! outgoing server's own under `("smtp", account)`, and held in memory with that name: one for
+//! another server or user than the account has now is let go of and asked for again). A password a
+//! server refuses is forgotten at once, here and in the store, and is never tried again by itself.
 //!
 //! Mail whose rules waited (for time to read it) may have them run as a run's answers are taken
 //! in: the messages a rule then marked for an alert are reported once by
@@ -37,12 +42,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
 use mailcraft_engine::Session;
-use mailcraft_engine::sync_driver::{ClientIds, MailRefusal, MailStart, Next, Waiting, plan_graph_mail};
-use mailcraft_model::sync::{GraphMailResult, SyncPhase, Tokens};
-use mailcraft_model::{AccountKind, Id, OAuth};
+use mailcraft_engine::sync_driver::{ClientIds, MailRefusal, MailStart, Next, SignInFor, Waiting, plan_graph_mail};
+use mailcraft_model::secret::Secret;
+use mailcraft_model::sync::{GraphMailResult, SyncPhase, SyncResult, Tokens};
+use mailcraft_model::{Account, AccountKind, Id, OAuth};
 
 use crate::graph::{GraphRequest, GraphResult};
-use crate::secrets::{SecretStore, secret_key};
+use crate::imap::{Credential, ImapAnswer, ImapJob, Verdict, sign_in_refused};
+use crate::secrets::{SecretError, SecretStore, mail_password_key, secret_key};
 use crate::{Host, Platform};
 
 /// What a call is told of its surroundings.
@@ -88,21 +95,30 @@ pub struct SendReceive {
     /// The accounts whose kept access token is known to cover Graph mail: only such a token is
     /// handed to a mail job as it is ([`Self::mail_access`]); any other is renewed first.
     mail_covered: HashSet<Id>,
+    /// The passwords of this session's IMAP accounts, and their outgoing servers' own, each with the
+    /// name it is kept under: it is for that server and user alone.
+    passwords: HashMap<Id, (String, Secret)>,
+    outgoing_passwords: HashMap<Id, (String, Secret)>,
+    /// Accounts whose password a server refused (`true`: the outgoing server its own): what the
+    /// credential store may still hold for them (it wouldn't let go of it) isn't read again in this
+    /// session.
+    refused: HashSet<(Id, bool)>,
     /// Set to stop the run under way at its next safe place.
     cancel: Arc<AtomicBool>,
     running: Option<Running>,
     /// The opening of the mailbox the state belongs to: another mailbox, another state.
     opening: Option<u64>,
     runner: Runner,
+    imap_runner: ImapRunner,
     /// Names of the credential-store entries written, not yet reported.
     written: Vec<String>,
     /// Messages a rule that waited for them marked for an alert as answers were taken in (the
     /// answers' `alerts`), not yet reported ([`Self::take_alerted`]); at most
     /// [`mailcraft_engine::arrivals::MOST`].
     alerted: Vec<Id>,
-    /// Only accounts kept in step through Graph, not shared, are started (a front end that can't
-    /// run the others). Off by default: every account with a server is a candidate.
-    graph_only: bool,
+    /// Only accounts run here are started (a front end that can't run the others): Microsoft's,
+    /// not shared, and those over IMAP. Off by default: every account with a server is a candidate.
+    own_kinds_only: bool,
     /// Accounts the owner said "not now" to (a new account's first download, with no room for
     /// it yet on a phone): nothing starts for them by itself until [`hold`](Self::hold) lets go.
     held: HashSet<Id>,
@@ -113,13 +129,17 @@ impl Default for SendReceive {
         SendReceive {
             tokens: HashMap::new(),
             mail_covered: HashSet::new(),
+            passwords: HashMap::new(),
+            outgoing_passwords: HashMap::new(),
+            refused: HashSet::new(),
             cancel: Arc::default(),
             running: None,
             opening: None,
             runner: real_runner(),
+            imap_runner: real_imap_runner(),
             written: Vec::new(),
             alerted: Vec::new(),
-            graph_only: false,
+            own_kinds_only: false,
             held: HashSet::new(),
         }
     }
@@ -136,8 +156,7 @@ struct Running {
     account: Id,
     quiet: bool,
     opening: u64,
-    pieces: Receiver<GraphMailResult>,
-    answer: Receiver<GraphResult>,
+    leg: Leg,
     /// What waited to go once its first piece was in: more than that was made here since (the
     /// run look calls the run off).
     baseline: Option<usize>,
@@ -147,8 +166,48 @@ struct Running {
     stopped: bool,
     /// Lines for the owner's log from the pieces taken so far.
     errors: Vec<String>,
+    /// What waited to go when the run was planned: what waits at its end and isn't here was done
+    /// while it ran.
+    had: HashSet<String>,
     /// The run reads every folder (its plan's full sweep).
     full: bool,
+    /// It only sends, or tells the server what changed here: it brings no mail.
+    only_sends: bool,
+}
+
+/// Where a run's answer comes from.
+enum Leg {
+    Graph { pieces: Receiver<GraphMailResult>, answer: Receiver<GraphResult> },
+    Imap(Box<ImapLeg>),
+}
+
+/// An IMAP run under way, and what it said so far.
+struct ImapLeg {
+    pieces: Receiver<SyncResult>,
+    answer: Receiver<ImapAnswer>,
+    /// The account as the run was started for it: one the owner changed since signs in otherwise,
+    /// and what the run says of the password isn't about that.
+    started: Account,
+    /// The passwords the run went with (none for a token).
+    incoming: Option<Secret>,
+    outgoing: Option<Secret>,
+    totals: mailcraft_engine::cmd::account::SyncTotals,
+    /// A piece said that the sign-in was refused.
+    refused: bool,
+    /// The last piece is in.
+    last: bool,
+}
+
+/// What [`SendReceive::adopt_password`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordKept {
+    /// Kept for the session, and in the credential store when the owner lets it be.
+    Kept,
+    /// The credential store wouldn't keep it: it is kept nowhere.
+    NotStored,
+    /// Not kept: the account is gone or signs in otherwise, the password is empty, or the mailbox
+    /// is unconfirmed or its data removed.
+    Refused,
 }
 
 /// What [`SendReceive::adopt_tokens`] did.
@@ -173,7 +232,8 @@ pub enum Left {
     Refused,
     /// The messages about to go could not be marked on disk first: nothing was sent.
     NotSaved,
-    /// The owner held the account back ([`SendReceive::hold`]) after its round was queued.
+    /// The owner held the account back ([`SendReceive::hold`]) after its round was queued, or its
+    /// server turned the sign-in away since and nobody asked for the run.
     Held,
 }
 
@@ -189,6 +249,8 @@ pub enum Step {
     /// The owner has to sign in for `account` (a run somebody asked for has no sign-in): the
     /// binding opens the provider's page ([`Platform::open_sign_in_page`]).
     SignIn { account: Id, oauth: Box<OAuth>, address: String },
+    /// The owner has to type `account`'s password (a run somebody asked for has none).
+    Password { account: Id },
     /// The account was left out of the round.
     LeftOut { account: Id, why: Left },
     /// The account is kept in step another way, which the front end runs.
@@ -209,6 +271,9 @@ pub enum Taken {
     /// The run is over and the owner has to sign in again (`consent`: Microsoft wants the owner's
     /// say-so first). `errors` are what else the run had to say, as [`Taken::Done`]'s.
     SignInAgain { account: Id, consent: bool, errors: Vec<String> },
+    /// The run is over and a server refused the account's password, which is forgotten: the owner
+    /// has to type it again. `errors` as [`Taken::Done`]'s.
+    PasswordRefused { account: Id, errors: Vec<String> },
     /// The tokens were somebody else's: the run is over and they were not kept.
     WrongPerson { account: Id },
 }
@@ -224,11 +289,18 @@ impl SendReceive {
         SendReceive { runner: Arc::new(runner), ..Self::default() }
     }
 
-    /// Start only non-shared Microsoft (Graph) accounts, in rounds the clock starts as in those
-    /// the owner asks for. The desktop leaves this off.
+    /// The same state, with its IMAP runs done as `runner` says (the tests').
     #[must_use]
-    pub fn graph_only(mut self) -> Self {
-        self.graph_only = true;
+    pub fn with_imap_runner(mut self, runner: impl Fn(ImapJob) -> ImapAnswer + Send + Sync + 'static) -> Self {
+        self.imap_runner = Arc::new(runner);
+        self
+    }
+
+    /// Start only accounts that are run here (Microsoft's own, not shared, and those over IMAP),
+    /// in rounds the clock starts as in those the owner asks for. The desktop leaves this off.
+    #[must_use]
+    pub fn own_kinds_only(mut self) -> Self {
+        self.own_kinds_only = true;
         self
     }
 
@@ -251,11 +323,10 @@ impl SendReceive {
         self.held.contains(&account)
     }
 
-    /// Whether a round may include `account` (always, unless [`graph_only`](Self::graph_only) or
-    /// it is [held](Self::hold)).
+    /// Whether a round may include `account` (always, unless
+    /// [`own_kinds_only`](Self::own_kinds_only) or it is [held](Self::hold)).
     pub fn eligible(&self, session: &Session, account: Id) -> bool {
-        !self.held.contains(&account)
-            && (!self.graph_only || session.mailbox.account(account).is_some_and(|a| a.kind == AccountKind::Microsoft && !a.is_shared()))
+        !self.held.contains(&account) && (!self.own_kinds_only || session.mailbox.account(account).is_some_and(|a| own_microsoft(a) || over_imap(a)))
     }
 
     /// The accounts with a server that a round may include.
@@ -271,6 +342,12 @@ impl SendReceive {
     /// The account whose run is under way, if one is.
     pub fn running_account(&self) -> Option<Id> {
         self.running.as_ref().map(|r| r.account)
+    }
+
+    /// The account whose run is under way and brings its mail: not one that only sends or tells the
+    /// server what changed here.
+    pub fn bringing_account(&self) -> Option<Id> {
+        self.running.as_ref().filter(|r| !r.only_sends).map(|r| r.account)
     }
 
     /// Whether the run under way reads every folder (a full sweep), as its plan said; false when
@@ -303,7 +380,24 @@ impl SendReceive {
     pub fn forget(&mut self) {
         self.tokens.clear();
         self.mail_covered.clear();
+        self.passwords.clear();
+        self.outgoing_passwords.clear();
+        self.refused.clear();
         self.drop_run();
+    }
+
+    /// Forget one account's sign-in (it was removed). Its run, when it is the one under way, is
+    /// called off and let go of, so that nothing it brings is taken in and no secret is kept again.
+    pub fn forget_account(&mut self, account: Id) {
+        self.tokens.remove(&account);
+        self.mail_covered.remove(&account);
+        self.passwords.remove(&account);
+        self.outgoing_passwords.remove(&account);
+        self.refused.retain(|(a, _)| *a != account);
+        self.held.remove(&account);
+        if self.running_account() == Some(account) {
+            self.drop_run();
+        }
     }
 
     /// Another mailbox, another state: what was kept for the one before is let go of.
@@ -411,13 +505,145 @@ impl SendReceive {
         }
     }
 
-    /// Start a round for `accounts` now, the owner having asked for it. Refused (false) while
-    /// Work Offline is on or the mailbox is unconfirmed or its data removed.
-    pub fn start_round(&mut self, session: &mut Session, ctx: &Context, accounts: &[Id]) -> bool {
+    /// Take in the password of an IMAP account that its servers took (and the outgoing server's
+    /// own, for an account that has one): kept for the session, and in the credential store when
+    /// the owner lets it be. One the store refuses is kept nowhere: the owner is told, rather than
+    /// asked for it again at the next start.
+    pub fn adopt_password(&mut self, session: &mut Session, ctx: &Context, account: Id, incoming: Secret, outgoing: Option<Secret>) -> PasswordKept {
+        self.follow_opening(session);
+        let Some(a) = session.mailbox.account(account).filter(|a| over_imap(a) && a.oauth.is_none()) else { return PasswordKept::Refused };
+        if ctx.held() || incoming.is_empty() {
+            return PasswordKept::Refused;
+        }
+        let outgoing = outgoing.filter(|p| a.outgoing_own_sign_in && !p.is_empty());
+        let mut all = vec![(false, mail_password_key("password", a), incoming)];
+        all.extend(outgoing.map(|outgoing| (true, mail_password_key("smtp", a), outgoing)));
+        if ctx.remember
+            && let Some(store) = ctx.secrets
+        {
+            let before: Vec<_> = all.iter().map(|(_, key, _)| store.read(key)).collect();
+            if !all.iter().all(|(_, key, password)| self.store(ctx, key, password, true)) {
+                // What it had before is worth more than nothing: it is there as it was.
+                for ((_, key, _), before) in all.iter().zip(before) {
+                    put_back(store, key, before);
+                }
+                return PasswordKept::NotStored;
+            }
+        }
+        for (outgoing, key, password) in all {
+            self.refused.remove(&(account, outgoing));
+            let held = if outgoing { &mut self.outgoing_passwords } else { &mut self.passwords };
+            held.insert(account, (key, password));
+            session.password_typed(account, outgoing);
+        }
+        PasswordKept::Kept
+    }
+
+    /// A server refused `used`, the password a job of `account` for `by` signed in with
+    /// ([`imap_access`](Self::imap_access)): it is forgotten, here and in the credential store,
+    /// unless the owner typed one since the job began (the same one again, too, which the servers
+    /// took later than this one's no). Whether it was.
+    pub fn password_refused(&mut self, session: &Session, ctx: &Context, account: Id, by: SignInFor, used: &Secret) -> bool {
+        self.forget_refused(session, ctx, account, by, false, used)
+    }
+
+    /// [`password_refused`](Self::password_refused), or the `outgoing` server's own.
+    fn forget_refused(&mut self, session: &Session, ctx: &Context, account: Id, by: SignInFor, outgoing: bool, used: &Secret) -> bool {
+        let Some(a) = session.mailbox.account(account).filter(|a| over_imap(a) && a.oauth.is_none()) else { return false };
+        let kind = if outgoing { "smtp" } else { "password" };
+        if !session.still_so(account, by, outgoing) || self.password_for(ctx, a, kind).as_ref() != Some(used) {
+            return false;
+        }
+        let held = if outgoing { &mut self.outgoing_passwords } else { &mut self.passwords };
+        held.remove(&account);
+        self.refused.insert((account, outgoing));
+        if let Some(store) = ctx.secrets {
+            store.delete(&mail_password_key(kind, a));
+        }
+        true
+    }
+
+    /// A password of `a`'s (`kind`: `password`, or `smtp` for the outgoing server's own): this
+    /// session's, else the credential store's (only when the owner lets it be remembered); either
+    /// only while it is for the server and the user the account has now.
+    fn password_for(&self, ctx: &Context, a: &Account, kind: &str) -> Option<Secret> {
+        if ctx.held() {
+            return None;
+        }
+        let (outgoing, key) = (kind == "smtp", mail_password_key(kind, a));
+        let held = if outgoing { &self.outgoing_passwords } else { &self.passwords };
+        if let Some((_, password)) = held.get(&a.id).filter(|(of, _)| *of == key) {
+            return Some(password.clone());
+        }
+        if !ctx.remember || self.refused.contains(&(a.id, outgoing)) {
+            return None;
+        }
+        ctx.secrets?.get(&key).filter(|p| !p.is_empty()).map(Secret::from)
+    }
+
+    /// Let go of the session's passwords that are for a server or a user no account has any more,
+    /// here and in the credential store.
+    fn drop_moved(&mut self, session: &Session, ctx: &Context) {
+        if ctx.held() || (self.passwords.is_empty() && self.outgoing_passwords.is_empty()) {
+            return;
+        }
+        let names: HashSet<String> =
+            session.mailbox.accounts.iter().flat_map(|a| ["password", "smtp"].map(|kind| mail_password_key(kind, a))).collect();
+        for held in [&mut self.passwords, &mut self.outgoing_passwords] {
+            held.retain(|_, (key, _)| {
+                let stays = names.contains(key);
+                if !stays && let Some(store) = ctx.secrets {
+                    store.delete(key);
+                }
+                stays
+            });
+        }
+    }
+
+    /// Whether this session holds the password of `a`, for the server and the user it has now.
+    pub fn holds_password(&self, a: &Account) -> bool {
+        self.passwords.get(&a.id).is_some_and(|(key, _)| *key == mail_password_key("password", a))
+    }
+
+    /// What a job of an IMAP account signs in with: its password, or its provider's access token
+    /// (one of this session that is good for the whole of a run, else the refresh token to renew
+    /// it from, on the job's thread). `None` when there is nothing to sign in with, the account
+    /// isn't one a round may include, its server turned the sign-in away lately and may not be asked
+    /// for `by` yet, Work Offline is on, or the mailbox is unconfirmed or its data removed.
+    pub fn imap_access(&mut self, session: &Session, ctx: &Context, account: Id, by: SignInFor) -> Option<Credential> {
+        self.follow_opening(session);
+        self.drop_moved(session, ctx);
+        if session.prefs.offline || ctx.held() || !self.eligible(session, account) {
+            return None;
+        }
+        self.imap_credential(session, ctx, account, by)
+    }
+
+    /// The one place a password is taken out to sign in to a mail server with: nothing for one that
+    /// may not be shown it now ([`Session::may_sign_in`], #2804).
+    fn imap_credential(&self, session: &Session, ctx: &Context, account: Id, by: SignInFor) -> Option<Credential> {
+        let a = session.mailbox.account(account).filter(|a| over_imap(a) && session.may_sign_in(account, by))?;
+        let Some(oauth) = a.oauth.clone() else {
+            let outgoing = if a.outgoing_own_sign_in { self.password_for(ctx, a, "smtp") } else { None };
+            return Some(Credential::Password { incoming: self.password_for(ctx, a, "password")?, outgoing });
+        };
+        // (Good for ten minutes yet, as the desktop has it: a server may end the session the moment
+        // its token runs out.)
+        if let Some(kept) = self.tokens.get(&account).filter(|t| t.fresh_for(ctx.now_s, 600) && self.mail_covered.contains(&account)) {
+            return Some(Credential::Token(crate::fetch::Access::Held(kept.access.to_string())));
+        }
+        let refresh = self.refresh_for(session, ctx, account)?;
+        let oauth = Box::new(mailcraft_engine::sync_driver::effective_oauth(oauth, &ctx.ids));
+        Some(Credential::Token(crate::fetch::Access::Renew { oauth, refresh }))
+    }
+
+    /// Start a round for `accounts` now, the owner having asked for it, or nobody (`quiet`). Refused
+    /// (false) while Work Offline is on or the mailbox is unconfirmed or its data removed.
+    pub fn start_round(&mut self, session: &mut Session, ctx: &Context, accounts: &[Id], quiet: bool) -> bool {
         if session.prefs.offline || ctx.held() {
             return false;
         }
-        session.driver.round.begin_round(accounts, false);
+        session.driver.round.begin_round(accounts, quiet);
         session.sync_progress.begin(accounts);
         true
     }
@@ -426,6 +652,7 @@ impl SendReceive {
     /// here that wait to go, and then the next account in line, one at a time.
     pub fn what_to_run(&mut self, host: &Host, session: &mut Session, ctx: &Context) -> Step {
         self.follow_opening(session);
+        self.drop_moved(session, ctx);
         if self.running.is_some() {
             return Step::Waiting;
         }
@@ -452,8 +679,7 @@ impl SendReceive {
             if !session.driver.round.round_due(auto, ctx.minutes, ctx.now_ms) {
                 return Step::Idle;
             }
-            let round = self.round_accounts(session);
-            session.driver.round.begin_auto_round(&round, ctx.now_ms);
+            let round = session.begin_auto_round(self.round_accounts(session), ctx.now_ms);
             if round.is_empty() {
                 return Step::Idle;
             }
@@ -473,7 +699,10 @@ impl SendReceive {
     /// Whether `account`'s run can go ahead with nobody asked anything: its sign-in is at hand.
     fn can_start_quietly(&self, session: &Session, ctx: &Context, account: Id) -> bool {
         let Some(a) = session.mailbox.account(account) else { return false };
-        a.kind == AccountKind::Microsoft && !a.is_shared() && self.refresh_for(session, ctx, account).is_some()
+        if over_imap(a) {
+            return session.quiet_run(account).is_some_and(|by| self.imap_credential(session, ctx, account, by).is_some());
+        }
+        own_microsoft(a) && self.refresh_for(session, ctx, account).is_some()
     }
 
     /// The account's refresh token: this session's, else the credential store's (only when the
@@ -505,7 +734,7 @@ impl SendReceive {
         if session.prefs.offline || ctx.held() || !self.eligible(session, account) {
             return None;
         }
-        let a = session.mailbox.account(account).filter(|a| a.kind == AccountKind::Microsoft && !a.is_shared())?;
+        let a = session.mailbox.account(account).filter(|a| own_microsoft(a))?;
         if let Some(kept) = self.tokens.get(&account).filter(|t| t.fresh(ctx.now_s) && self.mail_covered.contains(&account)) {
             return Some(crate::fetch::Access::Held(kept.access.to_string()));
         }
@@ -524,9 +753,12 @@ impl SendReceive {
             session.sync_progress.leave_out(account);
             return Step::LeftOut { account, why: Left::Gone };
         };
+        if over_imap(a) {
+            return self.start_imap(host, session, ctx, account, quiet);
+        }
         // (A shared mailbox is read with its owner's sign-in, and is the window's for now.)
         // The front end runs it (and says so in Send/Receive Progress, or leaves it out there).
-        if a.kind != AccountKind::Microsoft || a.is_shared() {
+        if !own_microsoft(a) {
             return Step::Unsupported { account, kind: a.kind };
         }
         // A message an earlier run handed over, whose answer never came back, may have gone: it
@@ -561,15 +793,10 @@ impl SendReceive {
         // What it sends is marked so, on disk, before it leaves (AU3-26).
         let going: Vec<Id> = plan.mail.sends.iter().map(|up| up.message).collect();
         let full = plan.mail.full;
-        if let Some(rev) = session.send_marking(account, &going)
-            && let Some(persist) = ctx.persist
-            && let Err(e) = persist(session, rev)
-        {
-            log::warn!("send/receive: the mailbox couldn't be saved before sending; nothing is sent: {e}");
-            session.sending_answered(account);
-            session.sync_progress.leave_out(account);
+        if !mark_going(session, ctx, account, &going) {
             return Step::LeftOut { account, why: Left::NotSaved };
         }
+        let had = mailcraft_engine::cmd::account::waiting_changes(session, account);
         let (pieces_tx, pieces) = sync_channel(8);
         // A flag of this run's own: an earlier job that is still winding down can't call it off.
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -603,13 +830,103 @@ impl SendReceive {
             account,
             quiet,
             opening: session.openings(),
-            pieces,
-            answer,
+            leg: Leg::Graph { pieces, answer },
             baseline: None,
             called_off: false,
             stopped: false,
             errors: Vec::new(),
+            had,
             full,
+            only_sends: false,
+        });
+        Step::Started { account }
+    }
+
+    /// [`start`](Self::start) for an account kept in step over IMAP and SMTP (#2804): with its
+    /// password, or its provider's access token.
+    fn start_imap(&mut self, host: &Host, session: &mut Session, ctx: &Context, account: Id, quiet: bool) -> Step {
+        // (As for a Graph run: what may have gone is never sent again by itself, AU3-26.)
+        let _ = session.send_hold_unanswered(account);
+        let left_out = |session: &mut Session, why| {
+            session.sync_progress.leave_out(account);
+            Step::LeftOut { account, why }
+        };
+        let by = match session.quiet_run(account) {
+            _ if !quiet => SignInFor::Owner,
+            Some(by) => by,
+            // (A round it was put in line for before its server turned the sign-in away.)
+            None => return left_out(session, Left::Held),
+        };
+        let Some(credential) = self.imap_credential(session, ctx, account, by) else {
+            if quiet {
+                return left_out(session, Left::NoSignIn);
+            }
+            session.sync_progress.leave_out(account);
+            let Some(a) = session.mailbox.account(account) else { return Step::LeftOut { account, why: Left::Gone } };
+            return match a.oauth.clone() {
+                Some(oauth) => Step::SignIn {
+                    account,
+                    oauth: Box::new(mailcraft_engine::sync_driver::effective_oauth(oauth, &ctx.ids)),
+                    address: a.email.clone(),
+                },
+                None => Step::Password { account },
+            };
+        };
+        let mut request = match session.run_request(account, by) {
+            Ok(request) => request,
+            Err(e) => {
+                log::warn!("send/receive: the run couldn't be planned: {e}");
+                return left_out(session, Left::Refused);
+            }
+        };
+        let (incoming, outgoing) = match &credential {
+            Credential::Password { incoming, outgoing } => (Some(incoming.clone()), outgoing.clone()),
+            Credential::Token(_) => (None, None),
+        };
+        // An outgoing server whose own password isn't here: the mail comes in, and what waits to
+        // go waits (#1089).
+        // lean: a host with no window has no question for that password yet; its Outbox says it waits.
+        if request.account.outgoing_own_sign_in && request.account.oauth.is_none() && outgoing.is_none() {
+            request.outbox.clear();
+        }
+        // A run that only tells the server what changed here, when that is all it was started for.
+        request.push_only = session.driver.round.push_only_next.remove(&account) && quiet && request.outbox.is_empty();
+        let only_sends = request.push_only || request.send_only;
+        let going: Vec<Id> = request.outbox.iter().map(|m| m.id).collect();
+        if !mark_going(session, ctx, account, &going) {
+            return Step::LeftOut { account, why: Left::NotSaved };
+        }
+        let had = mailcraft_engine::cmd::account::waiting_changes(session, account);
+        let (pieces_tx, pieces) = sync_channel(8);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        session.driver.fetch.resume();
+        let leg = ImapLeg {
+            pieces,
+            answer: {
+                let job = ImapJob { request: request.clone(), credential, pieces: pieces_tx, cancel: self.cancel.clone() };
+                let runner = self.imap_runner.clone();
+                host.run_job("send-receive", move |_platform: &dyn Platform| runner(job), || {})
+            },
+            started: request.account,
+            incoming,
+            outgoing,
+            totals: Default::default(),
+            refused: false,
+            last: false,
+        };
+        session.sync_progress.phase(account, SyncPhase::Sending);
+        self.running = Some(Running {
+            account,
+            quiet,
+            opening: session.openings(),
+            leg: Leg::Imap(Box::new(leg)),
+            baseline: None,
+            called_off: false,
+            stopped: false,
+            errors: Vec::new(),
+            had,
+            full: false,
+            only_sends,
         });
         Step::Started { account }
     }
@@ -624,11 +941,12 @@ impl SendReceive {
             self.drop_run();
             return Taken::Nothing;
         }
+        let Leg::Graph { pieces, .. } = &running.leg else { return self.take_imap(session, ctx) };
         let mut piece_taken = false;
         let mut over = false;
         // A few a call: each one changes the lists, and the caller should stay quick.
         for _ in 0..4 {
-            match running.pieces.try_recv() {
+            match pieces.try_recv() {
                 Ok(piece) => {
                     piece_taken = true;
                     // New mail may be waiting to be fetched whole: the background looks again.
@@ -663,23 +981,14 @@ impl SendReceive {
         if piece_taken && running.baseline.is_none() {
             running.baseline = Some(mailcraft_engine::sync_driver::waiting_to_go(session, account));
         }
-        // Something the owner did waits while a long run is still bringing mail down: the run is
-        // called off, which loses nothing, and the next one tells the server first.
-        if !over
-            && !running.called_off
-            && !running.stopped
-            && let Some(baseline) = running.baseline
-            && session.driver.auto_sync()
-            && session.driver.round.run_look_due(true, ctx.now_ms)
-            && mailcraft_engine::sync_driver::waiting_to_go_looked(session, account) > baseline
-        {
+        if !over && call_off_for_owner(running, session, ctx) {
             self.cancel.store(true, Ordering::Relaxed);
-            running.called_off = true;
         }
         if !over {
             return if piece_taken { Taken::Piece } else { Taken::Pending };
         }
-        let (mut result, answered) = match running.answer.try_recv() {
+        let Leg::Graph { answer, .. } = &running.leg else { return Taken::Nothing };
+        let (mut result, answered) = match answer.try_recv() {
             Ok(r) => (r, true),
             Err(TryRecvError::Empty) => return Taken::Pending,
             Err(TryRecvError::Disconnected) => {
@@ -687,13 +996,148 @@ impl SendReceive {
                 (GraphResult { account, ..Default::default() }, false)
             }
         };
-        let (errors, called_off) = (std::mem::take(&mut running.errors), running.called_off);
+        let (errors, called_off, had) = (std::mem::take(&mut running.errors), running.called_off, std::mem::take(&mut running.had));
         self.running = None;
         // Called off so that what the owner did could go out: it goes on at once, as it was.
         if called_off {
             session.driver.round.put_back(account, quiet);
         }
-        self.finish(session, ctx, account, answered, &mut result, errors)
+        self.finish(session, ctx, account, answered, &had, &mut result, errors)
+    }
+
+    /// [`take_result`](Self::take_result) for a run over IMAP: the pieces that wait, taken in
+    /// together, and once the last is in, what the run says of the sign-in it went with.
+    fn take_imap(&mut self, session: &mut Session, ctx: &Context) -> Taken {
+        let Some(Running { account, leg: Leg::Imap(leg), .. }) = self.running.as_mut() else { return Taken::Nothing };
+        let account = *account;
+        let mut pieces = Vec::new();
+        let mut gone = false;
+        while !leg.last && pieces.len() < IMAP_PIECES {
+            match leg.pieces.try_recv() {
+                Ok(piece) => {
+                    leg.refused |= sign_in_refused(&piece);
+                    leg.last = !piece.partial;
+                    pieces.push(piece);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    gone = true;
+                    break;
+                }
+            }
+        }
+        let over = leg.last || gone;
+        let downloading = pieces.iter().any(|piece| !piece.folders.is_empty());
+        let piece_taken = !pieces.is_empty();
+        let mut errors = Vec::new();
+        if piece_taken {
+            errors.extend(pieces.iter().flat_map(|piece| piece.problems()).map(|said| said.in_lang(session.interface_language)));
+            if downloading {
+                // New mail may be waiting to be fetched whole: the background looks again.
+                session.driver.fetch.wake();
+            }
+            match mailcraft_engine::cmd::account::apply_sync_parts(session, &mut leg.totals, pieces) {
+                Ok(answer) => {
+                    note_alerted(&mut self.alerted, mailcraft_engine::arrivals::alerts_in(&answer));
+                    let said = answer["said"].as_array().into_iter().flatten().filter_map(|line| line.as_str());
+                    errors.extend(said.map(str::to_string));
+                }
+                Err(e) => {
+                    errors.push(e.to_string());
+                    session.driver.sending.doubted();
+                }
+            }
+        }
+        let Some(running) = self.running.as_mut() else { return Taken::Nothing };
+        running.errors.append(&mut errors);
+        // Once it brings mail down, the run has told the server what there was to tell: what waits
+        // beyond what waits at this moment was done here since.
+        if downloading && running.baseline.is_none() {
+            running.baseline = Some(mailcraft_engine::sync_driver::waiting_to_go(session, account));
+        }
+        if !over {
+            if call_off_for_owner(running, session, ctx) {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            return if piece_taken { Taken::Piece } else { Taken::Pending };
+        }
+        let Leg::Imap(leg) = &running.leg else { return Taken::Nothing };
+        // (The last piece is handed over a moment before the job's own answer.)
+        let answer = match leg.answer.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(TryRecvError::Empty) => return Taken::Pending,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let Some(Running { quiet, called_off, had, mut errors, leg: Leg::Imap(leg), .. }) = self.running.take() else { return Taken::Nothing };
+        if called_off {
+            session.driver.round.put_back(account, quiet);
+        }
+        self.finish_imap(session, ctx, account, *leg, answer, &had, &mut errors)
+    }
+
+    /// An IMAP run is over: what became of its sign-in, and the end of the run.
+    fn finish_imap(
+        &mut self,
+        session: &mut Session,
+        ctx: &Context,
+        account: Id,
+        leg: ImapLeg,
+        answer: Option<ImapAnswer>,
+        had: &HashSet<String>,
+        errors: &mut Vec<String>,
+    ) -> Taken {
+        let errors = std::mem::take(errors);
+        let answered = answer.is_some();
+        let renewal = answer.unwrap_or_default().renewal;
+        if leg.last {
+            // What it sent is filed, and what it didn't is known not to have gone (AU3-26).
+            session.send_run_answered(account);
+        } else if answered {
+            // The job ended before it asked a server anything (no token): nothing went.
+            session.sending_answered(account);
+        } else {
+            log::warn!("send/receive: the job ended without an answer (its thread ended early)");
+        }
+        if !leg.last {
+            session.end_run_unfinished(account);
+        }
+        session.sync_progress.end(account, !leg.last);
+        note_left(session, ctx, account, had);
+        let mut errors = errors;
+        errors.extend(renewal.error);
+        if let Some(tokens) = renewal.tokens
+            && self.adopt_tokens(session, ctx, account, tokens) == Adopted::WrongPerson
+        {
+            return Taken::WrongPerson { account };
+        }
+        if renewal.sign_in_refused || renewal.consent_needed {
+            return Taken::SignInAgain { account, consent: renewal.consent_needed, errors };
+        }
+        // What the run says of its sign-in is about the account as it was then.
+        let Some(a) = session.mailbox.account(account).filter(|a| crate::job_sign_in::same_sign_in_identity(&leg.started, a)).cloned() else {
+            return Taken::Done { account, errors };
+        };
+        let verdict = Verdict::of(leg.refused, &leg.totals, a.outgoing_own_sign_in);
+        if verdict.forget_outgoing
+            && let Some(used) = &leg.outgoing
+        {
+            self.forget_refused(session, ctx, account, SignInFor::Round, true, used);
+        }
+        if !verdict.forget {
+            return Taken::Done { account, errors };
+        }
+        if a.oauth.is_some() {
+            // (The refresh token stays: the next run renews the access token.)
+            if let Some(tokens) = self.tokens.get_mut(&account) {
+                tokens.access = Default::default();
+            }
+            return Taken::Done { account, errors };
+        }
+        // The owner may have typed another while the run was under way: that one stays.
+        match leg.incoming {
+            Some(used) if self.password_refused(session, ctx, account, SignInFor::Round, &used) => Taken::PasswordRefused { account, errors },
+            _ => Taken::Done { account, errors },
+        }
     }
 
     /// The run's answer is in: tokens, what was sent, what was held, and the end of the run.
@@ -704,6 +1148,7 @@ impl SendReceive {
         ctx: &Context,
         account: Id,
         answered: bool,
+        had: &HashSet<String>,
         result: &mut GraphResult,
         mut errors: Vec<String>,
     ) -> Taken {
@@ -750,9 +1195,7 @@ impl SendReceive {
             }
         }
         session.sync_progress.end(account, false);
-        // What still waits after this run doesn't start another every few seconds.
-        let waiting = mailcraft_engine::sync_driver::waiting_to_go(session, account);
-        session.driver.round.note_pushed(account, waiting, ctx.now_ms);
+        note_left(session, ctx, account, had);
         if wrong_person {
             return Taken::WrongPerson { account };
         }
@@ -785,25 +1228,37 @@ impl SendReceive {
 
     /// Keep the account's newest refresh token in the credential store, when the owner lets it be.
     fn remember(&mut self, session: &Session, ctx: &Context, account: Id, refresh: &str) {
-        let (Some(store), Some(a)) = (ctx.secrets, session.mailbox.account(account)) else { return };
-        if !ctx.remember || ctx.held() || refresh.is_empty() {
+        let Some(a) = session.mailbox.account(account) else { return };
+        if ctx.secrets.is_none() || !ctx.remember || ctx.held() || refresh.is_empty() {
             return;
         }
-        let key = secret_key("refresh", a);
+        self.store(ctx, &secret_key("refresh", a), refresh, false);
+    }
+
+    /// Write a secret to the credential store, and note its key; whether it is there. What a write that
+    /// failed left there is deleted, unless the caller puts back what was there before (`puts_back`).
+    fn store(&mut self, ctx: &Context, key: &str, secret: &str, puts_back: bool) -> bool {
+        let Some(store) = ctx.secrets else { return false };
+        let key = key.to_string();
         // Every entry written must be reportable for the data-removal contract: with the list full
         // and this key not in it, nothing is written (the token stays in memory for the session).
         if self.written.len() >= 1000 && !self.written.contains(&key) {
             log::warn!("couldn't keep a sign-in in the operating system's credential store: too many entries are waiting to be reported");
-            return;
+            return false;
         }
-        if store.set(&key, refresh).is_err() {
+        if store.set(&key, secret).is_err() {
             // A store error can echo its input; never put it in diagnostics. A partial write must
             // not leave a credential that appears successfully saved.
             log::warn!("couldn't keep a sign-in in the operating system's credential store");
-            store.delete(&key);
-        } else if !self.written.contains(&key) {
+            if !puts_back {
+                store.delete(&key);
+            }
+            return false;
+        }
+        if !self.written.contains(&key) {
             self.written.push(key);
         }
+        true
     }
 
     /// [`what_to_run`](Self::what_to_run) and [`take_result`](Self::take_result) in the order a
@@ -816,6 +1271,89 @@ impl SendReceive {
         }
         (taken, self.what_to_run(host, session, ctx))
     }
+}
+
+/// Most pieces of an IMAP run taken in at a call: each call reads the account once, and the caller
+/// should stay quick.
+const IMAP_PIECES: usize = 16;
+
+/// A Microsoft account of its own (a shared mailbox is read with its owner's sign-in).
+fn own_microsoft(a: &Account) -> bool {
+    a.kind == AccountKind::Microsoft && !a.is_shared()
+}
+
+/// An account kept in step over IMAP and SMTP that signs in by itself (one of GNOME Online
+/// Accounts' has its secrets there).
+fn over_imap(a: &Account) -> bool {
+    a.kind == AccountKind::Imap && a.goa.is_none()
+}
+
+/// The store wouldn't keep a new password under `key`: what it had there `before` stays, and nothing
+/// does where it had nothing. (One that couldn't be read is left as it is.)
+fn put_back(store: &dyn SecretStore, key: &str, before: Result<Option<String>, SecretError>) {
+    match (before, store.read(key)) {
+        (Ok(Some(before)), Ok(now)) if now.as_ref() != Some(&before) => {
+            if store.set(key, &before).is_err() && now.is_some() {
+                store.delete(key);
+            }
+        }
+        (Ok(None), _) => store.delete(key),
+        // (A store that can't be read now may well have the one before still.)
+        (Ok(Some(_)) | Err(_), _) => {}
+    }
+}
+
+/// Mark the messages about to go as handed over, on disk, before any leaves (AU3-26). False when
+/// the mailbox couldn't be saved: nothing may be sent, and the account is left out of the round.
+fn mark_going(session: &mut Session, ctx: &Context, account: Id, going: &[Id]) -> bool {
+    if let Some(rev) = session.send_marking(account, going)
+        && let Some(persist) = ctx.persist
+        && let Err(e) = persist(session, rev)
+    {
+        log::warn!("send/receive: the mailbox couldn't be saved before sending; nothing is sent: {e}");
+        session.sending_answered(account);
+        session.sync_progress.leave_out(account);
+        // (Not tried again at every look: each would write the whole mailbox.)
+        let waiting = mailcraft_engine::sync_driver::waiting_to_go(session, account);
+        session.driver.round.note_pushed(account, waiting, ctx.now_ms);
+        return false;
+    }
+    true
+}
+
+/// Note what of `account` still waits as its run ends. What waited already when the run was planned
+/// (`had`) is what the server won't have, or can't take now: it doesn't start a run every few
+/// seconds. Anything else was done while it ran, and goes with one at the next look.
+fn note_left(session: &mut Session, ctx: &Context, account: Id, had: &HashSet<String>) {
+    let waiting = mailcraft_engine::sync_driver::waiting_to_go(session, account);
+    session.driver.round.note_pushed(account, waiting, ctx.now_ms);
+    if waiting > 0 && !mailcraft_engine::cmd::account::waiting_changes(session, account).is_subset(had) {
+        session.driver.round.push_again_soon(account, waiting, ctx.now_ms);
+    }
+}
+
+/// Whether the run under way is to be called off: something the owner did waits while it is still
+/// bringing mail down. That loses nothing, and the next run tells the server first.
+fn call_off_for_owner(running: &mut Running, session: &mut Session, ctx: &Context) -> bool {
+    let Some(baseline) = running.baseline.filter(|_| !running.called_off && !running.stopped) else { return false };
+    if session.driver.auto_sync()
+        && session.driver.round.run_look_due(true, ctx.now_ms)
+        && mailcraft_engine::sync_driver::waiting_to_go_looked(session, running.account) > baseline
+    {
+        running.called_off = true;
+        return true;
+    }
+    false
+}
+
+/// How an IMAP run is done, likewise.
+type ImapRunner = Arc<dyn Fn(ImapJob) -> ImapAnswer + Send + Sync>;
+
+fn real_imap_runner() -> ImapRunner {
+    #[cfg(not(target_arch = "wasm32"))]
+    return Arc::new(crate::imap::run);
+    #[cfg(target_arch = "wasm32")]
+    Arc::new(|job| ImapAnswer { account: job.request.account.id, ..Default::default() })
 }
 
 /// How a run is done: over the real network, or as a test says.

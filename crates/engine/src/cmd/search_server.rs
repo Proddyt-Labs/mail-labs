@@ -270,7 +270,7 @@ pub fn apply(s: &mut Session, result: GraphSearchResult) -> CmdResult {
     let account = result.account;
     let a = s.mailbox.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if !result.email.is_empty() && !a.email.trim().eq_ignore_ascii_case(result.email.trim()) {
-        return Err(failed!("these results were for another mailbox, not for {name}", name = a.name));
+        return Err(failed!("these results were for another mailbox, not for {name}", name = a.shown_name(120)));
     }
     let Some(at) = s.server_search.mailboxes.iter().position(|m| m.account == account) else {
         return Ok(json!({"taken": 0, "stale": true}));

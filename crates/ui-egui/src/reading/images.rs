@@ -37,9 +37,11 @@ pub const MAX_TEXTURE_SIDE: u32 = 8_192;
 pub const MAX_TEXTURE_PIXELS: u64 = 8_000_000;
 
 /// Most pictures kept, and the most memory their textures may take, in bytes. The least recently
-/// shown go first; what is on screen is never let go of for another, and a picture past these
-/// once that is done is a stand-in. So the count stays at what one screen of a newsletter may show
-/// at once (rows of small pictures), and the bytes hold two of the largest textures
+/// shown go first; what is on screen is never let go of for another. A picture takes at most half
+/// of the bytes what is on screen leaves, so there is always some for the next: where one screen
+/// asks for more than there is, the later pictures are less sharp, none is missing. A picture past
+/// the count is a stand-in. So the count stays at what one screen of a newsletter may show at once
+/// (rows of small pictures), and the bytes hold two of the largest textures
 /// ([`MAX_TEXTURE_PIXELS`], 32 MB each) with a screen of others beside them.
 pub const CACHE_PICTURES: usize = 64;
 pub const CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -49,6 +51,10 @@ const IDLE_SECONDS: f64 = 5.0;
 
 /// Textures are made in steps of this many pixels of width.
 const WIDTH_STEP: u32 = 64;
+
+/// Seconds a picture is shown wider than its texture before it is given a wider one (what it has is
+/// stretched until then): while a window is dragged wider it isn't decoded at every step.
+const WIDER_SECONDS: f64 = 0.2;
 
 /// Most different pictures of one message that are shown; the rest are placeholders.
 pub const MAX_PICTURES_PER_MESSAGE: usize = mailcraft_html::MAX_PICTURES;
@@ -214,12 +220,44 @@ struct Entry {
     failed: bool,
     /// The frame it was last asked for.
     used: u64,
+    /// The first and the last of the frames in a row it was shown in, lately.
+    shown: Option<(u64, u64)>,
+    /// A wider texture is wanted than the one it has: how wide, since when (egui's time, in
+    /// seconds), and the frame that was last so.
+    wider: Option<(u32, f64, u64)>,
 }
 
 impl Entry {
     fn bytes(&self) -> usize {
         self.texture.as_ref().map_or(0, |t| t.size().iter().product::<usize>().saturating_mul(4))
     }
+
+    /// Whether it is on screen at `frame`, as far as can be told before all of the frame is drawn:
+    /// it was shown in this one or in the one before.
+    fn on_screen(&self, frame: u64) -> bool {
+        self.shown.is_some_and(|(_, last)| last.saturating_add(1) >= frame)
+    }
+
+    /// Note that it is shown at `frame`; whether it was not in the frame before.
+    fn show(&mut self, frame: u64) -> bool {
+        let first = self.shown.filter(|_| self.on_screen(frame)).map_or(frame, |(first, _)| first);
+        self.shown = Some((first, frame));
+        first == frame
+    }
+
+    /// Whether a texture of `width` pixels, wider than the one it has, has been wanted for
+    /// [`WIDER_SECONDS`] (of all the places it is shown in, the widest counts).
+    fn wanted_long(&mut self, width: u32, now: f64, frame: u64) -> bool {
+        let before = self.wider.filter(|(widest, _, last)| *widest >= width && last.saturating_add(1) >= frame);
+        let (widest, since) = before.map_or((width, now), |(widest, since, _)| (widest, since));
+        self.wider = Some((widest, since, frame));
+        now - since >= WIDER_SECONDS
+    }
+}
+
+/// The bytes a texture of this size takes.
+fn cost([w, h]: [u32; 2]) -> usize {
+    usize::try_from(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4)).unwrap_or(usize::MAX)
 }
 
 /// A picture, as far as it has come.
@@ -337,6 +375,8 @@ struct Drawn {
     answer: std::sync::mpsc::Receiver<Done>,
     /// When it was begun (egui's time, in seconds).
     since: f64,
+    /// The bytes its texture will take: its room is kept for it.
+    cost: usize,
 }
 
 /// Seconds a drawing may take on its thread before it is given up as a broken picture (the thread
@@ -368,7 +408,17 @@ impl Pictures {
                     // picture's header.
                     let unread = svg::is_svg(data);
                     let size = if unread { None } else { probe(data) };
-                    self.entries.push(Entry { data: data.clone(), size, drawing: None, unread, texture: None, failed: false, used: frame });
+                    self.entries.push(Entry {
+                        data: data.clone(),
+                        size,
+                        drawing: None,
+                        unread,
+                        texture: None,
+                        failed: false,
+                        used: frame,
+                        shown: None,
+                        wider: None,
+                    });
                     self.entries.len() - 1
                 }
             },
@@ -463,9 +513,11 @@ impl Pictures {
 
     /// The texture of a picture shown in a rectangle of `shown` points, decoding it when no other
     /// picture was decoded in this frame. The texture is made for that rectangle (in steps of
-    /// [`WIDTH_STEP`] pixels), and again only when a larger one is asked for. One that would take
-    /// the cache over [`CACHE_BYTES`] or [`CACHE_PICTURES`], once what is not on screen is let go,
-    /// is not made: the picture is a stand-in.
+    /// [`WIDTH_STEP`] pixels), and again only when a larger one has been asked for for
+    /// [`WIDER_SECONDS`]. What is not on screen makes room for it. When what is leaves too little of
+    /// [`CACHE_BYTES`], the texture is smaller than that and the picture less sharp; it stays that
+    /// one, never another from one frame to the next, until the whole or one of twice the pixels
+    /// fits. One past [`CACHE_PICTURES`] on screen is not made: the picture is a stand-in.
     pub fn texture(&mut self, ctx: &egui::Context, data: &Arc<Vec<u8>>, shown: egui::Vec2) -> Picture {
         let frame = frame(ctx);
         self.asked_at = Some(ctx.input(|i| i.time));
@@ -476,11 +528,9 @@ impl Pictures {
         }
         // A drawing just met is begun to be read.
         self.begin_read(ctx);
-        let Some(index) = self.entries.iter().position(|e| Arc::ptr_eq(&e.data, data)) else { return Picture::Failed };
-        let (size, drawing, failed, have, unread) = match self.entries.get(index) {
-            Some(e) => (e.size, e.drawing, e.failed, e.texture.clone(), e.unread),
-            None => return Picture::Failed,
-        };
+        let Some(entry) = self.entries.iter_mut().find(|e| Arc::ptr_eq(&e.data, data)) else { return Picture::Failed };
+        let appears = entry.show(frame);
+        let (size, drawing, failed, have, unread) = (entry.size, entry.drawing, entry.failed, entry.texture.clone(), entry.unread);
         if unread {
             // A drawing being read apart (it was let go and is wanted again): looked at again in a
             // while, whether it has come or not.
@@ -491,35 +541,57 @@ impl Pictures {
         let Some(size) = size.filter(|_| !failed) else { return ready(have) };
         let max_side = u32::try_from(ctx.input(|i| i.max_texture_side)).unwrap_or(MAX_TEXTURE_SIDE);
         // The width the rectangle needs, in physical pixels (a picture is stretched to its
-        // rectangle, so a tall one in a narrow rectangle needs the width its height asks for),
-        // never wider than the widest the reading pane shows a picture.
+        // rectangle, so a tall one in a narrow rectangle needs the width its height asks for):
+        // a wide pane, and a message being written in a wide window, show one across all of it.
+        // (`kept_size` keeps it within the picture's own size and a texture's most.)
         let [w, h] = size.map(|v| v.max(1) as f32);
         let points = shown.x.max(shown.y * w / h);
-        let points = if points.is_finite() { points.clamp(1.0, super::MAX_BODY_WIDTH) } else { 1.0 };
+        let points = if points.is_finite() { points.clamp(1.0, MAX_TEXTURE_SIDE as f32) } else { 1.0 };
         let wanted = (points * ctx.pixels_per_point()).ceil().clamp(1.0, MAX_TEXTURE_SIDE as f32) as u32;
         let wanted = wanted.div_ceil(WIDTH_STEP).saturating_mul(WIDTH_STEP).min(MAX_TEXTURE_SIDE);
-        let [kw, kh] = match &drawing {
+        let kept = |wanted: u32| match &drawing {
             Some(drawing) => svg::kept_size(drawing, max_side, wanted),
             None => kept_size(size, max_side, wanted),
         };
-        if have.as_ref().is_some_and(|t| t.size()[0] >= usize::try_from(kw).unwrap_or(usize::MAX)) {
+        let whole = kept(wanted);
+        if have.as_ref().is_some_and(|t| t.size()[0] >= usize::try_from(whole[0]).unwrap_or(usize::MAX)) {
             return ready(have);
         }
-        // What the others take, once what is not on screen is let go.
         self.trim(frame);
         let Some(index) = self.entries.iter().position(|e| Arc::ptr_eq(&e.data, data)) else { return Picture::Failed };
-        let others = self.entries.iter().enumerate().filter(|(i, _)| *i != index);
-        let bytes: usize = others.clone().map(|(_, e)| e.bytes()).fold(0, usize::saturating_add);
-        let textures = others.filter(|(_, e)| e.texture.is_some()).count();
-        let cost = usize::try_from(kw).unwrap_or(usize::MAX).saturating_mul(usize::try_from(kh).unwrap_or(usize::MAX)).saturating_mul(4);
-        if bytes.saturating_add(cost) > CACHE_BYTES || (have.is_none() && textures >= CACHE_PICTURES) {
-            return ready(have);
+        // The room what is on screen leaves: the rest is let go of for this one (`make_room`).
+        let (textures, bytes) = self.taken(index, |e| e.on_screen(frame));
+        let room = CACHE_BYTES.saturating_sub(bytes);
+        let full = have.is_none() && textures >= CACHE_PICTURES;
+        let (mut wanted, mut size) = (wanted, whole);
+        if full || cost(whole) > room / 2 {
+            if appears {
+                // What was shown in the frame before may be gone from this one: that is known in
+                // the next, and it need not be made twice.
+                ctx.request_repaint();
+                return have.map_or(Picture::Pending, Picture::Ready);
+            }
+            // Half of the room, so that the next has some too.
+            wanted = ((f64::from(whole[0]) * ((room / 2) as f64 / cost(whole) as f64).sqrt()) as u32).max(1);
+            size = kept(wanted);
+            let little = have.as_ref().is_some_and(|t| cost(size) / 2 < t.size().iter().product::<usize>().saturating_mul(4));
+            if full || little || cost(size) > room {
+                return ready(have);
+            }
         }
-        if drawing.is_some() {
-            return self.draw_apart(ctx, index, max_side, wanted, have);
+        if have.is_some() {
+            let now = ctx.input(|i| i.time);
+            if !self.entries.get_mut(index).is_some_and(|e| e.wanted_long(size[0], now, frame)) {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(WIDER_SECONDS));
+                return ready(have);
+            }
         }
-        if busy {
+        if drawing.is_none() && busy {
             return have.map_or(Picture::Pending, Picture::Ready);
+        }
+        self.make_room(index, cost(size), frame);
+        if drawing.is_some() {
+            return self.draw_apart(ctx, index, max_side, wanted, cost(size), have);
         }
         let Some(entry) = self.entries.get_mut(index) else { return Picture::Failed };
         let picture = match decode(&entry.data, max_side, wanted) {
@@ -547,7 +619,15 @@ impl Pictures {
     /// pending. A drawing is never read or drawn on the window's thread, so one that takes long
     /// holds up the other drawings, never the window. Where there are no threads (the browser) it
     /// can't be drawn.
-    fn draw_apart(&mut self, ctx: &egui::Context, index: usize, max_side: u32, wanted: u32, have: Option<egui::TextureHandle>) -> Picture {
+    fn draw_apart(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        max_side: u32,
+        wanted: u32,
+        cost: usize,
+        have: Option<egui::TextureHandle>,
+    ) -> Picture {
         let waiting = have.map_or(Picture::Pending, Picture::Ready);
         if self.drawing.is_some() || self.given_up.is_some() {
             // Looked at again in a while, whether it comes or not.
@@ -567,7 +647,7 @@ impl Pictures {
             entry.texture = None;
             return Picture::Failed;
         }
-        self.drawing = Some(Drawn { data: entry.data.clone(), answer, since: ctx.input(|i| i.time) });
+        self.drawing = Some(Drawn { data: entry.data.clone(), answer, since: ctx.input(|i| i.time), cost });
         #[cfg(test)]
         {
             self.decodes += 1;
@@ -607,7 +687,7 @@ impl Pictures {
             self.reads += 1;
             return;
         }
-        self.drawing = Some(Drawn { data: entry.data.clone(), answer, since: ctx.input(|i| i.time) });
+        self.drawing = Some(Drawn { data: entry.data.clone(), answer, since: ctx.input(|i| i.time), cost: 0 });
         #[cfg(test)]
         {
             self.decodes += 1;
@@ -696,14 +776,43 @@ impl Pictures {
         self.entries.retain(|e| Arc::strong_count(&e.data) > 1);
     }
 
-    /// Forget the pictures shown longest ago while there are too many or they take too much.
+    /// How many textures the entries but `index` that `counted` says count have, and the bytes they
+    /// take. The one being drawn apart counts whatever it says, with what its texture will take.
+    fn taken(&self, index: usize, counted: impl Fn(&Entry) -> bool) -> (usize, usize) {
+        let mut taken = (0_usize, 0_usize);
+        for (_, entry) in self.entries.iter().enumerate().filter(|(i, _)| *i != index) {
+            let drawn = self.drawing.as_ref().filter(|d| d.cost > 0 && Arc::ptr_eq(&d.data, &entry.data));
+            if (counted(entry) && entry.texture.is_some()) || drawn.is_some() {
+                taken = (taken.0 + 1, taken.1.saturating_add(entry.bytes().max(drawn.map_or(0, |d| d.cost))));
+            }
+        }
+        taken
+    }
+
+    /// Let go of the textures shown longest ago, of the pictures that are not on screen, until one
+    /// of `cost` bytes for entry `index` fits beside the others.
+    fn make_room(&mut self, index: usize, cost: usize, frame: u64) {
+        loop {
+            let (textures, bytes) = self.taken(index, |_| true);
+            if textures < CACHE_PICTURES && bytes.saturating_add(cost) <= CACHE_BYTES {
+                return;
+            }
+            let others = self.entries.iter_mut().enumerate().filter(|(i, e)| *i != index && e.texture.is_some() && !e.on_screen(frame));
+            let Some((_, oldest)) = others.min_by_key(|(_, e)| e.shown.map(|(_, last)| last)) else { return };
+            oldest.texture = None;
+        }
+    }
+
+    /// Forget the pictures shown longest ago while there are too many or they take too much (never
+    /// one of the frame before: it may be on screen still, further down).
     fn trim(&mut self, frame: u64) {
         loop {
             let bytes: usize = self.entries.iter().map(Entry::bytes).sum();
             if self.entries.len() <= CACHE_PICTURES && bytes <= CACHE_BYTES {
                 return;
             }
-            let oldest = self.entries.iter().enumerate().filter(|(_, e)| e.used < frame).min_by_key(|(_, e)| e.used).map(|(i, _)| i);
+            let oldest =
+                self.entries.iter().enumerate().filter(|(_, e)| e.used.saturating_add(1) < frame).min_by_key(|(_, e)| e.used).map(|(i, _)| i);
             match oldest {
                 Some(index) => drop(self.entries.swap_remove(index)),
                 // Everything left is on screen now.

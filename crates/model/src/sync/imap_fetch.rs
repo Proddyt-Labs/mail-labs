@@ -23,6 +23,16 @@ pub struct ImapFetchRequest {
     /// Nobody is waiting: it comes after what the owner asked for.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
+    /// The largest message fetched, and the most bytes of all of them together: a device that
+    /// can't hold more (a phone). 0: as large as a synchronisation takes whole.
+    #[serde(skip_serializing_if = "none")]
+    pub most_bytes: u64,
+    #[serde(skip_serializing_if = "none")]
+    pub most_total: u64,
+}
+
+fn none(bytes: &u64) -> bool {
+    *bytes == 0
 }
 
 impl ImapFetchRequest {

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Starts the built Windows program on the sample mailbox and says how its start ended, on a computer
 # that may have only Windows' software graphics (a CI runner):
 #

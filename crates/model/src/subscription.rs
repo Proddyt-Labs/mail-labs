@@ -56,6 +56,10 @@ pub struct Subscription {
     pub etag: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_modified: String,
+    /// Which version of the reader of calendar documents read the copy (`mailcraft_ical::READER`);
+    /// 0 for one that didn't say.
+    #[serde(skip_serializing_if = "crate::sync::is_zero_u32")]
+    pub reader: u32,
     /// When the server last answered a look (seconds); 0 for never.
     pub checked: Timestamp,
     /// Why the last look brought nothing (a [`Failure`]'s code); empty when it went well. What

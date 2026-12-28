@@ -7,7 +7,7 @@ use mailcraft_model::Id;
 use mailcraft_model::auto_replies::{AutoReplies, AutoReplyStatus};
 use serde_json::{Value, json};
 
-use super::auto_replies::{ARCHIVE, NOT_READ, NOT_SUPPORTED, REPLY_TOO_LONG, any_on, ews_request, is_ews, reply_accounts};
+use super::auto_replies::{ARCHIVE, NOT_READ, NOT_SUPPORTED, REPLY_TOO_LONG, ews_request, is_ews, reply_accounts};
 use crate::Session;
 use crate::agent::{self, Access, Class};
 use crate::sync_driver::{Busy, RepliesCame, RepliesFacts, RepliesPlan};
@@ -56,7 +56,7 @@ fn an_exchange_server_account_has_automatic_replies_like_a_microsoft_one() {
     assert!(internal.contains("Away until Monday.") && !internal.contains('<') && !internal.contains("steal"), "{internal}");
     let external = known["external"].as_str().unwrap();
     assert!(external.contains("Out of the office\nAsk bo@example.org"), "{external}");
-    assert!(any_on(&s));
+    assert_eq!(known["on"].as_bool(), Some(true));
 
     // A change in Graph's names, its times in UTC and what the owner typed as escaped HTML.
     let said = run(
@@ -139,7 +139,7 @@ fn the_driver_reads_an_exchange_server_account_s_replies_without_a_sign_in() {
     let setting = AutoReplies { status: Some(AutoReplyStatus::AlwaysEnabled), ..Default::default() };
     let answer = s.auto_replies_answered(account, 0, 1.0, &RepliesCame { setting: Some(&setting), ..Default::default() }).unwrap();
     assert!(answer.trouble.is_none() && !answer.ask);
-    assert!(any_on(&s));
+    assert!(s.auto_replies.get(&account).is_some_and(|known| known.on_at(s.now())));
     // The organisation keeps them: said as such, never a question about a sign-in.
     let denied = s.auto_replies_answered(
         account,

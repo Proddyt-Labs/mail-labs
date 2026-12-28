@@ -185,6 +185,9 @@ pub enum KeyHolderError {
     PinExpired,
     /// The owner closed the system's prompt.
     Cancelled,
+    /// Nobody answered the system's prompt in the time there is for it.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "only the wait for Windows' prompt has a limit of ours"))]
+    NotAnswered,
     /// The system said no, in its own words.
     System(String),
 }
@@ -203,6 +206,7 @@ impl std::fmt::Display for KeyHolderError {
             Self::PinLocked => f.write_str("the PIN is locked"),
             Self::PinExpired => f.write_str("the PIN has expired and must be changed"),
             Self::Cancelled => f.write_str("cancelled"),
+            Self::NotAnswered => f.write_str("not answered in time"),
             Self::System(why) => write!(f, "the system said: {why}"),
         }
     }

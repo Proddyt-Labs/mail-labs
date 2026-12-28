@@ -1280,7 +1280,7 @@ proptest! {
                 by_day: vec![Weekday::Fri, Weekday::Mon],
                 nth: rule.2,
                 count: rule.3,
-                until: None,
+                ..Default::default()
             }),
             first: Date::new(2026, 10, 12).unwrap(),
         };
@@ -1960,9 +1960,18 @@ fn how_a_series_repeats_is_read_and_written() {
         Recurrence { interval: 2, by_day: vec![Weekday::Mon], ..rule(Freq::Daily) },
         Recurrence { by_day: vec![Weekday::Mon, Weekday::Tue], nth: Some(1), ..rule(Freq::Monthly) },
         Recurrence { by_day: vec![Weekday::Mon], nth: Some(5), ..rule(Freq::Monthly) },
+        // A start that counts though the rule doesn't name it.
+        Recurrence { by_day: vec![Weekday::Tue], start_counts: true, ..rule(Freq::Weekly) },
     ] {
         assert_eq!(recurrence_body(&odd, first, "", 0), None, "{odd:?}");
     }
+    // Nor months without the 31st that are passed over: Graph has the series on their last day.
+    assert!(recurrence_body(&rule(Freq::Monthly), day(10, 31), "", 0).is_some());
+    let skips = Recurrence { skip_short_months: true, ..rule(Freq::Monthly) };
+    assert_eq!(recurrence_body(&skips, day(10, 31), "", 0), None);
+    // Also when that is the 1st, or the 28th, as Graph is told it.
+    assert_eq!(recurrence_body(&skips, day(10, 31), "", 1), None);
+    assert_eq!(recurrence_body(&skips, day(10, 29), "", -1), None);
     // And what the mailbox has no way of saying is not read as something near it.
     let read = |pattern: Value, range: Value| rule_of(&json!({"pattern": pattern, "range": range}));
     let no_end = || json!({"type": "noEnd", "startDate": "2026-10-12"});
@@ -1990,6 +1999,35 @@ fn how_a_series_repeats_is_read_and_written() {
     }
     assert_eq!(rule_of(&json!({"pattern": daily()})), None);
     assert_eq!(rule_of(&json!("daily")), None);
+}
+
+/// Every other week on Tuesday and Sunday from Tuesday, October 13th: with weeks from Monday the
+/// first Sunday is the 18th, with weeks from Sunday it is the 25th.
+#[test]
+fn the_day_the_weeks_of_a_series_start_on_is_read_and_written() {
+    let day = |month: u8, day: u8| Date::new(2026, month, day).unwrap();
+    let first = day(10, 13);
+    let said = |start: &str| {
+        json!({
+            "pattern": {"type": "weekly", "interval": 2, "daysOfWeek": ["tuesday", "sunday"], "firstDayOfWeek": start},
+            "range": {"type": "noEnd", "startDate": "2026-10-13", "recurrenceTimeZone": "UTC"},
+        })
+    };
+    let days = |rule: &Recurrence, first: Date| rule.dates(first, first, first.add_days(20), &[]);
+    for (start, on) in
+        [("monday", [day(10, 13), day(10, 18), day(10, 27), day(11, 1)]), ("sunday", [day(10, 13), day(10, 25), day(10, 27), day(11, 8)])]
+    {
+        let (rule, _) = rule_of(&said(start)).unwrap();
+        let on_days = rule.dates(first, first, day(11, 8), &[]);
+        assert_eq!(on_days[..4], on, "{start}");
+        assert_eq!(recurrence_body(&rule, first, "UTC", 0).unwrap(), said(start));
+        // Said a day later (its zone is another day by then), it is on the same days, each a day later.
+        for shift in [1, -1] {
+            let (moved, begins) = rule_of(&recurrence_body(&rule, first, "UTC", shift).unwrap()).unwrap();
+            let expected: Vec<Date> = days(&rule, first).into_iter().map(|day| day.add_days(shift)).collect();
+            assert_eq!(days(&moved, begins), expected, "{start} {shift}");
+        }
+    }
 }
 
 #[test]

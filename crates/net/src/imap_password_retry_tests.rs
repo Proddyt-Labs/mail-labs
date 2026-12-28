@@ -6,6 +6,7 @@ use crate::fake::{Fake, ImapWorld, SmtpWorld};
 use crate::sync::{Host, Limits, sync_as};
 use mailcraft_model::sync::{SyncRequest, SyncResult};
 use mailcraft_model::{Account, Address, Message, OAuth, Security, Server};
+use mailcraft_proto::ProtoError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -367,4 +368,141 @@ fn oauth_post_authentication_token_expiry_keeps_the_existing_renewal_verdict() {
     assert!(pieces.iter().all(|piece| piece.auth_refused.is_none()));
     assert!(result.errors.iter().any(|error| error.contains("AccessTokenExpired")), "{:?}", result.errors);
     assert!(!format!("{result:?}").contains("synthetic-token"));
+}
+
+/// #2804: a NO that doesn't say the password is wrong is no refusal of it, and isn't answered by
+/// showing the password again.
+#[test]
+fn a_no_for_another_reason_is_not_a_refused_password_and_is_not_tried_again() {
+    for (reply, ask) in [
+        ("NO [LIMIT] LOGIN Rate limit hit", false),
+        ("NO [UNAVAILABLE] Try later", false),
+        ("NO [INUSE] Mailbox in use", false),
+        ("NO [ALERT] Too many simultaneous connections. (Failure)", true),
+        ("NO Login failed", true),
+    ] {
+        for plain in [false, true] {
+            let imap = peer(&[reply], plain);
+            let (result, _) = run(&request(imap.port), limits(Duration::from_millis(20)), &AtomicBool::new(false), false);
+            let no = result.sign_in_unclear.as_ref().unwrap();
+            assert_eq!((result.auth_refused, no.ask, &no.said), (Some(false), ask, &result.errors[0]), "{reply}");
+            assert!(result.errors[0].contains("sign-in failed: ") && !result.errors[0].contains(PASSWORD), "{:?}", result.errors);
+            assert_eq!(imap.world().connections, 1, "{reply}");
+        }
+    }
+}
+
+/// The same of the outgoing server: the password is kept, what waits stays, and mail still comes in.
+#[test]
+fn an_outgoing_server_that_says_no_for_another_reason_holds_up_only_what_is_sent() {
+    let imap = peer(&[], false);
+    let smtp = Fake::smtp(SmtpWorld {
+        user: "user@example.org".into(),
+        password: PASSWORD.into(),
+        auth: true,
+        refused_sign_in: "550 5.7.1 Too many sign-ins today".into(),
+        ..Default::default()
+    });
+    let mut request = request(imap.port);
+    request.account.outgoing = Some(Server { host: "127.0.0.1".into(), port: smtp.port, security: Security::None });
+    request.outbox = vec![Message { id: 41, to: vec![Address::new("", "recipient@example.org")], subject: "Waits".into(), ..Default::default() }];
+    let (result, _) = run(&request, limits(Duration::from_millis(20)), &AtomicBool::new(false), true);
+    assert_eq!((result.auth_refused, result.sign_in_unclear, result.signed_in), (Some(false), None, true));
+    let no = result.smtp_sign_in_unclear.unwrap();
+    assert!(no.ask && no.said == result.errors[0], "{no:?}");
+    assert!(result.sent.is_empty() && smtp.world().delivered.is_empty());
+    assert_eq!((result.errors.len(), smtp.world().connections, imap.world().connections), (1, 1, 1), "{:?}", result.errors);
+}
+
+/// Third review: the server answers a password with BAD (or anything but NO). Is the run's answer one
+/// that makes the next automatic try wait?
+#[test]
+fn r3_a_password_answered_with_bad_is_an_unclear_sign_in_too() {
+    for plain in [false, true] {
+        let imap = peer(&["BAD Invalid user name or password"], plain);
+        let (result, _) = run(&request(imap.port), limits(Duration::from_millis(20)), &AtomicBool::new(false), false);
+        assert!(result.auth_refused == Some(true) || result.sign_in_unclear.is_some(), "{:?} {:?}", result.auth_refused, result.errors);
+    }
+}
+
+/// The server hangs up on the password, or the network does: it may be good, so nobody is asked for
+/// another, and it waits before it is shown again. Before the password went out it is only trouble with
+/// the connection.
+#[test]
+fn hanging_up_on_a_password_is_a_sign_in_turned_away_that_asks_nobody() {
+    for plain in [false, true] {
+        let imap = peer(&["DROP"], plain);
+        let (result, _) = run(&request(imap.port), limits(Duration::from_millis(20)), &AtomicBool::new(false), false);
+        let no = result.sign_in_unclear.unwrap();
+        assert_eq!((result.auth_refused, no.ask, imap.world().connections), (Some(false), false, 1), "{:?}", result.errors);
+    }
+    let imap = peer(&[], true);
+    imap.world().sasl_ir = false;
+    imap.world().hang_up_on = Some("AUTHENTICATE".into());
+    let (result, _) = run(&request(imap.port), limits(Duration::from_millis(20)), &AtomicBool::new(false), false);
+    assert!(result.sign_in_unclear.is_none() && !result.errors.is_empty(), "{result:?}");
+    // The outgoing server.
+    let imap = peer(&[], false);
+    let smtp = Fake::smtp(SmtpWorld { auth: true, refused_sign_in: "DROP".into(), ..Default::default() });
+    let mut request = request(imap.port);
+    request.account.outgoing = Some(Server { host: "127.0.0.1".into(), port: smtp.port, security: Security::None });
+    request.outbox = vec![Message { id: 41, to: vec![Address::new("", "recipient@example.org")], subject: "Waits".into(), ..Default::default() }];
+    let (result, _) = run(&request, limits(Duration::from_millis(20)), &AtomicBool::new(false), true);
+    assert_eq!(result.smtp_sign_in_unclear.map(|no| no.ask), Some(false), "{:?}", result.errors);
+}
+
+/// A run that only sends leaves the incoming server alone, and the copy for Sent goes up with a later one.
+#[test]
+fn a_run_that_only_sends_never_signs_in_to_the_incoming_server() {
+    let imap = peer(&[], false);
+    let smtp = Fake::smtp(SmtpWorld { user: "user@example.org".into(), password: PASSWORD.into(), auth: true, ..Default::default() });
+    let mut request = request(imap.port);
+    request.send_only = true;
+    request.account.outgoing = Some(Server { host: "127.0.0.1".into(), port: smtp.port, security: Security::None });
+    request.outbox = vec![Message { id: 41, to: vec![Address::new("", "recipient@example.org")], subject: "Goes".into(), ..Default::default() }];
+    let (result, _) = run(&request, limits(Duration::from_millis(20)), &AtomicBool::new(false), false);
+    assert_eq!((result.errors, result.sent, result.unfiled, result.signed_in), (vec![], vec![41], vec![], false));
+    assert_eq!((smtp.world().delivered.len(), imap.world().connections), (1, 0));
+}
+
+/// Called off here once the password went out: that is no word of the server's.
+#[test]
+fn a_sign_in_called_off_after_the_password_went_out_is_not_a_no() {
+    let io = |why: &'static str| ProtoError::Io(why.into());
+    assert_eq!(crate::sync::after_password(io(crate::transport::STOPPED), true), io(crate::transport::STOPPED));
+    assert!(matches!(crate::sync::after_password(io("the server closed the connection"), true), ProtoError::SignInBusy(_)));
+}
+
+/// An outgoing 535 to the shared password says that it is wrong only where no incoming server is
+/// there to say so (#2804).
+#[test]
+fn an_outgoing_no_is_the_password_s_only_without_an_incoming_server() {
+    let smtp = Fake::smtp(SmtpWorld { user: "user@example.org".into(), password: "another".into(), auth: true, ..Default::default() });
+    let to = vec![Address::new("Bob", "bob@example.org")];
+    let mut base = request(1);
+    base.account.outgoing = Some(Server { host: "127.0.0.1".into(), port: smtp.port, security: Security::None });
+    base.outbox = vec![Message { id: 9, account: 7, to, subject: "Goes".into(), ..Default::default() }];
+    let run = |request: &SyncRequest, stop: &AtomicBool| run(request, limits(Duration::ZERO), stop, false).0;
+    let go = || AtomicBool::new(false);
+    let ask = |result: &SyncResult| result.smtp_sign_in_unclear.as_ref().map(|no| no.ask);
+
+    // Out of reach; busy; not to be asked.
+    let result = run(&base, &go());
+    assert!(result.auth_refused != Some(true) && ask(&result) == Some(true), "{result:?}");
+    let busy = peer(&["NO [UNAVAILABLE] later"], true);
+    let mut asked = base.clone();
+    asked.account.incoming = request(busy.port).account.incoming;
+    let result = run(&asked, &go());
+    assert!(result.auth_refused != Some(true) && ask(&result) == Some(true), "{result:?}");
+    let result = run(&SyncRequest { send_only: true, ..base.clone() }, &go());
+    assert!(result.auth_refused != Some(true) && ask(&result) == Some(true), "{result:?}");
+    // It takes the password, and it refuses it.
+    let result = run(&asked, &go());
+    assert!(result.auth_refused != Some(true) && result.signed_in && ask(&result) == Some(false), "{result:?}");
+    let no = peer(&[REFUSAL, REFUSAL], true);
+    asked.account.incoming = request(no.port).account.incoming;
+    assert_eq!(run(&asked, &go()).auth_refused, Some(true));
+    // There is none.
+    base.account.incoming = None;
+    assert_eq!(run(&base, &go()).auth_refused, Some(true));
 }

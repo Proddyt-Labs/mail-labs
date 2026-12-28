@@ -4,7 +4,9 @@
 //! to Microsoft Graph and to the sign-in's token endpoint goes to the Graph stand-in
 //! (`cargo run -p mailcraft-net --features stand-in --example standin -- --port 8780 --e2e`) on
 //! the device's own loopback address, which `adb reverse` joins to the computer's. The sign-in
-//! page is named at an address that is never found, for the instrumented test to play. Nothing
+//! page is named at an address that is never found, for the instrumented test to play. No domain
+//! is looked up either: the one mail account with a password the run adds (#2804) is at the
+//! stand-in's IMAP and SMTP servers, on the same loopback address. Nothing
 //! reaches Microsoft or any real account; a release build never has this module (the Android
 //! build refuses to make one with `mailcraft.e2e` set).
 
@@ -23,6 +25,19 @@ pub(crate) fn route() -> Result<(), CoreError> {
     } else {
         Err(CoreError::Init { reason: "the end-to-end build could not be pointed at the stand-in".into() })
     }
+}
+
+/// Where the stand-in's IMAP and SMTP servers listen (`examples/standin.rs`).
+#[cfg(not(test))]
+const MAIL_PORTS: (u16, u16) = (8781, 8782);
+
+/// What the look-up of a domain's mail servers finds: the stand-in's, whatever the domain.
+#[cfg(not(test))]
+pub(crate) fn discovered(_domain: &str) -> Option<mailcraft_model::provider::Discovered> {
+    use mailcraft_model::provider::{Discovered, FoundServer, Via};
+    use mailcraft_model::{Security, Server};
+    let found = |port| Some(FoundServer { server: Server { host: "127.0.0.1".into(), port, security: Security::Tls }, via: Via::Srv });
+    Some(Discovered { incoming: found(MAIL_PORTS.0), outgoing: found(MAIL_PORTS.1), ..Default::default() })
 }
 
 /// The most of the stand-in's answer that is read: Sent Items of a run holds a few messages.

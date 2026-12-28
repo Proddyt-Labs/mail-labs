@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Account Settings › sender addresses (#797), aliases and send-as addresses (#1313): shown for
-//! an IMAP account only, saved through `account.setSenderAddresses`, and an address that isn't
-//! one keeps the page open.
+//! Account Settings › sender addresses (#797), aliases and send-as addresses (#1313): edited for
+//! an IMAP account, saved through `account.setSenderAddresses`, and an address that isn't one
+//! keeps the page open; shown read only for a JMAP account, whose list is its server's (#2377).
 use mailcraft_engine::Session;
 use mailcraft_model::SenderKind;
 
@@ -99,6 +99,30 @@ fn a_refused_sender_address_leaves_the_server_settings_unsaved() {
     assert!(w.act(&mut a, Action::Go));
     assert_eq!(host(&a), "imap.other.example");
     assert_eq!(a.session.mailbox.account(imap).unwrap().sender_addresses.len(), 1);
+}
+
+#[test]
+fn a_jmap_accounts_addresses_are_the_servers_and_shown_only() {
+    let (mut a, _, _) = app();
+    let jmap = a
+        .session
+        .run(
+            "account.add",
+            &json!({"email": "ada@jmap.example", "kind": "jmap", "jmap": {"session": "https://jmap.example/.well-known/jmap", "bearer": true}}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let listed = vec![mailcraft_model::SenderAddress { email: "info@jmap.example".into(), display_name: "Info".into(), ..Default::default() }];
+    assert!(a.session.mailbox.account_mut(jmap).unwrap().take_server_senders(&listed));
+    let mut w = AccountSetup::open(&a, &json!({"id": jmap})).unwrap();
+    let senders = w.senders.as_mut().expect("shown for a JMAP account");
+    assert!(senders.from_server);
+    assert_eq!(senders.rows, [row("info@jmap.example", "Info")]);
+    // Whatever the rows hold, nothing is saved from here: the list is the server's.
+    senders.rows.clear();
+    assert_eq!(senders.command(jmap), None);
+    assert!(!senders.changed());
 }
 
 #[test]

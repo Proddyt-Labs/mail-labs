@@ -22,7 +22,7 @@ fn read(h: &mut Headless, id: u64) -> Value {
 const INTAKE: &str = "from mail.sender.example (mail.sender.example [198.51.100.7]) by mx.example.org with ESMTPS id 1";
 
 #[test]
-fn read_message_gives_the_topmost_authentication_results_only() {
+fn read_message_gives_the_servers_own_authentication_results_only() {
     let mut session = Session::new(mailcraft_engine::sample::mailbox(1_791_993_600, 0));
     let account = session.mailbox.accounts[0].id;
     session.mailbox.accounts[0].incoming = Some(Server { host: "imap.example.org".into(), port: 993, security: Security::Tls });

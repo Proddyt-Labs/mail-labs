@@ -102,7 +102,11 @@ fn microsofts_and_googles_built_in_values_are_changed_only_by_becoming_an_own_pr
     // …and, while it names Gmail's servers, refused even as an own provider: such a token never
     // goes there, so the account would never synchronise (#1844 review)…
     let error = s
-        .run("account.edit", &json!({"id": id, "asCustom": true, "clientId": "mine", "tokenUrl": "https://id.example.org/token"}))
+        .run(
+            "account.edit",
+            &json!({"id": id, "asCustom": true, "clientId": "mine", "issuer": "", "authorizeUrl": "https://id.example.org/auth",
+                "tokenUrl": "https://id.example.org/token", "revokeUrl": ""}),
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("imap.gmail.com") && error.contains("own identity provider"), "{error}");
@@ -113,10 +117,17 @@ fn microsofts_and_googles_built_in_values_are_changed_only_by_becoming_an_own_pr
     if let (Some(edit), Value::Object(servers)) = (edit.as_object_mut(), own_servers) {
         edit.extend(servers);
     }
+    // Google's own addresses are never an own provider's, so they are not a start to keep (#3074).
+    let error = s.run("account.edit", &edit).unwrap_err().to_string();
+    assert!(error.contains("Google's"), "{error}");
+    assert_eq!(s.mailbox.account(id).unwrap().oauth.as_ref().unwrap().provider, OAuthProvider::Google);
+    for (key, value) in [("issuer", ""), ("authorizeUrl", "https://id.example.org/auth"), ("revokeUrl", "")] {
+        edit[key] = json!(value);
+    }
     s.run("account.edit", &edit).unwrap();
     let oauth = s.mailbox.account(id).unwrap().oauth.clone().unwrap();
     assert_eq!(oauth.provider, OAuthProvider::Custom);
-    assert_eq!((oauth.token.as_str(), oauth.authorize.as_str()), ("https://id.example.org/token", "https://accounts.google.com/o/oauth2/v2/auth"));
+    assert_eq!((oauth.token.as_str(), oauth.authorize.as_str()), ("https://id.example.org/token", "https://id.example.org/auth"));
     assert!(oauth.effective().scopes.contains("https://mail.google.com/"));
     // Its client id can change as it is.
     let id2 =
@@ -516,18 +527,22 @@ fn a_files_own_provider_sign_in_is_named_before_it_is_opened_or_confirmed() {
     assert_eq!(crate::cmd::account::connects_text(&a), crate::cmd::account::servers_text(&a));
 }
 
-/// An account turned into an own provider's that keeps Microsoft's or Google's token address
-/// brings their credential to its own mail servers: what an agent is asked to allow says so
-/// (#1844 review).
+/// A mailbox file may hold an own provider's sign-in with Microsoft's or Google's token address,
+/// which would bring their credential to its own mail servers: what is asked before anything of the
+/// file is used says so (#1844 review).
 #[test]
 fn an_own_provider_with_microsofts_or_googles_token_address_is_named_so() {
-    let s = Session::empty();
+    let mut s = Session::empty();
+    let id = add(&mut s, &own(json!({})));
+    let mut account = s.mailbox.account(id).unwrap().clone();
+    let named = "its tokens are Microsoft's or Google's, and go to its own mail servers";
+    let said = crate::cmd::account::connects_text(&account);
+    assert!(!said.contains(named), "{said}");
     for token in ["https://login.microsoftonline.com/common/oauth2/v2.0/token", "https://oauth2.googleapis.com/token"] {
-        let said = crate::agent::describe(&s, "account.add", &own(json!({"tokenUrl": token})));
-        assert!(said.contains("its tokens are Microsoft's or Google's, and go to its own mail servers"), "{said}");
+        account.oauth.as_mut().unwrap().token = token.into();
+        let said = crate::cmd::account::connects_text(&account);
+        assert!(said.contains(named), "{said}");
     }
-    let said = crate::agent::describe(&s, "account.add", &own(json!({})));
-    assert!(!said.contains("Microsoft's or Google's"), "{said}");
 }
 
 /// RFC 9207: an identity provider said to name itself can only be checked against its address, so
@@ -541,4 +556,34 @@ fn a_provider_naming_itself_needs_its_issuer() {
     assert!(s.run("account.add", &own(json!({"issuer": null, "issuerInResponse": true, "email": "bo@example.org"}))).is_err());
     // Without the promise the issuer may be left out, as before.
     s.run("account.edit", &json!({"id": id, "issuer": null, "issuerInResponse": false})).unwrap();
+}
+
+/// An own identity provider that is Microsoft's or Google's can't be set up (#3074); an account a
+/// mailbox already holds so is removed, or set up otherwise, as any account is.
+#[test]
+fn an_account_with_a_providers_own_sign_in_can_be_put_right_or_removed() {
+    let mut s = Session::empty();
+    let google = own(json!({"tokenUrl": "https://oauth2.googleapis.com/token"}));
+    let error = s.run("account.add", &google).unwrap_err().to_string();
+    assert!(error.contains("token address is Google's"), "{error}");
+
+    let held = |s: &mut Session, email: &str| {
+        let id = add(s, &own(json!({"email": email})));
+        let account = s.mailbox.account_mut(id).unwrap();
+        account.oauth.as_mut().unwrap().token = "https://login.microsoftonline.com/common/oauth2/v2.0/token".into();
+        id
+    };
+    let id = held(&mut s, "bo@example.org");
+    // Anything saved over it must put the sign-in right.
+    let error = s.run("account.edit", &json!({"id": id, "displayName": "Noor"})).unwrap_err().to_string();
+    assert!(error.contains("token address is Microsoft's"), "{error}");
+    s.run("account.edit", &json!({"id": id, "tokenUrl": "https://id.example.org/token"})).unwrap();
+
+    let id = held(&mut s, "cy@example.org");
+    s.run("account.edit", &json!({"id": id, "provider": "microsoft", "incoming": {"host": "outlook.office365.com"}, "outgoing": null})).unwrap();
+    assert_eq!(s.mailbox.account(id).unwrap().oauth.as_ref().unwrap().provider, OAuthProvider::Microsoft);
+
+    let id = held(&mut s, "di@example.org");
+    s.run("account.remove", &json!({"id": id})).unwrap();
+    assert!(s.mailbox.account(id).is_none());
 }

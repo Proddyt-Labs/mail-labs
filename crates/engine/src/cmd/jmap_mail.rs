@@ -91,10 +91,10 @@ fn named_account(s: &Session, v: &Value) -> Result<Id, CmdError> {
 fn jmap_account(mb: &Mailbox, account: Id) -> Result<(&mailcraft_model::Account, &JmapServer), CmdError> {
     let a = mb.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if a.kind != AccountKind::Jmap {
-        return Err(failed!("{name} isn't kept in step over JMAP", name = a.name));
+        return Err(failed!("{name} isn't kept in step over JMAP", name = a.shown_name(120)));
     }
     let server = a.jmap.as_ref().filter(|server| server.problem().is_none());
-    let server = server.ok_or_else(|| failed!("{name} has no JMAP server address that can be used", name = a.name))?;
+    let server = server.ok_or_else(|| failed!("{name} has no JMAP server address that can be used", name = a.shown_name(120)))?;
     Ok((a, server))
 }
 
@@ -146,6 +146,8 @@ pub fn jmap_mail_request(s: &Session, account: Id, light: bool) -> Result<JmapMa
         bearer: server.bearer,
         window,
         list_folders: !light || !listed || s.graph_listed_short.contains(&account),
+        identities: !light,
+        identities_since: (!light && a.sender_addresses_from_server() && !a.sender_state.is_empty()).then(|| a.sender_state.clone()),
         scope,
         known: jmap_down::known(mb, account, read.as_deref(), usize::try_from(window).unwrap_or(usize::MAX)),
         changes: jmap_up::changes(mb, account, MAX_JMAP_CHANGES).0,
@@ -203,7 +205,7 @@ fn contacts_request(s: &Session, account: Id) -> Result<JmapContactsRequest, Cmd
 
 fn request(s: &mut Session, v: &Value) -> CmdResult {
     let account = named_account(s, v)?;
-    super::graph_send::hold_kept_encrypted(s, account);
+    super::graph_send::hold_what_cannot_go(s, account);
     // What goes up for a message is the same at every run (`graph_send::date_undated`).
     let now = s.now();
     super::graph_send::date_undated(&mut s.mailbox, account, now);
@@ -229,7 +231,7 @@ pub fn jmap_fetch_request(s: &Session, account: Id, message: Option<Id>, most: u
                 .mailbox
                 .message(id)
                 .filter(|m| m.account == account)
-                .ok_or_else(|| failed!("no message with id {id} in {name}", id, name = a.name))?;
+                .ok_or_else(|| failed!("no message with id {id} in {name}", id, name = a.shown_name(120)))?;
             m.server
                 .as_ref()
                 .filter(|server| (graph_down::still_to_fetch(&s.mailbox, m) || s.asked_for_save(id)) && jmap_down::is_id(&server.id))
@@ -274,15 +276,16 @@ fn apply_fetch(s: &mut Session, v: &Value) -> CmdResult {
 fn receiving(mb: &Mailbox, account: Id, email: &str, session: &str) -> Result<String, CmdError> {
     let a = mb.account(account).ok_or_else(|| failed!("no account with id {id}", id = account))?;
     if a.kind != AccountKind::Jmap {
-        return Err(failed!("{name} isn't kept in step over JMAP", name = a.name));
+        return Err(failed!("{name} isn't kept in step over JMAP", name = a.shown_name(120)));
     }
     if !email.is_empty() && !a.email.trim().eq_ignore_ascii_case(email.trim()) {
-        return Err(failed!("this Send/Receive was for another account, not for {name}", name = a.name));
+        return Err(failed!("this Send/Receive was for another account, not for {name}", name = a.shown_name(120)));
     }
     if !session.is_empty() && a.jmap.as_ref().map(|server| server.session.trim()) != Some(session.trim()) {
-        return Err(failed!("this Send/Receive was for the server {name} named before", name = a.name));
+        return Err(failed!("this Send/Receive was for the server {name} named before", name = a.shown_name(120)));
     }
-    Ok(a.name.clone())
+    // (Its name as names are shown, #454: what a run says of trouble names it so.)
+    Ok(a.shown_name(200))
 }
 
 /// Take in a piece of what a JMAP run brought back (pieces come in the order the run made them,
@@ -354,6 +357,21 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     for done in &result.sent {
         went_up::one_sent(s, account, done, &mut taken, &mut sent, &mut refused, &mut notices);
     }
+    // The addresses the server sends from for the account (#2377): its From list.
+    // With the state it was read at, for the next run's `Identity/changes`, held to the same rule
+    // as the server's answer: the parameters count as hostile.
+    let senders_changed = result.identities.as_deref().is_some_and(|listed| {
+        s.mailbox.account_mut(account).is_ok_and(|a| {
+            let state = if a.sender_addresses_from_server() {
+                result.identities_state.as_deref().and_then(mailcraft_model::sender_state).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let state_changed = a.sender_state != state;
+            a.sender_state = state;
+            a.take_server_senders(listed) | state_changed
+        })
+    });
     if let Some(listing) = &result.listing {
         down.removed = jmap_down::keep_what_is_only_here(&mut s.mailbox, account, listing);
         graph_mail::take_listing(&mut s.mailbox, account, listing, &mut taken);
@@ -416,7 +434,14 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     }
     // The threads of mail listed before they were asked for (#795).
     let threaded = super::thread_ids::take(&mut s.mailbox, account, &result.threads);
-    if taken != Taken::default() || down.took_anything() || !result.pages.is_empty() || threaded || waits_changed || contacts_changed {
+    if taken != Taken::default()
+        || down.took_anything()
+        || !result.pages.is_empty()
+        || threaded
+        || waits_changed
+        || contacts_changed
+        || senders_changed
+    {
         s.mailbox_changed();
     }
     // The view stays on a folder that is there.

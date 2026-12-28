@@ -25,6 +25,8 @@
 mod lines;
 mod patch;
 mod read;
+#[cfg(test)]
+mod repeat_tests;
 mod rrule;
 #[cfg(test)]
 mod tests;
@@ -57,6 +59,10 @@ pub struct IcsFile {
     /// taken at its word.
     pub notes: Vec<String>,
 }
+
+/// The version of this reader: another number each time events read before are to be read again,
+/// because the same document gives them other days now. (1: the days of an `RRULE`.)
+pub const READER: u32 = 1;
 
 /// What [`write()`] puts around the events and to-dos.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

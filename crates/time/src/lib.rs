@@ -34,8 +34,9 @@ const MAX_DAYS: i64 = 2_932_896;
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 /// A day of the week; weeks are counted from Monday (`index` 0).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Weekday {
+    #[default]
     Mon,
     Tue,
     Wed,
@@ -211,10 +212,6 @@ impl Date {
         let year = total.div_euclid(12) as i32;
         let month = total.rem_euclid(12) as u8 + 1;
         Date { year, month, day: self.day.min(days_in_month(year, month)) }
-    }
-
-    pub fn add_years(self, n: i32) -> Date {
-        self.add_months(n.saturating_mul(12))
     }
 
     pub fn start_of_month(self) -> Date {
@@ -621,7 +618,7 @@ mod tests {
         assert_eq!(d(2026, 1, 31).add_months(1), d(2026, 2, 28));
         assert_eq!(d(2024, 1, 31).add_months(1), d(2024, 2, 29));
         assert_eq!(d(2026, 1, 15).add_months(-2), d(2025, 11, 15));
-        assert_eq!(d(2024, 2, 29).add_years(1), d(2025, 2, 28));
+        assert_eq!(d(2024, 2, 29).add_months(12), d(2025, 2, 28));
         assert_eq!(d(2026, 2, 10).end_of_month(), d(2026, 2, 28));
     }
 

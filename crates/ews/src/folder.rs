@@ -250,6 +250,45 @@ impl GetFolder {
     }
 }
 
+/// `GetFolder` of folders by their ids, for where each lies, and of the top of a store's mail with them:
+/// for the check before a folder is deleted for good, when the folder list names a folder that it doesn't
+/// have (AU3-H7, #3189). (In the shape the folder list is asked for in, as Exchange leaves the folder
+/// above out of the Default one.)
+pub(crate) struct FolderPlaces<'a> {
+    /// The store whose top is asked for.
+    pub(crate) store: Store,
+    /// The folders, fewer than [`MAX_FOLDERS`].
+    pub(crate) ids: &'a [String],
+}
+
+impl FolderPlaces<'_> {
+    pub(crate) fn element(&self) -> Element {
+        let field = Element::new("t:FieldURI").attr("FieldURI", "folder:ParentFolderId");
+        let shape = Element::new("m:FolderShape")
+            .child(Element::new("t:BaseShape").text("Default"))
+            .child(Element::new("t:AdditionalProperties").child(field));
+        let top = Element::new("t:DistinguishedFolderId").attr("Id", self.store.message_root().as_str());
+        let ids = self.ids.iter().fold(Element::new("m:FolderIds").child(top), |ids, id| ids.child(Element::new("t:FolderId").attr("Id", id)));
+        Element::new("m:GetFolder").child(shape).child(ids)
+    }
+
+    /// The ids the server gives, of the folder and of the one it lies in: of the top, then of each folder
+    /// asked for, in order; empty where it doesn't say.
+    pub(crate) fn answer(&self, reply: &Reply) -> Result<Vec<(String, String)>, Error> {
+        let messages = reply.messages("GetFolder")?;
+        if messages.len() != self.ids.len().saturating_add(1) {
+            return Err(Error::Unexpected);
+        }
+        let read = |message: &crate::reply::Message<'_>| {
+            let folders = message.ok().ok().and_then(|node| node.child_in(MESSAGES, "Folders"));
+            let folder = folders.and_then(|folders| folders.children.iter().find(|child| *child.namespace == *TYPES));
+            let id_of = |name: &str| folder.and_then(|f| f.child_in(TYPES, name)).and_then(|n| n.attribute("Id")).filter(|id| valid_id(id));
+            (id_of("FolderId").unwrap_or_default().to_owned(), id_of("ParentFolderId").unwrap_or_default().to_owned())
+        };
+        Ok(messages.iter().map(read).collect())
+    }
+}
+
 /// A mailbox an operation is asked in (`t:Mailbox`), with its address and nothing else.
 pub(crate) fn mailbox(address: &str) -> Element {
     Element::new("t:Mailbox").child(Element::new("t:EmailAddress").text(address.trim()))

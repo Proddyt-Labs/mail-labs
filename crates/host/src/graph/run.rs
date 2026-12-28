@@ -78,7 +78,7 @@ pub fn graph_in(request: GraphRequest, zone: &str) -> GraphResult {
 }
 
 /// [`graph_in`], with how a token that covers other people's calendars is had as `renew_calendars`
-/// and one that may read groups (#2353) as `renew_groups` (the tests' own, which ask nobody).
+/// and one for groups (#2353) as `renew_groups` (the tests' own, which ask nobody).
 pub fn graph_in_with(
     request: GraphRequest,
     zone: &str,
@@ -259,7 +259,7 @@ fn graph_in_calendar(
     renew_groups: RenewGroups<'_>,
 ) -> (GraphResult, String) {
     use mailcraft_net::oauth;
-    let groups = groups::GroupsAsk::take(&mut request);
+    let groups = groups::GroupsAsk::take(&mut request, zone);
     // A token for everything Graph is asked for, and for reading the Favorites of Outlook when
     // the window wants that too (it stops wanting it for the day once it was told no).
     // (An account kept in step through Graph has its token asked for with its mail, R3.)
@@ -299,7 +299,8 @@ fn graph_in_calendar(
     if out.tokens.is_none() {
         out.tokens = opened.tokens;
     }
-    // (The groups' token gives back its refresh token alone: it reads groups, nothing else.)
+    // (The groups' token gives back its refresh token alone: it is for groups, reading them or
+    // changing them too, and nothing else.)
     let renewed = groups::read_groups(&mut out, groups, renew_groups);
     groups::hand_back(&mut out.tokens, renewed);
     (out, handed)
@@ -700,8 +701,8 @@ fn graph_sending_reserving(
     // comes down: what comes down then is what the server has after it.
     if let Some(changes) = request.changes.as_ref().filter(|changes| (!changes.ops.is_empty() || changes.rename.is_some()) && !refused) {
         log::info!("calendar: {} changes go to the server", changes.ops.len());
-        let uploaded =
-            graph::push_events(&access, changes, &graph::EventOptions { zone: zone.to_string(), shared: shared_address.clone().unwrap_or_default() });
+        let options = graph::EventOptions { zone: zone.to_string(), shared: shared_address.clone().unwrap_or_default(), group: String::new() };
+        let uploaded = graph::push_events(&access, changes, &options);
         // What the server made of each change, for the log: the kind of change, what was sent
         // of it by name, and the answer, never what the event says.
         for outcome in &uploaded.outcomes {

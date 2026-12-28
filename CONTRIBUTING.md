@@ -94,8 +94,8 @@ Issues labelled `post-beta` are parked: they aren't open to claims until beta is
   flagged as if they were production code. `cargo xtask test-files` (part of `cargo xtask ci`)
   fails on a new inline test module. The older ones are listed in `xtask/inline-tests.txt`; when
   you move one out, take its line off the list (the check says so), and never add one.
-- **New Rust files start with the two SPDX lines** (copyright and licence); `cargo xtask spdx --fix`
-  adds them.
+- **New source files start with the two SPDX lines** (copyright and licence): Rust, Kotlin, and
+  shell, Python and PowerShell scripts, there after the `#!` line. `cargo xtask spdx --fix` adds them.
 - **Tests never touch a real mailbox.** Use the fake servers in `crates/net/src/fake.rs` and the
   Graph stand-ins, with `example.org` addresses.
 - **Changes to sync, the store, sign-in and secrets** (the paths in
@@ -121,19 +121,29 @@ Issues labelled `post-beta` are parked: they aren't open to claims until beta is
   Android runs when something it is built from changes.
 - **The whole suite** runs on Linux and Windows when the pull request changes what every package is
   built from (`Cargo.lock`, the root `Cargo.toml`, the toolchain, `.cargo/`, `.config/`, `xtask/`,
-  `.github/workflows/`, `.github/scripts/`) or a file outside every package, on every push to
-  `main`, and on a run by hand. **macOS runs in the merge queue alone**, which runs the whole suite
+  `.github/workflows/`, `.github/scripts/`) or a file outside every package, on a push to `main`
+  of a commit the merge queue didn't pass, and on a run by hand. **macOS runs in the merge queue
+  alone** (and to make its build cache, below), which runs the whole suite
   on Linux, macOS and Windows before anything reaches `main`: macOS's runners are few and shared by
   every UCSLabs repository, so a busy pull request queue here can't hold up another repository's
   release. A change that breaks only macOS is caught there and leaves the queue.
+- **Windows and macOS test in parts**, a machine each, on a pull request and in the merge queue:
+  `core` (the engine, the mailbox model and Exchange), `ui` (the window) and `rest` (every other
+  package, new ones included). Linux tests everything together. To run a part here:
+  `XTASK_TEST_PART=core XTASK_CI_ONLY=test cargo xtask ci`. The parts are in
+  `xtask/src/test_parts.rs`.
+- **A push to `main`** of a commit the merge queue passed runs the suite again only on a system
+  (macOS included) that has no build cache for the lock file, to make one: a cache saved in the
+  queue can't be read by any other run. If that fails, `ci-ok` doesn't: the queue has passed the
+  commit.
 - **Label a pull request `full-ci`** to run the whole suite on it: adding the label starts the run.
 - **On a schedule:** coverage (nightly and on `main`, no longer on pull requests), FreeBSD and
   Windows on Arm (nightly), fuzzing of every reader (weekly, and on a pull request that changes
   one), the audit and the benchmarks.
 
-A test that passed on a pull request's selection can still fail on `main` (it reads something no
-dependency leads to): `main` runs everything on every merge, and when you are unsure, use the
-label.
+A test that passed on a pull request's selection can still fail in the merge queue (it reads
+something no dependency leads to): the queue runs everything on every merge, and when you are
+unsure, use the label.
 
 ## A first contribution
 

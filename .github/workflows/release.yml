@@ -103,7 +103,7 @@ jobs:
           fi
           # Every latest `ci-ok` check on the commit, with the workflow run that made it. Only CI's
           # own run for main counts (.github/workflows/ci.yml, on a push to main or in the merge
-          # queue, which run the whole suite): not a pull request's run, which may run only the
+          # queue, one of which ran the whole suite on it): not a pull request's run, which may run only the
           # tests of what it changed, nor a job of that name in any other workflow.
           checks="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=ci-ok&filter=latest&per_page=100" \
             --jq '.check_runs[] | select(.app.slug == "github-actions") | "\(.check_suite.id) \(.conclusion == "success")"')"

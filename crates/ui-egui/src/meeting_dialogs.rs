@@ -53,7 +53,8 @@ pub enum MeetingDialog {
 /// A name from outside, for a label, as a name is shown (#454): the address when the name shows
 /// nothing, at most 80 characters, never empty.
 fn shown_name(name: &str, email: &str) -> String {
-    [name, email].into_iter().map(|text| kit::shown(text, 80)).find(|text| !text.is_empty()).unwrap_or_else(|| tl!("Somebody").to_string())
+    let who = mailcraft_model::Address { name: name.to_string(), email: email.to_string() };
+    Some(who.shown_name(80)).filter(|text| !text.is_empty()).unwrap_or_else(|| tl!("Somebody").to_string())
 }
 
 /// `Thursday, October 15, 2026 10:00 AM – 11:00 AM`.

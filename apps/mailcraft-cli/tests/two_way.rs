@@ -304,7 +304,7 @@ fn check(can_move: bool, uidplus: bool) {
     assert_eq!((r.smtp.world().delivered.len(), r.server("Sent Items")), (1, vec![(1, "\\Seen".to_string())]));
     assert!(r.s.mailbox.messages_in(sent).all(|m| m.uid == 1));
     // An undo while the run is under way: the server is asked to put the message back (when it
-    // said where it put it), and nothing is lost either way.
+    // said where it put it, or could only copy it), and nothing is lost either way.
     let filed = r.titled("Filed");
     r.run("mail.move", json!({"id": filed, "folder": inbox}));
     let mut request = sync_request(&r.s, r.account).unwrap();
@@ -319,7 +319,7 @@ fn check(can_move: bool, uidplus: bool) {
     let here = r.s.mailbox.message(filed).map(|m| m.folder);
     let inbox_has = r.server("INBOX").iter().filter(|(_, flags)| !flags.contains("\\Deleted")).count();
     let archive_has = r.server("Archive").iter().filter(|(_, flags)| !flags.contains("\\Deleted")).count();
-    if uidplus {
+    if uidplus || !can_move {
         // Back in Archive, here and there.
         assert_eq!((here, r.s.mailbox.count(archive), r.s.mailbox.count(inbox), inbox_has, archive_has, r.waiting()), (Some(archive), 2, 0, 0, 2, 0));
     } else {
@@ -501,6 +501,91 @@ fn a_run_called_off_at_any_point_is_finished_by_the_next() {
         assert!(totals.stopped && totals.new > 0 && totals.new < 60, "{totals:?}");
         assert!(r.s.sync_status.starts_with(&format!("Stopped ({} new messages, 1 sent) — ", totals.new)), "{}", r.s.sync_status);
     }
+}
+
+/// A server that can only copy a message, which the owner archives: a run in which `then` is done
+/// here once the server has copied it, and before the run hears of it. The run's problems.
+fn archived(r: &mut Rig, then: impl FnOnce(&mut Rig)) -> Vec<String> {
+    let mut request = sync_request(&r.s, r.account).unwrap();
+    request.password = PASSWORD.into();
+    let (mut totals, mut then, mut errors) = (SyncTotals::default(), Some(then), Vec::new());
+    mailcraft_net::sync_with(&request, &AtomicBool::new(false), &mut |piece| {
+        errors.extend(piece.errors.clone());
+        if let Some(then) = then.take_if(|_| !piece.moved.is_empty()) {
+            then(r);
+        }
+        apply_sync_part(&mut r.s, &mut totals, piece).unwrap();
+        assert!(r.s.mailbox.clone().repair().is_empty(), "{:?}", r.s.mailbox.clone().repair());
+    });
+    errors
+}
+
+fn copying_server(uidplus: bool) -> Rig {
+    let mut r = Rig::new(false, uidplus);
+    r.sync();
+    let one = r.titled("One");
+    r.run("mail.archive", json!({"id": one}));
+    r
+}
+
+/// How many messages called "One" there are here in a folder of `kind`.
+fn ones(r: &Rig, kind: FolderKind) -> usize {
+    r.s.mailbox.messages_in(r.folder(kind)).filter(|m| m.subject == "One").count()
+}
+
+fn copies(r: &Rig) -> usize {
+    r.imap.world().log.iter().filter(|line| line.contains(" UID COPY ")).count()
+}
+
+/// Undone after the server copied it, the connection lost before the original was deleted: one
+/// message is left, in the folder the owner put it back to.
+#[test]
+fn a_move_undone_between_the_copy_and_the_originals_deletion_leaves_one_message() {
+    for uidplus in [true, false] {
+        let mut r = copying_server(uidplus);
+        r.imap.world().hang_up_on = Some("\\Deleted".into());
+        let errors = archived(&mut r, |r| {
+            r.run("edit.undo", json!({}));
+        });
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        r.imap.world().hang_up_on = None;
+        r.settled();
+        assert_eq!((ones(&r, FolderKind::Inbox), ones(&r, FolderKind::Archive)), (1, 0), "UIDPLUS {uidplus}");
+    }
+}
+
+/// A server that never lets the original go: said once, the original is shown where it still is,
+/// nothing waits, and the message is copied once, however many runs follow.
+#[test]
+fn an_original_the_server_never_deletes_is_said_once_and_shown() {
+    for (uidplus, lost_first) in [(true, false), (false, false), (true, true)] {
+        let mut r = copying_server(uidplus);
+        if lost_first {
+            r.imap.world().hang_up_on = Some("\\Deleted".into());
+            assert_eq!(archived(&mut r, |_| ()).len(), 1);
+            assert_eq!(r.s.mailbox.pending.len(), 1, "a lost connection is no refusal");
+            r.imap.world().hang_up_on = None;
+        }
+        r.imap.world().refuse = vec!["\\Deleted".into()];
+        let errors = archived(&mut r, |_| ());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(r.s.mailbox.pending.is_empty(), "{:?}", r.s.mailbox.pending);
+        r.settled();
+        assert_eq!((ones(&r, FolderKind::Inbox), ones(&r, FolderKind::Archive), copies(&r)), (1, 1, 1), "UIDPLUS {uidplus}");
+    }
+}
+
+/// The connection lost before the original was deleted: the next run deletes it, copies nothing
+/// again, and the move can still be undone.
+#[test]
+fn an_original_a_lost_connection_left_is_deleted_by_the_next_run() {
+    let mut r = copying_server(true);
+    r.imap.world().hang_up_on = Some("\\Deleted".into());
+    assert_eq!(archived(&mut r, |_| ()).len(), 1);
+    r.imap.world().hang_up_on = None;
+    r.settled();
+    assert_eq!((ones(&r, FolderKind::Inbox), ones(&r, FolderKind::Archive), copies(&r)), (0, 1, 1));
+    assert!(r.s.can_undo());
 }
 
 // ---- Gmail ----
@@ -1076,4 +1161,178 @@ fn an_imap_sent_copy_moved_off_and_back_stays_signed_or_goes_nowhere() {
     r.sync();
     assert!(r.server("Sent Items").is_empty());
     assert_eq!(r.smtp.world().delivered.len(), 1);
+}
+
+/// A flag or a read mark undone after it went to the server is taken back there too, and doesn't
+/// come back with the next run; what was changed on the server since stays (#3357).
+#[test]
+fn a_flag_and_a_read_mark_undone_after_they_went_up_are_undone_on_the_server() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let inbox = r.folder(FolderKind::Inbox);
+    let (id, uid) = r.s.mailbox.messages_in(inbox).find(|m| m.uid != 0 && !m.read && m.flag == FlagStatus::None).map(|m| (m.id, m.uid)).unwrap();
+    let there = |r: &Rig| {
+        let mut world = r.imap.world();
+        let m = world.mailbox("INBOX").messages.iter().find(|m| m.uid == uid).unwrap();
+        (m.has("\\Seen"), m.has("\\Flagged"))
+    };
+    let here = |r: &Rig| r.s.mailbox.message(id).map(|m| (m.read, m.flag == FlagStatus::Flagged)).unwrap();
+
+    r.run("mail.flag", json!({"id": id}));
+    r.sync();
+    assert_eq!(there(&r), (false, true));
+    r.run("edit.undo", json!({}));
+    assert_eq!((here(&r), r.waiting()), ((false, false), 1), "the undo waits to go up");
+    r.sync();
+    assert_eq!((here(&r), there(&r)), ((false, false), (false, false)));
+    r.run("edit.redo", json!({}));
+    r.sync();
+    assert_eq!((here(&r), there(&r)), ((false, true), (false, true)));
+
+    // Read on another device since: an undo of the flag leaves that alone.
+    r.imap.world().mailbox("INBOX").messages.iter_mut().find(|m| m.uid == uid).unwrap().flags.push_str(" \\Seen");
+    r.sync();
+    assert_eq!(here(&r), (true, true));
+    r.run("edit.undo", json!({}));
+    r.sync();
+    assert_eq!((here(&r), there(&r)), ((true, false), (true, false)));
+
+    r.run("mail.markUnread", json!({"id": id}));
+    r.sync();
+    assert_eq!(there(&r), (false, false));
+    r.run("edit.undo", json!({}));
+    r.sync();
+    assert_eq!((here(&r), there(&r)), ((true, false), (true, false)));
+}
+
+/// The marks a step left alone stay as they are when it is undone: a message read by opening it
+/// since, before any run and after one, and one read and moved elsewhere since (#3357).
+#[test]
+fn undoing_a_flag_leaves_the_read_mark_alone() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let archive = r.folder(FolderKind::Archive);
+    let marks = |r: &Rig, id| r.s.mailbox.message(id).map(|m| (m.read, m.flag == FlagStatus::Flagged)).unwrap();
+    for synced in [false, true] {
+        let id = r.titled(if synced { "Two" } else { "Three" });
+        r.run("mail.flag", json!({"id": id}));
+        if synced {
+            r.sync();
+        }
+        // (Opened: read with no step of its own.)
+        r.s.mailbox.message_mut(id).unwrap().read = true;
+        r.run("edit.undo", json!({}));
+        assert_eq!(marks(&r, id), (true, false), "synced: {synced}");
+        r.sync();
+        assert_eq!(marks(&r, id), (true, false), "synced: {synced}");
+    }
+
+    let id = r.titled("Four");
+    r.run("mail.flag", json!({"id": id}));
+    r.sync();
+    // (Moved with no step of its own, so that it is the same message in another place.)
+    r.s.mailbox.move_message(id, archive).unwrap();
+    r.s.mailbox.message_mut(id).unwrap().read = true;
+    r.sync();
+    let there = |r: &Rig| {
+        let mut world = r.imap.world();
+        let m = world.mailbox("Archive").messages.last().unwrap();
+        (m.has("\\Seen"), m.has("\\Flagged"))
+    };
+    assert_eq!((marks(&r, id), there(&r)), ((true, true), (true, true)));
+    r.run("edit.undo", json!({}));
+    r.sync();
+    assert_eq!(r.s.mailbox.message(id).unwrap().folder, archive);
+    assert_eq!((marks(&r, id), there(&r)), ((true, false), (true, false)));
+}
+
+/// Whether message `uid` of INBOX is flagged on the server.
+fn flagged_in_inbox(r: &Rig, uid: u32) -> bool {
+    r.imap.world().mailbox("INBOX").messages.iter().find(|m| m.uid == uid).unwrap().has("\\Flagged")
+}
+
+/// A run in which the flag of INBOX's message `uid` goes up and the server refuses its move.
+fn sync_with_the_move_refused(r: &mut Rig, uid: u32) {
+    r.imap.world().refuse.push("UID MOVE".into());
+    let mut request = sync_request(&r.s, r.account).unwrap();
+    request.password = PASSWORD.into();
+    let result = mailcraft_net::sync(&request);
+    assert!(!result.errors.is_empty(), "the move was to be refused");
+    apply_sync(&mut r.s, result).unwrap();
+    r.imap.world().refuse.clear();
+    assert!(flagged_in_inbox(r, uid) && r.s.mailbox.pending.len() == 1, "{:?}", r.s.mailbox.pending);
+}
+
+/// Flagged, then archived; the flag goes up and the server refuses the move. With both undone
+/// before the next run, the flag is taken back there: what the server last said of it was on the
+/// waiting move alone, which undoing the move drops (#3359 review).
+#[test]
+fn a_flag_is_undone_on_the_server_after_a_refused_move_is_undone() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let (inbox, archive) = (r.folder(FolderKind::Inbox), r.folder(FolderKind::Archive));
+    let here = |r: &Rig, id| r.s.mailbox.message(id).map(|m| (m.folder, m.flag == FlagStatus::Flagged)).unwrap();
+    let id = r.titled("Three");
+    r.run("mail.flag", json!({"id": id}));
+    r.run("mail.move", json!({"id": id, "folder": archive}));
+    sync_with_the_move_refused(&mut r, 3);
+    r.run("edit.undo", json!({}));
+    assert_eq!(here(&r, id), (inbox, true));
+    r.run("edit.undo", json!({}));
+    assert_eq!((here(&r, id), r.waiting()), ((inbox, false), 1), "the undo waits to go up");
+    r.sync();
+    assert_eq!((here(&r, id), flagged_in_inbox(&r, 3)), ((inbox, false), false));
+    // Redone, both go up again.
+    r.run("edit.redo", json!({}));
+    r.run("edit.redo", json!({}));
+    r.settled();
+    assert_eq!(here(&r, id), (archive, true));
+    assert!(r.imap.world().mailbox("Archive").messages.last().unwrap().has("\\Flagged"));
+}
+
+/// Archived, then flagged; the flag goes up and the server refuses the move. The flag undone while
+/// the move still waits is taken back there too (#3359 review).
+#[test]
+fn a_flag_is_undone_on_the_server_while_a_refused_move_waits() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let archive = r.folder(FolderKind::Archive);
+    let id = r.titled("Four");
+    r.run("mail.move", json!({"id": id, "folder": archive}));
+    r.run("mail.flag", json!({"id": id}));
+    sync_with_the_move_refused(&mut r, 4);
+    r.run("edit.undo", json!({}));
+    r.settled();
+    let m = r.s.mailbox.message(id).unwrap();
+    assert_eq!((m.folder, m.flag), (archive, FlagStatus::None));
+    assert!(!r.imap.world().mailbox("Archive").messages.last().unwrap().has("\\Flagged"));
+}
+
+/// Undoing a change of the date alone doesn't bring back a flag cleared on another device since,
+/// here or there; on a message still flagged the date goes back (#3359 review).
+#[test]
+fn undoing_a_flags_date_does_not_bring_a_flag_back() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let flag = |r: &Rig, id| r.s.mailbox.message(id).map(|m| (m.flag == FlagStatus::Flagged, m.flag_due.is_some())).unwrap();
+    for (title, uid, cleared) in [("Three", 3, false), ("Four", 4, true)] {
+        let id = r.titled(title);
+        r.run("mail.flag", json!({"id": id}));
+        r.sync();
+        r.run("mail.flag", json!({"id": id, "due": "2027-02-01"}));
+        assert_eq!(flag(&r, id), (true, true));
+        if cleared {
+            let mut world = r.imap.world();
+            let m = world.mailbox("INBOX").messages.iter_mut().find(|m| m.uid == uid).unwrap();
+            m.flags = m.flags.replace("\\Flagged", "");
+        }
+        r.sync();
+        assert_eq!(flag(&r, id).0, !cleared);
+        r.run("edit.undo", json!({}));
+        assert_eq!((flag(&r, id).0, r.waiting()), (!cleared, 0), "nothing of it goes to the server");
+        assert!(cleared || !flag(&r, id).1, "the date is as it was");
+        r.sync();
+        assert_eq!(flag(&r, id).0, !cleared);
+        assert_eq!(r.imap.world().mailbox("INBOX").messages.iter().find(|m| m.uid == uid).unwrap().has("\\Flagged"), !cleared);
+    }
 }

@@ -23,7 +23,13 @@ fn options() -> WriteOptions {
 /// What reading back gives for a written event: no ids, and a uid where there was none.
 fn as_read(e: &Event) -> Event {
     let uid = if e.uid.is_empty() { format!("mailcraft-{}@mailcraft.local", e.id) } else { e.uid.clone() };
-    Event { id: 0, calendar: 0, uid, ..e.clone() }
+    // (A series is written from the first day it has.)
+    let mut e = e.from_first_day(&|_| 0).unwrap_or_else(|| e.clone());
+    // (One that ends before the first day its rule names has its start alone to a program that reads it.)
+    if let Some(rule) = e.recurrence.as_mut().filter(|rule| rule.count != Some(0) && rule.until.is_none_or(|until| until >= e.start.date)) {
+        rule.start_counts = !rule.names(e.start.date);
+    }
+    Event { id: 0, calendar: 0, uid, ..e }
 }
 
 fn task_as_read(t: &Task) -> Task {
@@ -302,7 +308,7 @@ fn recurrence() -> impl Strategy<Value = Recurrence> {
             let nth = if monthly { nth } else { None };
             // A position always has its weekdays; the model ignores the days of a monthly rule without one.
             let by_day = if (monthly && nth.is_some()) || (!monthly && with_days) { days } else { Vec::new() };
-            Recurrence { freq, interval, by_day, nth, count, until }
+            Recurrence { freq, interval, by_day, nth, count, until, ..Default::default() }
         },
     )
 }

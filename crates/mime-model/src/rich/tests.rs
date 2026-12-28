@@ -67,6 +67,7 @@ fn assert_in_set(html: &str) {
                 | "<div style=\"text-align:right\">"
                 | "</div>"
                 | "<br>"
+                | "<hr>"
                 | "<li>"
                 | "</li>"
                 | "</ul>"
@@ -196,13 +197,13 @@ fn white_space_is_kept_as_typed() {
 #[test]
 fn a_document_has_the_text_and_what_goes_below() {
     let t = RichText::from_plain("\n\nThanks!\n\n");
-    let doc = to_html_document(&t, Some("<div id=\"x\">quoted</div>"));
+    let doc = document(&to_html(&t), Some("<div id=\"x\">quoted</div>"));
     assert!(doc.starts_with("<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>\r\n<div><br></div>"));
     assert!(doc.ends_with("<div id=\"x\">quoted</div>\r\n</body></html>\r\n"));
     // Blank lines at the edges come back too.
-    let own = to_html_document(&t, None);
+    let own = document(&to_html(&t), None);
     assert_eq!(from_html(&own), t);
-    assert_eq!(from_html(&to_html_document(&RichText::from_plain("\n\n"), None)).text(), "\n\n");
+    assert_eq!(from_html(&document(&to_html(&RichText::from_plain("\n\n")), None)).text(), "\n\n");
     assert_eq!(from_html(""), RichText::new());
 }
 
@@ -218,15 +219,16 @@ fn pasted_html_is_reduced_to_the_set() {
         </body></html>"#;
     let t = from_html(pasted);
     assert_clean(&t);
-    assert_eq!(t.text(), "Title\n\nBig struck code strong em\n\nfirst\nbad link cid ok\n\ncell 1\nin a cell\n\nline\nbreak");
+    assert_eq!(t.text(), "Title\n\nBig struck code strong em\n\u{fffc}\n\nfirst\nbad link cid ok\n\ncell 1\nin a cell\n\nline\nbreak");
     let p = t.paragraphs();
     assert!(p[2].runs.iter().all(|r| r.style.size == Some(24)), "40px is shown at the most, 32px: 24pt");
     assert!(p[2].runs.iter().any(|r| r.style.bold && r.text == "strong"));
     assert_eq!(p[2].align, Align::Center);
-    assert_eq!(p[4].list, ListKind::Numbered);
-    assert_eq!(p[5].runs.iter().filter_map(|r| r.style.link.as_deref()).collect::<Vec<_>>(), ["mailto:ada@example.org"]);
-    assert_eq!(p[8].list, ListKind::Bullet);
-    assert_eq!(p[10].list, ListKind::None);
+    assert!(p[3].runs[0].rule, "the line stays one");
+    assert_eq!(p[5].list, ListKind::Numbered);
+    assert_eq!(p[6].runs.iter().filter_map(|r| r.style.link.as_deref()).collect::<Vec<_>>(), ["mailto:ada@example.org"]);
+    assert_eq!(p[9].list, ListKind::Bullet);
+    assert_eq!(p[11].list, ListKind::None);
     assert_in_set(&to_html(&t));
 }
 
@@ -321,7 +323,7 @@ fn an_empty_paragraph_is_written_bare_whatever_its_alignment_so_a_blank_lines_al
         "<div><br></div>\r\n<div style=\"text-align:center\">Avery</div>\r\n<div><br></div>\r\n<div style=\"text-align:right\">Lumen</div>\r\n<div><br></div>\r\n"
     );
     // The blank lines come back, left; the lines with text as they were.
-    let back = from_html(&to_html_document(&t, None));
+    let back = from_html(&document(&to_html(&t), None));
     assert_eq!(back.text(), "\nAvery\n\nLumen\n");
     assert_eq!(aligns(&back), [Align::Left, Align::Center, Align::Left, Align::Right, Align::Left]);
 }
@@ -352,7 +354,7 @@ fn nested_lists_are_lists_in_items_and_come_back_at_their_levels() {
     let ul = "<ul style=\"margin-top:0;margin-bottom:0\">";
     assert_eq!(html, format!("{ol}<li>a\r\n{ul}<li>a1\r\n{ul}{ul}<li>deep</li>\r\n</ul></ul></li></ul></li><li>b</li>\r\n</ol><div>end</div>\r\n"));
     assert_in_set(&html);
-    assert_eq!(from_html(&to_html_document(&t, None)), t);
+    assert_eq!(from_html(&document(&to_html(&t), None)), t);
     // What Outlook, Word and the web's editors paste: lists in items, a level per list, as deep
     // as the model goes.
     let pasted = from_html(
@@ -374,7 +376,7 @@ fn an_indented_paragraph_is_a_left_margin_and_comes_back_at_its_level() {
     assert!(html.starts_with(&format!("{step}<div>in</div></div>\r\n{step}{step}<div>further</div></div></div>\r\n")), "{html}");
     assert!(html.ends_with("<div>back</div>\r\n"), "{html}");
     assert_in_set(&html);
-    assert_eq!(from_html(&to_html_document(&t, None)), t);
+    assert_eq!(from_html(&document(&to_html(&t), None)), t);
     let levels = |html: &str| from_html(html).paragraphs().iter().map(|p| p.level).collect::<Vec<_>>();
     assert_eq!(levels("<div style=\"padding-left:12px\">a</div><div style=\"margin-left:.5in\">b</div>"), [0, 1]);
 }
@@ -397,7 +399,7 @@ fn an_indented_aligned_paragraph_keeps_its_indent_and_its_alignment() {
         "{html}"
     );
     assert_in_set(&html);
-    assert_eq!(from_html(&to_html_document(&t, None)), t);
+    assert_eq!(from_html(&document(&to_html(&t), None)), t);
     let back = from_html("<div style=\"margin-left:40px\"><div style=\"margin-left:40px;text-align:right\">a</div></div>");
     assert_eq!(back.paragraphs().iter().map(|p| (p.level, p.align)).collect::<Vec<_>>(), [(2, Align::Right)]);
 }
@@ -498,7 +500,7 @@ proptest! {
         let t = from_html(&html);
         assert_clean(&t);
         assert_in_set(&to_html(&t));
-        assert_in_set(&to_html_document(&t, None).replace("<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>", "").replace("</body></html>", ""));
+        assert_in_set(&document(&to_html(&t), None).replace("<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>", "").replace("</body></html>", ""));
     }
 
     /// Bytes that aren't HTML at all, too.
@@ -518,7 +520,7 @@ proptest! {
     /// What is written comes back as it was.
     #[test]
     fn the_set_survives_the_trip(t in arb_exact()) {
-        prop_assert_eq!(from_html(&to_html_document(&t, None)), t);
+        prop_assert_eq!(from_html(&document(&to_html(&t), None)), t);
     }
 
     /// However hostile the text and the subject, a message written from them has no header
@@ -529,7 +531,7 @@ proptest! {
             subject,
             from: mailcraft_model::Address::new("Ada", "ada@example.org"),
             to: vec![mailcraft_model::Address::new("Bob\r\nBcc: x@example.org", "bob@example.org")],
-            body: mailcraft_model::Body { text: t.to_plain(), html: Some(to_html_document(&t, None)) },
+            body: mailcraft_model::Body { text: t.to_plain(), html: Some(document(&to_html(&t), None)) },
             ..Default::default()
         };
         let bytes = crate::write(&m, &crate::WriteOptions::default());
@@ -548,7 +550,7 @@ proptest! {
         }
         // And the body comes back as it was sent.
         let back = crate::parse(&bytes);
-        prop_assert_eq!(back.body.html.as_deref().map(from_html), Some(from_html(&to_html_document(&t, None))));
+        prop_assert_eq!(back.body.html.as_deref().map(from_html), Some(from_html(&document(&to_html(&t), None))));
     }
 }
 
@@ -680,6 +682,19 @@ fn pictures_of_a_draft_come_back_in_their_places() {
     // Without a claim a picture is left out, as ever.
     assert!(from_html_with_pictures(&html, &mut |_| None).pictures().is_empty());
     assert!(from_html(&html).pictures().is_empty());
+}
+
+#[test]
+fn a_cid_src_is_read_with_its_character_references_decoded() {
+    let html = "<img src=\"cid:a&amp;b\" alt=\"A &amp; B\">";
+    let mut seen = None;
+    let _ = from_quote_with_pictures(html, &mut |img| {
+        seen = Some(img.clone());
+        None
+    });
+    let img = seen.expect("the cid picture");
+    assert_eq!(img.cid, "a&b");
+    assert_eq!(img.alt, "A & B");
 }
 
 #[test]
@@ -826,4 +841,187 @@ fn characters_rich_text_cleans_do_not_make_a_short_original_too_large() {
     // disagree (`\r` becomes a break, the others go).
     let run = Run::new(format!("Keep\rthis\tline\u{0001}\u{0007}{OBJECT}please"), Style::default());
     assert!(paragraphs_fit(&[Paragraph::new(vec![run], ListKind::None)]));
+}
+
+#[test]
+fn a_horizontal_line_stays_a_line_and_one_in_a_kept_table_leaves_no_character_behind() {
+    let html = r#"<div>a</div><hr><div style="border-bottom:2px solid red">b</div><div>c</div>"#;
+    let t = from_html(html);
+    let lines = |t: &RichText| t.paragraphs().iter().flat_map(|p| &p.runs).filter(|r| r.rule).count();
+    assert_eq!(lines(&t), 2);
+    assert_eq!(from_html(&to_html(&t)), t, "it comes back as it went");
+    assert_eq!(t.to_plain().matches("----------").count(), 2);
+    assert_eq!(serde_json::from_str::<RichText>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+    // Words beside a line stay beside it, in their order.
+    let beside = RichText::from_paragraphs(vec![Paragraph::new(vec![Run::plain("x"), Run::rule(), Run::plain("y")], ListKind::None)]);
+    assert_eq!(beside.to_plain(), "x\n----------\ny");
+    assert_eq!(from_html(&to_html(&beside)).to_plain().split_whitespace().collect::<Vec<_>>(), ["x", "----------", "y"]);
+    // A kept table's cells hold text alone.
+    let table = from_html_for_compose("<table border=1><tr><td>a<hr>b</td><td>c</td></tr></table>");
+    let run = &table.paragraphs()[0].runs[0];
+    assert!(run.table.as_ref().is_some_and(|t| !t.plain().contains(mailcraft_model::rich::OBJECT)), "{run:?}");
+}
+
+#[test]
+fn a_line_in_a_numbered_item_leaves_the_numbers_going() {
+    for html in [
+        "<ol><li>One<hr></li><li>Two</li></ol>",
+        "<ol><li><div style='border-bottom:1px solid #ccc'>One</div></li><li>Two</li></ol>",
+        "<ol><li style='border-bottom:1px solid #ccc'>One</li><li>Two</li></ol>",
+        "<ol><li>One</li><li><div style='border-top:1px solid #ccc'>Two</div></li></ol>",
+    ] {
+        let t = from_html(html);
+        assert!(t.to_plain().replace("----------\n", "").contains("2. Two"), "{html}: {:?}", t.to_plain());
+        assert_eq!(from_html(&to_html(&t)), t, "{html}");
+    }
+}
+
+#[test]
+fn a_line_at_the_start_of_an_item_is_that_items() {
+    let items = |html: &str| {
+        let t = from_html(html);
+        assert_eq!(from_html(&to_html(&t)), t, "{html}");
+        t.paragraphs().iter().map(|p| (p.list, p.text().replace('\u{fffc}', "-"))).collect::<Vec<_>>()
+    };
+    let (n, b) = (ListKind::Numbered, ListKind::Bullet);
+    let of = |list: &[(ListKind, &str)]| list.iter().map(|(k, t)| (*k, t.to_string())).collect::<Vec<_>>();
+    assert_eq!(items("<ol><li>One</li><li><hr>Two</li><li>Three</li></ol>"), of(&[(n, "One"), (n, "-Two"), (n, "Three")]));
+    assert_eq!(items("<ol><li><hr><hr>One<hr></li><li>Two</li></ol>"), of(&[(n, "--One-"), (n, "Two")]));
+    assert_eq!(items("<ol><li>One</li><li><div style='border-top:1px solid #ccc'>Two</div></li></ol>"), of(&[(n, "One"), (n, "-Two")]));
+    // An item of a line alone keeps its number.
+    assert_eq!(items("<ol><li>One</li><li><hr></li><li>Three</li></ol>"), of(&[(n, "One"), (n, "-"), (n, "Three")]));
+    assert_eq!(items("<ul><li>One</li><li><hr>Two<ul><li><hr>In</li></ul></li></ul>"), of(&[(b, "One"), (b, "-Two"), (b, "-In")]));
+    // So does a bullet, and the first of a list after another list.
+    assert_eq!(items("<ul><li><hr></li><li><hr></li><li>Two</li></ul>"), of(&[(b, "-"), (b, "-"), (b, "Two")]));
+    assert_eq!(items("<ol><li><hr></li></ol><ol><li>Two</li></ol>"), of(&[(n, "-"), (ListKind::None, ""), (n, "Two")]));
+    // With text on both sides the item stays one, with the blank line it has.
+    assert_eq!(items("<ol><li>Intro<hr>Two<hr>End</li><li>Three</li></ol>"), of(&[(n, "Intro-Two-End"), (n, "Three")]));
+    assert_eq!(items("<ol><li><hr><br>Two</li><li>Three</li></ol>"), of(&[(n, "-\u{2028}Two"), (n, "Three")]));
+    // A blank line below it at the end of an item is the item's.
+    assert_eq!(from_html("<ol><li>One<hr><br></li><li>Two</li><li><hr><br></li><li><hr>Four</li></ol>").to_plain().matches(". ").count(), 4);
+    assert!(from_html("<ol><li>One<hr><br><ul><li>In</li></ul></li><li>Two</li></ol>").to_plain().contains("2. Two"));
+    // The blank lines before a line stay too.
+    let blank = to_html(&from_html_with_pictures("<ol><li>One<br><br><hr>Two</li><li><hr><br><hr>x</li></ol>", &mut |_| None));
+    assert!(blank.contains("One<br><br><hr>Two") && blank.contains("<hr><br><hr>x"), "{blank}");
+    assert_eq!(to_html(&from_html_with_pictures(&blank, &mut |_| None)), blank);
+    // An item of several lines, each an item where a break starts one, goes on as a list.
+    let several = items("<ol><li>a<br>b<hr>c<br>d</li><li>e</li></ol>");
+    assert_eq!(several, of(&[(n, "a"), (n, "b-c"), (n, "d"), (n, "e")]));
+    // A line isn't put in the item before its own, and one after an inner list keeps the outer numbers going.
+    // In a box the item starts with, it brings the item's number, once.
+    let boxed = |inner: &str| items(&format!("<ol><li>One</li><li><div style='background:#ffc'>{inner}</li><li>Three</li></ol>"));
+    assert_eq!(boxed("<hr></div>"), of(&[(n, "One"), (n, "-"), (n, "Three")]));
+    assert_eq!(boxed("<hr>Two</div>"), of(&[(n, "One"), (n, "-Two"), (n, "Three")]));
+    assert_eq!(boxed("<hr></div>Two"), of(&[(n, "One"), (n, "-Two"), (n, "Three")]));
+    let nested = "<ol><li>One</li><li><div style='background:#ffc'><div style='background:#cff'><hr>a</div></div>b</li><li>Three</li></ol>";
+    assert_eq!(from_html(nested).to_plain(), "1. One\n2. ----------\na\nb\n3. Three");
+    // A list inside the box has markers of its own.
+    let inner = boxed("<ul><li>In<hr></li></ul></div>");
+    assert!(inner.contains(&(b, "In-".to_string())), "{inner:?}");
+    let outer = from_html("<ol><li>One<ul><li>In</li></ul><hr></li><li>Two</li></ol>").to_plain();
+    assert!(outer.contains("2. Two"), "{outer}");
+    // Text of the outer item after an inner list isn't the inner one's.
+    assert_eq!(items("<ul><li>One<ul><li>In</li></ul>Out</li></ul>").len(), 3);
+    // Between two lists it is nobody's.
+    assert_eq!(items("<ol><li>One</li></ol><hr><p>After</p>").iter().filter(|(k, _)| *k == n).count(), 1);
+}
+
+#[test]
+fn a_line_in_a_box_inside_an_item_leaves_the_numbers_going() {
+    for html in [
+        "<ol><li>One<div style='background:#ffc'><hr></div></li><li>Two</li></ol>",
+        "<ol><li>One<div style='background:#ffc'><hr>more</div></li><li>Two</li></ol>",
+    ] {
+        let t = from_html(html);
+        assert!(t.has_rules() && t.to_plain().contains("2. Two"), "{html}: {:?}", t.to_plain());
+        assert_eq!(from_html(&to_html(&t)), t, "{html}");
+    }
+}
+
+#[test]
+fn a_line_counts_when_an_original_is_near_the_size_limit() {
+    let fits = |n: usize| {
+        let text = Run::new("x".repeat(mailcraft_model::rich::MAX_CHARS - n), Style::default());
+        paragraphs_fit(&[Paragraph::new(vec![text, Run::rule()], ListKind::None)])
+    };
+    assert!(fits(3) && !fits(2));
+}
+
+#[test]
+fn a_line_between_two_items_leaves_the_numbers_going() {
+    let word = |n: u32, look: &str, t: &str| {
+        format!("<p class=MsoListParagraph style='mso-list:l0 level1 lfo1{look}'><span style='mso-list:Ignore'>{n}.</span>{t}</p>")
+    };
+    for html in [
+        "<ol><li>One</li><hr><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><hr><hr><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><ul><li>a</li></ul><hr><ul><li>b</li></ul><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><ol><li>a</li></ol><hr><ol><li>b</li></ol><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><div style='background:#ffc'><hr><br><hr></div><li>Two</li></ol>".to_string(),
+        "<ol type=a><li>One</li><hr><li>Two</li></ol>".to_string(),
+        "<ol type=I><li>One</li><hr><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><br><hr><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><br><hr><br><hr><br><li>Two</li></ol>".to_string(),
+        format!("{}<hr>{}", word(1, "", "One"), word(2, "", "Two")),
+        format!("{}{}", word(1, ";border-bottom:solid windowtext 1.0pt", "One"), word(2, "", "Two")),
+    ] {
+        let t = from_html(&html);
+        assert!(t.has_rules() && t.to_plain().contains("2. Two"), "{html}: {:?}", t.to_plain());
+        let pictures = |html: &str| from_html_with_pictures(html, &mut |_| None);
+        assert_eq!(pictures(&to_html(&t)), t, "{html}");
+    }
+    // Between two lists it is a paragraph of its own.
+    for kind in ["1", "a", "I"] {
+        let apart = from_html(&format!("<ol type={kind}><li>One</li></ol><hr><ol type={kind}><li>Two</li></ol>")).to_plain();
+        assert!(apart.contains("1. Two"), "{apart}");
+    }
+    // So it is with markers of other alphabets, and with lists that are indented.
+    let other = "<p style='mso-list:l0 level1 lfo1'><span style='mso-list:Ignore'>\u{430})</span>One</p><hr>";
+    let indented = "<ol><ol><li>One</li></ol></ol><div><br></div><hr><div><br></div>";
+    for html in [other, indented] {
+        let apart = from_html(&html.repeat(2)).to_plain();
+        assert!(!apart.contains("2. One"), "{apart}");
+    }
+    // `i.` after `h.` is the ninth letter, and the first of a list below another.
+    let letters = "<li>x</li>".repeat(8);
+    let below = from_html(&format!("<ol type=a>{letters}</ol><p>x</p><ol><li>One</li></ol><hr><ol type=i><li>Two</li></ol>")).to_plain();
+    assert!(below.contains("1. Two"), "{below}");
+    let ninth = from_html(&format!("<ol type=a>{}<hr><li>Nine</li></ol>", "<li>x</li>".repeat(8))).to_plain();
+    assert!(ninth.contains("9. Nine"), "{ninth}");
+    let blank = from_html_with_pictures("<ol><li>One</li><br><hr><li>Two</li></ol>", &mut |_| None);
+    assert_eq!(blank.to_plain(), "1. One\n\n----------\n2. Two");
+    // The plain part has the blank lines the HTML has.
+    let spaced = from_html_with_pictures("<ol><li>One<br><br><hr><br>Two</li></ol>", &mut |_| None);
+    assert_eq!(spaced.to_plain(), "1. One\n\n----------\n\nTwo");
+}
+
+#[test]
+fn word_paragraphs_in_one_item_stay_items_of_their_own() {
+    let word = |n: u32, t: &str| format!("<p style='mso-list:l0 level1 lfo1;margin:0'><span style='mso-list:Ignore'>{n}.</span>{t}</p>");
+    let read = |inner: &str| {
+        let t = from_html(&format!("<ol><li>{inner}</li></ol>"));
+        assert_eq!(from_html(&to_html(&t)), t, "{inner}");
+        t.to_plain()
+    };
+    let (one, two) = (word(1, "One"), word(2, "Two"));
+    assert_eq!(read(&format!("{one}{two}")), "1. One\n2. Two");
+    assert_eq!(read(&format!("{one}<hr>{two}")), "1. One\n----------\n2. Two");
+    // With the room paragraphs have, they are apart as they are without the `<li>`, line or none.
+    let roomy = |t: &str| t.replace(";margin:0", "");
+    assert_eq!(read(&roomy(&format!("{one}{two}"))), from_html(&roomy(&format!("{one}{two}"))).to_plain());
+    let ruled = read(&roomy(&format!("{one}<hr>{two}")));
+    assert!(ruled.starts_with("1. One\n") && ruled.contains("----------") && ruled.ends_with("\n2. Two"), "{ruled}");
+    // A line before both is the first one's, and takes its number once.
+    assert_eq!(read(&format!("<hr>{one}{two}")), "1. ----------\nOne\n2. Two");
+    assert_eq!(read(&format!("<div style='background:#ffc'><hr></div>{one}<hr>{two}")), "1. ----------\nOne\n----------\n2. Two");
+}
+
+#[test]
+fn an_indented_line_keeps_its_indent() {
+    let t = from_html("<p>a</p><div style='margin-left:48px'><hr></div><p>b</p>");
+    let levels = |t: &RichText| t.paragraphs().iter().filter(|p| p.runs.iter().any(|r| r.rule)).map(|p| p.level).collect::<Vec<_>>();
+    assert_eq!(levels(&t), [1]);
+    assert_eq!(from_html(&to_html(&t)), t);
+    // One at the margin, or between the items of a list, has none.
+    assert_eq!(levels(&from_html("<p>a</p><hr><ol><li>One</li><hr><li>Two</li></ol>")), [0, 0]);
 }

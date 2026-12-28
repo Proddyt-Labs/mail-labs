@@ -31,7 +31,7 @@ use std::io::{Read, Write};
 use parse::{Piece, Status, StatusLine, Value};
 pub use utf7::{decode_utf7, encode_utf7};
 
-use crate::line::Wire;
+use crate::line::{Line, Skip, Wire};
 use crate::{FAILURE_ANSWER, MAX_LINE, MAX_LITERAL, ProtoError, Secrets, for_trace, oauthbearer, tidy, xoauth2};
 use mailcraft_i18n::{Arg, Text, said};
 
@@ -113,6 +113,10 @@ pub struct Imap<S> {
     authenticated: bool,
     /// An actual tagged NO to the last password authentication, excluding service outages.
     password_refused: bool,
+    /// The last password sign-in put the password on the wire.
+    password_sent: bool,
+    /// The last command went out to its end, or was about to.
+    all_sent: bool,
     /// What the mailbox being opened has said about itself so far.
     selected: Selected,
     /// Every `COPYUID` answer since the last copy or move was sent (`None` for one that couldn't
@@ -131,9 +135,11 @@ pub struct Imap<S> {
     text_cap: usize,
     /// Literal bytes still allowed in the current batched body fetch.
     body_batch_left: Option<usize>,
-    /// Untagged lines too long to take are read past instead of ending the session, for the
-    /// current command alone (a Gmail search, #911); `skipped` says one was.
-    skip_long: bool,
+    /// Untagged lines matching this predicate that are too long to take are read past instead of
+    /// ending the session, for the current command alone (a Gmail search, #911, and SELECT/EXAMINE
+    /// flag lists, whose `* FLAGS` or `* OK [PERMANENTFLAGS …]` line can exceed 64 KB on mailboxes
+    /// with many custom keywords); `skipped` says one was.
+    skip_long: Option<fn(&[u8]) -> Skip>,
     skipped: bool,
     /// The tag of the IDLE command the server is waiting in, if it is ([`Imap::idle_begin`]).
     idle_tag: Option<String>,
@@ -143,6 +149,10 @@ pub struct Imap<S> {
     /// Why the last token sign-in was refused, when the server said: a refusal for want of a
     /// scope is said as one.
     sasl_failure: Option<crate::SaslFailure>,
+    /// The name of the command in progress, and whether the server answered it NO or BAD
+    /// ([`Imap::refused_command`]).
+    verb: Option<&'static str>,
+    refused: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -258,6 +268,7 @@ enum Part<'a> {
 
 /// A command being put together (without its tag).
 struct Command<'a> {
+    verb: &'static str,
     parts: Vec<Part<'a>>,
     /// What the log shows in place of the command.
     shown: Option<&'static str>,
@@ -266,8 +277,8 @@ struct Command<'a> {
 }
 
 impl<'a> Command<'a> {
-    fn new(verb: &str) -> Self {
-        Command { parts: vec![Part::Text(verb.as_bytes().to_vec())], shown: None, unsendable: false }
+    fn new(verb: &'static str) -> Self {
+        Command { verb, parts: vec![Part::Text(verb.as_bytes().to_vec())], shown: None, unsendable: false }
     }
 
     fn text(&mut self, bytes: &[u8]) {
@@ -575,6 +586,30 @@ fn is_set(set: &str) -> bool {
     !set.is_empty() && set.len() <= MAX_QUOTED && set.bytes().all(|b| b.is_ascii_digit() || matches!(b, b':' | b',' | b'*'))
 }
 
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn is_untagged(line: &[u8]) -> Skip {
+    let Some(rest) = line.strip_prefix(b"* ") else { return Skip::Never };
+    let word_end = rest.iter().position(|b| *b == b' ').unwrap_or(rest.len());
+    if Status::parse(&String::from_utf8_lossy(rest.get(..word_end).unwrap_or(&[]))).is_some() { Skip::Status } else { Skip::Data }
+}
+
+/// Flag-list lines in a SELECT/EXAMINE response whose contents MailCraft does not use: only these
+/// may be skipped when longer than [`MAX_LINE`](crate::MAX_LINE), so `UIDVALIDITY`, `UIDNEXT`, and
+/// `EXISTS` are never silently dropped.
+fn is_select_flags(line: &[u8]) -> Skip {
+    let Some(rest) = line.strip_prefix(b"* ") else { return Skip::Never };
+    if starts_with_ignore_ascii_case(rest, b"FLAGS ") || starts_with_ignore_ascii_case(rest, b"FLAGS(") {
+        Skip::Data
+    } else if starts_with_ignore_ascii_case(rest, b"OK [PERMANENTFLAGS ") || starts_with_ignore_ascii_case(rest, b"OK [PERMANENTFLAGS(") {
+        Skip::Status
+    } else {
+        Skip::Never
+    }
+}
+
 /// A flag or keyword: `\Seen`, `$Forwarded`.
 fn is_flag(flag: &str) -> bool {
     let word = flag.strip_prefix('\\').unwrap_or(flag);
@@ -785,6 +820,8 @@ impl<S: Read + Write> Imap<S> {
             capabilities: None,
             authenticated: false,
             password_refused: false,
+            password_sent: false,
+            all_sent: false,
             selected: Selected::default(),
             copied: Vec::new(),
             appended: Vec::new(),
@@ -793,12 +830,21 @@ impl<S: Read + Write> Imap<S> {
             response_cap: MAX_RESPONSES,
             text_cap: MAX_COMMAND_TEXT,
             body_batch_left: None,
-            skip_long: false,
+            skip_long: None,
             skipped: false,
             idle_tag: None,
             go_ahead: Vec::new(),
             sasl_failure: None,
+            verb: None,
+            refused: false,
         }
+    }
+
+    /// The name of the last command sent, when the server answered it NO or BAD. A fixed name
+    /// (`CAPABILITY`, `LOGIN`), never what the command carried. It covers the commands up to and
+    /// including the sign-in; not every later one (IDLE, a batched STATUS) is named.
+    pub fn refused_command(&self) -> Option<&'static str> {
+        self.verb.filter(|_| self.refused)
     }
 
     /// Whether the session is signed in: after [`login`](Self::login) or
@@ -835,24 +881,34 @@ impl<S: Read + Write> Imap<S> {
         Ok(self.wire.into_inner())
     }
 
-    /// LOGIN with properly quoted (or literal) strings. A credential refusal becomes
-    /// `ProtoError::Auth`; temporary UNAVAILABLE remains a non-authentication rejection.
+    /// LOGIN with properly quoted (or literal) strings. A refusal of the password itself becomes
+    /// `ProtoError::Auth`; a NO for another reason by its code is `ProtoError::SignInBusy`, and one
+    /// that doesn't say is `ProtoError::NotSignedIn`.
     pub fn login(&mut self, user: &str, password: &str) -> Result<(), ProtoError> {
-        self.password_refused = false;
+        (self.password_refused, self.password_sent) = (false, false);
+        // A fall-back from a refused AUTHENTICATE leaves verb and refused set; a local LOGINDISABLED
+        // (or NUL) error below would then be named as a server refusal of that command (#1289). Clear
+        // them here: a LOGIN actually sent records its own refusal through tag().
+        self.verb = None;
+        self.refused = false;
         if user.contains('\0') || password.contains('\0') {
             return Err(ProtoError::Auth(said!("the user name or password has a character that can't be sent")));
         }
         // RFC 3501 §6.2.3: a server that says LOGINDISABLED must not be sent a password.
         if self.offers("LOGINDISABLED") {
-            return Err(ProtoError::Auth(said!("the server doesn't take a password on this connection")));
+            return Err(ProtoError::SignInBusy(said!("the server doesn't take a password on this connection")));
         }
         self.secrets.add(password);
         let command = Command::new("LOGIN").string(user.as_bytes()).string(password.as_bytes()).shown_as("LOGIN ***");
-        let line = self.exchange(command, &mut ignore)?;
+        let answer = self.exchange(command, &mut ignore);
+        // (The password is the last of it: a user name before it may be a literal the server never took.)
+        self.password_sent = self.all_sent;
+        let line = answer?;
         match line.status {
             Status::Ok => self.signed_in(&line),
             Status::No => Err(self.password_refusal(&line)),
-            _ => Err(ProtoError::Rejected(self.refusal(&line))),
+            // (Some say BAD of a wrong password: it was shown, and it wasn't taken.)
+            _ => Err(ProtoError::NotSignedIn(self.refusal(&line))),
         }
     }
 
@@ -944,6 +1000,7 @@ impl<S: Read + Write> Imap<S> {
         self.sasl_failure = None;
         let inline = self.offers("SASL-IR") && self.offers(&format!("AUTH={mechanism}"));
         let tag = self.tag();
+        self.verb = Some("AUTHENTICATE");
         log::trace!("C: {tag} AUTHENTICATE {mechanism}{}", if inline { " ***" } else { "" });
         let mut out = format!("{tag} AUTHENTICATE {mechanism}");
         if inline {
@@ -1067,10 +1124,20 @@ impl<S: Read + Write> Imap<S> {
     }
 
     /// EXAMINE (read-only) or SELECT.
+    ///
+    /// Over-long `* FLAGS` and `* OK [PERMANENTFLAGS …]` lines — which can exceed
+    /// [`MAX_LINE`](crate::MAX_LINE) on mailboxes with many custom keywords — are read past
+    /// (within the command's byte cap) so the mailbox can still be opened without ever skipping
+    /// `UIDVALIDITY`, `UIDNEXT`, or `EXISTS`.
     pub fn select(&mut self, raw_name: &str, read_only: bool) -> Result<Selected, ProtoError> {
         self.selected = Selected::default();
         let command = Command::new(if read_only { "EXAMINE" } else { "SELECT" }).string(raw_name.as_bytes());
-        self.run(command, &mut ignore)?;
+        self.skip_long = Some(is_select_flags);
+        self.skipped = false;
+        let answer = self.run(command, &mut ignore);
+        self.skip_long = None;
+        self.skipped = false;
+        answer?;
         Ok(self.selected.clone())
     }
 
@@ -1195,7 +1262,26 @@ impl<S: Read + Write> Imap<S> {
         let [(set, uids)] = sets.as_slice() else {
             return if sets.is_empty() { Ok(BTreeMap::new()) } else { Err(ProtoError::Protocol(said!("not a set of messages"))) };
         };
-        let command = Self::fetch(set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")?;
+        self.fetch_many(set, uids, "(UID FLAGS INTERNALDATE BODY.PEEK[])", Section::Whole, bytes)
+    }
+
+    /// The first `bytes` bytes of each of `uids`, as [`Imap::uid_fetch_start`] reads one, with one
+    /// UID FETCH. Answers and fails as [`Imap::uid_fetch_messages`] does; a server that sends
+    /// more than was asked for (whole messages) goes past the budget of the command.
+    pub fn uid_fetch_starts(&mut self, uids: &[u32], bytes: u32) -> Result<BTreeMap<u32, Fetched>, ProtoError> {
+        let sets = uid_sets(uids);
+        let [(set, uids)] = sets.as_slice() else {
+            return if sets.is_empty() { Ok(BTreeMap::new()) } else { Err(ProtoError::Protocol(said!("not a set of messages"))) };
+        };
+        let each = usize::try_from(bytes.max(1)).unwrap_or(usize::MAX);
+        let items = format!("(UID FLAGS INTERNALDATE BODY.PEEK[]<0.{each}>)");
+        self.fetch_many(set, uids, &items, Section::Start(each), each.saturating_mul(uids.len()))
+    }
+
+    /// One UID FETCH of `items` for `uids` (sorted; `set` names them), whose bodies together are
+    /// at most `bytes`.
+    fn fetch_many(&mut self, set: &str, uids: &[u32], items: &str, section: Section, bytes: usize) -> Result<BTreeMap<u32, Fetched>, ProtoError> {
+        let command = Self::fetch(set, items)?;
         let mut found = BTreeMap::new();
         let budget = bytes.min(MAX_LITERAL);
         let mut kept = 0usize;
@@ -1208,7 +1294,7 @@ impl<S: Read + Write> Imap<S> {
             {
                 let message = found.entry(item.uid).or_insert_with(|| Fetched { uid: item.uid, ..Default::default() });
                 // A server can quote a short body instead of sending it as a literal.
-                if let Some(body) = &item.body {
+                if let Some(body) = item.body.as_ref().or(item.start.as_ref()) {
                     // Every body that arrives counts, also one that replaces an earlier body.
                     let total = kept.saturating_add(body.len());
                     if total > budget {
@@ -1217,7 +1303,7 @@ impl<S: Read + Write> Imap<S> {
                     }
                     kept = total;
                 }
-                include_body(message, item, Section::Whole);
+                include_body(message, item, section);
             }
         });
         self.body_batch_left = None;
@@ -1353,7 +1439,8 @@ impl<S: Read + Write> Imap<S> {
         let mut found = BTreeSet::new();
         // Messages marked as deleted aren't shown, so they aren't asked about either.
         let command = Command::new("UID SEARCH UID").arg(set).arg("UNDELETED X-GM-RAW").string(query.as_bytes());
-        (self.skip_long, self.skipped) = (true, false);
+        self.skip_long = Some(is_untagged);
+        self.skipped = false;
         let answer = self.run(command, &mut |values| {
             if values.first().and_then(Value::atom).is_some_and(|word| word.eq_ignore_ascii_case("SEARCH")) {
                 let uids = values.iter().skip(1).filter_map(Value::number).filter(|uid| *uid != 0);
@@ -1366,7 +1453,7 @@ impl<S: Read + Write> Imap<S> {
             }
         });
         let skipped = std::mem::take(&mut self.skipped);
-        self.skip_long = false;
+        self.skip_long = None;
         answer?;
         // An answer too long to read is no answer: the session goes on without it.
         if skipped {
@@ -1397,7 +1484,7 @@ impl<S: Read + Write> Imap<S> {
         self.transfer("UID COPY", set, raw_name)
     }
 
-    fn transfer(&mut self, verb: &str, set: &str, raw_name: &str) -> Result<Option<Copied>, ProtoError> {
+    fn transfer(&mut self, verb: &'static str, set: &str, raw_name: &str) -> Result<Option<Copied>, ProtoError> {
         let command = Command::new(verb).arg(named(set)?).string(raw_name.as_bytes());
         self.copied.clear();
         let done = self.run(command, &mut ignore);
@@ -1486,6 +1573,8 @@ impl<S: Read + Write> Imap<S> {
     fn tag(&mut self) -> String {
         let tag = format!("A{:04}", self.next_tag);
         self.next_tag = self.next_tag.wrapping_add(1);
+        self.verb = None;
+        self.refused = false;
         tag
     }
 
@@ -1500,10 +1589,12 @@ impl<S: Read + Write> Imap<S> {
 
     /// Send a command and read up to its tagged answer: OK, NO or BAD.
     fn exchange(&mut self, command: Command<'_>, on_data: &mut dyn FnMut(Vec<Value>)) -> Result<StatusLine, ProtoError> {
+        self.all_sent = false;
         if command.unsendable {
             return Err(ProtoError::Protocol(said!("the text has a character that can't be sent")));
         }
         let tag = self.tag();
+        self.verb = Some(command.verb);
         self.text_seen = 0;
         if log::log_enabled!(log::Level::Trace) {
             log::trace!("C: {tag} {}", for_trace(&self.secrets.hide(&command.for_log())));
@@ -1511,7 +1602,7 @@ impl<S: Read + Write> Imap<S> {
         let mut out = Vec::with_capacity(128);
         out.extend_from_slice(tag.as_bytes());
         out.push(b' ');
-        for part in &command.parts {
+        for (n, part) in command.parts.iter().enumerate() {
             match part {
                 Part::Text(text) => out.extend_from_slice(text),
                 Part::Literal(bytes) => {
@@ -1526,10 +1617,12 @@ impl<S: Read + Write> Imap<S> {
                         Some(line) if line.status == Status::Ok => return Err(ProtoError::Protocol(said!("the server ended the command early"))),
                         Some(refused) => return Ok(refused),
                     }
+                    self.all_sent = n.saturating_add(1) == command.parts.len();
                     self.wire.write(bytes)?;
                 }
             }
         }
+        self.all_sent = true;
         out.extend_from_slice(b"\r\n");
         self.wire.write(&out)?;
         self.wire.flush()?;
@@ -1555,6 +1648,7 @@ impl<S: Read + Write> Imap<S> {
                         return Err(ProtoError::Protocol(said!("the server answered a command that wasn't sent")));
                     }
                     self.note_status(&line);
+                    self.refused = line.status != Status::Ok;
                     return Ok(Some(line));
                 }
                 Response::Status { tag: None, line } => {
@@ -1573,24 +1667,30 @@ impl<S: Read + Write> Imap<S> {
     }
 
     /// A line of the server's text, counted against what one command may take.
-    fn read_text(&mut self) -> Result<Vec<u8>, ProtoError> {
+    fn read_text(&mut self, allow_skip: bool) -> Result<Vec<u8>, ProtoError> {
         loop {
-            let line = if self.skip_long { self.wire.read_line_or_skip()? } else { Some(self.wire.read_line()?) };
-            let Some(line) = line else {
-                self.skipped = true;
-                self.text_seen = self.text_seen.saturating_add(crate::MAX_LINE);
-                if self.text_seen > self.text_cap {
-                    return Err(ProtoError::Protocol(said!("the server sent too much in answer to one command")));
-                }
-                continue;
+            let line = match self.skip_long {
+                Some(can_skip) if allow_skip => self.wire.read_line_or_skip(can_skip)?,
+                _ => Line::Complete(self.wire.read_line()?),
             };
-            self.text_seen = self.text_seen.saturating_add(line.len()).saturating_add(2);
-            return Ok(line);
+            match line {
+                Line::Complete(line) => {
+                    self.text_seen = self.text_seen.saturating_add(line.len()).saturating_add(2);
+                    return Ok(line);
+                }
+                Line::Skipped(dropped) => {
+                    self.skipped = true;
+                    self.text_seen = self.text_seen.saturating_add(dropped);
+                    if self.text_seen > self.text_cap {
+                        return Err(ProtoError::Protocol(said!("the server sent too much in answer to one command")));
+                    }
+                }
+            }
         }
     }
 
     fn read_response(&mut self) -> Result<Response, ProtoError> {
-        let line = self.read_text()?;
+        let line = self.read_text(true)?;
         if log::log_enabled!(log::Level::Trace) {
             log::trace!("S: {}", for_trace(&self.secrets.hide(&String::from_utf8_lossy(&line))));
         }
@@ -1642,7 +1742,7 @@ impl<S: Read + Write> Imap<S> {
             log::trace!("S: ({size} bytes)");
             pieces.push(Piece::Text(text));
             pieces.push(Piece::Literal(literal));
-            text = self.read_text()?;
+            text = self.read_text(false)?;
             text_bytes = text_bytes.saturating_add(text.len());
             if text_bytes > MAX_TEXT {
                 return Err(ProtoError::Protocol(said!("the server's response is too long")));
@@ -1674,18 +1774,44 @@ impl<S: Read + Write> Imap<S> {
         }
     }
 
-    /// Whether the last password authentication received a tagged refusal from the server.
-    /// Local validation, unsupported mechanisms, protocol errors and temporary service
-    /// unavailability do not count. No error text is inspected by the caller.
+    /// Whether the server judged the password of the last password authentication and refused it.
+    /// Local validation, unsupported mechanisms, protocol errors and a NO that doesn't say it is
+    /// about the password do not count. No error text is inspected by the caller.
     pub fn password_was_refused(&self) -> bool {
         self.password_refused
     }
 
+    /// Whether the last password sign-in put the password on the wire, whatever came back.
+    pub fn password_was_sent(&self) -> bool {
+        self.password_sent
+    }
+
     fn password_refusal(&mut self, line: &StatusLine) -> ProtoError {
-        // RFC 9051 section 7.1: UNAVAILABLE is a temporary authentication backend outage,
-        // not evidence that the saved password is wrong.
-        if line.code == "UNAVAILABLE" {
-            return ProtoError::Rejected(self.refusal(line));
+        // Only the codes of RFC 5530 (RFC 9051 section 7.1) that say the password itself is wrong
+        // or has run out. Any other NO may be said of a good password, which is not to be forgotten
+        // over it (#2804): the owner is told what the server said, and asked for the password only
+        // when the server doesn't name another reason (Exchange, Courier and others give no code).
+        match line.code.as_str() {
+            // (Said before the password went out, it is about something else.)
+            "AUTHENTICATIONFAILED" | "EXPIRED" if self.password_sent => {}
+            "UNAVAILABLE"
+            | "LIMIT"
+            | "INUSE"
+            | "SERVERBUG"
+            | "CLIENTBUG"
+            | "CANNOT"
+            | "OVERQUOTA"
+            | "NOPERM"
+            | "CONTACTADMIN"
+            | "AUTHORIZATIONFAILED"
+            | "PRIVACYREQUIRED" => return ProtoError::SignInBusy(self.refusal(line)),
+            _ => {
+                // A NO that names no reason may be said of a good password (#2804): the account
+                // check must not name the sign-in command with it, only a BAD or a coded refusal
+                // does (#1289). Decided here, where the answer is read, not from the text.
+                self.refused = false;
+                return ProtoError::NotSignedIn(self.refusal(line));
+            }
         }
         self.password_refused = true;
         ProtoError::Auth(self.refusal(line))

@@ -916,6 +916,12 @@ fn run_address_list(request: &EwsResolveRequest, password: &str, cancel: &Arc<At
             out.error = Some(format!("{LINE}: the server publishes none for this account"));
             out.address_list_lasting = true;
         }
+        // (The password was taken a request earlier: it is kept.)
+        Err(OabError::Refused) => {
+            let why = transport.auth_problem().map_or("the server doesn't let this account read it", AuthProblem::words);
+            out.error = Some(format!("{LINE}: {why}"));
+            out.address_list_lasting = true;
+        }
         Err(OabError::TooLarge) => {
             out.error = Some(format!("{LINE}: it is larger than MailCraft downloads"));
             out.address_list_lasting = true;

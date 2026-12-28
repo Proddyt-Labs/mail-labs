@@ -64,7 +64,7 @@ fn filled(file: Option<PathBuf>) -> Index {
 }
 
 /// The message ids `index` finds for `query` (its words) in `fields`.
-fn found(index: &Index, query: &str, fields: u8) -> Vec<Id> {
+pub(super) fn found(index: &Index, query: &str, fields: u8) -> Vec<Id> {
     let bits = index.matching(&words::words(query), fields);
     let mut ids: Vec<Id> = index.ids().filter(|id| index.slot_of(*id).is_some_and(|s| bits.has(s))).collect();
     ids.sort_unstable();
@@ -119,7 +119,7 @@ fn a_body_kept_on_disk_has_the_fingerprint_it_has_in_memory() {
     lean.body.text.clear();
     lean.kept = Some(Box::new(mailcraft_model::KeptBody { text: Some(r), ..Default::default() }));
     assert_eq!(fingerprint(&lean), fingerprint(&m));
-    assert!(body_in_memory(&lean).is_none() && body_in_memory(&m).is_some());
+    assert!(body_on_disk(&lean) && !body_on_disk(&m));
     // Its reading failed and its text says so: still the file it is kept in.
     lean.kept.as_mut().unwrap().failed = true;
     lean.body.text = crate::store_placeholder().into();
@@ -688,11 +688,14 @@ mod in_step {
         let mut s = session(&path);
         s.view.search.clear();
         let _ = s.rows();
-        if s.word_index() != crate::WordIndex::Complete {
-            assert!(!s.let_go_of_words());
-            assert_ne!(s.word_index(), crate::WordIndex::Off);
-        }
+        // (The build is on a thread of its own, and could end between any two lines here: it is over
+        // first, and then said to be under way for as long as the test needs it.)
         s.wait_for_word_index();
+        let building = |s: &Session, on| s.words().unwrap().shared.building.store(on, std::sync::atomic::Ordering::Relaxed);
+        building(&s, true);
+        assert!(!s.let_go_of_words());
+        assert_ne!(s.word_index(), crate::WordIndex::Off, "still there");
+        building(&s, false);
         assert!(s.let_go_of_words());
         assert_eq!(s.word_index(), crate::WordIndex::Off);
     }
@@ -1037,6 +1040,29 @@ mod answered {
         }
     }
 
+    /// #3101: a message one of whose postings can't be added is searched by its text, and the
+    /// index isn't complete until it has gone in.
+    #[test]
+    fn a_message_whose_posting_fails_is_found_by_its_text() {
+        let tmp = Temp::new("posting-search");
+        let path = mailbox(&tmp);
+        let mut s = session(&path);
+        s.wait_for_word_index();
+        assert_eq!(s.word_index(), WordIndex::Complete);
+        let folder = s.mailbox.inbox().unwrap();
+        s.mailbox.add_message(Message { folder, ..message(0, "Harbour", "Kit", "aardvark zebrafish") }).unwrap();
+        s.mailbox_changed();
+
+        // "aardvark" goes in, the next posting fails.
+        s.words().unwrap().lock().as_mut().unwrap().fail_posting_after = Some(1);
+        assert_eq!(found(&mut s, "zebrafish", Scope::Folder), ["Harbour"]);
+        assert_ne!(s.word_index(), WordIndex::Complete);
+
+        s.words().unwrap().lock().as_mut().unwrap().fail_posting_after = None;
+        assert_eq!(found(&mut s, "zebra", Scope::Folder), ["Harbour"]);
+        assert_eq!(s.word_index(), WordIndex::Complete);
+    }
+
     /// Searching with a complete index reads no body into memory, and says nothing was left
     /// unsearched; while it is built, what it hasn't got is searched as before.
     #[test]
@@ -1121,7 +1147,8 @@ fn the_index_reads_what_the_pane_shows_its_html_kept_on_disk_or_not() {
     let html = "<p>Lunch on Friday?</p>";
     m.body.html = Some(html.into());
     let doc = |text: &str| Doc::of(&m, text).words.into_iter().map(|(w, _)| w).collect::<Vec<_>>();
-    let shown = body_in_memory(&m).unwrap().into_owned();
+    assert!(!body_on_disk(&m));
+    let shown = body_text(&m, &|_| None);
     assert_eq!(shown, "Lunch on Friday?");
     let words = doc(&shown);
     assert!(words.contains(&"lunch".to_string()) && !words.contains(&"money".to_string()), "{words:?}");
@@ -1131,7 +1158,7 @@ fn the_index_reads_what_the_pane_shows_its_html_kept_on_disk_or_not() {
     lean.body.html = None;
     lean.kept = Some(Box::new(mailcraft_model::KeptBody { html: Some(r), ..Default::default() }));
     assert_eq!(fingerprint(&lean), fingerprint(&m));
-    assert!(body_in_memory(&lean).is_none() && body_on_disk(&lean));
+    assert!(body_on_disk(&lean));
     assert_eq!(body_text(&lean, &|asked| (*asked == r).then(|| html.as_bytes().to_vec())), "Lunch on Friday?");
     // HTML that can't be read leaves nothing to read, never the text part beside it.
     assert_eq!(body_text(&lean, &|_| None), "");
@@ -1561,4 +1588,51 @@ fn allocation_failure_during_replace_invalidates_old_slot_and_retries() {
     assert!(index.try_insert(Doc::of(&updated, &updated.body.text), None));
     assert!(index.slot_of(1).is_some());
     assert_eq!(found(&index, "brandnewtoken", words::ALL), [1]);
+}
+
+/// #3101: a posting that can't be added leaves the message out, and uses its slot up, so that
+/// the postings which did go in are no later message's, here or in the file read back.
+#[test]
+fn a_posting_that_fails_leaves_the_message_out_and_its_slot_used() {
+    let temp = Temp::new("posting-fails");
+    let mut index = Index::new(Some(temp.file()));
+    let first = message(1, "Old subject", "Ada", "alpha");
+    assert!(index.try_insert(Doc::of(&first, &first.body.text), None));
+
+    // Its first word in order, "aardvark", goes in; the next one fails.
+    let updated = message(1, "New subject", "Ada", "aardvark");
+    index.fail_posting_after = Some(1);
+    assert!(!index.try_insert(Doc::of(&updated, &updated.body.text), None));
+    index.fail_posting_after = None;
+    assert!(index.slot_of(1).is_none());
+    assert!(!index.current(1, fingerprint(&updated)));
+    assert!(found(&index, "old", words::ALL).is_empty());
+    assert!(found(&index, "aardvark", words::ALL).is_empty());
+
+    let next = message(2, "Lunch", "Bram", "noodles");
+    assert!(index.try_insert(Doc::of(&next, &next.body.text), None));
+    assert!(found(&index, "aardvark", words::ALL).is_empty());
+    assert_eq!(found(&index, "noodles", words::ALL), [2]);
+
+    index.flush();
+    let mut reopened = Index::open(&temp.file()).unwrap();
+    assert_eq!(reopened.slot_of(2), index.slot_of(2));
+    assert!(reopened.slot_of(1).is_none());
+    assert!(found(&reopened, "aardvark", words::ALL).is_empty());
+    assert_eq!(found(&reopened, "noodles", words::ALL), [2]);
+
+    // Tried again, it goes in; the file, written whole and read back, holds both.
+    assert!(reopened.try_insert(Doc::of(&updated, &updated.body.text), None));
+    reopened.compact();
+    let compacted = Index::open(&temp.file()).unwrap();
+    assert_eq!(found(&compacted, "aardvark", words::ALL), [1]);
+    assert_eq!(found(&compacted, "noodles", words::ALL), [2]);
+
+    // So does the index that still holds what went in, packed and compacted.
+    index.pack_postings();
+    assert!(index.try_insert(Doc::of(&updated, &updated.body.text), None));
+    assert_eq!(found(&index, "aardvark", words::ALL), [1]);
+    index.compact();
+    assert_eq!(found(&index, "aardvark", words::ALL), [1]);
+    assert_eq!(found(&index, "noodles", words::ALL), [2]);
 }

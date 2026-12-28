@@ -98,35 +98,50 @@ pub fn with_access_renewing<T>(
     work: impl FnOnce(&str) -> T,
 ) -> (Option<T>, Renewal) {
     let mut renewal = Renewal::default();
+    let renew = |oauth: &mailcraft_model::OAuth, refresh: &str| renew(oauth, refresh).map(|got| got.tokens);
+    match token_of(access, &renew, "Microsoft", &mut renewal) {
+        Some(token) => (Some(work(&token)), renewal),
+        None => (None, renewal),
+    }
+}
+
+/// How an access token is had from a refresh token.
+#[cfg(not(target_arch = "wasm32"))]
+pub type Renew<'a> = &'a dyn Fn(&mailcraft_model::OAuth, &str) -> Result<Tokens, mailcraft_net::NetError>;
+
+/// The token `access` stands for: the one held, or one renewed with `renew`, whose tokens (or why
+/// none came, `provider` being who was asked) go into `renewal`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn token_of(access: Access, renew: Renew, provider: &str, renewal: &mut Renewal) -> Option<String> {
     let token = match access {
         Access::Held(token) => token,
         Access::Renew { oauth, refresh } => match renew(&oauth, &refresh) {
-            Ok(got) => {
-                let token = got.tokens.access.to_string();
-                renewal.tokens = Some(got.tokens);
+            Ok(tokens) => {
+                let token = tokens.access.to_string();
+                renewal.tokens = Some(tokens);
                 token
             }
             Err(e) if e.is_consent_needed() => {
-                log::info!("fetch: the sign-in doesn't cover the mail; the owner's permission is needed");
+                log::info!("sign-in: it doesn't cover the mail; the owner's permission is needed");
                 renewal.consent_needed = true;
-                return (None, renewal);
+                return None;
             }
             Err(e) if e.is_refused_sign_in() => {
-                log::info!("fetch: the sign-in was refused when a token was asked for");
+                log::info!("sign-in: refused when a token was asked for");
                 renewal.sign_in_refused = true;
-                return (None, renewal);
+                return None;
             }
             Err(e) => {
-                log::warn!("fetch: the sign-in couldn't be renewed: {e}");
+                log::warn!("sign-in: it couldn't be renewed: {e}");
                 renewal.offline = e.is_unreachable();
-                renewal.error = Some(format!("Couldn't reach Microsoft for the mail: {e}"));
-                return (None, renewal);
+                renewal.error = Some(format!("Couldn't reach {provider} for the mail: {e}"));
+                return None;
             }
         },
     };
     if token.is_empty() {
-        renewal.error = Some("Microsoft gave no token for the mail.".to_string());
-        return (None, renewal);
+        renewal.error = Some(format!("{provider} gave no token for the mail."));
+        return None;
     }
-    (Some(work(&token)), renewal)
+    Some(token)
 }

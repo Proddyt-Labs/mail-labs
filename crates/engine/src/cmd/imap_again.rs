@@ -109,6 +109,9 @@ pub fn take_again(mb: &mut Mailbox, id: Id, mut read: Message) {
         // Answered: what was refused before counts no more.
         (m.original_tries, m.original_refused, m.original_retry) = (0, 0, 0);
     }
+    // Or-ed, its files stay those of the reading before (#3139); also when the bytes it came as
+    // are all that is taken below. A draft is the owner's own.
+    m.parts_cut |= read.parts_cut && !m.draft;
     // Check again asked for the bytes it came as alone (#30): nothing else of it changes, but
     // for text read wrongly before (U+FFFD), which is taken from the same download too, as it
     // would have been had it been marked for that. (One being moved into another account, asked

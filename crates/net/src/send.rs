@@ -6,13 +6,13 @@ use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 
 use mailcraft_mime_model::WriteOptions;
-use mailcraft_model::{Account, Message, Security};
+use mailcraft_model::{Account, Message, Security, Server};
 use mailcraft_proto::ProtoError;
 use mailcraft_proto::smtp::Smtp;
 
 use crate::transport::{self, Patience, Service, Stream};
 use crate::{NetError, not_signed_in};
-use mailcraft_i18n::{Arg, said};
+use mailcraft_i18n::{Arg, Text, said};
 
 /// What the client calls itself in EHLO on a connection that isn't encrypted yet, and when the
 /// account's address gives no name to use: an address literal that says nothing about the owner
@@ -42,6 +42,10 @@ impl Envelope {
         if mailcraft_mime_model::encryption_missing(message) {
             return Err(NetError::Config(said!("it was to be Encrypted and wasn't, so it wasn't sent")));
         }
+        // Before the account's own trouble: what is wrong with the message is wrong whoever sends it.
+        if let Some(why) = unsendable(message) {
+            return Err(NetError::Config(why));
+        }
         let from = match account.sender_address(&message.from.email) {
             Some(sender) => sender.email.trim(),
             None => account.email.trim(),
@@ -58,19 +62,9 @@ impl Envelope {
             if email.is_empty() {
                 continue;
             }
-            // Leaving someone out silently would be worse than not sending.
-            if !is_address(email) {
-                return Err(NetError::Config(said!("\"{address}\" isn't an address mail can be sent to", address = shown(email))));
-            }
             if !recipients.iter().any(|r| r.eq_ignore_ascii_case(email)) {
                 recipients.push(email.to_string());
             }
-        }
-        // (A message to Bcc recipients alone has no message but theirs: nobody is left for this one,
-        // and `deliver_all` sends none.)
-        let theirs_alone = !message.blind_copies.is_empty() || !message.blind_sent.is_empty();
-        if recipients.is_empty() && !theirs_alone {
-            return Err(NetError::Config(said!("the message has no recipients")));
         }
         Ok(Envelope { from: from.to_string(), recipients })
     }
@@ -83,6 +77,27 @@ impl Envelope {
         }
         Ok(Envelope { from: self.from.clone(), recipients: vec![to.to_string()] })
     }
+}
+
+/// Why `message` can't go however often it is tried: a recipient, on any line, that isn't an
+/// address MailCraft can give an SMTP server, or nobody to send it to. Only changing the message
+/// puts that right, so a run holds it in the Outbox (#1686).
+pub(crate) fn unsendable(message: &Message) -> Option<Text> {
+    // (A message to Bcc recipients alone has no message but theirs: nobody is left for this one,
+    // and `deliver_all` sends none.)
+    let mut anyone = !message.blind_copies.is_empty() || !message.blind_sent.is_empty();
+    for address in message.recipients() {
+        let email = address.email.trim();
+        if email.is_empty() {
+            continue;
+        }
+        // Leaving someone out silently would be worse than not sending.
+        if !is_address(email) {
+            return Some(said!("\"{address}\" isn't an address mail can be sent to", address = shown(email)));
+        }
+        anyone = true;
+    }
+    (!anyone).then(|| said!("the message has no recipients"))
 }
 
 /// `local@domain` in visible ASCII, safe to put on an SMTP command line.
@@ -124,6 +139,19 @@ pub(crate) fn open_smtp_configured<'a>(
     cancel: Option<&'a AtomicBool>,
     require_password: bool,
 ) -> Result<Smtp<Stream<'a>>, NetError> {
+    open_smtp_noting(account, secret, patience, cancel, require_password, &mut None)
+}
+
+/// [`open_smtp_configured`], noting in `refused` the command the server refused; meaningful only
+/// with a [`ProtoError::Rejected`].
+pub(crate) fn open_smtp_noting<'a>(
+    account: &Account,
+    secret: &str,
+    patience: &Patience,
+    cancel: Option<&'a AtomicBool>,
+    require_password: bool,
+    refused: &mut Option<&'static str>,
+) -> Result<Smtp<Stream<'a>>, NetError> {
     let server = account.outgoing.as_ref().ok_or_else(|| NetError::Config(said!("the account has no outgoing server")))?;
     crate::sync::token_may_go_to(account, server, "smtp.gmail.com")?;
     // An account that signs in on the provider's page shows the token under the account's name;
@@ -146,15 +174,16 @@ pub(crate) fn open_smtp_configured<'a>(
     // literal, so the greeting itself names nothing of the owner's in the clear; RFC 3207 has the
     // client greet again after STARTTLS.
     let name = client_name(account);
-    let mut offered = greet(&mut smtp, if server.security == Security::Tls { name.as_str() } else { CLIENT_LITERAL })?;
+    let mut offered = greet(&mut smtp, if server.security == Security::Tls { name.as_str() } else { CLIENT_LITERAL }, refused)?;
     if server.security == Security::StartTls {
         // Never carry on in the clear when encryption was asked for.
         if !offered.starttls {
             return Err(NetError::Tls { host, reason: said!("the server doesn't offer STARTTLS") });
         }
-        let plain = smtp.starttls()?;
+        // (`starttls` takes the session with it, so its refusal is named here.)
+        let plain = smtp.starttls().inspect_err(|_| *refused = Some("STARTTLS"))?;
         smtp = Smtp::resume(transport::upgrade(plain, &host)?);
-        offered = greet(&mut smtp, &name)?;
+        offered = greet(&mut smtp, &name, refused)?;
     }
     if require_password {
         if secret.is_empty() || user.is_empty() {
@@ -166,6 +195,21 @@ pub(crate) fn open_smtp_configured<'a>(
             )));
         }
     }
+    let signed_in = sign_in_smtp(&mut smtp, account, server, user, secret, &offered);
+    *refused = smtp.refused_command();
+    signed_in?;
+    Ok(smtp)
+}
+
+/// Sign `smtp` in as `account`, the way `offered` and the settings say.
+fn sign_in_smtp(
+    smtp: &mut Smtp<Stream<'_>>,
+    account: &Account,
+    server: &Server,
+    user: &str,
+    secret: &str,
+    offered: &mailcraft_proto::smtp::Extensions,
+) -> Result<(), NetError> {
     if let Some(oauth) = account.oauth.as_ref().filter(|o| o.provider == mailcraft_model::OAuthProvider::Custom) {
         // An own identity provider's token, the way the server and the settings say.
         match crate::sync::token_mechanism(oauth.mechanism, offered.auth_oauthbearer, offered.auth_xoauth2)? {
@@ -176,9 +220,9 @@ pub(crate) fn open_smtp_configured<'a>(
         // A server that doesn't take tokens is an error, not a reason to go on unsigned.
         smtp.auth_xoauth2(user, secret)?;
     } else if !account.outgoing_without_sign_in && !user.is_empty() && !secret.is_empty() && (offered.auth_plain || offered.auth_login) {
-        smtp.auth(user, secret)?;
+        smtp.auth(user, secret).map_err(|e| crate::sync::after_password(e, smtp.password_was_sent()))?;
     }
-    Ok(smtp)
+    Ok(())
 }
 
 /// Greet the server as `name`. A server that refuses a name for the account's own domain
@@ -186,8 +230,15 @@ pub(crate) fn open_smtp_configured<'a>(
 /// instead, which names nothing; the refusal it gave first is what the owner sees if that fails too.
 /// Only a refusal for good (5xx): after a "later" (4xx) the mail waits, since a server that takes
 /// the literal may throw away what comes after it (#1885).
-fn greet<S: std::io::Read + std::io::Write>(smtp: &mut Smtp<S>, name: &str) -> Result<mailcraft_proto::smtp::Extensions, ProtoError> {
-    match smtp.hello(name) {
+pub(crate) fn greet<S: std::io::Read + std::io::Write>(
+    smtp: &mut Smtp<S>,
+    name: &str,
+    refused: &mut Option<&'static str>,
+) -> Result<mailcraft_proto::smtp::Extensions, ProtoError> {
+    let greeted = smtp.hello(name);
+    // Noted before any second try: it is the first refusal that is told.
+    *refused = smtp.refused_command();
+    match greeted {
         Err(first @ ProtoError::Rejected(_)) if name != CLIENT_LITERAL && smtp.refused_for_good() => smtp.hello(CLIENT_LITERAL).map_err(|_| first),
         other => other,
     }
@@ -249,6 +300,43 @@ pub(crate) fn refused_for_good(smtp: &Smtp<Stream<'_>>, account: &Account, e: &N
         }
         _ => false,
     }
+}
+
+/// Whether `e`, from handing a message to `smtp`, leaves it unknown whether the message went
+/// (AU3-26): it was being written, or was, when the connection went, or the answer to it was none
+/// that makes sense ([`Smtp::may_have_gone`]). Nothing else does: a refusal, a "later" (4xx: too
+/// many messages just now), a connection gone before any of the message was asked for, or a
+/// message found not to be one that can go, and so never offered.
+pub(crate) fn may_have_gone(smtp: &Smtp<Stream<'_>>, e: &NetError) -> bool {
+    !matches!(e, NetError::Config(_)) && smtp.may_have_gone()
+}
+
+/// The connections a run lost while it was sending, one after another.
+///
+/// A server may hang up, or not answer in time, at one message whenever it is offered. The run
+/// connects once more and goes on with the messages after it, or that one would keep them from
+/// ever being tried: every run starts with it. A second one lost straight after is the server's
+/// trouble, not a message's, and the rest waits for the next run.
+#[derive(Default)]
+pub(crate) struct LostInARow(u8);
+
+impl LostInARow {
+    /// The server answered about a message, and the connection is still there.
+    pub(crate) fn answered(&mut self) {
+        self.0 = 0;
+    }
+
+    /// `e`, from handing a message to `smtp`, lost the connection: whether to connect again for
+    /// the `left` messages after it. Not when the message itself may have gone.
+    pub(crate) fn connect_again(&mut self, smtp: &Smtp<Stream<'_>>, e: &NetError, left: usize) -> bool {
+        self.0 = self.0.saturating_add(1);
+        left > 0 && self.0 < 2 && !may_have_gone(smtp, e)
+    }
+}
+
+/// Whether the connection is gone after `e`: it was cut off, or the server said it is closing it.
+pub(crate) fn connection_gone(smtp: &Smtp<Stream<'_>>, e: &NetError) -> bool {
+    e.is_fatal() || (!matches!(e, NetError::Config(_)) && smtp.is_closing())
 }
 
 /// Whether a refusal asks for a sign-in in so many words: a 530, or one with a word of its own

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # GPG signatures for a release, for what people on Linux check downloads with (DASA-4.2.1,
 # DASA-1.6.3; docs/releasing.md › The GPG key):
 #

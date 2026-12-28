@@ -1,0 +1,1 @@
+- On Linux and the BSDs, a malformed message from another program on the desktop's message bus (D-Bus) no longer cuts off MailCraft's alerts, tray icon, light or dark preference and saved sign-ins until it is started again ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html)).

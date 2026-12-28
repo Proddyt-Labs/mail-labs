@@ -205,7 +205,7 @@ impl Core {
         let wanted = parse_code(&code)?;
         self.call(move |s| {
             let a = s.mailbox.account(account).ok_or_else(|| bad("there is no such account"))?;
-            if !a.kind.has_offline_window() || a.is_shared() {
+            if !a.kind.keeps_offline_window() || a.is_shared() {
                 return Ok(OfflineFreed { messages: 0, bytes: 0 });
             }
             let (messages, bytes) = mailcraft_engine::cmd::offline::would_free(s, account, wanted);
@@ -220,7 +220,7 @@ impl Core {
     pub async fn thin_offline(&self, most: u32) -> Result<ThinResult, CoreError> {
         let most = most.clamp(1, MAX_THIN);
         self.call(move |s| {
-            if !s.mailbox.accounts.iter().any(|a| a.kind.has_offline_window()) {
+            if !s.mailbox.accounts.iter().any(|a| a.kind.keeps_offline_window()) {
                 return Ok(ThinResult { thinned: 0, bytes: 0, left: 0 });
             }
             let said = s.run("account.thinOffline", &json!({"most": most}))?;

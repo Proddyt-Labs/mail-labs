@@ -6,21 +6,27 @@
 //!
 //! The private key stays with its key storage provider (the software provider, the TPM's, a
 //! smartcard's): `PersistedKeyProvider.OpenKeyPairFromCertificateAsync` opens it, and
-//! `CryptographicEngine.SignHashedData` / `Decrypt` use it. A PIN or a consent is asked for by
-//! Windows itself, in its own window; MailCraft never sees it. Each call waits for the system,
-//! so it is made on a background thread, never the window's.
+//! `CryptographicEngine.SignHashedDataAsync` / `DecryptAsync` use it. A PIN or a consent is asked
+//! for by Windows itself, in its own window; MailCraft never sees it. The calls without `Async`
+//! use the key silently: Windows may not ask, so a key that needs a consent or a PIN fails there
+//! (`NTE_SILENT_CONTEXT`). Each call waits for the system, so it is made on a background thread,
+//! never the window's, and for no longer than the owner has at gpg-agent's pinentry ([`answered`]).
 //!
 //! Expired certificates are listed as on the other systems (the query is asked to include
 //! them), marked, and sign nothing; their keys still unwrap old mail.
 
+use std::sync::mpsc;
+use std::time::Duration;
+
 use base64::Engine as _;
+use windows::Foundation::{AsyncOperationCompletedHandler, IAsyncOperation};
 use windows::Security::Cryptography::Certificates::{
     Certificate, CertificateEnrollmentManager, CertificateQuery, CertificateStores, ExportOption, InstallOptions, KeyProtectionLevel,
 };
 use windows::Security::Cryptography::Core::{CryptographicEngine, CryptographicKey, CryptographicPadding, PersistedKeyProvider};
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Storage::Streams::IBuffer;
-use windows::core::{Array, HSTRING};
+use windows::core::{Array, HSTRING, RuntimeType};
 
 use super::certificate::sha256;
 use super::encoding::ecdsa_raw_to_der;
@@ -28,6 +34,7 @@ use super::{
     DigestAlgorithm, HeldCertificate, KeyHolderError, MAX_CERTIFICATE_LEN, MAX_SCANNED, Pin, RsaPadding, SignatureScheme, UnwrappedKey,
     check_for_decrypting, check_for_signing, check_p12, check_wrapped, now,
 };
+use crate::gpg_agent::ANSWER_TIMEOUT;
 
 /// How Windows guards a key imported from a `.p12`. Either way Windows asks before the key is
 /// used, so an imported key stays protected as the file was (R13): a key usable without a word
@@ -84,7 +91,8 @@ pub fn sign_digest(fingerprint: &[u8; 32], scheme: SignatureScheme, algorithm: D
     };
     let key = open_key(&certificate, hash_name(algorithm), padding)?;
     let data = CryptographicBuffer::CreateFromByteArray(digest).map_err(system)?;
-    let signature = bytes(&CryptographicEngine::SignHashedData(&key, &data).map_err(system)?)?;
+    let signing = CryptographicEngine::SignHashedDataAsync(&key, &data).map_err(system)?;
+    let signature = bytes(&answered(&signing, ANSWER_TIMEOUT, key_use)?)?;
     match scheme {
         // CNG gives an ECDSA signature as `r || s`.
         SignatureScheme::Ecdsa => ecdsa_raw_to_der(&signature, held.key),
@@ -107,8 +115,8 @@ pub fn decrypt_key(fingerprint: &[u8; 32], padding: RsaPadding, wrapped: &[u8]) 
     // "For encryption, the hash algorithm is ignored."
     let key = open_key(&certificate, "SHA256", padding)?;
     let data = CryptographicBuffer::CreateFromByteArray(wrapped).map_err(system)?;
-    let plain = CryptographicEngine::Decrypt(&key, &data, None::<&IBuffer>).map_err(system)?;
-    bytes(&plain).map(UnwrappedKey::new)
+    let decrypting = CryptographicEngine::DecryptAsync(&key, &data, None::<&IBuffer>).map_err(system)?;
+    bytes(&answered(&decrypting, ANSWER_TIMEOUT, key_use)?).map(UnwrappedKey::new)
 }
 
 /// Imports a `.p12` (PFX) into Current User › Personal, its key not exportable, guarded as
@@ -167,7 +175,36 @@ fn find(fingerprint: &[u8; 32]) -> Result<(Certificate, HeldCertificate), KeyHol
 }
 
 fn open_key(certificate: &Certificate, hash: &str, padding: CryptographicPadding) -> Result<CryptographicKey, KeyHolderError> {
-    PersistedKeyProvider::OpenKeyPairFromCertificateAsync(certificate, &HSTRING::from(hash), padding).map_err(system)?.join().map_err(system)
+    let opening = PersistedKeyProvider::OpenKeyPairFromCertificateAsync(certificate, &HSTRING::from(hash), padding).map_err(system)?;
+    // (A smartcard's provider may ask for the card already here.)
+    answered(&opening, ANSWER_TIMEOUT, system)
+}
+
+/// What `operation` gives, waited for no longer than `limit`: Windows may be asking the owner,
+/// who may not be there, and a Send/Receive waiting for the answer keeps the next from starting.
+/// Then the operation is called off and an answer that still comes is thrown away, so a late yes
+/// neither signs nor opens anything. `failed` says what an error of the operation means.
+pub(super) fn answered<T: RuntimeType + 'static>(
+    operation: &IAsyncOperation<T>,
+    limit: Duration,
+    failed: fn(windows::core::Error) -> KeyHolderError,
+) -> Result<T, KeyHolderError> {
+    let (ended, waiting) = mpsc::channel();
+    // (Called at once when the operation has ended already. Nobody listens after the limit.)
+    let handler = AsyncOperationCompletedHandler::new(move |_, _| {
+        let _ = ended.send(());
+        Ok(())
+    });
+    operation.SetCompleted(&handler).map_err(system)?;
+    match waiting.recv_timeout(limit) {
+        Ok(()) => operation.GetResults().map_err(failed),
+        Err(_) => {
+            if let Err(e) = operation.Cancel() {
+                log::warn!("Windows' question about a key couldn't be called off: {}", e.code());
+            }
+            Err(KeyHolderError::NotAnswered)
+        }
+    }
 }
 
 fn hash_name(algorithm: DigestAlgorithm) -> &'static str {
@@ -187,6 +224,16 @@ fn bytes(buffer: &IBuffer) -> Result<Vec<u8>, KeyHolderError> {
     let mut array = Array::<u8>::new();
     CryptographicBuffer::CopyToByteArray(buffer, &mut array).map_err(system)?;
     Ok(array.to_vec())
+}
+
+/// The error of using an opened key, which is when Windows asks. The owner closing the software
+/// provider's prompt comes back as `NTE_PERM`; anywhere else that is an access refused.
+pub(super) fn key_use(error: windows::core::Error) -> KeyHolderError {
+    const NTE_PERM: u32 = 0x8009_0010;
+    if u32::from_ne_bytes(error.code().0.to_ne_bytes()) == NTE_PERM {
+        return KeyHolderError::Cancelled;
+    }
+    system(error)
 }
 
 /// The system's error. `ERROR_CANCELLED` (0x800704C7) and `SCARD_W_CANCELLED_BY_USER`

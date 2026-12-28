@@ -36,6 +36,12 @@ pub struct Smtp<S> {
     /// The last [`send`](Smtp::send) got as far as writing the message after `DATA`: from then on
     /// the server may have it, whatever comes back (or doesn't).
     handed_over: bool,
+    /// The greeting or sign-in command in progress, and whether the server refused the last line
+    /// sent with a 4xx or 5xx ([`Smtp::refused_command`]).
+    verb: Option<&'static str>,
+    refused: bool,
+    /// The last [`auth`](Smtp::auth) put the password on the wire.
+    password_sent: bool,
     /// The Message-ID the server said it gave the message the last [`send`](Smtp::send) handed it
     /// ([`Smtp::queued_as`]).
     queued_as: Option<String>,
@@ -99,8 +105,18 @@ impl<S: Read + Write> Smtp<S> {
             sasl_failure: None,
             refusal: None,
             handed_over: false,
+            verb: None,
+            refused: false,
+            password_sent: false,
             queued_as: None,
         }
+    }
+
+    /// The name of the greeting or sign-in command (`EHLO`, `HELO`, `AUTH`) the server refused
+    /// last with a 4xx or a 5xx; a fixed name, never what the command carried. Read it right after
+    /// that step: it doesn't cover `STARTTLS`, which takes the session, or sending.
+    pub fn refused_command(&self) -> Option<&'static str> {
+        self.verb.filter(|_| self.refused)
     }
 
     /// What the last [`hello`](Self::hello) learned.
@@ -117,6 +133,7 @@ impl<S: Read + Write> Smtp<S> {
     /// EHLO (falling back to HELO); remembers and returns what the server offers.
     pub fn hello(&mut self, client_name: &str) -> Result<Extensions, ProtoError> {
         self.refusal = None;
+        self.verb = Some("EHLO");
         // A name that could break the command line is not sent.
         let name = if is_word(client_name) { client_name } else { "localhost" };
         let reply = self.command(&format!("EHLO {name}"))?;
@@ -129,6 +146,7 @@ impl<S: Read + Write> Smtp<S> {
             return Err(self.refused(&reply));
         }
         // A server from before 1995 (or one hiding its extensions).
+        self.verb = Some("HELO");
         let reply = self.command(&format!("HELO {name}"))?;
         if reply.code != 250 {
             self.refusal = Some(reply.code);
@@ -151,44 +169,55 @@ impl<S: Read + Write> Smtp<S> {
         Ok(self.wire.into_inner())
     }
 
-    /// AUTH PLAIN when offered, else AUTH LOGIN. 535 and friends → `ProtoError::Auth`; a
-    /// temporary 4xx → `ProtoError::Rejected`.
+    /// AUTH PLAIN when offered, else AUTH LOGIN. 535 (the credentials are invalid, RFC 4954 §6) →
+    /// `ProtoError::Auth`; a temporary 4xx, a server that takes no password or wants encryption →
+    /// `ProtoError::SignInBusy`; any other 5xx → `ProtoError::NotSignedIn`.
     pub fn auth(&mut self, user: &str, password: &str) -> Result<(), ProtoError> {
+        self.password_sent = false;
         if user.contains('\0') || password.contains('\0') {
             return Err(ProtoError::Auth(said!("the user name or password has a character that can't be sent")));
         }
         self.secrets.add(password);
+        self.verb = Some("AUTH");
         if self.ext.auth_plain {
             let payload = STANDARD.encode(format!("\0{user}\0{password}"));
             self.secrets.add(&payload);
             let line = format!("AUTH PLAIN {payload}");
             let reply = if line.len() <= MAX_COMMAND {
+                self.password_sent = true;
                 self.secret_command(&line, "AUTH PLAIN ***")?
             } else {
                 // Too long for one line: wait for the server to ask (RFC 4954 §4).
                 let ask = self.command("AUTH PLAIN")?;
                 if ask.code != 334 {
-                    return Err(self.sign_in_failed(&ask));
+                    return Err(self.password_refused(&ask));
                 }
+                self.password_sent = true;
                 self.secret_command(&payload, "***")?
             };
-            return self.signed_in(&reply);
+            return self.password_verdict(&reply);
         }
         if self.ext.auth_login {
             let ask = self.command("AUTH LOGIN")?;
             if ask.code != 334 {
-                return Err(self.sign_in_failed(&ask));
+                return Err(self.password_refused(&ask));
             }
             let ask = self.secret_command(&STANDARD.encode(user), "***")?;
             if ask.code != 334 {
-                return Err(self.sign_in_failed(&ask));
+                return Err(self.password_refused(&ask));
             }
             let encoded = STANDARD.encode(password);
             self.secrets.add(&encoded);
+            self.password_sent = true;
             let reply = self.secret_command(&encoded, "***")?;
-            return self.signed_in(&reply);
+            return self.password_verdict(&reply);
         }
-        Err(ProtoError::Auth(said!("the server offers no way to sign in with a password")))
+        Err(ProtoError::SignInBusy(said!("the server offers no way to sign in with a password")))
+    }
+
+    /// Whether the last [`auth`](Self::auth) put the password on the wire, whatever came back.
+    pub fn password_was_sent(&self) -> bool {
+        self.password_sent
     }
 
     /// AUTH XOAUTH2: an OAuth access token in place of a password. A server that doesn't offer
@@ -227,6 +256,7 @@ impl<S: Read + Write> Smtp<S> {
         }
         self.secrets.add(token);
         self.secrets.add(payload);
+        self.verb = Some("AUTH");
         let line = format!("AUTH {mechanism} {payload}");
         let reply = if line.len() <= MAX_COMMAND {
             self.secret_command(&line, &format!("AUTH {mechanism} ***"))?
@@ -336,8 +366,18 @@ impl<S: Read + Write> Smtp<S> {
         }
         log::trace!("C: ({size} bytes)");
         self.handed_over = true;
-        self.wire.write(&data)?;
-        self.wire.flush()?;
+        if let Err(cut_off) = self.wire.write(&data).and_then(|()| self.wire.flush()) {
+            // A server that turns a message down while it is being written says so and hangs up: what
+            // it said may still be there to read, and only a refusal of it is taken from there.
+            if cut_off == crate::line::closed()
+                && let Ok(reply) = self.reply()
+                && matches!(reply.class(), 4 | 5)
+            {
+                self.refusal = Some(reply.code);
+                return Err(self.refused(&reply));
+            }
+            return Err(cut_off);
+        }
         let reply = self.reply()?;
         if reply.class() != 2 {
             // Only a 4xx or a 5xx refuses it. Another answer (a 1xx, a 3xx, a 6xx) leaves it unknown
@@ -364,6 +404,12 @@ impl<S: Read + Write> Smtp<S> {
     /// server took it. Before that, nothing of the message reached the server.
     pub fn may_have_gone(&self) -> bool {
         self.handed_over && self.refusal.is_none()
+    }
+
+    /// Whether the last [`send`](Self::send) was answered with a 421: the server is closing the
+    /// connection (RFC 5321 §3.8), and nothing more can be sent on it.
+    pub fn is_closing(&self) -> bool {
+        self.refusal == Some(421)
     }
 
     /// The Message-ID the server gave the message the last [`send`](Self::send) handed it, when its
@@ -405,12 +451,15 @@ impl<S: Read + Write> Smtp<S> {
     /// Send `line`; the log gets `shown` instead.
     fn secret_command(&mut self, line: &str, shown: &str) -> Result<Reply, ProtoError> {
         log::trace!("C: {}", for_trace(&self.secrets.hide(shown)));
+        self.refused = false;
         let mut out = Vec::with_capacity(line.len() + 2);
         out.extend_from_slice(line.as_bytes());
         out.extend_from_slice(b"\r\n");
         self.wire.write(&out)?;
         self.wire.flush()?;
-        self.reply()
+        let reply = self.reply()?;
+        self.refused = matches!(reply.class(), 4 | 5);
+        Ok(reply)
     }
 
     fn reply(&mut self) -> Result<Reply, ProtoError> {
@@ -443,25 +492,49 @@ impl<S: Read + Write> Smtp<S> {
         if matches!(reply.class(), 4 | 5) { ProtoError::Rejected(text.into()) } else { ProtoError::Protocol(text.into()) }
     }
 
-    /// A refused sign-in. Only a permanent refusal (5xx) is `Auth`, a sign-in to ask for again;
+    /// A refused password. Only 535 says that the credentials are invalid (RFC 4954 §6). What else
+    /// a server says no with (a mechanism it doesn't take, encryption it wants, a policy, too many
+    /// tries) may be said of a good password, which is not to be forgotten over it (#2804).
+    fn password_refused(&mut self, reply: &Reply) -> ProtoError {
+        match self.refused(reply) {
+            // (Said before the password went out, it is about something else.)
+            ProtoError::Rejected(text) if reply.code == 535 && self.password_sent => ProtoError::Auth(text),
+            // (A mechanism it doesn't know, 504, or encryption it wants, 530 and 538: not the password.)
+            ProtoError::Rejected(text) if reply.class() == 4 || matches!(reply.code, 500..=504 | 530 | 538) => ProtoError::SignInBusy(text),
+            ProtoError::Rejected(text) => {
+                // A 5xx other than the named ones above (535, and the 500-504/530/538 the server
+                // itself says are about the command, not the password) may be said of a good
+                // password (#2804), so the account check must not name a command with it (#1289).
+                self.refused = false;
+                ProtoError::NotSignedIn(text)
+            }
+            other => other,
+        }
+    }
+
+    /// The answer to a password that was sent.
+    fn password_verdict(&mut self, reply: &Reply) -> Result<(), ProtoError> {
+        match reply.code {
+            235 => Ok(()),
+            334 => {
+                // Another question we have no answer to: cancel the exchange (RFC 4954 §4).
+                let _ = self.command("*");
+                // The server didn't refuse a command; we gave up. These are our own words, so no
+                // command is named with them (#1289).
+                self.refused = false;
+                Err(ProtoError::SignInBusy(said!("the server asked for more than a user name and password")))
+            }
+            _ => Err(self.password_refused(reply)),
+        }
+    }
+
+    /// A refused token. Only a permanent refusal (5xx) is `Auth`, a sign-in to ask for again;
     /// a 4xx ("454 4.7.0 Temporary authentication failure") is temporary and stays `Rejected`,
     /// so that a good saved password isn't forgotten over it (RFC 4954 §6).
     fn sign_in_failed(&mut self, reply: &Reply) -> ProtoError {
         match self.refused(reply) {
             ProtoError::Rejected(text) if reply.class() == 5 => ProtoError::Auth(text),
             other => other,
-        }
-    }
-
-    fn signed_in(&mut self, reply: &Reply) -> Result<(), ProtoError> {
-        match reply.code {
-            235 => Ok(()),
-            334 => {
-                // Another question we have no answer to: cancel the exchange (RFC 4954 §4).
-                let _ = self.command("*");
-                Err(ProtoError::Auth(said!("the server asked for more than a user name and password")))
-            }
-            _ => Err(self.sign_in_failed(reply)),
         }
     }
 }
@@ -558,6 +631,8 @@ fn data_block(message: &[u8]) -> (Vec<u8>, usize) {
     (out, size)
 }
 
+#[cfg(test)]
+mod cut_off_tests;
 #[cfg(test)]
 mod dsn_tests;
 #[cfg(test)]

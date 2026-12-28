@@ -1,0 +1,1 @@
+| 2026-12-18 | #2594: the count of what waits to go to an account's server walks the messages chunk by chunk and keeps what each chunk held: asked again it looks only into the chunks changed since, 62 ms to 0.24 ms after one change in 212,000 messages, the same count and changes as a walk over every message |

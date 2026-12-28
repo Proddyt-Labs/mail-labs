@@ -296,7 +296,8 @@ fn the_setting_is_kept_and_answers_the_command() {
     let mut h = testing::window("view.mail");
     let app = h.state_mut();
     assert_eq!(app.execute("ui.attachmentPictures", json!({})).unwrap(), json!({"value": false}));
-    assert_eq!(app.execute("ui.attachmentPictures", json!({"value": null})).unwrap(), json!({"value": true}));
+    assert!(app.execute("ui.attachmentPictures", json!({"value": null})).is_err());
+    assert_eq!(app.execute("ui.attachmentPictures", json!({})).unwrap(), json!({"value": true}));
     assert_eq!(app.execute("ui.attachmentPictures", json!({"value": false})).unwrap(), json!({"value": false}));
     assert_eq!(app.execute("ui.attachmentPictures", json!({"value": true})).unwrap(), json!({"value": true}));
     assert!(app.execute("ui.attachmentPictures", json!({"value": "on"})).is_err());

@@ -190,3 +190,25 @@ fn in_columns_the_row_wears_the_seal_after_the_warning() {
     assert!(warning.max.x <= state.hit.rect("messageSignature", ids[0]).unwrap().min.x, "the seal comes after the warning");
     assert!(state.hit.rect("messageWarning", ids[1]).is_none());
 }
+
+#[test]
+fn the_signer_is_named_as_names_are_shown() {
+    use mailcraft_model::digital_signature::Signer;
+    let signer = |name: &str| Signer { name: name.into(), addresses: vec!["ann@example.org".into()], ..Default::default() };
+    assert_eq!(super::signature::signed_by(&signer("Ann\n\u{200b}Lee")), "Ann Lee <ann@example.org>");
+    // A name that shows nothing leaves the address alone, not "  <ann@example.org>".
+    assert_eq!(super::signature::signed_by(&signer("\u{200b}\u{202e}")), "ann@example.org");
+    // An address that shows nothing is left out, not "Ann <>".
+    let hidden = Signer { name: "Ann".into(), addresses: vec!["\u{200b}".into()], ..Default::default() };
+    assert_eq!(super::signature::signed_by(&hidden), "Ann");
+    assert_eq!(super::signature::signer_said(&hidden), "Ann");
+    // The bar's line says the first address that shows something.
+    let second = Signer { name: "Ann".into(), addresses: vec!["\u{200b}".into(), "ann@exa\u{200b}mple.org".into()], ..Default::default() };
+    assert_eq!(super::signature::signer_said(&second), "ann@example.org");
+    // A long address keeps its domain in both: whole in Details, its end on the bar (#2842).
+    let long = format!("{}@evil.example", "a".repeat(80));
+    let signer = Signer { name: "Ann".into(), addresses: vec![long.clone()], ..Default::default() };
+    assert_eq!(super::signature::signed_by(&signer), format!("Ann <{long}>"));
+    let said = super::signature::signer_said(&signer);
+    assert!(said.chars().count() == 60 && said.starts_with('…') && said.ends_with("aaa@evil.example"), "{said}");
+}

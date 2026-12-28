@@ -6,41 +6,19 @@
 //! the owner wrote it. Nothing here leaves this machine; every message is invented.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod graph_rig;
+
 use std::sync::atomic::AtomicBool;
 
-use mailcraft_engine::Session;
-use mailcraft_engine::cmd::graph_mail::{apply_graph_fetch, apply_graph_mail, graph_fetch_request, graph_mail_request};
-use mailcraft_model::{FolderKind, Id, Mailbox};
-use mailcraft_net::graph::standin::{StandIn, TOKEN};
+use graph_rig::Rig;
+use mailcraft_engine::cmd::graph_mail::{apply_graph_fetch, graph_fetch_request};
+use mailcraft_model::{FolderKind, Id};
+use mailcraft_net::graph::standin::TOKEN;
 use serde_json::json;
 
-/// Friday 2027-01-15 08:00 UTC.
-const NOW: i64 = 1_800_000_000;
 const ME: &str = "stale-fetch@example.org";
 
-struct Rig {
-    server: StandIn,
-    s: Session,
-    account: Id,
-}
-
 impl Rig {
-    fn new() -> Rig {
-        let server = StandIn::start().unwrap();
-        let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
-        let account = s.run("account.add", &json!({"email": ME, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
-        Rig { server, s, account }
-    }
-
-    fn run(&mut self) {
-        let request = graph_mail_request(&self.s, self.account).unwrap();
-        let _routed = self.server.route();
-        let s = &mut self.s;
-        mailcraft_net::graph::sync_mail(TOKEN, &request, &AtomicBool::new(false), &mut |piece| {
-            apply_graph_mail(s, piece).unwrap();
-        });
-    }
-
     /// What the server answers to a fetch of `message`, or of the background's batch.
     fn fetched(&self, message: Option<Id>) -> mailcraft_model::sync::GraphFetchResult {
         let request = graph_fetch_request(&self.s, self.account, message, 10).unwrap();
@@ -51,7 +29,7 @@ impl Rig {
 
 #[test]
 fn a_late_background_fetch_never_sends_what_the_owner_took_out() {
-    let mut rig = Rig::new();
+    let mut rig = Rig::new(ME);
     // The folders first, then a draft written here and saved: it goes up with the next run.
     rig.run();
     rig.s

@@ -477,3 +477,28 @@ fn a_refusal_holds_only_the_accounts_outbox_message() {
     s.run("sync.apply", &json!({"result": result})).unwrap();
     assert!(s.mailbox.message(received).unwrap().held.is_empty());
 }
+
+#[test]
+fn the_copy_of_a_sent_message_is_told_from_what_the_owner_did() {
+    use crate::cmd::account::{sent_copies_waiting, unpushed};
+    let (mut s, a, id) = imap();
+    let sent = s.mailbox.folder_of_kind(a, FolderKind::Sent).unwrap();
+    let m = Message { account: a, folder: sent, subject: "Went".into(), ..Default::default() };
+    let went = s.mailbox.add_message(m).unwrap();
+    s.mailbox.queued.push(Queued::PlaceMessage {
+        account: a,
+        message: went,
+        marker: format!("{}1", mailcraft_model::sync::SENT_COPY_MARKER),
+        copy: false,
+        from: None,
+        tries: 0,
+        stored: false,
+    });
+    // Until Sent Items follows a mailbox of the server's, the copy counts neither way.
+    s.mailbox.folder_mut(sent).unwrap().remote = String::new();
+    assert_eq!((unpushed(&s, a), sent_copies_waiting(&s, a)), (0, 0));
+    s.mailbox.folder_mut(sent).unwrap().remote = "Sent".into();
+    assert_eq!((unpushed(&s, a), sent_copies_waiting(&s, a)), (1, 1));
+    s.run("mail.flag", &json!({"ids": [id]})).unwrap();
+    assert_eq!((unpushed(&s, a), sent_copies_waiting(&s, a)), (2, 1));
+}

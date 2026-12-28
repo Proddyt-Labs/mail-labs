@@ -977,6 +977,7 @@ impl Session {
                 break;
             }
             spent = spent.saturating_add(size);
+            let known_cut = m.parts_cut;
             self.signatures.to_read_again.pop();
             let Ok(bytes) = self.content(id, Part::Original) else { continue };
             if !mailcraft_mime::signed_parts(&bytes).is_some_and(|p| p.kind == mailcraft_mime::SignedKind::SmimeOpaque) {
@@ -984,13 +985,18 @@ impl Session {
             }
             let read = mailcraft_mime_model::parse(&bytes);
             let files: Vec<mailcraft_model::Attachment> = read.attachments.into_iter().skip(1).collect();
-            if read.body.text.trim().is_empty() && read.body.html.is_none() && files.is_empty() {
+            let nothing = read.body.text.trim().is_empty() && read.body.html.is_none() && files.is_empty();
+            // (Nothing read of one cut short is still worth saying, once, #3139.)
+            if nothing && (known_cut || !read.parts_cut) {
                 continue;
             }
             if let Ok(stored) = self.mailbox.message_mut(id) {
-                stored.body = read.body;
-                stored.hidden_text = read.hidden_text;
-                stored.attachments.extend(files);
+                stored.parts_cut |= read.parts_cut;
+                if !nothing {
+                    stored.body = read.body;
+                    stored.hidden_text = read.hidden_text;
+                    stored.attachments.extend(files);
+                }
                 changed = true;
             }
         }

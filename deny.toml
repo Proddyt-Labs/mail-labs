@@ -33,6 +33,13 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; zbus 5 waits on accesskit/atspi and secret-service" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; zbus 5 waits on accesskit/atspi and secret-service" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; zbus 5 waits on accesskit/atspi and secret-service" },
+    # 2026-12-27: zbus 5 stops reading from D-Bus after a message with an unknown header field; fixed
+    # in 6.9 only. Any program of the same desktop session that may send to MailCraft can thus cut it
+    # off from screen readers: they stop
+    # answering until MailCraft is started again. Nothing can be read or changed that way, and nothing
+    # in a message or from a mail server reaches D-Bus. The tray, the credential store and
+    # MailCraft's own use are on zbus 6; accesskit_unix and atspi have no release on it. Drop when they do.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5: a program of the same session can cut MailCraft off from screen readers until it restarts; no data is exposed and mail can't reach it; fixed in zbus 6.9 only, which accesskit_unix/atspi don't take yet" },
     # 2026-11-09: rPGP 0.21 (`mailcraft-openpgp`, #30) brings rsa 0.9 and crypto-bigint 0.5. Both
     # advisories are timing leaks of a *private* key while it signs or decrypts.
     # 2026-12-10: MailCraft now signs and decrypts with keys it holds (`mailcraft-keylock`, #2336).

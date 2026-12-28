@@ -146,8 +146,9 @@ WordCraft does.
 A run of `release.yml` builds only on `main`, and only a commit `ci-ok` passed on: the first job
 (`version`) checks both and every other job needs it, so a run on a branch, or on a commit that
 CI never passed, stops before anything is built. Only CI's own run for `main` counts: the
-`ci-ok` of `.github/workflows/ci.yml` on a push to `main` or in the merge queue, both of which run
-the whole suite, on that very commit. A pull request's `ci-ok` (which may have run only the tests
+`ci-ok` of `.github/workflows/ci.yml` on a push to `main` or in the merge queue, on that very
+commit. The merge queue runs the whole suite; so does a push, unless the merge queue's run already
+passed on the same commit. A pull request's `ci-ok` (which may have run only the tests
 of the packages it changed) and a job named `ci-ok` in any other workflow don't, and when any of
 CI's `ci-ok` checks on the commit failed or is still running, the run is refused. Every pull
 request merged through the queue gets one, documentation alone included, so the bump's merge

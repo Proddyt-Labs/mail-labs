@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # The GPG signing of a release (packaging/sign-gpg.sh), rehearsed with a throwaway key on the files
 # of a dry run, so that its first run isn't in a release (docs/releasing.md › The GPG key):
 #

@@ -1,16 +1,21 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What the account's own mail server says of a message's sender, read from the topmost
-//! `Authentication-Results` header (RFC 8601) and nothing deeper.
+//! What the account's own mail server says of a message's sender, read from the
+//! `Authentication-Results` headers (RFC 8601) it wrote itself and from no other.
 //!
-//! The receiving server puts its own header on top; the ones below it were written before, by
-//! whoever, and a sender can write any of them. So only the topmost one is read, and only when
-//! the server of the account the message is in wrote it ([`own_results`]: a provider's that
-//! writes one on every message, or one with the server's id above the hop at which it took the
-//! mail in, since a server that writes none leaves a sender's on top); on Exchange
-//! Online, which writes more of its own above it, the one with its id above the hop at which it
-//! took the mail in from the internet ([`exchange_online_results`]). MailCraft makes
-//! no checks of its own (no DNS, no DKIM, no SPF): a server that says nothing says nothing.
+//! The receiving server puts its own on top; the ones below were written before, by whoever, and
+//! a sender can write any of them. So the topmost one is read, and only when the server of the
+//! account the message is in wrote it ([`own_results`]: a provider's that writes one on every
+//! message, or one with the server's id above the hop at which it took the mail in, since a
+//! server that writes none leaves a sender's on top); on Exchange Online, which writes more of
+//! its own above it, the one with its id above the hop at which it took the mail in from the
+//! internet ([`exchange_online_results`]). A server may write more than one, and one below the
+//! topmost is read only where no sender can have put it: with the topmost's id above that same
+//! hop ([`above_intake_with_id_of`]), or in the whole block a provider writes ([`own_block`]).
+//! MailCraft makes no checks of its own (no DNS, no DKIM, no SPF): a server that says nothing
+//! says nothing. Nor does anything count as a pass in a message some of whose header lines were
+//! left out as it was read ([`Message::headers_cut`]): which of the rest the server wrote, and
+//! whether a line left out said the sender failed, can't be told.
 //!
 //! Two answers come of it:
 //!
@@ -238,6 +243,27 @@ fn above_intake(m: &Message) -> bool {
     false
 }
 
+/// The `Authentication-Results` headers of `m` under the authserv-id of `top`, its topmost, that
+/// lie above the hop at which the server took the mail in ([`above_intake`]), the topmost first.
+/// A server may run its checks one after the other, each writing a header of its own under the
+/// one id: Mail.de writes the signatures in one and the DMARC verdict in the one below it
+/// (#3252). Nothing a sender wrote lies above that hop. Where the hop isn't known, `top` alone.
+/// With header lines left out the hop found may not be the server's ([`Message::headers_cut`]):
+/// what is read here is then good for a failure only, and [`own_results`] lets no pass come of it.
+fn above_intake_with_id_of<'a>(m: &'a Message, top: &'a str) -> Vec<&'a str> {
+    let id = authserv_id(top);
+    if id.is_none() || !above_intake(m) {
+        return vec![top];
+    }
+    m.headers
+        .iter()
+        .take(MAX_HEADERS_READ)
+        .take_while(|(name, value)| !name.eq_ignore_ascii_case("Received") || is_delivery_hop(value))
+        .filter(|(name, value)| name.eq_ignore_ascii_case(RESULTS) && authserv_id(value) == id)
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
 /// Whether a `Received` value is a hop to the mailbox store inside the receiving system, in the
 /// one plain shape a store writes it: `from <host> [([<address>])] [(using …)] by <host> with
 /// LMTP…` (RFC 2033; LMTPA, LMTPS, LMTPSA: RFC 3848), its only `by` and its only `with` outside
@@ -421,9 +447,12 @@ fn clauses(value: &str) -> (Vec<Vec<String>>, bool) {
 /// ([`from_stamping_provider`]), or the server's own id ([`from_own_domain`]) and, for a verdict
 /// that vouches (`for_failure` false), lies above the hop at which the server took the mail in
 /// ([`above_intake`]); a failure is read without that, since a forged one can only add a
-/// warning. `None` otherwise: nothing to go by.
+/// warning. `None` otherwise: nothing to go by. For a verdict that vouches there is nothing to
+/// go by either in a message with header lines left out ([`Message::headers_cut`]), whichever way
+/// the server is known: the line left out may be the server's own, or its hop. A failure is
+/// still read, or a sender could be rid of the warning by padding the message.
 fn own_results<'a>(account: Option<&Account>, m: &'a Message, for_failure: bool) -> Option<Vec<&'a str>> {
-    if m.uid == 0 && m.server.is_none() {
+    if (m.uid == 0 && m.server.is_none()) || (m.headers_cut && !for_failure) {
         return None;
     }
     let account = account?;
@@ -436,12 +465,6 @@ fn own_results<'a>(account: Option<&Account>, m: &'a Message, for_failure: bool)
     own.then_some(results)
 }
 
-/// The clauses of every `Authentication-Results` header of `m` the server wrote ([`own_block`]).
-fn own_clauses(account: Option<&Account>, m: &Message) -> Option<Vec<Vec<String>>> {
-    let block = own_block(account, m, true)?;
-    Some(block.iter().flat_map(|value| clauses(value).0).collect())
-}
-
 /// The `Authentication-Results` headers of `m` the account's server wrote, the topmost first:
 /// the topmost ([`own_results`]) and those directly below it that carry another id of the same
 /// provider ([`provider::authserv_ids`]), each id once, and only when the block holds **every**
@@ -450,10 +473,13 @@ fn own_clauses(account: Option<&Account>, m: &Message) -> Option<Vec<Vec<String>
 /// A provider may write one header per check instead of one for all: iCloud writes `bimi`,
 /// `arc`, `dmarc`, `dkim-verifier` and `spf` each under an id of its own, so the verdict that
 /// matters (its `dmarc`) is never in the topmost one, and only the block says what one header
-/// says elsewhere. The server's headers stand together, but for the lines it writes among them
-/// ([`crate::headers::RESULTS_ASIDE`]: iCloud's `X-DMARC-Policy` after its `dmarc`, its
-/// `Received-SPF` before its `spf`, #2706), which the block is read past until its last check, in
-/// mail split so that the line after them stays on the message ([`Message::results_asides_kept`]).
+/// says elsewhere. A server known by its own domain alone is read by where its headers stand:
+/// every one under the topmost's id above the hop at which it took the mail in
+/// ([`above_intake_with_id_of`], #3252). The provider's headers stand together, but for the lines
+/// it writes among them ([`crate::headers::RESULTS_ASIDE`]: iCloud's `X-DMARC-Policy` after its
+/// `dmarc`, its `Received-SPF` before its `spf`, #2706), which the block is read past until its
+/// last check, in mail split so that the line after them stays on the message
+/// ([`Message::results_asides_kept`]).
 /// The block ends at the first other header that is not one of them.
 ///
 /// A sender can write headers of its own, and one of them below the server's would extend the
@@ -472,7 +498,8 @@ fn own_block<'a>(account: Option<&Account>, m: &'a Message, for_failure: bool) -
     let top = results.first().copied()?;
     let ids = account.and_then(incoming_host).map(|host| provider::authserv_ids(&host)).unwrap_or_default();
     if ids.is_empty() {
-        return Some(vec![top]);
+        let exchange = account.is_some_and(on_exchange_online);
+        return Some(if exchange { vec![top] } else { above_intake_with_id_of(m, top) });
     }
     // (Mail split by a version that may have put the line ending the server's run in the block:
     // the run can't be told from one a sender carried on, #2393.)
@@ -560,11 +587,12 @@ fn result(words: &[String]) -> Option<(String, String)> {
 }
 
 /// Whether the server that received `m` vouches that it came from the domain it says it did:
-/// `m` is on the server; the topmost `Authentication-Results` header, written by the server of
-/// the account `m` is in ([`own_results`]), has a clause whose result is `dmarc=pass` (or
-/// Exchange Online's `compauth=pass`) and that clause names the `header.from` it judged, which
-/// is the sender's domain or one above it ([`judged_for`]). When the server gave no DMARC verdict
-/// ([`dmarc_verdict`]) in that header or in another with the same authserv-id (a DMARC filter
+/// `m` is on the server and was read whole ([`Message::headers_cut`]); an `Authentication-Results`
+/// header the server of the account `m` is in wrote ([`own_block`]) has a clause whose result is
+/// `dmarc=pass` (or Exchange Online's `compauth=pass`) and that clause names the `header.from` it
+/// judged, which is the sender's domain or one above it ([`judged_for`]), and no other header of
+/// its says DMARC failed. When the server gave no DMARC verdict
+/// ([`dmarc_verdict`]) in those headers or in another with the same authserv-id (a DMARC filter
 /// may write its own beside a DKIM filter's), a clause whose result is `dkim=pass` counts
 /// instead, by the signer's `header.d` (or, when the clause names none, the domain of its
 /// `header.i`, which the verifier checks is `header.d` or under it: RFC 6376, 6.1.1) under the
@@ -577,12 +605,19 @@ fn result(words: &[String]) -> Option<(String, String)> {
 pub fn vouched(account: Option<&Account>, m: &Message) -> bool {
     if internal(account, m) {
         // An organisation's connector may call a partner's mail internal: the server's word wins,
-        // and a word cut short may have hidden a failure.
-        return failed_check(account, m).is_none()
+        // and a word cut short, or a header line left out, may have hidden a failure.
+        return !m.headers_cut
+            && failed_check(account, m).is_none()
             && own_results(account, m, true).is_none_or(|results| results.first().is_none_or(|v| clauses(v).1));
     }
     let Some(block) = own_block(account, m, false) else { return false };
     let Some(top) = block.first().copied() else { return false };
+    // (Two of the server's headers that don't agree on DMARC: the failure counts. An SPF failure
+    // in one beside a signature in another is no disagreement, as in one header: forwarded mail
+    // looks so, and the signature is what makes DMARC pass.)
+    if block.len() > 1 && matches!(failed_check(account, m), Some(Failed::Dmarc | Failed::DmarcPolicyNone)) {
+        return false;
+    }
     let Some(sender_domain) = sender(&m.from.email).and_then(|address| domain(&address)) else { return false };
     // A header below with an id of the provider's may be forged, but it can only take the
     // signature away — so a DMARC verdict of the server's own id is looked for below the block
@@ -592,33 +627,37 @@ pub fn vouched(account: Option<&Account>, m: &Message) -> bool {
     let verdict_given = block.iter().any(|value| dmarc_verdict(value))
         || own_results(account, m, false).is_some_and(|results| results.iter().any(|value| authserv_id(value) == id && dmarc_verdict(value)));
     block.iter().any(|value| {
-        let (parsed, _) = clauses(value);
-        parsed.iter().any(|words| {
-            let Some(result) = words.first() else { return false };
-            let names = |wanted: &str| words.iter().any(|word| word.split_once('=').is_some_and(|(key, _)| key.eq_ignore_ascii_case(wanted)));
-            let property = if result.eq_ignore_ascii_case("dmarc=pass") || result.eq_ignore_ascii_case("compauth=pass") {
-                "header.from"
-            } else if !verdict_given && result.eq_ignore_ascii_case("dkim=pass") {
-                if names("header.d") { "header.d" } else { "header.i" }
-            } else {
-                return false;
-            };
-            words.iter().skip(1).any(|word| {
-                word.split_once('=').is_some_and(|(key, name)| {
-                    key.eq_ignore_ascii_case(property) && domain(name.trim_matches('"')).is_some_and(|judged| judged_for(&judged, &sender_domain))
+        // (What wasn't read of a value may be a failure: it vouches for nothing.)
+        let (parsed, whole) = clauses(value);
+        whole
+            && parsed.iter().any(|words| {
+                let Some(result) = words.first() else { return false };
+                let names = |wanted: &str| words.iter().any(|word| word.split_once('=').is_some_and(|(key, _)| key.eq_ignore_ascii_case(wanted)));
+                let property = if result.eq_ignore_ascii_case("dmarc=pass") || result.eq_ignore_ascii_case("compauth=pass") {
+                    "header.from"
+                } else if !verdict_given && result.eq_ignore_ascii_case("dkim=pass") {
+                    if names("header.d") { "header.d" } else { "header.i" }
+                } else {
+                    return false;
+                };
+                words.iter().skip(1).any(|word| {
+                    word.split_once('=').is_some_and(|(key, name)| {
+                        key.eq_ignore_ascii_case(property) && domain(name.trim_matches('"')).is_some_and(|judged| judged_for(&judged, &sender_domain))
+                    })
                 })
             })
-        })
     })
 }
 
 /// The `Authentication-Results` headers the server of `account` gave its verdicts in: its topmost
 /// own one ([`own_results`]), or, at a provider that writes one header per check (iCloud), its
-/// whole block ([`own_block`], #2706). Elsewhere a header below the topmost is not read, as before.
+/// whole block ([`own_block`], #2706), or, at a server known by its own domain, all it wrote above
+/// its intake (#3252). Elsewhere a header below the topmost is not read.
 fn verdict_headers<'a>(account: Option<&Account>, m: &'a Message) -> Option<Vec<&'a str>> {
     let block = own_block(account, m, false)?;
-    let several = account.and_then(incoming_host).is_some_and(|host| provider::authserv_ids(&host).len() > 1);
-    if several { Some(block) } else { block.first().map(|top| vec![*top]) }
+    // (A provider of one id writes one header.)
+    let one = account.and_then(incoming_host).is_some_and(|host| provider::authserv_ids(&host).len() == 1);
+    if !one { Some(block) } else { block.first().map(|top| vec![*top]) }
 }
 
 /// The DKIM signatures the account's own server says passed: each `dkim=pass` clause of the
@@ -669,12 +708,26 @@ fn result_word(word: &str) -> Option<String> {
 
 /// What the server of `account` says of `m`'s SPF, DKIM and DMARC checks: read from the
 /// `Authentication-Results` it wrote ([`verdict_headers`]: the topmost, and only when it is the
-/// server's, with the rest of the block of a provider that writes one header per check, as iCloud
-/// does, #2706), never from a lower one, which the sender could have written. `None` when there
-/// is no such header or it says nothing of the three: nothing is guessed.
+/// server's, with the rest of the server's own block, [`own_block`]), never from a lower one, which
+/// the sender could have written. `None` when there is no such header or it says nothing of the
+/// three: nothing is guessed. Of a message with header lines left out ([`Message::headers_cut`])
+/// only the failure that is warned about is told ([`failed_check`]).
 pub fn summary(account: Option<&Account>, m: &Message) -> Option<Summary> {
+    if m.headers_cut {
+        let fail = Some("fail".to_string());
+        return failed_check(account, m).map(|failed| match failed {
+            Failed::Dmarc | Failed::DmarcPolicyNone => Summary { dmarc: fail, ..Summary::default() },
+            Failed::Spf => Summary { spf: fail, ..Summary::default() },
+        });
+    }
     // iCloud gives each verdict in a header of its own (#2706).
-    let parsed: Vec<Vec<String>> = verdict_headers(account, m)?.iter().flat_map(|value| clauses(value).0).collect();
+    // (Of a value that wasn't read whole no pass is told: the rest may take it back.)
+    let told = |value: &&str| {
+        let (mut parsed, whole) = clauses(value);
+        parsed.retain(|words| whole || result(words).is_none_or(|(_, word)| word != "pass"));
+        parsed
+    };
+    let parsed: Vec<Vec<String>> = verdict_headers(account, m)?.iter().flat_map(told).collect();
     let first_of =
         |wanted: &str| parsed.iter().filter_map(|words| result(words)).find(|(method, _)| method == wanted).and_then(|(_, word)| result_word(&word));
     // Whether a signature passed does not depend on how long its domain is: only the domain shown
@@ -685,7 +738,11 @@ pub fn summary(account: Option<&Account>, m: &Message) -> Option<Summary> {
         // A signature that passed is the news, whatever order the server listed them in.
         dkim: if signed.is_some() { Some("pass".into()) } else { first_of("dkim") },
         dkim_domain: signed.filter(|d| d.len() <= MAX_SUMMARY_DOMAIN),
-        dmarc: first_of("dmarc"),
+        // As [`failed_check`] tells it: of two the server's headers don't agree on, the failure.
+        dmarc: match failed_check(account, m) {
+            Some(Failed::Dmarc | Failed::DmarcPolicyNone) => Some("fail".into()),
+            _ => first_of("dmarc"),
+        },
     };
     (found.spf.is_some() || found.dkim.is_some() || found.dmarc.is_some()).then_some(found)
 }
@@ -703,15 +760,15 @@ fn dmarc_verdict(value: &str) -> bool {
         })
 }
 
-/// Which check the server says the sender failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which check the server says the sender failed, the gravest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Failed {
     Dmarc,
+    /// SPF for the sender's domain, when the server gave no DMARC verdict.
+    Spf,
     /// DMARC, for a domain whose policy (`p=none`) asks for nothing to be done about mail that
     /// fails: a caution, not a warning.
     DmarcPolicyNone,
-    /// SPF for the sender's domain, when the server gave no DMARC verdict.
-    Spf,
 }
 
 impl Failed {
@@ -724,18 +781,37 @@ impl Failed {
     }
 }
 
-/// Whether the account's own server says the sender of `m` failed its checks: its topmost
-/// `Authentication-Results` ([`own_results`]) has `dmarc=fail` for the sender's domain (a clause
-/// that names no `header.from` judged the `From:` it had, which is the sender's), or, when it has
-/// no `dmarc` clause at all, `spf=fail` for a `smtp.mailfrom` at the sender's domain or one under
+/// Whether the account's own server says the sender of `m` failed its checks: an
+/// `Authentication-Results` it wrote ([`own_block`]) has `dmarc=fail` for the sender's domain (a clause
+/// that names no `header.from` judged the `From:` it had, which is the sender's), or, when none has
+/// a `dmarc` clause at all, `spf=fail` for a `smtp.mailfrom` at the sender's domain or one under
 /// the domain it judged; a DMARC failure for a domain whose policy is `p=none` is
 /// [`Failed::DmarcPolicyNone`]. A server that says nothing, or says it of another domain, gives `None`,
 /// and so does Exchange Online's `compauth=pass` for the sender, which is its last word, and its
 /// `compauth=none reason=905`, which says it didn't enforce DMARC because the mail came through
 /// another service first ([`complex_routing`]), for a sender outside the account's own domain
 /// ([`own_organisation`]).
+///
+/// The server's headers are read as one. Where they are told from a sender's by the hop below
+/// them and header lines were left out ([`Message::headers_cut`]), that hop may be missing and a
+/// lower one a sender's: each is then read by itself, so that no word in one takes back a failure
+/// in another.
 pub fn failed_check(account: Option<&Account>, m: &Message) -> Option<Failed> {
-    let clauses = own_clauses(account, m)?;
+    let block = own_block(account, m, true)?;
+    // (Several under one id: a provider's block has an id of its own for each.)
+    let by_the_hop = matches!(block.as_slice(), [first, second, ..] if authserv_id(first) == authserv_id(second));
+    if m.headers_cut && by_the_hop {
+        // (The topmost is the server's: with a DMARC verdict there, an SPF failure below is no failure, as
+        // when they are read as one. Of the failures left, the gravest is told.)
+        let judged = block.first().is_some_and(|top| clauses(top).0.iter().filter_map(|words| result(words)).any(|(method, _)| method == "dmarc"));
+        let failures = block.iter().filter_map(|value| failed_in(account, m, &clauses(value).0));
+        return failures.filter(|failed| !judged || *failed != Failed::Spf).min();
+    }
+    failed_in(account, m, &block.iter().flat_map(|value| clauses(value).0).collect::<Vec<_>>())
+}
+
+/// What [`failed_check`] makes of these clauses.
+fn failed_in(account: Option<&Account>, m: &Message, clauses: &[Vec<String>]) -> Option<Failed> {
     // Unlike `vouched`, any address is read: a sender whose name is written in other letters
     // (`itd\u{435}sk@lumen.example`) must not slip by for it. Domains compare as letters, with
     // `xn--` labels read back into them, so `header.from` may be written either way.
@@ -756,7 +832,7 @@ pub fn failed_check(account: Option<&Account>, m: &Message) -> Option<Failed> {
         return None;
     }
     let mut dmarc_said = false;
-    for words in &clauses {
+    for words in clauses {
         let Some((method, outcome)) = result(words) else { continue };
         if method != "dmarc" {
             continue;

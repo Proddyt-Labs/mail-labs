@@ -45,13 +45,15 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure()
             .params(r#"{"apply"?: bool, "from"?: number, "to"?: number} — copies the look of the selection (or puts away a look copied before); apply: puts the copied look on the selection, or on from–to, as one step, and puts it away. Answers {"copied", "look"}"#)
             .when_writing(needs_html),
+        // (Ctrl+F is Forward's while reading; a command on the message being written goes first.)
         CommandSpec::new("edit.find", "Find", "Format Text › Editing", find)
             .pure()
-            .params(r#"{"text": string (1–255 characters, one line), "matchCase"?: bool, "wholeWord"?: bool, "backward"?: bool} — selects the next place the text is after the selection (before it, backward), going round from the other end; wholeWord: only where the text is a whole word; answers {"found", "from", "to", "count"} (count: the places in all)"#)
+            .key("Mod+F")
+            .params(r#"{"text": string (1–255 characters, one line), "matchCase"?: bool, "wholeWord"?: bool, "backward"?: bool} — selects the next place the text is after the selection (before it, backward), going round from the other end; wholeWord: only where the text is a whole word; answers {"found", "from", "to", "count", "place"} (count: the places in all; place: which of them it is, from 1)"#)
             .when_writing(needs_doc),
         CommandSpec::new("edit.replace", "Replace", "Format Text › Editing", replace)
             .pure()
-            .params(r#"{"text": string (1–255 characters, one line), "with": string (0–255 characters, one line), "matchCase"?: bool, "wholeWord"?: bool, "all"?: bool, "spans"?: [{"from": number, "to": number}]} — puts `with` in place of the selection when it is the text, then selects the next place; wholeWord: only where the text is a whole word; all: in place of every one, as one step of the message's undo. Both search the whole body. spans: those places only, when each one is exactly `text`, as one undo step (at most 100000, in any order). A span past where the spelling check stops (inside a plain-text quoted original of a reply or forward) is refused. spans takes precedence over wholeWord, matchCase and all, so a caller can replace the exact places it found. Answers {"replaced", "found", "from", "to"}"#)
+            .params(r#"{"text": string (1–255 characters, one line), "with": string (0–255 characters, one line), "matchCase"?: bool, "wholeWord"?: bool, "all"?: bool, "spans"?: [{"from": number, "to": number}]} — puts `with` in place of the selection when it is the text, then selects the next place; wholeWord: only where the text is a whole word; all: in place of every one, as one step of the message's undo. Both search the whole body. spans: those places only, when each one is exactly `text`, as one undo step (at most 100000, in any order). A span past where the spelling check stops (inside a plain-text quoted original of a reply or forward) is refused. spans takes precedence over wholeWord, matchCase and all, so a caller can replace the exact places it found. Answers {"replaced", "found", "from", "to", "count", "place"} (the last four: the next place, as Find answers)"#)
             .when_writing(needs_doc),
     ]
 }
@@ -333,15 +335,15 @@ fn whole_word_places(text: &str, needle: &str, match_case: bool, end: usize) -> 
 fn select_next(s: &mut Session, places: &[Place], backward: bool) -> CmdResult {
     let sel = s.doc().map(|(b, _)| b.selection()).unwrap_or_default();
     let next = if backward {
-        places.iter().rev().find(|(_, b)| *b <= sel.start()).or(places.last())
+        places.iter().rposition(|(_, b)| *b <= sel.start()).unwrap_or(places.len().saturating_sub(1))
     } else {
-        places.iter().find(|(a, _)| *a >= sel.end()).or(places.first())
+        places.iter().position(|(a, _)| *a >= sel.end()).unwrap_or(0)
     };
-    let Some(&(from, to)) = next else {
+    let Some(&(from, to)) = places.get(next) else {
         return Ok(json!({"found": false, "count": 0}));
     };
     s.doc_mut().ok_or_else(|| fail("no message is being written"))?.body.select(from, to).map_err(|e| fail(e.to_string()))?;
-    Ok(json!({"found": true, "from": from, "to": to, "count": places.len()}))
+    Ok(json!({"found": true, "from": from, "to": to, "count": places.len(), "place": next.saturating_add(1)}))
 }
 
 fn format_painter(s: &mut Session, v: &Value) -> CmdResult {

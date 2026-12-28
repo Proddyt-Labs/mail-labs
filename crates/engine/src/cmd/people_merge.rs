@@ -457,7 +457,7 @@ pub fn merged(mailbox: &Mailbox, keep: Id, others: &[Id], picks: &BTreeMap<Strin
     let contacts = members(mailbox, &all)?;
     for c in &contacts {
         if let Some(account) = super::remote::keeper(mailbox, &c.origin) {
-            let (name, who) = (c.name(), super::remote::who(account));
+            let (name, who) = (c.shown_name(80), super::remote::who(account));
             return Err(failed!(
                 "\"{name}\" is kept by the server of {who}. Changes made here are not sent back yet, so it can't be merged here.",
                 name,

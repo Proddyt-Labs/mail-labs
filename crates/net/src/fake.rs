@@ -35,7 +35,7 @@ impl Drop for Stop {
 /// kept. The port is the near end of a connection the test holds: no socket listens on it, and
 /// while it is in use no other program or test is given it. (A port that was free a moment ago
 /// can be taken by anybody in between, and then answers.)
-pub(crate) fn refusing_port() -> (u16, (TcpStream, TcpStream)) {
+pub fn refusing_port() -> (u16, (TcpStream, TcpStream)) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (far, _) = listener.accept().unwrap();
@@ -44,8 +44,8 @@ pub(crate) fn refusing_port() -> (u16, (TcpStream, TcpStream)) {
 
 /// A fake web server (a token endpoint, a name server that answers over HTTP): each request is
 /// answered with bytes of the test's choosing, and kept for the test to look at.
-pub(crate) struct FakeHttp {
-    pub(crate) port: u16,
+pub struct FakeHttp {
+    pub port: u16,
     _stop: Stop,
     requests: Arc<Mutex<Vec<String>>>,
 }
@@ -53,7 +53,7 @@ pub(crate) struct FakeHttp {
 impl FakeHttp {
     /// Answer request number `n` (from 0) with whatever `answer` makes of it. The request is the
     /// request line, the headers, an empty line and the body, as they came.
-    pub(crate) fn start(answer: impl Fn(usize, &str) -> Vec<u8> + Send + 'static) -> FakeHttp {
+    pub fn start(answer: impl Fn(usize, &str) -> Vec<u8> + Send + 'static) -> FakeHttp {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -91,28 +91,28 @@ impl FakeHttp {
     }
 
     /// Answer every request with the same bytes.
-    pub(crate) fn answering(answer: Vec<u8>) -> FakeHttp {
+    pub fn answering(answer: Vec<u8>) -> FakeHttp {
         FakeHttp::start(move |_, _| answer.clone())
     }
 
     /// `http://127.0.0.1:{port}{path}`.
-    pub(crate) fn url(&self, path: &str) -> String {
+    pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
 
     /// How many requests have come.
-    pub(crate) fn asked(&self) -> usize {
+    pub fn asked(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
 
     /// Request number `n`.
-    pub(crate) fn request(&self, n: usize) -> String {
+    pub fn request(&self, n: usize) -> String {
         self.requests.lock().unwrap()[n].clone()
     }
 }
 
 /// What a [`FakeKeptHttp`] does with a request.
-pub(crate) enum Kept {
+pub enum Kept {
     /// Write these bytes and wait for the next request on the same connection.
     Answer(Vec<u8>),
     /// Write these bytes and close the connection, saying nothing of it.
@@ -123,8 +123,8 @@ pub(crate) enum Kept {
 
 /// A fake web server that keeps its connections open: every connection has a thread of its
 /// own and is read request after request. It counts the connections it took.
-pub(crate) struct FakeKeptHttp {
-    pub(crate) port: u16,
+pub struct FakeKeptHttp {
+    pub port: u16,
     _stop: Stop,
     connections: Arc<Mutex<usize>>,
     requests: Arc<Mutex<Vec<String>>>,
@@ -133,7 +133,7 @@ pub(crate) struct FakeKeptHttp {
 impl FakeKeptHttp {
     /// Answer request number `n` (from 0, over all connections) as `answer` says, given the
     /// number of the connection it came on (from 0) and the request as it came.
-    pub(crate) fn start(answer: impl Fn(usize, usize, &str) -> Kept + Send + Sync + 'static) -> FakeKeptHttp {
+    pub fn start(answer: impl Fn(usize, usize, &str) -> Kept + Send + Sync + 'static) -> FakeKeptHttp {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (connections, requests) = (Arc::new(Mutex::new(0usize)), Arc::new(Mutex::new(Vec::new())));
@@ -180,22 +180,22 @@ impl FakeKeptHttp {
     }
 
     /// `http://127.0.0.1:{port}{path}`.
-    pub(crate) fn url(&self, path: &str) -> String {
+    pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
 
     /// How many connections it took.
-    pub(crate) fn connections(&self) -> usize {
+    pub fn connections(&self) -> usize {
         *self.connections.lock().unwrap()
     }
 
     /// How many requests have come.
-    pub(crate) fn asked(&self) -> usize {
+    pub fn asked(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
 
     /// Request number `n`.
-    pub(crate) fn request(&self, n: usize) -> String {
+    pub fn request(&self, n: usize) -> String {
         self.requests.lock().unwrap()[n].clone()
     }
 }
@@ -224,29 +224,34 @@ fn read_one(reader: &mut BufReader<TcpStream>) -> Option<String> {
 }
 
 /// An HTTP answer with a JSON body and its length, that leaves the connection open.
-pub(crate) fn kept_answer(status: &str, body: &str) -> Vec<u8> {
+pub fn kept_answer(status: &str, body: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
 }
 
 /// An HTTP answer with a JSON body and its length.
-pub(crate) fn json_answer(status: &str, body: &str) -> Vec<u8> {
+pub fn json_answer(status: &str, body: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
         .into_bytes()
 }
 
 #[derive(Clone)]
-pub(crate) struct FakeMessage {
-    pub(crate) uid: u32,
+pub struct FakeMessage {
+    pub uid: u32,
     /// As the server writes them: `\Seen \Flagged`.
-    pub(crate) flags: String,
-    pub(crate) internal_date: String,
-    pub(crate) body: Vec<u8>,
+    pub flags: String,
+    pub internal_date: String,
+    pub body: Vec<u8>,
     /// The size to report instead of the true one.
-    pub(crate) claimed_size: Option<u64>,
+    pub claimed_size: Option<u64>,
 }
 
 impl FakeMessage {
-    pub(crate) fn has(&self, flag: &str) -> bool {
+    /// A message of a server's mailbox, as its bytes.
+    pub fn new(uid: u32, flags: &str, body: impl Into<Vec<u8>>) -> FakeMessage {
+        FakeMessage { uid, flags: flags.into(), internal_date: " 1-Jul-2003 09:52:37 +0000".into(), body: body.into(), claimed_size: None }
+    }
+
+    pub fn has(&self, flag: &str) -> bool {
         self.flags.split_whitespace().any(|f| f.eq_ignore_ascii_case(flag))
     }
 
@@ -259,18 +264,22 @@ impl FakeMessage {
     }
 }
 
-pub(crate) struct FakeMailbox {
-    pub(crate) raw: String,
-    pub(crate) flags: String,
-    pub(crate) uid_validity: u32,
-    pub(crate) messages: Vec<FakeMessage>,
+pub struct FakeMailbox {
+    pub raw: String,
+    pub flags: String,
+    pub uid_validity: u32,
+    pub messages: Vec<FakeMessage>,
     /// Answer NO when it is opened.
-    pub(crate) refuse_open: bool,
+    pub refuse_open: bool,
     /// The UID the next message gets; 0 for one above the highest there is.
-    pub(crate) next_uid: u32,
+    pub next_uid: u32,
 }
 
 impl FakeMailbox {
+    pub fn new(raw: &str, flags: &str, uid_validity: u32, messages: Vec<FakeMessage>) -> FakeMailbox {
+        FakeMailbox { raw: raw.into(), flags: flags.into(), uid_validity, messages, refuse_open: false, next_uid: 0 }
+    }
+
     /// A UID no message of the mailbox ever had.
     fn take_uid(&mut self) -> u32 {
         self.remember_uids();
@@ -290,149 +299,152 @@ impl FakeMailbox {
         self.messages.retain(|m| !gone(m));
     }
 
-    pub(crate) fn uids(&self) -> Vec<u32> {
+    pub fn uids(&self) -> Vec<u32> {
         self.messages.iter().map(|m| m.uid).collect()
     }
 }
 
 /// A shared fake stream; TLS is supplied by a test closure, not a dependency of this fake.
-pub(crate) trait MailIo: Read + Write {}
+pub trait MailIo: Read + Write {}
 impl<T: Read + Write> MailIo for T {}
 type StartTls = Arc<dyn Fn(Box<dyn MailIo>) -> Box<dyn MailIo> + Send + Sync>;
 
 #[derive(Default)]
-pub(crate) struct ImapWorld {
-    pub(crate) user: String,
-    pub(crate) password: String,
+pub struct ImapWorld {
+    pub user: String,
+    pub password: String,
     /// Scripted password-authentication verdicts; DROP closes the connection. `EARLY <verdict>`
     /// answers AUTHENTICATE PLAIN before any `+`, as a server without the command does.
-    pub(crate) password_replies: Vec<String>,
+    pub password_replies: Vec<String>,
     /// How many LOGINs `password` is taken for; after that it is refused, as if changed on the server.
-    pub(crate) password_good_for: Option<usize>,
+    pub password_good_for: Option<usize>,
     /// Release later greetings explicitly, so cancellation tests need no timing assumption.
-    pub(crate) greeting_barrier_after_first: Option<Arc<Barrier>>,
+    pub greeting_barrier_after_first: Option<Arc<Barrier>>,
     /// PLAIN availability and LOGINDISABLED for the connection after a scripted password reply.
-    pub(crate) password_methods_after_reply: Option<(bool, bool)>,
+    pub password_methods_after_reply: Option<(bool, bool)>,
     /// The access token that signs `user` in (XOAUTH2); empty for a server that takes none.
-    pub(crate) token: String,
+    pub token: String,
     /// With `token`: take it with OAUTHBEARER (RFC 7628) too.
-    pub(crate) oauthbearer: bool,
+    pub oauthbearer: bool,
     /// With `oauthbearer`: refuse a token that isn't `token` saying it doesn't cover mail
     /// (`insufficient_scope`, RFC 7628 §3.2.2) rather than that it is no good.
-    pub(crate) scope_missing: bool,
+    pub scope_missing: bool,
     /// With `token`: don't take it with XOAUTH2.
-    pub(crate) no_xoauth2: bool,
+    pub no_xoauth2: bool,
     /// Say the token may come with the command (SASL-IR).
-    pub(crate) sasl_ir: bool,
+    pub sasl_ir: bool,
     /// Offer the password-based PLAIN mechanism.
-    pub(crate) plain: bool,
+    pub plain: bool,
     /// Say a password isn't taken on this connection (`LOGINDISABLED`, RFC 3501 §6.2.3).
-    pub(crate) login_disabled: bool,
+    pub login_disabled: bool,
     /// A real TLS server for STARTTLS tests; none keeps the existing broken-handshake peer.
-    pub(crate) starttls_upgrade: Option<StartTls>,
-    pub(crate) mailboxes: Vec<FakeMailbox>,
+    pub starttls_upgrade: Option<StartTls>,
+    pub mailboxes: Vec<FakeMailbox>,
     /// Say STARTTLS is on offer (it isn't: what follows the go-ahead is no handshake).
-    pub(crate) offer_starttls: bool,
+    pub offer_starttls: bool,
     /// How many STARTTLS commands are agreed to; after that each is answered NO.
-    pub(crate) starttls_good_for: Option<usize>,
+    pub starttls_good_for: Option<usize>,
     /// Know UID MOVE (RFC 6851), and say so.
-    pub(crate) can_move: bool,
+    pub can_move: bool,
     /// Keep the original in the source mailbox after a MOVE, as some servers do.
-    pub(crate) move_keeps_source: bool,
+    pub move_keeps_source: bool,
     /// Refuse the next UID FETCH after a MOVE, once: the server won't say which messages stayed.
-    pub(crate) refuse_fetch_after_move: bool,
+    pub refuse_fetch_after_move: bool,
     /// Refuse the next STATUS after a MOVE, once: the check after it can't be made either.
-    pub(crate) refuse_status_after_move: bool,
+    pub refuse_status_after_move: bool,
     /// The one-shot refusals above, armed by a MOVE.
-    pub(crate) fetch_after_move_pending: bool,
-    pub(crate) status_after_move_pending: bool,
+    pub fetch_after_move_pending: bool,
+    pub status_after_move_pending: bool,
     /// Know UID EXPUNGE and tell where copied and appended messages went (RFC 4315), and say so.
-    pub(crate) uidplus: bool,
+    pub uidplus: bool,
     /// What separates the levels of a mailbox name; `/` when not set.
-    pub(crate) delimiter: Option<char>,
+    pub delimiter: Option<char>,
     /// Give the special-use flags (RFC 6154: `\Sent`, `\Trash`, `\Junk`…) only to a LIST that
     /// asks for them (`RETURN (SPECIAL-USE)`), as the RFC lets a server do: a plain LIST shows
     /// the mailboxes without them.
-    pub(crate) special_use_on_request: bool,
+    pub special_use_on_request: bool,
     /// Answer NO to the download of this UID.
-    pub(crate) refuse_uid: Option<u32>,
+    pub refuse_uid: Option<u32>,
     /// Hang up instead of answering the download of this UID.
-    pub(crate) hang_up_at_uid: Option<u32>,
+    pub hang_up_at_uid: Option<u32>,
     /// Answer NO to every command, once signed in, whose line has one of these in it.
-    pub(crate) refuse: Vec<String>,
+    pub refuse: Vec<String>,
+    /// Answer this many more commands of signed-in sessions; then say NO `[LIMIT]` to one, and
+    /// close every session at its next command, as a server that counts a user's commands does.
+    pub commands_left: Option<usize>,
     /// Hang up instead of answering a command whose line has this in it.
-    pub(crate) hang_up_on: Option<String>,
+    pub hang_up_on: Option<String>,
     /// Once, keep a message put in a mailbox by an APPEND whose line has this in it, and hang up
     /// instead of saying so.
-    pub(crate) hang_up_after: Option<String>,
+    pub hang_up_after: Option<String>,
     /// Header fields (by name, any case) taken out of every message put in a mailbox by an
     /// APPEND, as a server that rewrites what it keeps would.
-    pub(crate) strip_on_append: Vec<String>,
+    pub strip_on_append: Vec<String>,
     /// Hang up half way through the download of any of these UIDs.
-    pub(crate) cut_at_uids: Vec<u32>,
+    pub cut_at_uids: Vec<u32>,
     /// Say nothing more, and keep the connection open, from a command whose line has this in it.
-    pub(crate) stall_on: Option<String>,
+    pub stall_on: Option<String>,
     /// Answer a command whose line has this in it one byte at a time, with a pause after each.
-    pub(crate) drip_on: Option<(String, Duration)>,
+    pub drip_on: Option<(String, Duration)>,
     /// What to say, once signed in, in place of the truth to a command whose line has the first
     /// text in it: the second, as it stands, but for `{tag}`, which is the command's tag.
-    pub(crate) answers: Vec<(String, String)>,
+    pub answers: Vec<(String, String)>,
     /// What to say in place of the truth about where copied messages went (the text of the `COPYUID` code).
-    pub(crate) copyuid: Option<String>,
+    pub copyuid: Option<String>,
     /// Behave as Gmail does, and say so (`X-GM-EXT-1`): a mailbox is a label, and the `\All`
     /// mailbox has every message that is not in `\Trash`. A message is known by its bytes. A move
     /// to `\All` only takes the label away, and puts no second copy there; a move out of `\All`
     /// adds a label and leaves the message in it; a move to `\Trash` takes the message out of
     /// every other mailbox; and a message expunged from a label is still in `\All`.
-    pub(crate) gmail: bool,
+    pub gmail: bool,
     /// For a server that behaves as Gmail does: the mailbox, the UID and the word Gmail's search
     /// finds it by after `category:` (`social`) of each message that is in one of Gmail's
     /// categories other than Primary. Such a server answers `UID SEARCH UID <set> UNDELETED
     /// X-GM-RAW "category:…"` and gives each message an `X-GM-MSGID` (its UID plus [`GMAIL_IDS`]).
-    pub(crate) gmail_categories: Vec<(String, u32, String)>,
+    pub gmail_categories: Vec<(String, u32, String)>,
     /// Gmail's search finds messages marked as deleted too, `UNDELETED` or not.
-    pub(crate) gmail_finds_deleted: bool,
+    pub gmail_finds_deleted: bool,
     /// For a server that behaves as Gmail does: the mailbox, the UID and what goes between the
     /// parentheses of `X-GM-LABELS (…)` for each message that has labels (#1153), as it stands, so
     /// that a test can write anything there; a message not named has `X-GM-LABELS ()`.
-    pub(crate) gmail_labels: Vec<(String, u32, String)>,
+    pub gmail_labels: Vec<(String, u32, String)>,
     /// Don't know STATUS: answer BAD to it, as a very old server would.
-    pub(crate) no_status: bool,
+    pub no_status: bool,
     /// Say nothing more, and keep the connection open, when more than this many STATUS commands
     /// come at once (#2160).
-    pub(crate) stall_on_status_over: Option<usize>,
+    pub stall_on_status_over: Option<usize>,
     /// Most connections open at once; one more is told BYE.
-    pub(crate) max_sessions: Option<usize>,
-    pub(crate) open_sessions: usize,
+    pub max_sessions: Option<usize>,
+    pub open_sessions: usize,
     /// The most STATUS commands that came at once (the one read and those waiting behind it).
-    pub(crate) status_at_once: usize,
+    pub status_at_once: usize,
     /// Know IDLE (RFC 2177), and say so. While a client idles, every line in `idle_events` is
     /// sent to it, once, as the server's own news (`* 3 EXISTS`).
-    pub(crate) idle: bool,
-    pub(crate) idle_events: Vec<String>,
+    pub idle: bool,
+    pub idle_events: Vec<String>,
     /// Said, once, on the way into the next IDLE: before its go-ahead (`+ idling`).
-    pub(crate) idle_begin_events: Vec<String>,
+    pub idle_begin_events: Vec<String>,
     /// Said, once, on the way out of the next IDLE the client ends: after its DONE and before the
     /// tagged OK.
-    pub(crate) idle_done_events: Vec<String>,
+    pub idle_done_events: Vec<String>,
     /// End the next IDLE the way a server may on its own (the tagged OK), after this many polls
     /// of 20 ms; `None` for never.
-    pub(crate) idle_ends_after: Option<usize>,
+    pub idle_ends_after: Option<usize>,
     /// Hang up on an idling client, once, after this many polls of 20 ms.
-    pub(crate) idle_hangs_up_after: Option<usize>,
+    pub idle_hangs_up_after: Option<usize>,
     /// How many clients are idling now, and how many IDLE commands have been taken in all.
-    pub(crate) idling: usize,
-    pub(crate) idles: usize,
+    pub idling: usize,
+    pub idles: usize,
     /// The mailboxes subscribed to.
-    pub(crate) subscribed: Vec<String>,
+    pub subscribed: Vec<String>,
     /// Personal IMAP namespace `(prefix, delimiter)` to advertise via `NAMESPACE`.
-    pub(crate) namespace: Option<(String, String)>,
+    pub namespace: Option<(String, String)>,
     /// What follows the personal namespace in the `NAMESPACE` answer: the other users' and the
     /// shared namespaces as they stand (`(("shared/" "/")) NIL`); empty for `NIL NIL`.
-    pub(crate) namespace_others: String,
+    pub namespace_others: String,
     /// Every line received.
-    pub(crate) log: Vec<String>,
-    pub(crate) connections: usize,
+    pub log: Vec<String>,
+    pub connections: usize,
 }
 
 impl ImapWorld {
@@ -458,92 +470,102 @@ impl ImapWorld {
         format!("IMAP4rev1 SPECIAL-USE{xoauth2}{plain}{sasl_ir}{starttls}{can_move}{uidplus}{gmail}{idle}{namespace}{no_login}")
     }
 
-    pub(crate) fn mailbox(&mut self, raw: &str) -> &mut FakeMailbox {
+    pub fn mailbox(&mut self, raw: &str) -> &mut FakeMailbox {
         self.mailboxes.iter_mut().find(|m| m.raw == raw).unwrap()
     }
 
     /// How many commands had `text` in them.
-    pub(crate) fn sent(&self, text: &str) -> usize {
+    pub fn sent(&self, text: &str) -> usize {
         self.log.iter().filter(|line| line.contains(text)).count()
     }
 }
 
 /// A message the fake SMTP server accepted.
-pub(crate) struct Delivery {
-    pub(crate) from: String,
-    pub(crate) recipients: Vec<String>,
+pub struct Delivery {
+    pub from: String,
+    pub recipients: Vec<String>,
     /// The message as it was before dot-stuffing.
-    pub(crate) data: String,
+    pub data: String,
 }
 
 #[derive(Default)]
-pub(crate) struct SmtpWorld {
-    pub(crate) user: String,
-    pub(crate) password: String,
+pub struct SmtpWorld {
+    pub user: String,
+    pub password: String,
     /// Offer AUTH PLAIN and LOGIN, and insist on a sign-in before taking mail.
-    pub(crate) auth: bool,
+    pub auth: bool,
     /// With `auth`: offer a sign-in and take mail without one all the same (a relay).
-    pub(crate) auth_optional: bool,
+    pub auth_optional: bool,
     /// The access token that signs `user` in (XOAUTH2, insisted on likewise); empty for a server that takes none.
-    pub(crate) token: String,
+    pub token: String,
     /// With `token`: take it with OAUTHBEARER (RFC 7628) too.
-    pub(crate) oauthbearer: bool,
+    pub oauthbearer: bool,
     /// With `oauthbearer`: refuse a token that isn't `token` saying it doesn't cover mail
     /// (`insufficient_scope`, RFC 7628 §3.2.2) rather than that it is no good.
-    pub(crate) scope_missing: bool,
+    pub scope_missing: bool,
     /// With `token`: don't take it with XOAUTH2.
-    pub(crate) no_xoauth2: bool,
+    pub no_xoauth2: bool,
     /// Say STARTTLS is on offer (without `starttls_upgrade` it isn't: what follows the go-ahead is no handshake).
-    pub(crate) offer_starttls: bool,
+    pub offer_starttls: bool,
     /// Say DSN is on offer (RFC 3461): the client may then ask for a delivery receipt.
-    pub(crate) offer_dsn: bool,
+    pub offer_dsn: bool,
     /// What to answer any EHLO or HELO that names a host rather than an address literal, in place
     /// of taking it (`550 Bad HELO`, #2632).
-    pub(crate) refuse_named_hello: String,
+    pub refuse_named_hello: String,
     /// A real TLS server for STARTTLS tests; none keeps the broken-handshake peer.
-    pub(crate) starttls_upgrade: Option<StartTls>,
+    pub starttls_upgrade: Option<StartTls>,
     /// A real TLS server from the first byte (implicit TLS, as on port 465); none speaks plain.
-    pub(crate) tls: Option<StartTls>,
+    pub tls: Option<StartTls>,
     /// Recipients to answer 550 for.
-    pub(crate) refuse: Vec<String>,
+    pub refuse: Vec<String>,
     /// With `auth` and `auth_optional`: take MAIL FROM, then refuse every recipient of a connection that hasn't
     /// signed in as a relay does ("Relay access denied").
-    pub(crate) deny_relay: bool,
+    pub deny_relay: bool,
     /// What to answer once a message is in, instead of taking it: a refusal of it (`550 …`, `451 …`).
-    pub(crate) after_data: String,
+    pub after_data: String,
     /// Answer every sign-in with a temporary failure ("454 4.7.0"), whatever it carries.
-    pub(crate) busy_sign_in: bool,
-    /// What to answer an XOAUTH2 sign-in that isn't taken, in place of the usual `535 5.7.3`.
-    pub(crate) refused_sign_in: String,
+    pub busy_sign_in: bool,
+    /// What to answer an XOAUTH2 sign-in that isn't taken, in place of the usual `535 5.7.3`; and
+    /// every sign-in with a password, right or not.
+    pub refused_sign_in: String,
     /// What to say after `250 2.0.0 OK` once a message is taken (`<id> [Hostname=…]`, as Microsoft's
     /// servers name the Message-ID they gave it); nothing more when empty.
-    pub(crate) queued_as: String,
+    pub queued_as: String,
     /// Take a message in, and hang up without answering: the client can't know whether it went.
-    pub(crate) hang_up_after_data: bool,
+    pub hang_up_after_data: bool,
     /// Hang up on MAIL FROM, before any of the message is asked for.
-    pub(crate) hang_up_on_mail: bool,
-    pub(crate) delivered: Vec<Delivery>,
+    pub hang_up_on_mail: bool,
+    /// What to answer MAIL FROM before hanging up on the rest ("421 4.7.0 too many messages").
+    pub turn_down_on_mail: String,
+    /// Hang up when a recipient with this address is named, before the message is asked for.
+    pub hang_up_on_recipient: String,
+    pub delivered: Vec<Delivery>,
     /// Every line received (not the messages).
-    pub(crate) log: Vec<String>,
-    pub(crate) connections: usize,
-    pub(crate) sign_ins: usize,
+    pub log: Vec<String>,
+    pub connections: usize,
+    pub sign_ins: usize,
 }
 
 /// A fake server and its state.
-pub(crate) struct Fake<W> {
-    pub(crate) port: u16,
+pub struct Fake<W> {
+    pub port: u16,
     _stop: Stop,
     world: Arc<Mutex<W>>,
 }
 
-pub(crate) type FakeImap = Fake<ImapWorld>;
-pub(crate) type FakeSmtp = Fake<SmtpWorld>;
+pub type FakeImap = Fake<ImapWorld>;
+pub type FakeSmtp = Fake<SmtpWorld>;
 
 impl<W: Send + 'static> Fake<W> {
     /// Listen on a free loopback port and serve every connection on its own thread.
     fn start(world: W, serve: fn(TcpStream, Arc<Mutex<W>>)) -> Fake<W> {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        Fake::start_on(0, world, serve).unwrap()
+    }
+
+    /// [`start`](Self::start) on loopback `port` (0 for a free one).
+    fn start_on(port: u16, world: W, serve: fn(TcpStream, Arc<Mutex<W>>)) -> std::io::Result<Fake<W>> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let port = listener.local_addr()?.port();
         let world = Arc::new(Mutex::new(world));
         let shared = world.clone();
         let (stop, halt) = Stop::new(port);
@@ -556,29 +578,39 @@ impl<W: Send + 'static> Fake<W> {
                 std::thread::spawn(move || serve(stream, shared));
             }
         });
-        Fake { port, _stop: stop, world }
+        Ok(Fake { port, _stop: stop, world })
     }
 
     /// The state itself, for a thread of the test's own to change.
-    pub(crate) fn world_handle(&self) -> Arc<Mutex<W>> {
+    pub fn world_handle(&self) -> Arc<Mutex<W>> {
         self.world.clone()
     }
 
     /// The server's state, to set up or to look at.
-    pub(crate) fn world(&self) -> MutexGuard<'_, W> {
+    pub fn world(&self) -> MutexGuard<'_, W> {
         self.world.lock().unwrap()
     }
 }
 
 impl Fake<ImapWorld> {
-    pub(crate) fn imap(world: ImapWorld) -> FakeImap {
+    pub fn imap(world: ImapWorld) -> FakeImap {
         Fake::start(world, serve_imap)
+    }
+
+    /// On a loopback port that is known beforehand (the phone's end-to-end run).
+    pub fn imap_on(port: u16, world: ImapWorld) -> std::io::Result<FakeImap> {
+        Fake::start_on(port, world, serve_imap)
     }
 }
 
 impl Fake<SmtpWorld> {
-    pub(crate) fn smtp(world: SmtpWorld) -> FakeSmtp {
+    pub fn smtp(world: SmtpWorld) -> FakeSmtp {
         Fake::start(world, serve_smtp)
+    }
+
+    /// On a loopback port that is known beforehand (the phone's end-to-end run).
+    pub fn smtp_on(port: u16, world: SmtpWorld) -> std::io::Result<FakeSmtp> {
+        Fake::start_on(port, world, serve_smtp)
     }
 }
 
@@ -604,7 +636,7 @@ const SCOPE_REASONS: &str = "eyJzdGF0dXMiOiJpbnN1ZmZpY2llbnRfc2NvcGUiLCJzY29wZSI
 
 /// The user, host, port and token of an OAUTHBEARER message (`n,a=…,^Ahost=…^Aport=…^Aauth=Bearer …^A^A`
 /// in base64); empty when it isn't one.
-pub(crate) fn oauthbearer_parts(payload: &str) -> (String, String, String, String) {
+pub fn oauthbearer_parts(payload: &str) -> (String, String, String, String) {
     let decoded = mailcraft_charset::base64::STANDARD.decode(payload).unwrap_or_default();
     let decoded = String::from_utf8_lossy(&decoded).into_owned();
     let mut fields = decoded.split('\u{1}');
@@ -687,7 +719,7 @@ fn quote(name: &str) -> String {
 }
 
 /// What a server that behaves as Gmail does adds to a message's UID for its `X-GM-MSGID`.
-pub(crate) const GMAIL_IDS: u64 = 1_500_000_000_000_000_000;
+pub const GMAIL_IDS: u64 = 1_500_000_000_000_000_000;
 
 /// Frees the session's place (see `max_sessions`) however the connection ends.
 struct SessionEnd(Arc<Mutex<ImapWorld>>);
@@ -766,6 +798,17 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                 return;
             }
             continue;
+        }
+        if signed_in && let Some(left) = world.commands_left {
+            if left == 0 {
+                return;
+            }
+            world.commands_left = Some(left - 1);
+            if left == 1 {
+                drop(world);
+                let _ = reader.get_mut().write_all(format!("{tag} NO [LIMIT] Too many requests, retry in 46 seconds\r\n").as_bytes());
+                continue;
+            }
         }
         if signed_in && world.refuse.iter().any(|text| line.contains(text.as_str())) {
             drop(world);
@@ -1396,6 +1439,10 @@ fn serve_smtp(stream: TcpStream, shared: Arc<Mutex<SmtpWorld>>) {
             continue;
         } else if world.busy_sign_in && upper.starts_with("AUTH ") {
             "454 4.7.0 Temporary authentication failure".to_string()
+        } else if world.refused_sign_in == "DROP" && upper.starts_with("AUTH PLAIN ") {
+            return;
+        } else if !world.refused_sign_in.is_empty() && upper.starts_with("AUTH PLAIN ") {
+            world.refused_sign_in.clone()
         } else if let Some(payload) = line.strip_prefix("AUTH PLAIN ") {
             let decoded = mailcraft_charset::base64::STANDARD.decode(payload).unwrap_or_default();
             let decoded = String::from_utf8_lossy(&decoded).into_owned();
@@ -1476,6 +1523,10 @@ fn serve_smtp(stream: TcpStream, shared: Arc<Mutex<SmtpWorld>>) {
             if world.hang_up_on_mail {
                 return;
             }
+            if !world.turn_down_on_mail.is_empty() {
+                let _ = reader.get_mut().write_all(format!("{}\r\n", world.turn_down_on_mail).as_bytes());
+                return;
+            }
             if ((world.auth && !world.auth_optional) || !world.token.is_empty()) && !signed_in {
                 "530 5.7.0 sign in first".to_string()
             } else {
@@ -1485,6 +1536,9 @@ fn serve_smtp(stream: TcpStream, shared: Arc<Mutex<SmtpWorld>>) {
             }
         } else if upper.starts_with("RCPT TO:") {
             let address = path(&line);
+            if !address.is_empty() && address == world.hang_up_on_recipient {
+                return;
+            }
             if world.deny_relay && !signed_in {
                 "554 5.7.1 <Relay access denied>".to_string()
             } else if world.refuse.contains(&address) {

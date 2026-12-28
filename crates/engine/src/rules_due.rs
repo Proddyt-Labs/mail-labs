@@ -16,7 +16,7 @@
 //! depends on the session too (rules held for what couldn't be read of it) is asked of the few
 //! messages found, at each look.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 use mailcraft_model::messages::Chunk;
@@ -27,6 +27,8 @@ pub(crate) struct RulesDue {
     /// Per chunk: the chunk as it was looked into, held weakly, and its messages here whole whose
     /// rules wait, in order of id.
     chunks: BTreeMap<Id, (Weak<Chunk>, Vec<Id>)>,
+    /// The chunks of those above that hold a message with a snooze, waiting or come back.
+    snoozed: BTreeSet<Id>,
     /// How many messages were looked at ([`crate::Session::rules_due_checks`]).
     checked: u64,
 }
@@ -45,6 +47,12 @@ impl RulesDue {
         self.chunks.values().flat_map(|(_, due)| due.iter().copied())
     }
 
+    /// Whether any message has a snooze ([`mailcraft_model::Mailbox::has_snoozes`]), as of the
+    /// last [`RulesDue::update`].
+    pub(crate) fn any_snoozed(&self) -> bool {
+        !self.snoozed.is_empty()
+    }
+
     /// How many messages were looked at, in all.
     pub(crate) fn checked(&self) -> u64 {
         self.checked
@@ -54,11 +62,17 @@ impl RulesDue {
     pub(crate) fn update(&mut self, messages: &Messages) {
         let chunks = messages.chunks();
         self.chunks.retain(|key, _| chunks.contains_key(key));
+        self.snoozed.retain(|key| chunks.contains_key(key));
         for (key, chunk) in chunks {
             if self.chunks.get(key).is_some_and(|(seen, _)| std::ptr::eq(seen.as_ptr(), Arc::as_ptr(chunk))) {
                 continue;
             }
             let due = chunk.iter().filter(|(_, m)| m.rules_due()).map(|(id, _)| *id).collect();
+            if chunk.values().any(|m| m.snooze.is_some()) {
+                self.snoozed.insert(*key);
+            } else {
+                self.snoozed.remove(key);
+            }
             self.checked = self.checked.saturating_add(chunk.len() as u64);
             self.chunks.insert(*key, (Arc::downgrade(chunk), due));
         }

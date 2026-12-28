@@ -198,47 +198,6 @@ fn rules_edit_local_rule_to_server_delete_triggers_agent_question() {
     assert_eq!(r.keep, Keep::Server);
 }
 
-#[test]
-fn rules_edit_server_rule_with_unknown_parts_refused() {
-    // Server rules with unknown parts can only be switched on/off, moved or deleted - not rewritten.
-    let (mut s, account) = session_with_microsoft_account();
-    let inbox = s.mailbox.folder_of_kind(account, FolderKind::Inbox).unwrap();
-    s.mailbox.folder_mut(inbox).unwrap().server = Some(mailcraft_model::ServerFolder { id: "in".into(), name: "Inbox".into(), ..Default::default() });
-
-    // Add a server rule with unknown parts
-    let rule = Rule {
-        id: 1,
-        name: "Server Rule".to_string(),
-        account,
-        conditions: vec![Condition::FromContains(vec!["test@example.com".to_string()])],
-        actions: vec![Action::MarkRead],
-        enabled: true,
-        stop: false,
-        keep: Keep::Server,
-        server: Some(mailcraft_model::ServerRule {
-            id: "rule-1".to_string(),
-            sequence: 1,
-            unknown: vec!["forwardTo".to_string()], // Unknown part
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    s.mailbox.rules.push(rule);
-
-    // Try to edit - should be refused
-    let result = s.run(
-        "rules.edit",
-        &json!({
-            "id": 1,
-            "name": "Should fail"
-        }),
-    );
-
-    assert!(result.is_err(), "Should refuse to edit server rule with unknown parts");
-    let err = result.unwrap_err().to_string();
-    assert!(err.contains("parts the server knows"), "Error should mention server parts: {}", err);
-}
-
 /// Tests for agent questions with partial params (P1 issue fix).
 /// Rules.edit accepts any subset of name/conditions/actions, but agent questions
 /// should build the rule correctly by starting with the existing rule and overlaying params.

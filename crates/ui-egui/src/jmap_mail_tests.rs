@@ -126,7 +126,7 @@ fn the_first_run_asks_for_the_password_and_the_run_goes_with_it() {
         (job.secret.as_str(), job.request.session.as_str(), job.request.bearer, job.request.background),
         ("typed here", SESSION, false, false)
     );
-    assert!(Arc::ptr_eq(&job.cancel, &app.services.sync_cancel));
+    assert!(Arc::ptr_eq(&job.cancel, &app.services.sync_cancel.current()));
     // Under way: one at a time, and Cancel is there.
     assert!(app.syncing() && !app.enabled("ui.sync") && app.enabled("ui.cancelSync"));
     assert_eq!(app.execute("ui.sync", json!({"account": ada})).unwrap_err(), "Send/Receive is already running");
@@ -158,6 +158,21 @@ fn a_password_turned_down_is_forgotten_and_a_round_by_itself_leaves_the_account_
     assert!(taken(&jobs).is_empty() && app.dialog.is_none());
     // The owner's own Send/Receive asks again.
     assert_eq!(app.execute("ui.sync", json!({"account": ada})).unwrap()["pending"], "password");
+}
+
+/// A watch's note that the sign-in was turned down names the account as names are shown (#454):
+/// by the address when it has no name, on one line and without what shows nothing when it has.
+#[test]
+fn a_turned_down_sign_in_names_the_account_as_names_are_shown() {
+    let (mut app, accounts, _) = window(&["ada@example.org"]);
+    let ada = accounts[0];
+    let said = |app: &MailApp| app.status_msg.as_ref().map(|(text, _)| text.clone()).unwrap_or_default();
+    app.session.mailbox.account_mut(ada).unwrap().name = String::new();
+    app.say_turned_down(ada);
+    assert!(said(&app).starts_with("The server turned down the sign-in for ada@example.org:"), "{}", said(&app));
+    app.session.mailbox.account_mut(ada).unwrap().name = "Home\n\u{200b}Mail".into();
+    app.say_turned_down(ada);
+    assert!(said(&app).starts_with("The server turned down the sign-in for Home Mail:"), "{}", said(&app));
 }
 
 #[test]
@@ -382,4 +397,40 @@ fn a_secret_goes_only_where_and_as_it_was_typed_for() {
     app.passwords.insert(ada, "typed as a password".into());
     app.execute("account.edit", json!({"id": ada, "jmap": {"bearer": true}})).unwrap();
     assert!(!app.passwords.contains_key(&ada));
+}
+
+/// CodeRabbit on #3222: a run called off because another mailbox was opened may still wait for the
+/// owner's answer about a key. The next run doesn't take its stop back, and it has no hold on the
+/// next one's (#3226).
+#[test]
+fn a_run_called_off_stays_called_off_when_the_next_one_starts() {
+    let (mut app, accounts, jobs) = window(&["ada@example.org"]);
+    let start = |app: &mut MailApp| {
+        app.execute("ui.sync", json!({"account": accounts[0], "password": "typed here"})).unwrap();
+        let [(job, tx)]: [_; 1] = taken(&jobs).try_into().ok().unwrap();
+        (job.cancel, tx)
+    };
+    let (old, _old_tx) = start(&mut app);
+    app.forget_mail_runs();
+    let (new, _new_tx) = start(&mut app);
+    assert!(old.load(Ordering::Relaxed) && !new.load(Ordering::Relaxed));
+    old.store(true, Ordering::Relaxed);
+    assert!(!new.load(Ordering::Relaxed), "the old run can't stop the new one");
+    app.execute("ui.cancelSync", json!({})).unwrap();
+    assert!(new.load(Ordering::Relaxed), "Stop reaches the run under way");
+}
+
+/// Every kind of run takes a flag of its own as it starts; none clears the one there is.
+#[test]
+fn every_run_starts_with_a_stop_of_its_own() {
+    for (name, source) in [
+        ("lib.rs", include_str!("lib.rs")),
+        ("ews_mail.rs", include_str!("ews_mail.rs")),
+        ("inbox_pass.rs", include_str!("inbox_pass.rs")),
+        ("jmap_mail.rs", include_str!("jmap_mail.rs")),
+        ("shared_mailboxes.rs", include_str!("shared_mailboxes.rs")),
+    ] {
+        assert_eq!(source.matches("sync_cancel.begin()").count(), 1, "{name}");
+        assert!(!source.contains("sync_cancel.store(false") && !source.contains("sync_cancel.clone()"), "{name}");
+    }
 }

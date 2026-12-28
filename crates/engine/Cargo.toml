@@ -77,4 +77,6 @@ mailcraft-pst = { workspace = true, features = ["test-writer"] }
 # TNEF streams made for the tests of what a Digital signature covers (the writer is a dev-only feature).
 mailcraft-tnef = { workspace = true, features = ["test-writer"] }
 mailcraft-i18n = { workspace = true, features = ["test-support"] }
+# A strict in-process Exchange server, for whole runs taken in one after the other.
+mailcraft-ews = { workspace = true, features = ["stand-in"] }
 proptest = { workspace = true }

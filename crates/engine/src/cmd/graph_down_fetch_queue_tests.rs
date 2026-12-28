@@ -110,7 +110,7 @@ fn the_next_batch_is_what_it_was_before_the_tests_were_made_cheap() {
             let some: HashSet<(Id, String)> = passed.iter().map(|id| (first, id.clone())).collect();
             for passed_over in [&none, &some] {
                 for most in [1, 7, 25, 100, 10_000] {
-                    let now = fetch_queue_passing_over(&mb, account, most, NOW, passed_over);
+                    let now = fetch_queue_passing_over(&mb, account, most, NOW, passed_over, None);
                     assert_eq!(now, chosen_before(&mb, account, most, NOW, passed_over), "{keep:?}, account {account}, {most} at most");
                     assert!(now.len() <= most);
                 }

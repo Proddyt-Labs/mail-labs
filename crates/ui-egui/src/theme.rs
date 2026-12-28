@@ -612,7 +612,8 @@ impl Tokens {
             band: shaded.then(|| self.row_shade()),
             flag: flagged.then_some(self.flagged_row),
             selection,
-            hover: (selected.is_none() && hovered).then_some(self.hover_subtle),
+            // (A flagged row under the pointer stays in its tint, a little deeper.)
+            hover: (selected.is_none() && hovered).then(|| if flagged { self.text.gamma_multiply(LIST_FLAGGED_HOVER) } else { self.hover_subtle }),
         }
     }
 
@@ -1537,6 +1538,8 @@ pub fn avatar_color(key: &str, t: &Tokens) -> Color32 {
 
 /// How much of a selected row's fill is laid over a flag's tint, so the tint shows through.
 pub const LIST_FLAGGED_SELECTION: f32 = 0.72;
+/// How much of the text's colour the pointer lays over a flag's tint.
+const LIST_FLAGGED_HOVER: f32 = 0.06;
 
 /// The layers of a message-list row, from the bottom up ([`Tokens::list_row_layers`]): each one
 /// that is there is painted in this order, and the row's coloured text is fitted to [`Self::under`].

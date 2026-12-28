@@ -1,0 +1,1 @@
+- Delete and Archive on a new-mail notification take the notification away and leave your other notifications open. While the phone is locked they do nothing: unlock it first. The buttons now start as Reply, Delete, Archive; an order you chose is kept ([#3378](https://github.com/UCSLabs/mailcraft/pull/3378)).

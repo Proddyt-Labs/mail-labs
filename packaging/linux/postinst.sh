@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # deb/rpm post-install and post-remove: refresh the desktop, MIME and icon caches.
 # Every tool is optional; missing ones are skipped.
 if command -v update-desktop-database >/dev/null 2>&1; then

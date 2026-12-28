@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # What the published release files are, held against the security baseline
 # (docs/casa-requirements.md): one line a finding, `<ID> ok|bad <words>`, for
 # `cargo xtask baseline --results`. The files are read, never run.

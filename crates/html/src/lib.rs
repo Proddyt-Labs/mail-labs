@@ -28,6 +28,7 @@
 mod bg;
 mod bidi;
 mod blocks;
+mod copied;
 #[doc(hidden)]
 pub mod corpus;
 mod data;
@@ -50,6 +51,7 @@ use std::sync::Arc;
 pub use bg::{BgOffset, BgPicture, BgRepeat, BgSize, MAX_BG_OFFSET_PX, MAX_BG_SIZE_PX};
 pub use bidi::{MAX_LTR_RUNS, has_right_to_left, ltr_runs};
 pub use blocks::{MAX_HIDDEN_TEXT, Read, parse, parse_in, parse_text, parse_text_own, parse_text_with_tables};
+pub use copied::{COPIED_CELL_MARK, CopiedCells, copied_cells};
 pub use data::{MAX_DATA_PICTURE_BYTES, MAX_DATA_PICTURES, MAX_DATA_PICTURES_BYTES, Picture, looks_like_svg};
 pub use entities::{escape, unescape};
 pub use grid::{Grid, Place, grid};
@@ -301,21 +303,6 @@ impl Span {
     pub fn linked(text: impl Into<String>, url: impl Into<Arc<str>>) -> Span {
         Span { text: text.into(), link: Some(url.into()), ..Span::default() }
     }
-
-    /// Whether two spans look the same, whatever their text.
-    pub fn same_format(&self, other: &Span) -> bool {
-        self.bold == other.bold
-            && self.weight == other.weight
-            && self.italic == other.italic
-            && self.underline == other.underline
-            && self.strike == other.strike
-            && self.code == other.code
-            && self.link == other.link
-            && self.bare == other.bare
-            && self.color == other.color
-            && self.background == other.background
-            && self.size == other.size
-    }
 }
 
 /// What stands in front of a list item.
@@ -388,7 +375,7 @@ pub struct Block {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub beside: bool,
     /// The block is part of a list item: the item itself, or a further paragraph, heading,
-    /// preformatted text, picture or table inside one, and the blocks of that table's cells. What
+    /// preformatted text, picture, rule or table inside one, and the blocks of that table's cells. What
     /// it looks like is its `kind`; a paste into the composer reads all of it as the item's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_item: bool,
@@ -409,6 +396,15 @@ pub struct Block {
     /// How a rule looks, where the source draws it with a border (a `Rule` block only).
     #[serde(default, skip_serializing_if = "is_default_line")]
     pub line: Line,
+    /// Which list item (`<li>`) text or a rule is directly or further inside of, counted from 1 in the
+    /// order they open: what tells the blocks of one item from the next one's. 0 for none, and
+    /// for a picture or a table.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub item: u32,
+    /// The marker and the depth of the list item a rule stands at the start of, before any of the
+    /// item's text (a `Rule` block only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leads: Option<(Marker, u8)>,
 }
 
 fn is_no_inset(inset: &[u8; 2]) -> bool {
@@ -417,6 +413,10 @@ fn is_no_inset(inset: &[u8; 2]) -> bool {
 
 fn is_default_line(line: &Line) -> bool {
     *line == Line::default()
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 fn is_zero_u8(n: &u8) -> bool {
@@ -435,6 +435,8 @@ impl Block {
             space: 0,
             beside: false,
             in_item: false,
+            item: 0,
+            leads: None,
             gap: 0,
             line_height: None,
             inset: [0, 0],
@@ -791,6 +793,8 @@ mod cid_sources_tests;
 #[cfg(test)]
 mod comment_tests;
 #[cfg(test)]
+mod copied_tests;
+#[cfg(test)]
 mod data_svg_tests;
 #[cfg(test)]
 mod data_tests;
@@ -898,10 +902,6 @@ mod tests {
             ..Block::new(BlockKind::ListItem { marker: Marker::Number(2), depth: 1 }, vec![Span::linked("x", "https://example.org")])
         };
         assert_eq!(b.text(), "x");
-        assert!(Span::plain("a").same_format(&Span::plain("b")));
-        assert!(!Span::plain("a").same_format(&Span::linked("a", "cid:x")));
-        assert!(!Span::plain("a").same_format(&Span { color: Some(Rgb(1, 2, 3)), ..Span::plain("a") }));
-        assert!(!Span::plain("a").same_format(&Span { size: Some(16), ..Span::plain("a") }));
     }
 
     #[test]

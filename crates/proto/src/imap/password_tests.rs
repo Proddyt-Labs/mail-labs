@@ -67,7 +67,7 @@ fn a_bad_plain_response_after_a_continuation_is_not_retried_with_login() {
     let mut stream = Script::new(greeting("AUTH=PLAIN", "+ continue\r\nA0001 BAD invalid response\r\n"));
     let mut imap = Imap::connect(&mut stream).unwrap();
     let error = imap.authenticate_password("user@example.org", "invented").unwrap_err();
-    assert!(matches!(error, ProtoError::Rejected(_)));
+    assert!(matches!(error, ProtoError::NotSignedIn(_)));
     assert!(!imap.is_authenticated());
     assert!(!imap.password_was_refused());
     assert_eq!(stream.sent(), format!("A0001 AUTHENTICATE PLAIN\r\n{payload}\r\n"));
@@ -82,7 +82,7 @@ fn a_bad_answer_to_an_inline_password_is_not_retried_with_login() {
     let mut stream = Script::new(greeting("AUTH=PLAIN SASL-IR", "A0001 BAD invalid response\r\n"));
     let mut imap = Imap::connect(&mut stream).unwrap();
     let error = imap.authenticate_password("user@example.org", "invented").unwrap_err();
-    assert!(matches!(error, ProtoError::Rejected(_)));
+    assert!(matches!(error, ProtoError::NotSignedIn(_)));
     assert!(!imap.is_authenticated());
     assert_eq!(stream.sent(), format!("A0001 AUTHENTICATE PLAIN {payload}\r\n"));
 }
@@ -263,7 +263,11 @@ fn only_a_tagged_password_refusal_sets_the_retry_observation() {
     for plain in [false, true] {
         for (verdict, refused) in [
             ("NO [AUTHENTICATIONFAILED] denied", true),
-            ("NO denied", true),
+            ("NO [EXPIRED] the password has run out", true),
+            ("NO denied", false),
+            ("NO [LIMIT] LOGIN rate limit hit", false),
+            ("NO [INUSE] too many sessions", false),
+            ("NO [ALERT] Too many simultaneous connections. (Failure)", false),
             ("NO [UNAVAILABLE] sign-in service unavailable", false),
             ("BAD invalid command", false),
         ] {
@@ -273,8 +277,11 @@ fn only_a_tagged_password_refusal_sets_the_retry_observation() {
             let result = imap.authenticate_password("user@example.org", "invented");
             assert!(result.is_err());
             assert_eq!(imap.password_was_refused(), refused, "{verdict}");
-            if verdict.contains("UNAVAILABLE") {
-                assert!(matches!(result, Err(ProtoError::Rejected(_))));
+            if ["UNAVAILABLE", "LIMIT", "INUSE"].iter().any(|code| verdict.contains(code)) {
+                assert!(matches!(result, Err(ProtoError::SignInBusy(_))), "{verdict}");
+            } else if verdict.starts_with("NO") {
+                assert_eq!(matches!(result, Err(ProtoError::Auth(_))), refused, "{verdict}");
+                assert_eq!(matches!(result, Err(ProtoError::NotSignedIn(_))), !refused, "{verdict}");
             }
             assert!(imap.authenticate_password("user@example.org", "").is_err());
             assert!(!imap.password_was_refused(), "a local error clears the previous observation");

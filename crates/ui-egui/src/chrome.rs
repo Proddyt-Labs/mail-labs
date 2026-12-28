@@ -452,8 +452,8 @@ pub(crate) fn sync_shown(app: &MailApp) -> SyncShown {
         } else {
             match progress.current().and_then(|r| app.session.mailbox.account(r.account)) {
                 Some(account) => {
-                    let name: String = account.name.chars().filter(|c| !c.is_control()).take(32).collect();
-                    crate::i18n::fmt(tl!("Updating {account}"), &[("account", name.trim())])
+                    // (Its name as names are shown, #454.)
+                    crate::i18n::fmt(tl!("Updating {account}"), &[("account", &account.shown_name(32))])
                 }
                 None => tl!("Send/Receive").to_string(),
             }
@@ -629,6 +629,21 @@ pub fn status_bar(app: &mut MailApp, ui: &mut Ui) {
                                 && let Err(e) = app.run("ui.sync", json!({"account": account}))
                             {
                                 app.status(e);
+                            }
+                        }
+                        // A mail server turned the sign-in away without saying the password is
+                        // wrong (#2804): the box says what it said, and tries again or takes another.
+                        else if !app.sync_would_wait()
+                            && let Some((account, address)) = app.password_to_ask()
+                        {
+                            let link = ui.link(egui::RichText::new(tl!("Sign In Again")).size(STATUS_TEXT));
+                            app.hit.add("signInAgain", account, link.rect);
+                            let tip = crate::i18n::fmt(
+                                tl!("The server turned down the sign-in for {account}: type its password again"),
+                                &[("account", &address)],
+                            );
+                            if link.on_hover_text(tip).clicked() {
+                                app.open_password_question(account);
                             }
                         }
                         let shown_sync = sync_shown(app);

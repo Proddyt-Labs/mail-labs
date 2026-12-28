@@ -25,10 +25,9 @@ use crate::Session;
 /// which `mailcraft-net` holds to as well. [`Session::gmail_category_moves`] starts as this.
 pub use mailcraft_model::gmail::GMAIL_CATEGORY_MOVES;
 
-/// Why moves between Gmail's categories aren't there while they are switched off. (The reasons
-/// are written out where they are given, so that they are translated; these are for comparing.)
-pub const MOVES_NOT_YET: &str = "is switched off in this build";
-/// Why an account signed in with an app password can't move mail between Gmail's categories.
+/// Why an account signed in with an app password can't move mail between Gmail's categories. (The
+/// reasons are written out where they are given, so that they are translated; this is for
+/// comparing.)
 pub const NEEDS_GOOGLE_SIGN_IN: &str = "needs Google sign-in";
 
 /// Whether moving mail between Gmail's categories is offered (`mail.setGmailCategory`): `None`

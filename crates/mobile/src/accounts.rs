@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Accounts and sign-in for the phone: Add Account (a Microsoft account), the permissions that
+//! Accounts and sign-in for the phone: Add Account for a Microsoft account (one over IMAP with a
+//! password is in [`crate::mail_accounts`]), the permissions that
 //! are asked for by themselves, the message for an administrator, and Remove Account.
 //!
 //! The owner signs in on Microsoft's own page in the system browser; the page comes back to the
@@ -478,32 +479,64 @@ impl Core {
     }
 
     /// Remove an account: its mail and what is kept for it on this phone (`account.remove`), and
-    /// its sign-in from the platform's credential store. Nothing on the server is touched. The
-    /// sign-in is removed only once the account is.
+    /// its sign-in (or its password) from the platform's credential store. Nothing on the server is touched. A
+    /// Microsoft sign-in is removed only once the account is; an account with a password stays while the
+    /// store won't let go of that.
     pub async fn remove_account(&self, account: u64) -> Result<(), CoreError> {
-        let email = self.email_of(account).await?;
         // One job: the account goes and, when no other account has its address, so does its sign-in,
         // whatever becomes of the caller (a shutdown between two calls would leave the credential).
         let platform = self.native.clone();
         let sync = self.sync.clone();
         self.call(move |s| {
+            let removed = s
+                .mailbox
+                .account(account)
+                .filter(|a| matches!(a.kind, AccountKind::Microsoft | AccountKind::Imap))
+                .cloned()
+                .ok_or_else(|| CoreError::Failed { reason: "there is no such account".to_string() })?;
+            let email = removed.email.clone();
+            if removed.kind == AccountKind::Imap {
+                // Its password goes first: while the store won't let go of it the account stays, so
+                // that Remove can be tried again. (A name another account's sign-in is kept under stays.)
+                let others: std::collections::BTreeSet<String> =
+                    s.mailbox.accounts.iter().filter(|a| a.id != account).flat_map(crate::sync::secret_names).collect();
+                // (A store that can't be reached may still hold it.)
+                let unreachable = platform.inner.secrets().is_err();
+                let store = mailcraft_host::Platform::secrets(platform.as_ref());
+                // (Every one is tried, whatever becomes of the others.)
+                let refused = crate::sync::secret_names(&removed)
+                    .iter()
+                    .filter(|name| !others.contains(*name))
+                    .filter(|name| store.as_ref().is_some_and(|store| store.remove(name).is_err()))
+                    .count();
+                if unreachable || refused > 0 {
+                    let reason = "the account wasn't removed: its password couldn't be removed from this phone's secure store";
+                    return Err(CoreError::Failed { reason: reason.to_string() });
+                }
+            }
             s.run("account.remove", &json!({"id": account})).map_err(CoreError::from)?;
-            // What was being fetched for it is called off, and nothing it brings is taken in.
+            // What was being fetched for it is called off, as is its run, and nothing it brings is taken in.
             sync.cancel_fetches(Some(account));
+            sync.forget_account(s, account);
+            if removed.kind == AccountKind::Imap {
+                return Ok(());
+            }
             // (Nothing else of the account's is held under its address: a mailbox with another account
             // of the same address keeps it.)
             let still = s.mailbox.accounts.iter().any(|a| a.kind == AccountKind::Microsoft && a.email.trim().eq_ignore_ascii_case(&email));
             // (The account stays removed when the store refuses: the owner is told its sign-in is still kept.)
             if !still && signin::forget(platform.as_ref(), &email).is_err() {
-                return Err(CoreError::Failed {
-                    reason: "the account was removed, but its sign-in couldn't be removed from this phone's secure store".to_string(),
-                });
+                return Err(kept_still());
             }
             Ok(())
         })
         .await?;
         Ok(())
     }
+}
+
+fn kept_still() -> CoreError {
+    CoreError::Failed { reason: "the account was removed, but its sign-in couldn't be removed from this phone's secure store".to_string() }
 }
 
 impl Core {

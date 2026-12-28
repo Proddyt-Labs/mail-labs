@@ -220,6 +220,17 @@ const MICROSOFT_GRAPH_SHARED_CONTACTS: &str = "https://graph.microsoft.com/Conta
 /// with it by itself ([`refresh_graph_group_calendars`]), and nothing of the group is read without
 /// one. Never written with it.
 const MICROSOFT_GRAPH_GROUPS: &str = "https://graph.microsoft.com/Group.Read.All";
+/// And writing to the calendars of the groups the owner is a member of (#2353):
+/// `Group.ReadWrite.All`, the only permission Graph has for a group's events (it reads too). An
+/// organisation's administrator consents to it as well, so it is **not** on the page of a sign-in
+/// either: a calendar job with a group's calendar to list, or a group's changes to send, asks for
+/// a token with it by itself, in place of [`MICROSOFT_GRAPH_GROUPS`].
+const MICROSOFT_GRAPH_GROUPS_WRITE: &str = "https://graph.microsoft.com/Group.ReadWrite.All";
+/// And checking that the owner is a member of those groups (#2353): `User.Read`, the least
+/// permission Graph has for `/me/checkMemberGroups`, asked before anything of a group is changed,
+/// and used for nothing else. Asked for with [`MICROSOFT_GRAPH_GROUPS_WRITE`] alone, never on the
+/// page of a sign-in nor on the token that only reads groups.
+const MICROSOFT_GRAPH_ME: &str = "https://graph.microsoft.com/User.Read";
 /// Whether the page of an ordinary sign-in also puts the Favorites' permissions to the owner,
 /// so that one page settles everything. **Off**: Microsoft's permissions reference lists
 /// `MailboxConfigItem.Read` as one that takes an administrator's consent in an organisation
@@ -649,9 +660,10 @@ pub enum FavoritesRefusal {
 /// Microsoft Graph's sending, calendar, contacts, mailbox settings and, for an account kept in step
 /// through Graph, its mail; keeping the to-dos, the rules, the automatic replies and the
 /// categories in step; reading and sending from shared mailboxes and reading the calendars shared
-/// with the owner), and what reading the Favorites of Outlook through Graph takes and what
-/// ending every sign-in does, which are the two things still asked for by themselves. Exactly that,
-/// and nothing more.
+/// with the owner), and what reading the Favorites of Outlook through Graph takes, what the
+/// calendars of Microsoft 365 groups do (reading them, changing them and checking that the owner is
+/// a member) and what ending every sign-in does, which are the three things still asked for by
+/// themselves. Exactly that, and nothing more.
 ///
 /// A sign-in asks for no more than is here: a page that asked for one permission an
 /// administrator had not approved would send the owner to find one again.
@@ -671,6 +683,8 @@ fn admin_scope() -> String {
         MICROSOFT_GRAPH_CONTACTS,
         MICROSOFT_GRAPH_SHARED_CONTACTS,
         MICROSOFT_GRAPH_GROUPS,
+        MICROSOFT_GRAPH_GROUPS_WRITE,
+        MICROSOFT_GRAPH_ME,
         // (Microsoft lets nobody but an administrator allow it, for any work account.)
         MICROSOFT_GRAPH_END_SESSIONS,
         SIGN_IN_SCOPE,
@@ -1038,25 +1052,34 @@ pub fn refresh_graph_opened_calendars_at(endpoints: &Endpoints, oauth: &OAuth, r
     Ok(GraphTokens { tokens, extras_missing: true, covers_favorites: false })
 }
 
-/// What the tokens for reading the calendars of Microsoft 365 groups are asked for (#2353):
-/// reading groups, and who signs in. Nothing else.
-fn group_calendars_scope() -> String {
-    format!("{MICROSOFT_GRAPH_GROUPS} {SIGN_IN_SCOPE}")
+/// What the tokens for the calendars of Microsoft 365 groups are asked for (#2353): reading
+/// groups, or with `write` changing them too and checking that the owner is a member; and who
+/// signs in. Nothing else.
+fn group_calendars_scope(write: bool) -> String {
+    if write {
+        format!("{MICROSOFT_GRAPH_GROUPS_WRITE} {MICROSOFT_GRAPH_ME} {SIGN_IN_SCOPE}")
+    } else {
+        format!("{MICROSOFT_GRAPH_GROUPS} {SIGN_IN_SCOPE}")
+    }
 }
 
-/// A token for reading the calendars of the Microsoft 365 groups the owner opened by address
-/// (#2353): asked for with `Group.Read.All`, and for nothing less. A sign-in that doesn't cover it
-/// (the organisation's administrator hasn't consented) gets [`NetError::ConsentNeeded`]: the
-/// groups' calendars aren't read, and the job goes on with the rest.
-pub fn refresh_graph_group_calendars(oauth: &OAuth, refresh_token: &str) -> Result<GraphTokens, NetError> {
-    refresh_graph_group_calendars_at(&Endpoints::for_resource(oauth, Resource::Graph), oauth, refresh_token)
+/// A token for the calendars of the Microsoft 365 groups the owner opened by address (#2353):
+/// asked for with `Group.Read.All`, or with `write` with `Group.ReadWrite.All` and `User.Read`,
+/// and for nothing less. A sign-in that doesn't cover it (the organisation's administrator hasn't
+/// consented) gets [`NetError::ConsentNeeded`]: the groups' calendars aren't read (or written),
+/// and the job goes on with the rest.
+pub fn refresh_graph_group_calendars(oauth: &OAuth, refresh_token: &str, write: bool) -> Result<GraphTokens, NetError> {
+    refresh_graph_group_calendars_at(&Endpoints::for_resource(oauth, Resource::Graph), oauth, refresh_token, write)
 }
 
 /// [`refresh_graph_group_calendars`] at endpoints other than the provider's usual ones.
-pub fn refresh_graph_group_calendars_at(endpoints: &Endpoints, oauth: &OAuth, refresh_token: &str) -> Result<GraphTokens, NetError> {
-    let endpoints = Endpoints { scope: group_calendars_scope(), ..endpoints.clone() };
+pub fn refresh_graph_group_calendars_at(endpoints: &Endpoints, oauth: &OAuth, refresh_token: &str, write: bool) -> Result<GraphTokens, NetError> {
+    let endpoints = Endpoints { scope: group_calendars_scope(write), ..endpoints.clone() };
     let tokens = refresh_for_at(&endpoints, oauth, refresh_token, Resource::Graph)?;
-    let tokens = granted(tokens, MICROSOFT_GRAPH_GROUPS)?;
+    let tokens = match write {
+        true => granted(granted(tokens, MICROSOFT_GRAPH_GROUPS_WRITE)?, MICROSOFT_GRAPH_ME)?,
+        false => granted(tokens, MICROSOFT_GRAPH_GROUPS)?,
+    };
     Ok(GraphTokens { tokens, extras_missing: true, covers_favorites: false })
 }
 
@@ -2417,48 +2440,6 @@ pub use permission::{Ending, Permission, permission_endpoints, sign_in_ending_vi
 mod scheme;
 use scheme::Landing;
 pub use scheme::{CustomScheme, DEFAULT_REDIRECT_HOST, DEFAULT_REDIRECT_PATH, Handback, RedirectStrategy};
-
-/// [`sign_in_at`], coming back the way `via` says: through a loopback port (what a desktop does)
-/// or through a custom scheme the platform hands back ([`RedirectStrategy::CustomScheme`]).
-/// Everything else (PKCE, the state, the consent, the trade of the code) is the same. Google's
-/// registration comes back through loopback only.
-pub fn sign_in_via(
-    endpoints: &Endpoints,
-    oauth: &OAuth,
-    login_hint: &str,
-    open: &dyn Fn(&str),
-    cancel: &AtomicBool,
-    via: &RedirectStrategy,
-) -> Result<Tokens, NetError> {
-    if matches!(via, RedirectStrategy::Loopback) {
-        return sign_in_at(endpoints, oauth, login_hint, open, cancel);
-    }
-    if oauth.provider != OAuthProvider::Microsoft {
-        return Err(NetError::Config(said!("a sign-in with {provider} comes back through a loopback port only", provider = oauth.provider.label())));
-    }
-    sign_in_refused_via(endpoints, oauth, login_hint, open, cancel, SIGN_IN_TIMEOUT, via).map_err(|refused| refused.error)
-}
-
-/// [`sign_in_via`], saying how a sign-in that brought no tokens ended ([`SignInEnd`]).
-pub fn sign_in_explained_via(
-    endpoints: &Endpoints,
-    oauth: &OAuth,
-    login_hint: &str,
-    open: &dyn Fn(&str),
-    cancel: &AtomicBool,
-    via: &RedirectStrategy,
-) -> Result<Tokens, SignInEnd> {
-    if matches!(via, RedirectStrategy::Loopback) {
-        return sign_in_explained(endpoints, oauth, login_hint, open, cancel);
-    }
-    if oauth.provider != OAuthProvider::Microsoft {
-        return Err(SignInEnd::Other(NetError::Config(said!(
-            "a sign-in with {provider} comes back through a loopback port only",
-            provider = oauth.provider.label()
-        ))));
-    }
-    sign_in_refused_via(endpoints, oauth, login_hint, open, cancel, SIGN_IN_TIMEOUT, via).map_err(SignInEnd::from)
-}
 
 mod google;
 pub use google::{refresh_google_at, revoke_google, sign_in_google_at};

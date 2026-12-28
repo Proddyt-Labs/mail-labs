@@ -21,6 +21,9 @@ use crate::{CmdError, Session};
 pub const MAX_MESSAGES: usize = 100;
 /// How wide a body is laid out for its `@media` rules, in CSS pixels: a printed page's.
 const PAGE_PX: f32 = 650.0;
+/// Most characters of a person's name in a printed message's header, as names are shown (#454):
+/// as many as a sender's name from Microsoft keeps.
+const PRINTED_NAME: usize = 256;
 /// The most bytes of attached pictures one message prints, and a whole print.
 pub const MAX_MESSAGE_PICTURE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PRINT_PICTURE_BYTES: usize = 256 * 1024 * 1024;
@@ -257,7 +260,8 @@ impl Session {
 impl Session {
     fn print_header(&self, m: &Message, labels: &Labels) -> Vec<(String, String)> {
         let mut fields = Vec::new();
-        let from = m.from.full();
+        // (People as names are shown, #454.)
+        let from = m.from.shown_full(PRINTED_NAME);
         if !from.trim().is_empty() {
             fields.push((labels.from.clone(), from));
         }
@@ -267,13 +271,15 @@ impl Session {
             let day = mailcraft_i18n::date::Day { year: d.year, month: d.month, day: d.day, weekday: d.weekday().index() };
             fields.push((labels.sent.clone(), format!("{} {}", mailcraft_i18n::date::long(&self.dated(), day), self.time_said(local))));
         }
-        let (to, more) = mailcraft_model::format_list_capped(&m.to, 200);
-        if !to.is_empty() {
-            fields.push((labels.to.clone(), if more > 0 { format!("{to}; +{more}") } else { to }));
-        }
-        if !m.cc.is_empty() {
-            let (cc, more) = mailcraft_model::format_list_capped(&m.cc, 200);
-            fields.push((labels.cc.clone(), if more > 0 { format!("{cc}; +{more}") } else { cc }));
+        // (A line only when somebody on it shows something.)
+        for (label, list) in [(&labels.to, &m.to), (&labels.cc, &m.cc)] {
+            let (line, more) = mailcraft_model::shown_list_capped(list, 200, PRINTED_NAME);
+            match (line.is_empty(), more) {
+                (true, 0) => {}
+                (true, more) => fields.push((label.clone(), format!("+{more}"))),
+                (false, 0) => fields.push((label.clone(), line)),
+                (false, more) => fields.push((label.clone(), format!("{line}; +{more}"))),
+            }
         }
         let files: Vec<&str> = m.listed_attachments().map(|(_, a)| a.name.as_str()).take(200).collect();
         if !files.is_empty() {

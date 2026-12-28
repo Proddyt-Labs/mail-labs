@@ -6,88 +6,67 @@
 //! message is invented.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod graph_rig;
+
 use std::sync::atomic::AtomicBool;
 
+use graph_rig::{NOW, Rig};
 use mailcraft_engine::Session;
-use mailcraft_engine::cmd::graph_mail::{apply_graph_fetch, apply_graph_mail, graph_fetch_request, graph_mail_request};
-use mailcraft_model::{Id, Mailbox, Message};
-use mailcraft_net::graph::standin::{Attached, StandIn, TOKEN};
+use mailcraft_engine::cmd::graph_mail::{apply_graph_fetch, graph_fetch_request};
+use mailcraft_model::{Id, Message};
+use mailcraft_net::graph::standin::{Attached, TOKEN};
 use serde_json::{Value, json};
 
-/// Friday 2027-01-15 08:00 UTC.
-const NOW: i64 = 1_800_000_000;
 const DAY: i64 = 86_400;
-
-struct Rig {
-    server: StandIn,
-    s: Session,
-    account: Id,
-}
 
 impl Rig {
     /// A Microsoft account keeping `keep` offline, and a server whose Inbox has a message
     /// received each of `days_ago`; their ids there.
-    fn new(keep: &str, days_ago: &[i64]) -> (Rig, Vec<String>) {
-        let server = StandIn::start().unwrap();
-        let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
-        let account = s.run("account.add", &json!({"email": "offline@example.org", "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
-        s.run("account.edit", &json!({"id": account, "keepOffline": keep})).unwrap();
+    fn keeping(keep: &str, days_ago: &[i64]) -> (Rig, Vec<String>) {
+        let mut rig = Rig::new("offline@example.org");
+        rig.s.run("account.edit", &json!({"id": rig.account, "keepOffline": keep})).unwrap();
         let ids = {
-            let mut state = server.state();
+            let mut state = rig.server.state();
             let inbox = state.well_known("inbox");
             days_ago.iter().map(|d| state.mailbox.add(&inbox, &format!("{d} days ago"), NOW - d * DAY)).collect()
         };
-        let mut rig = Rig { server, s, account };
         rig.run();
         (rig, ids)
     }
 
-    fn run(&mut self) {
-        let request = graph_mail_request(&self.s, self.account).unwrap();
-        let _routed = self.server.route();
-        let s = &mut self.s;
-        mailcraft_net::graph::sync_mail(TOKEN, &request, &AtomicBool::new(false), &mut |piece| {
-            apply_graph_mail(s, piece).unwrap();
-        });
-    }
-
     /// The background's next batch, or the message the owner opened: what was asked for, and
     /// what taking it in said.
-    fn fetch(&mut self, message: Option<Id>) -> (Vec<String>, Value) {
+    fn fetch_of(&mut self, message: Option<Id>) -> (Vec<String>, Value) {
         let request = graph_fetch_request(&self.s, self.account, message, 100).unwrap();
         let asked = request.ids.clone();
         let _routed = self.server.route();
         let result = mailcraft_net::graph::fetch_messages(TOKEN, &request, &AtomicBool::new(false));
         (asked, apply_graph_fetch(&mut self.s, result).unwrap())
     }
-
-    fn here(&self, id: &str) -> &Message {
-        self.s.mailbox.messages.values().find(|m| m.server.as_ref().is_some_and(|s| s.id == id)).unwrap()
-    }
 }
 
 #[test]
 fn the_background_fetches_mail_within_the_window_and_opening_older_mail_fetches_it() {
-    let (mut rig, ids) = Rig::new("1m", &[1, 10, 40, 400]);
-    assert!(ids.iter().all(|id| rig.here(id).unfetched), "headers and preview first");
-    let (asked, said) = rig.fetch(None);
+    let (mut rig, ids) = Rig::keeping("1m", &[1, 10, 40, 400]);
+    assert!(ids.iter().all(|id| rig.by_id(id).unfetched), "headers and preview first");
+    let (asked, said) = rig.fetch_of(None);
     assert_eq!(asked, [ids[0].clone(), ids[1].clone()], "within a month, newest first");
     assert_eq!((said["waiting"].as_u64(), said["all"].as_u64()), (Some(0), Some(2)), "{said}");
-    assert!(!rig.here(&ids[0]).unfetched && !rig.here(&ids[1]).unfetched);
-    assert!(rig.here(&ids[2]).unfetched && rig.here(&ids[3]).unfetched);
-    assert!(!rig.here(&ids[3]).body.text.is_empty(), "its preview");
-    let (asked, _) = rig.fetch(None);
+    assert!(!rig.by_id(&ids[0]).unfetched && !rig.by_id(&ids[1]).unfetched);
+    assert!(rig.by_id(&ids[2]).unfetched && rig.by_id(&ids[3]).unfetched);
+    assert!(!rig.by_id(&ids[3]).body.text.is_empty(), "its preview");
+    let (asked, _) = rig.fetch_of(None);
     assert!(asked.is_empty(), "nothing more in the background: {asked:?}");
 
     // Opened: an older message is fetched whole all the same.
-    let old = rig.here(&ids[3]).id;
-    let (asked, _) = rig.fetch(Some(old));
+    let old = rig.by_id(&ids[3]).id;
+    let (asked, _) = rig.fetch_of(Some(old));
     assert_eq!(asked, [ids[3].clone()]);
-    assert!(!rig.here(&ids[3]).unfetched);
+    assert!(!rig.by_id(&ids[3]).unfetched);
 
     // Longer: the newly covered mail comes in the background, newest first.
     rig.s.run("account.edit", &json!({"id": rig.account, "keepOffline": "2y"})).unwrap();
-    let (asked, _) = rig.fetch(None);
+    let (asked, _) = rig.fetch_of(None);
     assert_eq!(asked, [ids[2].clone()]);
 }
 
@@ -126,7 +105,7 @@ fn temp(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
 
 #[test]
 fn mail_outside_a_shortened_window_goes_back_to_its_headers_and_its_files_leave_the_disk() {
-    let (mut rig, ids) = Rig::new("all", &[1, 40, 41, 400]);
+    let (mut rig, ids) = Rig::keeping("all", &[1, 40, 41, 400]);
     for (n, id) in ids.iter().enumerate() {
         rig.server.state().mailbox.update(id, |m| {
             m.mime = Some(mime(n));
@@ -135,8 +114,8 @@ fn mail_outside_a_shortened_window_goes_back_to_its_headers_and_its_files_leave_
         });
     }
     rig.run();
-    rig.fetch(None);
-    assert!(ids.iter().all(|id| !rig.here(id).unfetched), "everything, with All");
+    rig.fetch_of(None);
+    assert!(ids.iter().all(|id| !rig.by_id(id).unfetched), "everything, with All");
     let (dir, path) = temp("thin");
     rig.s.run("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
     let before = content_files(&path);
@@ -145,14 +124,14 @@ fn mail_outside_a_shortened_window_goes_back_to_its_headers_and_its_files_leave_
     // A copy in a local folder has the same files: they stay for it.
     let local = rig.s.run("account.add", &json!({"email": "ada@example.org"})).unwrap()["id"].as_u64().unwrap();
     let local_inbox = rig.s.mailbox.folder_of_kind(local, mailcraft_model::FolderKind::Inbox).unwrap();
-    rig.s.run("mail.copy", &json!({"folder": local_inbox, "ids": [rig.here(&ids[3]).id]})).unwrap();
+    rig.s.run("mail.copy", &json!({"folder": local_inbox, "ids": [rig.by_id(&ids[3]).id]})).unwrap();
 
     // Marks, here and waiting to go up: read, flagged (an undo step), a category.
-    let (kept, flagged) = (rig.here(&ids[1]).id, rig.here(&ids[2]).id);
+    let (kept, flagged) = (rig.by_id(&ids[1]).id, rig.by_id(&ids[2]).id);
     rig.s.run("mail.markRead", &json!({"ids": [kept]})).unwrap();
     rig.s.run("mail.flag", &json!({"id": flagged})).unwrap();
     let marks = |rig: &Rig, id: &str| {
-        let m = rig.here(id);
+        let m = rig.by_id(id);
         (m.read, m.flag, m.categories.clone(), m.folder)
     };
     let (kept_marks, flagged_marks) = (marks(&rig, &ids[1]), marks(&rig, &ids[2]));
@@ -162,12 +141,12 @@ fn mail_outside_a_shortened_window_goes_back_to_its_headers_and_its_files_leave_
     assert_eq!((done.messages, done.left), (3, 0), "{done:?}");
     assert!(done.bytes > 3 * 8_000, "{done:?}");
     for id in &ids[1..] {
-        let m = rig.here(id);
+        let m = rig.by_id(id);
         assert!(m.unfetched && m.attachments.is_empty() && m.body.html.is_none() && m.has_attachments(), "{id}");
         assert!(m.body.text.starts_with("Message ") && m.body.text.chars().count() <= 256, "a preview: {}", m.body.text);
         assert_eq!(m.subject, format!("Report {}", ids.iter().position(|x| x == id).unwrap()), "its headers stay");
     }
-    assert!(!rig.here(&ids[0]).unfetched, "within the window: whole");
+    assert!(!rig.by_id(&ids[0]).unfetched, "within the window: whole");
     assert_eq!((marks(&rig, &ids[1]), marks(&rig, &ids[2])), (kept_marks, flagged_marks.clone()), "marks stay");
 
     // Saved: their content files are gone at once, the one within stays.
@@ -180,28 +159,28 @@ fn mail_outside_a_shortened_window_goes_back_to_its_headers_and_its_files_leave_
     // Undo: the window goes back to All, then the flag goes; the content doesn't come back.
     rig.s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(rig.s.mailbox.account(rig.account).unwrap().keep_offline, mailcraft_model::KeepOffline::All);
-    assert!(rig.here(&ids[2]).unfetched && rig.here(&ids[2]).flag == flagged_marks.1);
+    assert!(rig.by_id(&ids[2]).unfetched && rig.by_id(&ids[2]).flag == flagged_marks.1);
     rig.s.run("edit.undo", &json!({})).unwrap();
-    let m = rig.here(&ids[2]);
+    let m = rig.by_id(&ids[2]);
     assert!(m.unfetched && m.attachments.is_empty() && m.flag != flagged_marks.1, "{m:?}");
     let id = m.id;
     rig.s.run("account.edit", &json!({"id": rig.account, "keepOffline": "1m"})).unwrap();
     // Opened again, it comes again.
-    rig.fetch(Some(id));
-    assert!(!rig.here(&ids[2]).unfetched && rig.here(&ids[2]).attachments.len() == 1);
+    rig.fetch_of(Some(id));
+    assert!(!rig.by_id(&ids[2]).unfetched && rig.by_id(&ids[2]).attachments.len() == 1);
     // Opened outside the window, it stays whole until the mailbox is opened again.
     assert_eq!(mailcraft_engine::cmd::offline::thin(&mut rig.s, None, 1_000).messages, 0, "kept until the next start");
     rig.s.run("file.save", &json!({})).unwrap();
     rig.s.run("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(rig.s.run("account.thinOffline", &json!({})).unwrap()["thinned"], 1);
-    assert!(rig.here(&ids[2]).unfetched);
+    assert!(rig.by_id(&ids[2]).unfetched);
     assert_eq!(mailcraft_engine::cmd::offline::thin(&mut rig.s, None, 1_000).messages, 0, "nothing twice");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_shared_mailbox_fetches_as_far_back_as_its_owner_keeps() {
-    let (mut rig, _) = Rig::new("1w", &[]);
+    let (mut rig, _) = Rig::keeping("1w", &[]);
     let shared =
         rig.s.run("account.addSharedMailbox", &json!({"account": rig.account, "address": "support@example.org"})).unwrap()["id"].as_u64().unwrap();
     let inbox = rig.s.mailbox.folder_of_kind(shared, mailcraft_model::FolderKind::Inbox).unwrap();

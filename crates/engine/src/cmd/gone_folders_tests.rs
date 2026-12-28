@@ -266,7 +266,14 @@ fn anything_still_owed_to_the_server_keeps_the_folder_as_it_is() {
             // Being moved out of its account.
             3 => r.s.mailbox.message_mut(m).unwrap().moving_out = Some(MovingOut { account, id: "x".into(), ..Default::default() }),
             // A deletion out of its mailbox, waiting to go up.
-            _ => r.s.mailbox.pending.push(Pending::Delete { account, from: "Old".into(), uid: 7, message_id: String::new(), seen: None }),
+            _ => r.s.mailbox.pending.push(Pending::Delete {
+                account,
+                from: "Old".into(),
+                uid: 7,
+                message_id: String::new(),
+                seen: None,
+                original: false,
+            }),
         }
         r.gone_twice();
         assert!(r.untouched(), "owed {owed}");
@@ -499,9 +506,14 @@ fn a_copy_that_isnt_one_keeps_the_mail_here() {
                 let account = r.account;
                 r.s.mailbox.message_mut(copy).unwrap().moving_out = Some(MovingOut { account, id: "x".into(), ..Default::default() });
             }
-            "delete waiting" => {
-                r.s.mailbox.pending.push(Pending::Delete { account: r.account, from: "New".into(), uid: 5, message_id: String::new(), seen: None })
-            }
+            "delete waiting" => r.s.mailbox.pending.push(Pending::Delete {
+                account: r.account,
+                from: "New".into(),
+                uid: 5,
+                message_id: String::new(),
+                seen: None,
+                original: false,
+            }),
             _ => r.s.mailbox.message_mut(copy).unwrap().from.email = "someone@else.example".into(),
         }
         r.gone_twice();

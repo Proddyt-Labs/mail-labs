@@ -55,7 +55,7 @@ cryptoki = "0.12.1"
 
 [features]
 # A stand-in for Microsoft Graph that holds a client to the documented contract
-# (`graph::standin`), for the tests of the crates that sit on this one. Never in a build that isn't a test's.
+# (`graph::standin`), and the fake IMAP and SMTP servers (`fake`), for the tests of the crates that sit on this one. Never in a build that isn't a test's.
 stand-in = []
 
 # The stand-in as a server on loopback, for host tests (`examples/standin.rs`).

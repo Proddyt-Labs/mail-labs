@@ -101,7 +101,7 @@ fn insert_date_time(s: &mut Session, v: &Value) -> CmdResult {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub words: usize,
-    /// Characters that are not white space (a picture is not a character).
+    /// Characters that are not white space (a picture or a horizontal line is not a character).
     pub characters: usize,
     /// Characters, the spaces and tabs between words too (a paragraph break is not one).
     pub with_spaces: usize,
@@ -119,7 +119,7 @@ pub fn count(text: &RichText) -> Counts {
     let mut c = Counts::default();
     for paragraph in text.paragraphs() {
         let mut filled = false;
-        for run in paragraph.runs.iter().filter(|r| r.picture.is_none()) {
+        for run in paragraph.runs.iter().filter(|r| r.picture.is_none() && !r.rule) {
             for ch in run.text.chars() {
                 c.with_spaces += 1;
                 if !ch.is_whitespace() {

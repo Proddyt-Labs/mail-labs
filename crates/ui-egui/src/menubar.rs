@@ -20,11 +20,13 @@
 //! So a key is shown only where the item may have it: never one a text field needs for editing
 //! (⌘A, ⌘C, ⌘X, ⌘V, ⌘Z, ⌘Y) or ⌘Q, W, H and M, which the system's own items have; and never a key
 //! without ⌘ (Delete, Escape, the arrows), which a text field needs as well. Those items still
-//! work with their keys, as before: the window handles them.
+//! work with their keys, as before: the window handles them. ⌘F goes from Forward to Find while a
+//! message is being written ([`shared_key`]).
 
 use std::collections::HashSet;
 
 use egui::{Event, Key, Modifiers, ViewportId};
+use mailcraft_engine::Module;
 use mailcraft_model::Id;
 use serde_json::Value;
 
@@ -172,6 +174,7 @@ const EDIT: &[Row] = &[
     O(Own::Edit(EditKey::Paste)),
     O(Own::Edit(EditKey::SelectAll)),
     Sep,
+    Cmd(FIND),
     Cmd("view.search"),
     Cmd("view.clearSearch"),
 ];
@@ -220,7 +223,7 @@ const MESSAGE: &[Row] = &[
     Cmd("mail.reply"),
     Cmd("mail.replyAll"),
     Cmd("mail.replyAndDelete"),
-    Cmd("mail.forward"),
+    Cmd(FORWARD),
     Cmd("mail.forwardAsAttachment"),
     Cmd("mail.viewSource"),
     Sep,
@@ -252,6 +255,10 @@ const MESSAGE: &[Row] = &[
     Cmd("insert.businessCard"),
     Cmd("compose.checkNames"),
 ];
+
+/// The two commands that have ⌘F in turn ([`shared_key`]).
+const FIND: &str = "edit.find";
+const FORWARD: &str = "mail.forward";
 
 const HELP: &[Row] = &[O(Own::HelpTab), O(Own::About)];
 
@@ -393,7 +400,8 @@ fn block(app: &MailApp, title: &str, rows: &[Row], taken: &mut HashSet<Chord>) -
             Row::Own(own) => Some(item(*own)),
             Row::Cmd(id) => app.session.registry.get(id).map(|spec| Item {
                 label: tl!(spec.label).to_string(),
-                chord: chord(spec.shortcut),
+                // (Find has its key only while a message is written: [`shared_key`].)
+                chord: chord(spec.shortcut).filter(|_| *id != FIND),
                 action: Action::Command { id: spec.id, params: "{}" },
             }),
         };
@@ -409,6 +417,43 @@ fn block(app: &MailApp, title: &str, rows: &[Row], taken: &mut HashSet<Chord>) -
         entries.pop();
     }
     MenuBlock { title: title.to_string(), entries }
+}
+
+/// The items that share ⌘F and the key each has now, the one without it first. As in the window
+/// ([`keys::resolve`]), it is Find's while the window with the keyboard writes a message, and
+/// Forward's otherwise (#3376). `None` while no window reports the keyboard (another program is in
+/// front): the items stay as they are.
+pub fn shared_key(app: &MailApp, ctx: &egui::Context) -> Option<[(&'static str, Option<Chord>); 2]> {
+    if !ctx.embed_viewports() && !ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true))) {
+        return None;
+    }
+    let key = app.session.registry.get(FIND).and_then(|spec| chord(spec.shortcut));
+    Some(if writes_here(app, ctx).is_some() { [(FORWARD, None), (FIND, key)] } else { [(FIND, None), (FORWARD, key)] })
+}
+
+/// The window with the keyboard this frame, as the main window and the others report it: whether
+/// the main one has it (`None`: it doesn't say), and the other one that has.
+fn keyboard(ctx: &egui::Context) -> (Option<bool>, Option<ViewportId>) {
+    ctx.input(|i| {
+        let viewports = &i.raw.viewports;
+        let main = viewports.get(&ViewportId::ROOT).and_then(|info| info.focused);
+        let child = viewports.iter().find_map(|(&id, info)| (id != ViewportId::ROOT && info.focused == Some(true)).then_some(id));
+        (main, child)
+    })
+}
+
+/// The message being written in the window that has the keyboard this frame (embedded viewports:
+/// the remembered focus, a frame behind). The reading pane's is there in Mail only.
+fn writes_here(app: &MailApp, ctx: &egui::Context) -> Option<u64> {
+    let (main, child) = keyboard(ctx);
+    let here = if ctx.embed_viewports() {
+        crate::windows::compose_window::target(app)
+    } else if main == Some(true) {
+        crate::windows::compose_window::pane_compose(app)
+    } else {
+        child.and_then(|viewport| crate::windows::compose_in_viewport(app, viewport))
+    };
+    here.filter(|c| app.session.view.module == Module::Mail || app.windows.of_compose(*c).is_some())
 }
 
 /// Commands without `CommandSpec::selection` that still take the folder or message in view in the
@@ -442,12 +487,7 @@ const MAIN_VIEW: &[&str] = &[
 /// a window of its own that is none of those, so what could act on the wrong window is greyed.
 pub fn for_focus(app: &MailApp, ctx: &egui::Context, action: &Action) -> Option<Action> {
     let Action::Command { id, .. } = action else { return Some(action.clone()) };
-    let (main, child) = ctx.input(|i| {
-        let viewports = &i.raw.viewports;
-        let main = viewports.get(&ViewportId::ROOT).and_then(|info| info.focused);
-        let child = viewports.iter().find_map(|(&id, info)| (id != ViewportId::ROOT && info.focused == Some(true)).then_some(id));
-        (main, child)
-    });
+    let (main, child) = keyboard(ctx);
     // A command on a message being written acts only on the one in the window that has the
     // keyboard this frame (embedded viewports: the remembered focus, a frame behind), and only
     // while it is current: the engine would otherwise take the current one, perhaps a message in
@@ -455,14 +495,7 @@ pub fn for_focus(app: &MailApp, ctx: &egui::Context, action: &Action) -> Option<
     if let Some(run) = keys::window_command(app, id)
         && app.session.registry.get(run).is_some_and(|spec| spec.writing)
     {
-        let here = if ctx.embed_viewports() {
-            crate::windows::compose_window::target(app)
-        } else if main == Some(true) {
-            crate::windows::compose_window::pane_compose(app)
-        } else {
-            child.and_then(|viewport| crate::windows::compose_in_viewport(app, viewport))
-        };
-        let compose = here.filter(|c| app.session.compose_id() == Some(*c))?;
+        let compose = writes_here(app, ctx).filter(|c| app.session.compose_id() == Some(*c))?;
         return Some(Action::Compose { id: run, compose });
     }
     if main == Some(true) || (main.is_none() && child.is_none()) {

@@ -62,6 +62,7 @@ const PAIRS: &[Pair] = &[
     ("text_dim on row_shade", |t| t.text_dim, |t| t.row_shade(), TEXT),
     ("accent_text on row_shade", |t| t.accent_text, |t| t.row_shade(), TEXT),
     ("overdue on row_shade", |t| t.overdue, |t| t.row_shade(), TEXT),
+    ("text_dim on a row's pressed button", |t| t.text_dim, |t| super::over(t.pressed, t.surface), GRAPHIC),
     ("icon on ribbon", |t| t.icon, |t| t.ribbon, GRAPHIC),
     ("input_border on surface", |t| t.input_border, |t| t.surface, GRAPHIC),
     ("red on surface", |t| t.red, |t| t.surface, TEXT),

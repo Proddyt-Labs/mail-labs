@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use zbus::zvariant::{OwnedValue, Value};
+use futures_util::StreamExt as _;
+use zbus::{OwnedVariant, Variant};
 
 /// The portal's service, object and interface.
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -42,12 +43,12 @@ pub fn theme_of(scheme: u32) -> egui::Theme {
 /// The `color-scheme` number in an answer: `ReadOne` gives a variant holding the uint32, the
 /// older `Read` one more variant around it. Another type, or variants nested deeper than that
 /// and a little more, is not a number.
-fn scheme_in(value: &Value<'_>) -> Option<u32> {
+fn scheme_in(value: &Variant<'_>) -> Option<u32> {
     let mut value = value;
     for _ in 0..4 {
         match value {
-            Value::U32(n) => return Some(*n),
-            Value::Value(inner) => value = inner,
+            Variant::U32(n) => return Some(*n),
+            Variant::Variant(inner) => value = inner,
             _ => return None,
         }
     }
@@ -55,7 +56,7 @@ fn scheme_in(value: &Value<'_>) -> Option<u32> {
 }
 
 /// The theme an answer of the portal's means: one that can't be read counts as no preference.
-pub fn theme_in(value: &Value<'_>) -> egui::Theme {
+pub fn theme_in(value: &Variant<'_>) -> egui::Theme {
     scheme_in(value).map_or(egui::Theme::Light, theme_of)
 }
 
@@ -104,7 +105,7 @@ pub fn follow(ctx: &egui::Context) -> DesktopTheme {
     let (first, answered) = std::sync::mpsc::channel();
     let (shared, wake) = (theme.clone(), ctx.clone());
     let spawned = std::thread::Builder::new().name("desktop theme".into()).spawn(move || {
-        if let Err(e) = listen(&shared, &wake, &first) {
+        if let Err(e) = zbus::block_on(listen(&shared, &wake, &first)) {
             log::debug!("the desktop's light or dark preference is not followed: {e}");
         }
     });
@@ -119,31 +120,32 @@ pub fn follow(ctx: &egui::Context) -> DesktopTheme {
 
 /// The listening thread: read the setting, say so through `first`, then take in every change
 /// until the session's bus goes away.
-fn listen(theme: &DesktopTheme, ctx: &egui::Context, first: &std::sync::mpsc::Sender<()>) -> zbus::Result<()> {
-    let bus = zbus::blocking::connection::Builder::session()?.method_timeout(CALL_TIMEOUT).build()?;
-    let portal: zbus::blocking::Proxy<'_> = zbus::blocking::proxy::Builder::new(&bus)
-        .destination(PORTAL)?
-        .path(PORTAL_PATH)?
-        .interface(SETTINGS)?
+async fn listen(theme: &DesktopTheme, ctx: &egui::Context, first: &std::sync::mpsc::Sender<()>) -> zbus::Result<()> {
+    let bus = zbus::connection::Builder::session().method_timeout(CALL_TIMEOUT).build().await?;
+    let portal: zbus::Proxy<'_> = zbus::proxy::Builder::new(&bus)
+        .destination(PORTAL)
+        .path(PORTAL_PATH)
+        .interface(SETTINGS)
         .cache_properties(zbus::proxy::CacheProperties::No)
-        .build()?;
+        .build()
+        .await?;
     let take = |now: egui::Theme| {
         if theme.set(now) {
             ctx.request_repaint();
         }
     };
     // The first read also starts a portal that is started on demand.
-    if let Some(now) = read(&portal) {
+    if let Some(now) = read(&portal).await {
         take(now);
     }
     let _ = first.send(());
-    let changes = portal.receive_signal_with_args("SettingChanged", &[(0, NAMESPACE), (1, KEY)])?;
+    let mut changes = portal.receive_signal_with_args("SettingChanged", &[(0, NAMESPACE), (1, KEY)]).await?;
     // A change between the first read and the listening isn't missed.
-    if let Some(now) = read(&portal) {
+    if let Some(now) = read(&portal).await {
         take(now);
     }
-    for change in changes {
-        let Ok((namespace, key, value)) = change.body().deserialize::<(String, String, OwnedValue)>() else {
+    while let Some(change) = changes.next().await {
+        let Ok((namespace, key, value)) = change.body().deserialize::<(String, String, OwnedVariant)>() else {
             continue;
         };
         if namespace == NAMESPACE && key == KEY {
@@ -155,9 +157,11 @@ fn listen(theme: &DesktopTheme, ctx: &egui::Context, first: &std::sync::mpsc::Se
 
 /// The setting, read with `ReadOne` or, from a portal older than that, `Read`: none when
 /// neither answers.
-fn read(portal: &zbus::blocking::Proxy<'_>) -> Option<egui::Theme> {
-    let answer =
-        portal.call::<_, _, OwnedValue>("ReadOne", &(NAMESPACE, KEY)).or_else(|_| portal.call::<_, _, OwnedValue>("Read", &(NAMESPACE, KEY)));
+async fn read(portal: &zbus::Proxy<'_>) -> Option<egui::Theme> {
+    let answer = match portal.call::<_, _, OwnedVariant>("ReadOne", &(NAMESPACE, KEY)).await {
+        Err(_) => portal.call("Read", &(NAMESPACE, KEY)).await,
+        read => read,
+    };
     match answer {
         Ok(value) => Some(theme_in(&value)),
         Err(e) => {
@@ -184,19 +188,19 @@ mod tests {
     #[test]
     fn answers_of_read_one_and_of_read_are_understood() {
         // ReadOne: v(u). Read: v(v(u)).
-        assert_eq!(theme_in(&Value::U32(1)), egui::Theme::Dark);
-        assert_eq!(theme_in(&Value::Value(Box::new(Value::U32(1)))), egui::Theme::Dark);
-        assert_eq!(theme_in(&Value::Value(Box::new(Value::U32(2)))), egui::Theme::Light);
-        assert_eq!(theme_in(&Value::Value(Box::new(Value::U32(0)))), egui::Theme::Light);
+        assert_eq!(theme_in(&Variant::U32(1)), egui::Theme::Dark);
+        assert_eq!(theme_in(&Variant::Variant(Box::new(Variant::U32(1)))), egui::Theme::Dark);
+        assert_eq!(theme_in(&Variant::Variant(Box::new(Variant::U32(2)))), egui::Theme::Light);
+        assert_eq!(theme_in(&Variant::Variant(Box::new(Variant::U32(0)))), egui::Theme::Light);
     }
 
     #[test]
     fn junk_answers_are_light() {
-        let mut deep = Value::U32(1);
+        let mut deep = Variant::U32(1);
         for _ in 0..10 {
-            deep = Value::Value(Box::new(deep));
+            deep = Variant::Variant(Box::new(deep));
         }
-        for junk in [Value::Str("dark".into()), Value::I32(1), Value::U8(1), Value::Bool(true), Value::F64(1.0), deep] {
+        for junk in [Variant::Str("dark".into()), Variant::I32(1), Variant::U8(1), Variant::Bool(true), Variant::F64(1.0), deep] {
             assert_eq!(theme_in(&junk), egui::Theme::Light, "{junk:?}");
         }
     }

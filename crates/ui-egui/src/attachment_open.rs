@@ -25,36 +25,70 @@ pub(crate) const OPEN_DRAFT: &str = "ui.openDraftAttachment";
 /// A picture the message shows in its text, opened (or opened with…) like an attachment (#288).
 pub(crate) const OPEN_PICTURE: &str = "ui.openPicture";
 
-/// The attachment the params name: its message, its index and its name.
-fn target(app: &MailApp, p: &Value) -> Result<(Id, usize, String), String> {
+/// The attachment the params name: its message, its index, the file inside it they name when it
+/// is an attached message (`inner`, #3026), and the name of what is opened.
+fn target(app: &MailApp, p: &Value) -> Result<(Id, usize, Option<usize>, String), String> {
     // Read as the engine reads it (#553): named wrongly, it is refused, never taken for the selection.
     let id = mailcraft_engine::p::message_strict(p)
         .map_err(|e| e.to_string())?
         .or(app.session.reading())
         .ok_or_else(|| tl!("Select a message first").to_string())?;
-    let index = p.get("index").and_then(Value::as_u64).ok_or_else(|| "bad parameters: `index` (number) is required".to_string())?;
+    // (A whole number as the engine reads one, `12.0` too, as the question's binding reads it.)
+    let index = mailcraft_engine::p::u64(p, "index").ok_or_else(|| "bad parameters: `index` (number) is required".to_string())?;
     let index = usize::try_from(index).map_err(|_| tl!("The message has no such attachment").to_string())?;
     let m = app.session.mailbox.message(id).ok_or_else(|| tl!("The message isn't there any more").to_string())?;
     let a = m.attachments.get(index).ok_or_else(|| tl!("The message has no such attachment").to_string())?;
-    Ok((id, index, a.name.clone()))
+    match mailcraft_engine::cmd::mail::attached::inner_param(p).map_err(|e| e.to_string())? {
+        // Judged, named and opened as the file it is, not as the message around it.
+        Some(inner) => app.session.attached_file(id, index, inner).map(|(name, _)| (id, index, Some(inner), name)).map_err(|e| e.to_string()),
+        None => Ok((id, index, None, a.name.clone())),
+    }
+}
+
+/// The parameter that says which attachment an action was chosen from, when a question or a file
+/// dialog comes between: Open and Open With…, Save As, and Save All Files in This Message. Taken
+/// out again before the command runs: the engine never sees it.
+pub(crate) const ASKED: &str = "attachmentAsked";
+
+/// What `params` name now: the attachment's name and the digest of its bytes, and the number of
+/// the file inside it when it is an attached message and they name one (`inner`, #3026).
+fn chosen(app: &MailApp, params: &Value) -> Option<Value> {
+    // Read as the engine and the command read them (`12.0` is 12), so that what is bound is what
+    // the command acts on (benandez on #3078).
+    let id = mailcraft_engine::p::message_strict(params).ok()?.or(app.session.reading())?;
+    let index = usize::try_from(mailcraft_engine::p::u64(params, "index")?).ok()?;
+    let inner = mailcraft_engine::cmd::mail::attached::inner_param(params).ok()?;
+    let attachment = app.session.mailbox.message(id)?.attachments.get(index)?;
+    Some(json!([attachment_identity(attachment), inner]))
+}
+
+/// `params` with what they were chosen from, when they name an attachment.
+pub(crate) fn bind(app: &MailApp, params: &Value) -> Value {
+    let mut bound = params.clone();
+    if let (Some(asked), Some(o)) = (chosen(app, params), bound.as_object_mut()) {
+        o.insert(ASKED.into(), asked);
+    }
+    bound
+}
+
+/// Whether what `params` were chosen from is still there, taking out what says so: an attachment
+/// removed or replaced meanwhile can put another file at its place, or another attached message
+/// whose files have the same numbers. Nothing to check when nothing was bound.
+pub(crate) fn still_asked(app: &MailApp, params: &mut Value) -> Result<(), String> {
+    let Some(asked) = params.as_object_mut().and_then(|o| o.remove(ASKED)) else { return Ok(()) };
+    if chosen(app, params) != Some(asked) {
+        return Err(tl!("Nothing was done: what you were asked about has changed since. Ask again.").into());
+    }
+    Ok(())
 }
 
 /// What the owner is asked before an Office file with macros, a web page, Markdown, or a key,
 /// certificate or signature is opened; `None`
 /// for everything else (it opens, or it is refused, without a question).
 pub(crate) fn question(app: &MailApp, p: &Value) -> Option<crate::dialogs::Question> {
-    let (message, index, name) = target(app, p).ok()?;
+    let (_, _, _, name) = target(app, p).ok()?;
     let (title, text, action) = warning(&name)?;
-    let asked = app.session.mailbox.message(message)?.attachments.get(index).map(draft_attachment_identity)?;
-    Some(crate::dialogs::Question::new(&title, text, &action, json!({"confirmed": true, "attachmentAsked": asked})))
-}
-
-/// Whether the yes in `p` was given for another file than the one `index` now names in `message`
-/// (one before it was removed while the question was open, and the files moved up).
-fn asked_about_another(app: &MailApp, p: &Value, message: Id, index: usize) -> bool {
-    let Some(asked) = p.get("attachmentAsked") else { return false };
-    let now = app.session.mailbox.message(message).and_then(|m| m.attachments.get(index)).map(draft_attachment_identity);
-    now.as_ref() != Some(asked)
+    Some(crate::dialogs::Question::new(&title, text, &action, json!({"confirmed": true, ASKED: chosen(app, p)?})))
 }
 
 fn warning(name: &str) -> Option<(String, String, String)> {
@@ -85,7 +119,7 @@ fn draft_target<'a>(app: &'a MailApp, p: &Value) -> Result<&'a Attachment, Strin
 
 /// Bind the question to the name and bytes it asked about, even if the draft (or the message) is
 /// edited while the question is open. A stored attachment already has the digest of its bytes.
-fn draft_attachment_identity(attachment: &Attachment) -> Value {
+fn attachment_identity(attachment: &Attachment) -> Value {
     let digest = match attachment.kept.filter(|_| attachment.data.is_empty()) {
         Some(reference) => reference.sha256,
         None => Sha256::digest(attachment.data.as_slice()).into(),
@@ -96,12 +130,7 @@ fn draft_attachment_identity(attachment: &Attachment) -> Value {
 pub(crate) fn draft_question(app: &MailApp, p: &Value) -> Option<crate::dialogs::Question> {
     let attachment = draft_target(app, p).ok()?;
     let (title, text, action) = warning(&attachment.name)?;
-    Some(crate::dialogs::Question::new(
-        &title,
-        text,
-        &action,
-        json!({"confirmed": true, "draftAttachmentAsked": draft_attachment_identity(attachment)}),
-    ))
+    Some(crate::dialogs::Question::new(&title, text, &action, json!({"confirmed": true, "draftAttachmentAsked": attachment_identity(attachment)})))
 }
 
 /// What the owner is told when an attachment isn't opened on Linux or a BSD because neither
@@ -130,14 +159,18 @@ pub(crate) fn ui_command(app: &mut MailApp, id: &str, p: &Value) -> Option<Resul
 }
 
 fn open(app: &mut MailApp, p: &Value, with: bool) -> Result<Value, String> {
-    let (message, index, name) = target(app, p)?;
-    if asked_about_another(app, p, message, index) {
-        return Err(tl!("Nothing was done: what you were asked about has changed since. Ask again.").into());
-    }
+    let mut p = p.clone();
+    still_asked(app, &mut p)?;
+    let p = &p;
+    let (message, index, inner, name) = target(app, p)?;
     let file = checked_file(&name, p, false)?;
     // (Before the file is read: a system with no window to pick a program in opens nothing.)
     check_with(app, with)?;
-    let bytes = app.session.read_attachment(message, index).map_err(|e| e.to_string())?;
+    let bytes = match inner {
+        Some(inner) => app.session.attached_file(message, index, inner).map(|(_, bytes)| bytes),
+        None => app.session.read_attachment(message, index),
+    }
+    .map_err(|e| e.to_string())?;
     handoff(app, file, &bytes, false, with)
 }
 
@@ -206,7 +239,7 @@ pub(crate) fn picture_question(app: &MailApp, p: &Value) -> Option<crate::dialog
 fn open_draft(app: &mut MailApp, p: &Value) -> Result<Value, String> {
     let attachment = draft_target(app, p)?;
     let file = checked_file(&attachment.name, p, true)?;
-    if p.get("draftAttachmentAsked").is_some_and(|asked| *asked != draft_attachment_identity(attachment)) {
+    if p.get("draftAttachmentAsked").is_some_and(|asked| *asked != attachment_identity(attachment)) {
         return Err(tl!("Nothing was done: what you were asked about has changed since. Ask again.").into());
     }
     let read = app.session.attachment_reader(attachment).map_err(|e| e.to_string())?;

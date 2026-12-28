@@ -80,9 +80,22 @@ provider's address, to check the name against.
 **File › Info › Account Settings** shows every value the sign-in uses and lets you change them.
 For a Microsoft or Google account it shows their built-in values; only the application ID (and
 Microsoft's tenant) can change there, and **Use your own identity provider instead…** turns the
-account into one with its own provider, after a question, starting from the values it had. It is
-offered once the incoming and outgoing servers are your own: a sign-in from your own provider is
-never sent to Microsoft's or Google's mail servers, so an account that names them is refused.
+account into one with its own provider, after a question, keeping its application ID but none of
+its addresses or scopes: enter your provider's. It is offered once the incoming and outgoing
+servers are your own: a sign-in from your own provider is never sent to Microsoft's or Google's
+mail servers, so an account that names them is refused.
+
+Your own provider is never Microsoft's, Google's, Yahoo's or AOL's: an issuer, sign-in, token or
+revocation address they are known to sign people in at is refused, in the window and from a command,
+so that their sign-in doesn't go to other mail servers. A mailbox file's account with one is kept,
+but doesn't sign in. An identity provider of your own that such a company hosts (Entra External ID
+or Azure AD B2C, a server on Google's cloud) can still be used. A mail server of your own that takes
+tokens straight from your company's Microsoft Entra ID or from Google can't be set up this way: it
+needs a password or another identity provider. Another provider's addresses can be entered in
+Account Settings. To use a password instead, remove the account and add it again, after sending or
+copying anything kept only on this computer: removing an account also removes the drafts written in
+MailCraft that are only here. MailCraft's access can also be removed on that company's own account
+page.
 
 The sign-in is remembered (when File › Options says to remember sign-ins) under a name that holds
 the provider, its token and revocation addresses, the client id and both mail servers: changing any of them, from
@@ -165,6 +178,11 @@ them on the submission port too: nothing else to set.
 - **"the sign-in came back from another identity provider than the one asked"**: the page that
   sent you back named an issuer other than the one in the settings. Check the issuer address, and
   what opened the page.
+- **"the … address is Microsoft's"** (or Google's, Yahoo's, AOL's): that company's sign-in can't
+  be your own identity provider. A mailbox on Microsoft's worldwide service uses the built-in
+  Microsoft sign-in (not the government or China clouds); a Google mailbox the built-in Google
+  sign-in or an app password; a Yahoo or AOL mailbox an app password. A mail server of your own
+  needs a password or another identity provider.
 - **The browser says the redirect address isn't allowed**: register `http://127.0.0.1` with any
   port, or set the same fixed port in both places.
 - **"the server offers no way to sign in with an access token"**: the mail server offers neither

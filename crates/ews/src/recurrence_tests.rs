@@ -139,7 +139,14 @@ fn a_rule_the_schema_cant_say_as_it_is_is_refused() {
         // first week, one from Monday not.
         rule(Freq::Weekly, 2, &[Weekday::Sun], None),
     ];
-    for rule in refused {
+    let counted_otherwise = [
+        // Every other week on Monday and Sunday, in weeks from Sunday: what comes back is read as
+        // weeks from Monday.
+        Recurrence { week_start: Weekday::Sun, ..rule(Freq::Weekly, 2, &[Weekday::Sun, Weekday::Mon], None) },
+        // From a Monday, which counts, every Tuesday: the server leaves the Monday out.
+        Recurrence { start_counts: true, ..rule(Freq::Weekly, 1, &[Weekday::Tue], None) },
+    ];
+    for rule in refused.into_iter().chain(counted_otherwise) {
         assert!(recurrence_element(&rule, Some(monday)).is_none(), "{rule:?}");
         assert!(!repeat_kept(&rule, Some(monday)), "{rule:?}");
         let event = RemoteEvent { recurrence: Some(rule.clone()), series_day: Some(monday), ..RemoteEvent::default() };
@@ -149,6 +156,21 @@ fn a_rule_the_schema_cant_say_as_it_is_is_refused() {
             ..Default::default()
         };
         assert!(update_event(&fields, "e-1", "k-1", false, "").is_none(), "{rule:?}");
+    }
+}
+
+/// A server has the 31st on the last day of a short month, as a series made here does. One that
+/// passes over those months, as a calendar document may, isn't sent as that.
+#[test]
+fn a_series_that_passes_over_short_months_is_refused() {
+    let day = |year: i32, month: u8, day: u8| Date { year, month, day };
+    for (freq, first) in [(Freq::Monthly, day(2027, 1, 31)), (Freq::Monthly, day(2027, 1, 29)), (Freq::Yearly, day(2024, 2, 29))] {
+        let own = rule(freq, 1, &[], None);
+        assert!(recurrence_element(&own, Some(first)).is_some(), "{first:?}");
+        let over = Recurrence { skip_short_months: true, ..own };
+        assert!(recurrence_element(&over, Some(first)).is_none() && !repeat_kept(&over, Some(first)), "{first:?}");
+        // On a day that every month has, there is nothing to pass over.
+        assert!(recurrence_element(&over, Some(day(2027, 1, 28))).is_some());
     }
 }
 

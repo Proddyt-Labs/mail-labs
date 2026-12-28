@@ -1,0 +1,1 @@
+- An account whose mail server has a certificate from Let's Encrypt or Google (Fastmail and Gmail among them) can be added and brings its mail. MailCraft refused such servers with "invalid peer certificate: Revoked", though nothing was wrong with them ([#3371](https://github.com/UCSLabs/mailcraft/pull/3371)).

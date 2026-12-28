@@ -15,8 +15,8 @@ use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 use super::*;
-use crate::cert::CertificateFault;
 use crate::cert::cert_tests::make;
+use crate::cert::{CertificateFault, CertificateProblem};
 use crate::fake::FakeHttp;
 use crate::tls_test_support::{Authority, trusting};
 
@@ -90,7 +90,8 @@ fn self_signed(names: &[&str], from: i32, to: i32) -> (Arc<ServerConfig>, Vec<u8
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.not_before = rcgen::date_time_ymd(from, 1, 1);
     params.not_after = rcgen::date_time_ymd(to, 1, 1);
-    let key = KeyPair::generate().unwrap();
+    // P-256 named: rcgen 0.14.12 made P-384 the default, and the binding test expects SHA-256.
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     let der = cert.der().to_vec();
     let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -236,7 +237,6 @@ fn what_is_not_a_tls_server_is_a_connection_failure_not_a_certificate_question()
     let plain = FakeHttp::answering(b"HTTP/1.1 200 OK\r\n\r\n".to_vec());
     let error = get(&format!("https://localhost:{}/x", plain.port), "").unwrap_err();
     assert!(matches!(error, NetError::Tls { .. } | NetError::Connect { .. } | NetError::Proto(_)), "{error:?}");
-    assert!(certificate_problem(&error).is_none());
 }
 
 #[test]
@@ -381,7 +381,7 @@ fn a_calendar_server_s_certificate_is_pinned_before_anything_is_sent() {
     // Not trusted, and not chosen: the handshake stops at the certificate and nothing, the
     // password included, has gone.
     let error = Connection::open(&server.url(), "").unwrap_err();
-    assert!(matches!(certificate_problem(&error), Some(CertificateProblem::NotTrusted(_))), "{error:?}");
+    assert!(matches!(&error, NetError::Certificate(problem) if matches!(**problem, CertificateProblem::NotTrusted(_))), "{error:?}");
     assert_eq!(server.asked(), 0);
     // Chosen: the request goes as written, with the method of a calendar server.
     let mut connection = Connection::open(&server.url(), &cert::fingerprint(&der)).unwrap();
@@ -392,7 +392,7 @@ fn a_calendar_server_s_certificate_is_pinned_before_anything_is_sent() {
     let (other, _) = self_signed(&["localhost"], year() - 1, year() + 1);
     let elsewhere = Server::start(other);
     let error = Connection::open(&elsewhere.url(), &cert::fingerprint(&der)).unwrap_err();
-    assert!(matches!(certificate_problem(&error), Some(CertificateProblem::Changed(_))), "{error:?}");
+    assert!(matches!(&error, NetError::Certificate(problem) if matches!(**problem, CertificateProblem::Changed(_))), "{error:?}");
     assert_eq!(elsewhere.asked(), 0);
 }
 

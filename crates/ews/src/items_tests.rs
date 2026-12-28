@@ -55,9 +55,15 @@ fn an_item_that_lacks_what_is_not_essential_is_read_with_nothing_said() {
     // A read-state change that doesn't say which state carries nothing to lose: passed over.
     let none = page("<t:ReadFlagChange><t:ItemId Id=\"ID1\" ChangeKey=\"CK\"/></t:ReadFlagChange>", 10).unwrap();
     assert!(none.read.is_empty() && none.messages.is_empty() && none.read_unsaid == 1);
-    // A kind of change this program doesn't know is passed over as well.
-    let unknown = page("<t:Frobnicate><t:ItemId Id=\"ID1\"/></t:Frobnicate>", 10).unwrap();
-    assert!(unknown.messages.is_empty() && unknown.removed.is_empty() && unknown.read.is_empty());
+    // A kind of change this program doesn't know is passed over as well, and so is one of another
+    // namespace.
+    for change in ["<t:Frobnicate><t:ItemId Id=\"ID1\"/></t:Frobnicate>", "<m:Create><t:Message><t:ItemId Id=\"ID1\"/></t:Message></m:Create>"] {
+        let unknown = page(change, 10).unwrap();
+        assert!(unknown.messages.is_empty() && unknown.removed.is_empty() && unknown.read.is_empty(), "{change}");
+        assert_eq!((unknown.reach, unknown.last), (Reach::Unread, true), "{change}");
+    }
+    // The page says what was passed over, for the check before a folder is deleted for good (#3189).
+    assert_eq!((got.reach, none.reach), (Reach::End, Reach::Unread));
 }
 
 #[test]
@@ -213,14 +219,6 @@ fn the_last_page_flag_of_a_folders_items_is_read_as_an_xs_boolean() {
     for flag in [Some("true"), Some("1"), Some(" 1 "), Some("TRUE"), None] {
         assert!(page_with(flag, "", 10).unwrap().last, "{flag:?}");
     }
-    // And whether an answer that brings something says the flag, for the check before a folder is
-    // deleted for good: a kind of change this program doesn't know is something too.
-    let one = format!("<t:Create>{}</t:Create>", bare("ID1"));
-    for (flag, changes, unsaid) in
-        [(None, one.as_str(), true), (None, "<t:Frobnicate/>", true), (None, "", false), (Some("1"), &one, false), (Some(""), &one, false)]
-    {
-        assert_eq!(page_with(flag, changes, 10).unwrap().unsaid, unsaid, "{flag:?}, {changes}");
-    }
 }
 
 /// The server `.0`, with the last-page flag of a folder's items written otherwise, as a server that
@@ -291,7 +289,8 @@ fn a_folder_whose_first_page_says_0_is_read_to_its_end() {
 
 /// An empty page that doesn't say it is the last, with the state it was asked from, is no answer that
 /// can be read on from: the next would be the same (#3141). One that brings something, has a new
-/// state, says it is the last or doesn't say is a page.
+/// state, says it is the last or doesn't say is a page. For the check before a folder is deleted for good
+/// more may follow one that doesn't say, unless it brings nothing and has the state it was asked from.
 #[test]
 fn an_empty_page_that_goes_nowhere_is_no_page() {
     let ask = |state: &str, flag: Option<&str>, changes: &str| {
@@ -307,7 +306,17 @@ fn an_empty_page_that_goes_nowhere_is_no_page() {
         }
         assert!(!ask("S-OLD", Some(flag), &one).unwrap().last, "{flag:?}");
     }
-    assert!([Some("true"), Some("1"), None].iter().all(|flag| ask("S-OLD", *flag, "<m:Changes/>").unwrap().last));
+    for empty in ["", "<m:Changes/>"] {
+        for (state, flag, reach) in
+            [("S-OLD", None, Reach::Still), ("S-NEW", None, Reach::More), ("S-OLD", Some("true"), Reach::End), ("S-NEW", Some("1"), Reach::End)]
+        {
+            let page = ask(state, flag, empty).unwrap();
+            assert_eq!((page.last, page.reach), (true, reach), "{state}, {flag:?}, {empty}");
+        }
+    }
+    for (flag, reach) in [(None, Reach::More), (Some("1"), Reach::End), (Some("0"), Reach::More)] {
+        assert!(["S-OLD", "S-NEW"].iter().all(|state| ask(state, flag, &one).unwrap().reach == reach), "{flag:?}");
+    }
 }
 
 /// A server that says `0` on every page isn't read for ever (#3141). Once an empty page has the state

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Tries the built Windows programs with planted libraries (DASA-1.5.2): a copy of the program in a
 # folder of its own, and beside it a library under every name packaging/windows/mailcraft.manifest
 # lists and every name the program is seen to load, each of which writes its name down when it is

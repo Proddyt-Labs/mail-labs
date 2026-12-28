@@ -170,3 +170,29 @@ fn a_favorite_is_moved_before_one_past_the_cap() {
     assert_eq!(place(&s, first) + 1, place(&s, last));
     assert!(place(&s, ids[1_000]) < place(&s, first));
 }
+
+/// #3173: `folder.move` with `before` takes a subfolder out to the top level, into the gap it was
+/// let go in, as one step Undo takes back; a `before` of another level is refused and nothing moves.
+#[test]
+fn a_subfolder_moves_out_into_a_place_among_the_top_level() {
+    let (mut s, account, [projects, clients, notes]) = session();
+    let inner = s.run("folder.new", &json!({"name": "Inner", "parent": projects})).unwrap()["id"].as_u64().unwrap();
+    let refused = run(&mut s, "folder.move", json!({"id": inner, "parent": null, "before": inner}));
+    assert!(refused.is_err());
+    let refused = run(&mut s, "folder.move", json!({"id": inner, "parent": projects, "before": clients}));
+    assert!(refused.is_err(), "Clients isn't under Projects");
+    assert_eq!(s.mailbox.folder(inner).unwrap().parent, Some(projects));
+    run(&mut s, "folder.move", json!({"id": inner, "parent": null, "before": notes})).unwrap();
+    assert_eq!(s.mailbox.folder(inner).unwrap().parent, None);
+    assert_eq!(top_custom(&mut s, account), [clients, inner, notes, projects]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.mailbox.folder(inner).unwrap().parent, Some(projects));
+    assert_eq!(top_custom(&mut s, account), [clients, notes, projects]);
+    // Null: last, whatever its name.
+    run(&mut s, "folder.move", json!({"id": inner, "parent": null, "before": null})).unwrap();
+    assert_eq!(top_custom(&mut s, account), [clients, notes, projects, inner]);
+    s.run("edit.undo", &json!({})).unwrap();
+    // Without `before`, as before: where its name sorts.
+    run(&mut s, "folder.move", json!({"id": inner, "parent": null})).unwrap();
+    assert_eq!(s.mailbox.folder(inner).unwrap().parent, None);
+}

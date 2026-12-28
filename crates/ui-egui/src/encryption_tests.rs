@@ -321,15 +321,7 @@ fn the_stop_says_how_many_conflicts_and_keys_it_doesnt_name() {
         compose,
         shown,
     })));
-    let mut h =
-        egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 2000.0)).build_ui_state(
-            |ui, app: &mut MailApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = crate::testing::TestWindow::new(1280.0, 2000.0).show(app);
     h.run_steps(4);
     assert!(h.query_by_label("+1 more recipient").is_some(), "the thirteenth address is counted");
     assert_eq!(h.query_all_by_label("+2 more keys").count(), 12, "the keys past twelve are counted, for each address named");

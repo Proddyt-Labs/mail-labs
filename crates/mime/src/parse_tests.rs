@@ -537,3 +537,39 @@ fn a_results_line_left_out_after_a_kept_one_ends_the_run() {
     assert_eq!(m.headers.len(), 2);
     assert!(m.results_end_dropped);
 }
+
+/// A message with `n` small files, `part-0.txt` on.
+fn with_files(n: usize) -> Vec<u8> {
+    let mut m = b"Content-Type: multipart/mixed; boundary=w\r\n\r\n".to_vec();
+    for i in 0..n {
+        m.extend_from_slice(format!("--w\r\nContent-Type: text/plain; name=part-{i}.txt\r\nContent-Disposition: attachment\r\n\r\nx\r\n").as_bytes());
+    }
+    m.extend_from_slice(b"--w--\r\n");
+    m
+}
+
+/// #3139: a message past the parts the reader takes says so, as one with its header cut does.
+#[test]
+fn a_message_past_the_part_limit_says_its_parts_were_cut() {
+    // 1 part is the multipart itself: room for MAX_PARTS - 1 files, exactly.
+    let whole = parse(&with_files(MAX_PARTS - 1));
+    assert_eq!((whole.attachments.len(), whole.parts_cut), (MAX_PARTS - 1, false), "every part was read");
+    let cut = parse(&with_files(MAX_PARTS));
+    assert_eq!((cut.attachments.len(), cut.parts_cut), (MAX_PARTS - 1, true), "one left out");
+    assert!(parse(&with_files(1200)).parts_cut);
+    assert!(!parse(&with_files(3)).parts_cut);
+}
+
+#[test]
+fn a_multipart_nested_past_the_depth_limit_says_its_parts_were_cut() {
+    let nested = |levels: usize| {
+        let mut m = Vec::new();
+        for i in 0..levels {
+            m.extend_from_slice(format!("Content-Type: multipart/mixed; boundary=b{i}\r\n\r\n--b{i}\r\n").as_bytes());
+        }
+        m.extend_from_slice(b"Content-Type: text/plain\r\n\r\ndeep text\r\n");
+        m
+    };
+    assert!(parse(&nested(200)).parts_cut);
+    assert!(!parse(&nested(3)).parts_cut);
+}

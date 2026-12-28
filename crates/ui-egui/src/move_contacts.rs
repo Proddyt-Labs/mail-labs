@@ -77,7 +77,11 @@ impl MoveContacts {
         }
         let mailbox = &app.session.mailbox;
         let n = self.ids.len() as u64;
-        let name = if n == 1 { self.ids.first().and_then(|id| mailbox.contact(*id)).map(|c| c.name()).unwrap_or_default() } else { String::new() };
+        let name = if n == 1 {
+            self.ids.first().and_then(|id| mailbox.contact(*id)).map(crate::people_view::shown_name).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let lead = if n == 1 {
             crate::i18n::fmt(tl!("Move \"{name}\" to:"), &[("name", &name)])
         } else {
@@ -134,7 +138,7 @@ impl MoveContacts {
     /// "<name> is already in <folder>": Open that one, or Move anyway.
     fn ask(&mut self, app: &mut MailApp, ui: &mut Ui, there: Id, folder: Id) -> bool {
         let mailbox = &app.session.mailbox;
-        let name = mailbox.contact(there).map(|c| c.name()).unwrap_or_default();
+        let name = mailbox.contact(there).map(crate::people_view::shown_name).unwrap_or_default();
         let place = targets(mailbox).into_iter().find(|(id, _)| *id == folder).map(|(_, label)| label).unwrap_or_default();
         ui.label(crate::i18n::fmt(tl!("{name} is already in {folder}."), &[("name", &name), ("folder", &place)]));
         let (mut open, mut anyway) = (false, false);

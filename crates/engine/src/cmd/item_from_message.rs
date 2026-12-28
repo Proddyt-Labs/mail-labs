@@ -95,7 +95,8 @@ fn minute(at: DateTime) -> String {
 /// its HTML, as a reply quotes it (else its plain text, when that is what the pane showed), lines
 /// ended by `\n`, without control characters (but the line break and the tab)
 /// or the characters that turn text around or show nothing (as names lose them), trimmed, at most [`MAX_TEXT`]
-/// characters.
+/// characters. Nothing for a text that can't be read here: what the message says in its place isn't
+/// its text (#3277).
 pub fn text_of(s: &Session, m: &Message) -> String {
     match super::compose::as_shown(s, m, crate::ReadIn::Pane) {
         (Some(html), envs) => {
@@ -104,6 +105,7 @@ pub fn text_of(s: &Session, m: &Message) -> String {
             let shown = mailcraft_html::quotable_in(html, &envs);
             clean_text(&mailcraft_html::quote_to_text(&shown), MAX_TEXT)
         }
+        (None, _) if crate::says_unavailable(m) => String::new(),
         (None, _) => clean_text(&m.body.text, MAX_TEXT),
     }
 }

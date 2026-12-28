@@ -343,7 +343,7 @@ impl Session {
     }
 
     /// The accounts the background may fetch from at `now`, in order: those whose batches haven't
-    /// stopped lately.
+    /// stopped lately. (Whether one may sign in the host asks as it takes the password, [`super::SignInFor`].)
     pub fn fetch_background_accounts(&self, fetched: impl Fn(AccountKind) -> bool, now: f64) -> Vec<Id> {
         self.fetch_accounts(fetched).into_iter().filter(|a| !self.driver.fetch.account_waits(*a, now)).collect()
     }

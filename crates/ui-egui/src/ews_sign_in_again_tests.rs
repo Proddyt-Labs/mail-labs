@@ -283,3 +283,25 @@ fn the_owners_password_typed_after_its_archive_was_turned_down_reads_the_archive
     assert!(a.syncing(), "the archive is read again");
     assert_eq!(*sent.lock().unwrap(), vec![TYPED.to_string(), AGAIN.to_string(), AGAIN.to_string()]);
 }
+
+/// A mail server's no that may be about the password (#2804): the same link, with what the server said.
+#[test]
+fn the_status_bar_offers_to_sign_in_again_to_a_mail_server_that_gave_no_reason() {
+    let (mut a, _, _, _) = app();
+    let imap =
+        a.execute("account.add", json!({"email": "bo@imap.example", "incoming": {"host": "imap.example.org"}})).unwrap()["id"].as_u64().unwrap();
+    let no = |ask| mailcraft_model::sync::SignInNo { said: "LOGIN failed.".into(), ask };
+    a.session.note_sign_in_no(imap, false, &no(false));
+    let mut h = window(a);
+    assert!(h.state().hit.rect("signInAgain", imap).is_none(), "the server named another reason");
+    h.state_mut().session.note_sign_in_no(imap, false, &no(true));
+    h.run_steps(2);
+    let link = h.state().hit.rect("signInAgain", imap).expect("Sign In Again in the status bar");
+    assert!(h.state().dialog.is_none());
+    click_at(&mut h, link.center());
+    assert!(asks_for(h.state(), imap) && says(&h, "LOGIN failed."), "{:?}", dialog(h.state()));
+    h.state_mut().dialog = None;
+    h.state_mut().session.end_sign_in_wait(imap, false);
+    h.run_steps(2);
+    assert!(h.state().hit.rect("signInAgain", imap).is_none());
+}

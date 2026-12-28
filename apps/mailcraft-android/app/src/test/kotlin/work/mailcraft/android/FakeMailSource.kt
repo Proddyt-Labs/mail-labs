@@ -68,6 +68,15 @@ internal class FakeMailSource(var rows: List<InboxRow> = emptyList()) : MailSour
         return memberLists[id].orEmpty()
     }
 
+    /** The messages that are in Deleted Items. */
+    var binned: Set<ULong> = emptySet()
+
+    override suspend fun delete(ids: List<ULong>, agreed: Int): Int? {
+        val going = ids.count { it in binned }
+        if (going > agreed) return going
+        return if (run("mail.delete", jsonText(mapOf("ids" to ids)))) 0 else null
+    }
+
     override suspend fun categories() = listOf(CategoryItem("Green category", 0x2E8B57))
 
     override suspend fun offline() = isOffline

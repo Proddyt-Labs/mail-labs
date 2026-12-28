@@ -346,14 +346,16 @@ impl State {
     }
 
     fn state_text(&self, parts: &[&str]) -> String {
-        format!("S{}|{}", self.epoch, parts.join("|"))
+        // (One request more each time: no two states are the same text.)
+        let serial = if self.fresh_states { format!("|#{}", self.requests.len()) } else { String::new() };
+        format!("S{}|{}{serial}", self.epoch, parts.join("|"))
     }
 
     /// The parts of a sync state this server gave and still knows; none otherwise.
     fn state_parts<'s>(&self, text: &'s str) -> Option<Vec<&'s str>> {
         let rest = text.strip_prefix('S')?;
         let (epoch, rest) = rest.split_once('|')?;
-        (epoch.parse::<u32>().ok()? == self.epoch).then(|| rest.split('|').collect())
+        (epoch.parse::<u32>().ok()? == self.epoch).then(|| rest.split('|').filter(|part| !part.starts_with('#')).collect())
     }
 }
 

@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"all"?: bool (true: every subscribed calendar, due or not)} — what a host is to look at: {"requests": [{"calendar", "host", "etag", "lastModified"}]}, one per subscribed calendar that is due. The addresses are not here: the window holds them"#),
         CommandSpec::new("sync.applySubscription", "Apply Subscribed Calendar", "Send / Receive", apply)
             .pure()
-            .params(r#"{"calendar": number, "outcome": {"kind": "changed", "text": string (the .ics file, at most 8 MB), "etag"?: string, "lastModified"?: string} | {"kind": "notModified"} | {"kind": "failed", "failure": string (a code: address, notPublic, redirects, status:404, tooLarge, timedOut, packed, network)}} — what a look at the web brought, as a host did it (`mailcraft-net`'s `subscription::fetch`). A file replaces the calendar's events (at most 20,000 each, 100,000 in all: the rest are left out and File › Info says so); anything else leaves them as they were. Answers {"calendar", "changed": bool, "events": number, "added", "updated", "removed", "capped": bool, "failure": string | null}"#),
+            .params(r#"{"calendar": number, "outcome": {"kind": "changed", "text": string (the .ics file, at most 8 MB), "etag"?: string, "lastModified"?: string} | {"kind": "notModified"} | {"kind": "failed", "failure": string (a code: address, notPublic, redirects, status:404, tooLarge, timedOut, packed, network)}} — what a look at the web brought, as a host did it (`mailcraft-net`'s `subscription::fetch`). A file replaces the calendar's events (at most 20,000 each, 100,000 in all: the rest are left out and File › Info says so); anything else leaves them as they were. Answers {"calendar", "changed": bool, "events": number, "added", "updated", "removed", "capped": bool, "failure": string | null, "messages"?: [string] (events of a new file that aren't on all their days, said once of each)}"#),
     ]
 }
 
@@ -197,7 +197,11 @@ fn request(s: &mut Session, v: &Value) -> CmdResult {
         .filter_map(|c| c.subscription.as_ref().map(|sub| (c.id, sub)))
         .filter(|(_, sub)| all || sub.due(now))
         .take(MAX_SUBSCRIBED)
-        .map(|(id, sub)| SubscriptionAsk { calendar: id, host: sub.host.clone(), etag: sub.etag.clone(), last_modified: sub.last_modified.clone() })
+        .map(|(id, sub)| {
+            // (What an earlier version of the reader made of the file is read again, changed or not.)
+            let marks = if sub.reader < mailcraft_ical::READER { Default::default() } else { (sub.etag.clone(), sub.last_modified.clone()) };
+            SubscriptionAsk { calendar: id, host: sub.host.clone(), etag: marks.0, last_modified: marks.1 }
+        })
         .collect();
     Ok(json!({"requests": requests}))
 }
@@ -340,6 +344,8 @@ fn replace(s: &mut Session, id: Id, text: &str, etag: &str, last_modified: &str,
         s.mailbox.events.values().filter(|e| e.calendar != id && s.mailbox.calendar(e.calendar).is_some_and(Calendar::is_subscribed)).count();
     let room = MAX_EVENTS.min(MAX_EVENTS_TOTAL.saturating_sub(others));
     capped |= file.events.len() > room;
+    // (Not said again of an event that is as it was.)
+    let mut short = super::repeats::Short::default();
     let mut keyed: Vec<(String, Event)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for event in file.events.into_iter().take(room) {
@@ -364,7 +370,11 @@ fn replace(s: &mut Session, id: Id, text: &str, etag: &str, last_modified: &str,
     }
     let (mut added, mut updated) = (0usize, 0usize);
     for (key, mut event) in keyed.iter().cloned() {
-        match have.remove(&key) {
+        let old = have.remove(&key);
+        if !old.and_then(|old| s.mailbox.event(old)).is_some_and(|old| super::repeats::known(old, &event)) {
+            short.add(&event);
+        }
+        match old {
             Some(old) => {
                 event.id = old;
                 if s.mailbox.event(old) != Some(&event) {
@@ -398,12 +408,13 @@ fn replace(s: &mut Session, id: Id, text: &str, etag: &str, last_modified: &str,
         if let Some(subscription) = calendar.subscription.as_mut() {
             subscription.etag = subscription::clean_validator(etag);
             subscription.last_modified = subscription::clean_validator(last_modified);
+            subscription.reader = mailcraft_ical::READER;
             (subscription.checked, subscription.failure, subscription.asked) = (now, String::new(), false);
             (subscription.events, subscription.capped) = (kept, capped);
         }
     }
     Ok(
-        json!({"calendar": id, "changed": true, "events": kept, "added": added, "updated": updated, "removed": removed, "capped": capped, "failure": null}),
+        json!({"calendar": id, "changed": true, "events": kept, "added": added, "updated": updated, "removed": removed, "capped": capped, "failure": null, "messages": short.lines()}),
     )
 }
 

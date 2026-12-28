@@ -30,6 +30,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::mpsc::Receiver;
 
+use mailcraft_engine::sync_driver::SignInFor;
 use mailcraft_model::{DavAsk, DavDownload, DavProblem, Id};
 use serde_json::{Value, json};
 
@@ -284,8 +285,9 @@ impl MailApp {
         // A contact changed here goes up soon after, not at the next read.
         if self.dav.next > now + SOON {
             let held: Vec<Id> = self.dav.refused.keys().chain(self.dav.contacts.refused.keys()).copied().collect();
+            let waiting = self.dav_sign_in_waits();
             let failing = self.dav.contacts.trouble.iter().filter(|(_, (_, next))| now < *next).map(|(id, _)| *id);
-            if self.dav_contacts_due(&held.into_iter().chain(failing).collect::<Vec<Id>>()) {
+            if self.dav_contacts_due(&held.into_iter().chain(failing).chain(waiting).collect::<Vec<Id>>()) {
                 self.dav.next = now + SOON;
             }
         }
@@ -347,6 +349,15 @@ impl MailApp {
         }
         // (At least a second: what it waits for may be something else than the clock.)
         Some(std::time::Duration::from_secs_f64(((self.dav.next - now_ms()) / 1000.0).clamp(1.0, 60.0)))
+    }
+
+    /// The accounts whose calendars or contacts would go with the mail password while the mail server
+    /// says a no that may be to it, or hasn't been shown it yet: it isn't shown for them either (#2804).
+    pub(crate) fn dav_sign_in_waits(&self) -> Vec<Id> {
+        let accounts = self.session.mailbox.accounts.iter().filter(|a| a.dav.is_some()).map(|a| a.id);
+        accounts
+            .filter(|id| !self.session.may_sign_in(*id, SignInFor::Calendars) && self.dav_passwords_of(*id).values().any(|(_, mail)| *mail))
+            .collect()
     }
 
     /// Whether the account's calendars (or its `contacts`) wait out a back-off, and no password has
@@ -523,7 +534,7 @@ impl MailApp {
             self.dav.more.insert((account, contacts), was.unwrap_or(0).saturating_add(1));
         } else if let Some(runs) = was.filter(|_| wrote && matches!(problem, DavProblem::None | DavProblem::Limits)) {
             self.dav.more.insert((account, contacts), runs);
-        } else if !matches!(problem, DavProblem::None | DavProblem::Limits | DavProblem::Full | DavProblem::ServerErrors)
+        } else if !matches!(problem, DavProblem::None | DavProblem::Limits | DavProblem::CutShort | DavProblem::Full | DavProblem::ServerErrors)
             && if problem == DavProblem::WrongPassword { self.dav_shares_refusal(account, &refusing) } else { !self.dav_contacts_apart(account) }
         {
             self.dav.more.remove(&(account, !contacts));
@@ -553,7 +564,7 @@ impl MailApp {
             self.dav.trouble.remove(&account);
             self.dav.shown.remove(&account);
         } else {
-            if matches!(problem, DavProblem::Full | DavProblem::ServerErrors) {
+            if matches!(problem, DavProblem::CutShort | DavProblem::Full | DavProblem::ServerErrors) {
                 self.dav.trouble.remove(&account);
             } else {
                 let failing = self.dav.trouble.get(&account).map_or(0, |(n, _)| *n).saturating_add(1);
@@ -567,12 +578,7 @@ impl MailApp {
                 _ => self.dav.shown.insert(account, problem) != Some(problem),
             };
             if new {
-                let name = self
-                    .session
-                    .mailbox
-                    .account(account)
-                    .map(|a| if a.name.trim().is_empty() { a.email.trim().to_string() } else { a.name.trim().to_string() })
-                    .unwrap_or_default();
+                let name = self.session.mailbox.account(account).map(|a| a.shown_name(200)).unwrap_or_default();
                 let said = match problem {
                     DavProblem::WrongPassword | DavProblem::NeedsPassword | DavProblem::UnsupportedSignIn => {
                         Some(tl!("The calendar server of {account} wouldn't sign in. MailCraft will try again later, or when the password changes."))
@@ -586,6 +592,9 @@ impl MailApp {
                     DavProblem::ServerErrors => Some(tl!(
                         "The calendar server of {account} answered with errors, so some events may be out of date. MailCraft will try again later."
                     )),
+                    DavProblem::CutShort => {
+                        Some(tl!("The calendar server of {account} gives only part of a calendar at a time: some of its events are missing here."))
+                    }
                     DavProblem::Full => {
                         Some(tl!("MailCraft holds as much from the calendar server of {account} as it can: some calendars or events were left out."))
                     }

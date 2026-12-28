@@ -646,3 +646,22 @@ fn undo_of_a_draft_saved_over_a_sealed_one_seals_it_again() {
     let m = s.mailbox.message(id).unwrap();
     assert!(!m.body.text.contains("Mine") && m.parts_sealed && m.sealed_listing == LISTING);
 }
+
+/// #3139: an encrypted message with more parts inside than are read says so where it is shown, and
+/// nowhere else: not in the stored message, nor to an agent.
+#[test]
+fn an_opened_message_with_more_parts_than_are_read_says_so_in_memory_only() {
+    let mut entity = String::from("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n");
+    for i in 0..1100 {
+        entity.push_str(&format!("--m\r\nContent-Type: text/plain; name=p{i}.txt\r\nContent-Disposition: attachment\r\n\r\nx\r\n"));
+    }
+    entity.push_str("--m--\r\n");
+    let many = Plain { data: Zeroizing::new(entity.into_bytes()), ..inside() };
+    for (plain, cut) in [(inside(), false), (many, true)] {
+        let (mut s, _, id) = with_message(true, blob());
+        finish(&mut s, id, Ok(plain));
+        assert_eq!(s.decrypted_message(id).unwrap().parts_cut, cut);
+        assert!(!s.mailbox.message(id).unwrap().parts_cut);
+        assert!(s.run("mail.get", &json!({"id": id})).unwrap().get("partsCut").is_none());
+    }
+}

@@ -118,6 +118,10 @@ pub struct DavServer {
     /// kept don't). Not a setting.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub documents_by_etag: bool,
+    /// Which version of the reader of calendar documents read the events that are here
+    /// (`mailcraft_ical::READER`); 0 for one that didn't say. Not a setting.
+    #[serde(skip_serializing_if = "crate::sync::is_zero_u32")]
+    pub reader: u32,
     /// What a later version wrote here that this one doesn't know, kept as it was so that saving
     /// here doesn't lose it.
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]

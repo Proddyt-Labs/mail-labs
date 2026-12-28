@@ -35,11 +35,11 @@ fn eml(subject: &str) -> Vec<u8> {
 }
 
 fn message(uid: u32, flags: &str, subject: &str) -> FakeMessage {
-    FakeMessage { uid, flags: flags.into(), internal_date: " 1-Jul-2003 09:52:37 +0000".into(), body: eml(subject), claimed_size: None }
+    FakeMessage::new(uid, flags, eml(subject))
 }
 
 fn mailbox(raw: &str, flags: &str, uid_validity: u32, messages: Vec<FakeMessage>) -> FakeMailbox {
-    FakeMailbox { raw: raw.into(), flags: flags.into(), uid_validity, messages, refuse_open: false, next_uid: 0 }
+    FakeMailbox::new(raw, flags, uid_validity, messages)
 }
 
 /// A small account: an Inbox with a message on its way out, flagged and plainly named folders,
@@ -321,24 +321,27 @@ fn a_group_that_stalls_on_a_one_session_server_is_downloaded_one_by_one() {
 
 #[test]
 fn a_refused_replacement_sign_in_stops_group_download_retries() {
-    let imap = Fake::imap(batch_inbox());
-    imap.world().hang_up_on = Some("UID FETCH 1:11 (".into());
-    let ask = request(account(Some(&imap), None), local_folders());
-    let mut result = SyncResult::default();
-    sync_as(&ask, Limits::kept_whole(), Host::default(), &AtomicBool::new(false), &mut |piece| {
-        if piece.new_count() != 0 && result.new_count() == 0 {
-            // Refuse the replacement sign-in, then drop any further attempts.
-            imap.world().password_replies =
-                ["NO [AUTHENTICATIONFAILED] synthetic reconnect refusal", "DROP", "DROP", "DROP"].into_iter().map(str::to_owned).collect();
-        }
-        result.absorb(piece);
-    });
+    for refusal in ["NO [AUTHENTICATIONFAILED] synthetic reconnect refusal", "NO LOGIN failed."] {
+        let imap = Fake::imap(batch_inbox());
+        imap.world().hang_up_on = Some("UID FETCH 1:11 (".into());
+        let ask = request(account(Some(&imap), None), local_folders());
+        let mut result = SyncResult::default();
+        sync_as(&ask, Limits::kept_whole(), Host::default(), &AtomicBool::new(false), &mut |piece| {
+            if piece.new_count() != 0 && result.new_count() == 0 {
+                // Refuse the replacement sign-in, then drop any further attempts.
+                imap.world().password_replies = [refusal, "DROP", "DROP", "DROP"].into_iter().map(str::to_owned).collect();
+            }
+            result.absorb(piece);
+        });
 
-    assert_eq!(result.auth_refused, Some(true), "{:?}", result.errors);
-    assert_eq!(imap.world().connections, 2);
-    let inbox = delta(&result, "INBOX");
-    assert_eq!(uids(&inbox.new), [12]);
-    assert!(!inbox.complete);
+        // (The server took the password moments before: it is kept, and the next run finds out, #2804.)
+        assert_eq!(result.auth_refused, Some(false), "{:?}", result.errors);
+        assert_eq!(result.sign_in_unclear.as_ref().map(|no| no.ask), Some(false));
+        assert_eq!(imap.world().connections, 2);
+        let inbox = delta(&result, "INBOX");
+        assert_eq!(uids(&inbox.new), [12]);
+        assert!(!inbox.complete);
+    }
 }
 
 #[test]
@@ -886,11 +889,13 @@ fn the_outbox_is_sent_in_one_session() {
         result.errors,
         [
             "Couldn't send 'Refused one': the server said: nobody@example.org: 550 5.1.1 no such user. It is held in the Outbox.",
-            "Couldn't send \"To nobody\": the message has no recipients"
+            "Couldn't send 'To nobody': the message has no recipients. It is held in the Outbox."
         ]
     );
     // A recipient refused for good (550) refuses the message for good: it is held (#2347).
     assert_eq!(result.refused, [(502, "the server said: nobody@example.org: 550 5.1.1 no such user".to_string())]);
+    // One with nobody to go to is held before anything goes, carried apart from a 5xx (#1686).
+    assert_eq!(result.refused_unsent, [(503, "the message has no recipients".to_string())]);
     assert!(result.folders.is_empty());
     assert_eq!(result.summary(), result.errors[0]);
 
@@ -942,6 +947,58 @@ fn a_message_refused_for_good_is_held_and_one_refused_for_now_is_not() {
     // Taken: sent.
     smtp.world().after_data.clear();
     assert_eq!(sync(&request).sent, [9, 10]);
+}
+
+/// #1686: a recipient that isn't an address, on any line, holds the message with why before
+/// anything of it goes, and the rest still go. A Bcc recipient's message of their own never goes
+/// to the others first.
+#[test]
+fn a_recipient_that_is_no_address_holds_the_message_before_anything_goes() {
+    let smtp = Fake::smtp(smtp_world());
+    let mut request = request(account(None, Some(&smtp)), local_folders());
+    let bad = |id, to: &str, bcc: &str| Message {
+        id,
+        to: vec![Address::new("", to)],
+        bcc: vec![Address::new("", bcc)],
+        subject: "Me".into(),
+        ..Default::default()
+    };
+    // Its Bcc recipients get a message of their own, the first of whom is fine.
+    let mut blind = bad(12, "bob@example.org", "carol@example.org");
+    blind.bcc.push(Address::new("", "bob"));
+    blind.blind_copies = ["carol@example.org", "bob"]
+        .iter()
+        .map(|a| mailcraft_model::encrypting::BlindCopy { address: (*a).into(), original: Default::default() })
+        .collect();
+    request.outbox = vec![bad(10, "bob@example.org", "me@exämple.org"), bad(11, "bob", ""), blind, hello()];
+    let result = sync(&request);
+    assert_eq!(result.sent, [9]);
+    let why = |a: &str| format!("\"{a}\" isn't an address mail can be sent to");
+    // Held before anything went: carried on refused_unsent, apart from a 5xx (#1686).
+    assert!(result.refused.is_empty(), "{result:?}");
+    assert_eq!(result.refused_unsent, [(10, why("me@exämple.org")), (11, why("bob")), (12, why("bob"))]);
+    assert!(result.blind_sent.is_empty() && result.unsure.is_empty(), "{result:?}");
+    assert_eq!(result.errors[1], format!("Couldn't send 'Me': {}. It is held in the Outbox.", why("bob")));
+    assert_eq!(smtp.world().delivered.len(), 1);
+}
+
+/// #1686: an account without an address to send from is the account's to put right: nothing is
+/// held, and the message goes once it has one.
+#[test]
+fn an_account_without_a_usable_address_holds_nothing() {
+    let smtp = Fake::smtp(smtp_world());
+    let mut asked = request(Account { email: "ada".into(), ..account(None, Some(&smtp)) }, local_folders());
+    asked.outbox = vec![hello()];
+    let result = sync(&asked);
+    assert!(result.refused.is_empty() && result.sent.is_empty(), "{result:?}");
+    assert!(result.errors[0].contains("send from"), "{:?}", result.errors);
+    // A recipient that is no address is the message's own trouble, whatever the account's is.
+    let bad = Message { id: 10, to: vec![Address::new("", "bob")], ..Default::default() };
+    let both = sync(&SyncRequest { outbox: vec![bad], ..asked.clone() });
+    assert!(both.refused.is_empty(), "{both:?}");
+    assert_eq!(both.refused_unsent, [(10, "\"bob\" isn't an address mail can be sent to".to_string())]);
+    asked.account.email = "ada@example.org".into();
+    assert_eq!(sync(&asked).sent, [9]);
 }
 
 /// #2347: a refusal that is the account's to put right, not the message's, holds nothing: a relay
@@ -1558,7 +1615,7 @@ fn deleting(from: &str, uid: u32) -> RemoteOp {
 }
 
 fn moved(message: Id, from: &str, uid: u32, to_folder: Id, new_uid: u32, uid_validity: u32) -> Moved {
-    Moved { message, from: from.into(), uid, to_folder, new_uid, uid_validity, gone: false }
+    Moved { message, from: from.into(), uid, to_folder, new_uid, uid_validity, ..Default::default() }
 }
 
 fn deleted(from: &str, uid: u32) -> Deleted {
@@ -1821,13 +1878,43 @@ fn a_moved_message_comes_down_to_be_matched_when_the_server_does_not_say_where_i
 }
 
 #[test]
+fn a_copied_original_the_server_wont_delete_is_said_to_be_left() {
+    let imap = two_way(false, true);
+    imap.world().refuse = vec!["UID STORE".into()];
+    let folders = without(synced_folders(&imap), "INBOX", &[1]);
+    let result = sync(&pushing(&imap, &folders, vec![moving(901, "INBOX", 1, "Projects", PROJECTS)]));
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert_eq!(result.moved, [Moved { original_left: true, ..moved(901, "INBOX", 1, PROJECTS, 2, 31) }]);
+    assert_eq!((&result.originals_gone[..], &result.delete_refused[..]), (&[][..], &[deleted("INBOX", 1)][..]));
+
+    // The connection lost there is no refusal, and the next run is asked to delete it. That may be
+    // refused then; else it does, and the message was copied once.
+    imap.world().refuse.clear();
+    let imap = two_way(false, true);
+    imap.world().hang_up_on = Some("UID STORE".into());
+    let folders = without(synced_folders(&imap), "INBOX", &[1]);
+    let result = sync(&pushing(&imap, &folders, vec![moving(901, "INBOX", 1, "Projects", PROJECTS)]));
+    assert_eq!((result.moved.len(), result.originals_gone.len(), result.delete_refused.len()), (1, 0, 0));
+    imap.world().hang_up_on = None;
+    imap.world().refuse = vec!["UID STORE".into()];
+    let again = sync(&pushing(&imap, &applied(&folders, &result), vec![deleting("INBOX", 1)]));
+    assert_eq!((again.errors.len(), again.deleted, again.delete_refused), (1, vec![], vec![deleted("INBOX", 1)]));
+    imap.world().refuse.clear();
+    let again = sync(&pushing(&imap, &applied(&folders, &result), vec![deleting("INBOX", 1)]));
+    assert_eq!((again.errors.len(), again.deleted), (0, vec![deleted("INBOX", 1)]));
+    assert_eq!((sent(&imap, "UID COPY"), server_uids(&imap, "Projects")), (1, vec![1, 2]));
+    assert!(!server_uids(&imap, "INBOX").contains(&1));
+}
+
+#[test]
 fn without_move_a_message_is_copied_and_the_original_marked() {
     // Neither MOVE nor UIDPLUS: the original can only be marked as deleted.
     let imap = two_way(false, false);
     let folders = without(synced_folders(&imap), "INBOX", &[1]);
     let result = sync(&pushing(&imap, &folders, vec![moving(901, "INBOX", 1, "Projects", PROJECTS)]));
     assert_eq!(result.errors, Vec::<String>::new());
-    assert_eq!(result.moved, [moved(901, "INBOX", 1, PROJECTS, 0, 0)]);
+    assert_eq!(result.moved, [Moved { original_left: true, ..moved(901, "INBOX", 1, PROJECTS, 0, 0) }]);
+    assert_eq!(result.originals_gone, [deleted("INBOX", 1)]);
     assert_eq!(changes(&imap), ["UID COPY 1 \"Projects\"", "UID STORE 1 +FLAGS.SILENT (\\Deleted)"]);
     assert!(never_swept(&imap));
     let marked = |imap: &FakeImap| on_server(imap, "INBOX").iter().map(|(uid, flags)| (*uid, flags.contains("\\Deleted"))).collect::<Vec<_>>();
@@ -1848,7 +1935,9 @@ fn without_move_a_message_is_copied_and_the_original_marked() {
     let ops = vec![moving(901, "INBOX", 1, "Projects", PROJECTS), moving(902, "INBOX", 2, "Projects", PROJECTS)];
     let result = sync(&pushing(&imap, &folders, ops));
     assert_eq!(result.errors, Vec::<String>::new());
-    assert_eq!(result.moved, [moved(901, "INBOX", 1, PROJECTS, 2, 31), moved(902, "INBOX", 2, PROJECTS, 3, 31)]);
+    let copied = |message, uid, new_uid| Moved { original_left: true, ..moved(message, "INBOX", uid, PROJECTS, new_uid, 31) };
+    assert_eq!(result.moved, [copied(901, 1, 2), copied(902, 2, 3)]);
+    assert_eq!(result.originals_gone, [deleted("INBOX", 1), deleted("INBOX", 2)]);
     assert_eq!(changes(&imap), ["UID COPY 1:2 \"Projects\"", "UID STORE 1:2 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 1:2"]);
     assert!(never_swept(&imap));
     assert_eq!(on_server(&imap, "INBOX"), [(5, "\\Draft $Forwarded".into()), (6, "\\Deleted".into())]);
@@ -2397,7 +2486,7 @@ fn a_copy_of_what_was_sent_is_kept_on_the_server() {
         Message { id: 503, message_id: "later@example.org".into(), to: to(&["bob@example.org"]), subject: "Later".into(), ..Default::default() };
     let outbox = vec![lunch, Message { id: 502, subject: "To nobody".into(), ..Default::default() }, undated];
     let result = sync(&SyncRequest { outbox, ..request(account(Some(&imap), Some(&smtp)), folders.clone()) });
-    assert_eq!(result.errors, ["Couldn't send \"To nobody\": the message has no recipients"]);
+    assert_eq!(result.errors, ["Couldn't send 'To nobody': the message has no recipients. It is held in the Outbox."]);
     // What went out is filed, marked as read; what didn't, isn't.
     assert_eq!((result.sent.as_slice(), result.filed.as_slice()), (&[501, 503][..], &[501, 503][..]));
     assert_eq!(on_server(&imap, "Sent Items"), [(3, "\\Seen".into()), (4, "\\Seen".into()), (5, "\\Seen".into())]);
@@ -3084,7 +3173,9 @@ fn a_server_that_stops_answering_ends_the_run_with_an_error() {
         let started = Instant::now();
         let result = sync_within(&request(ada.clone(), local_folders()), patient_for(200));
         assert!(started.elapsed() < Duration::from_secs(5), "{silent_at}: {:?}", started.elapsed());
-        assert_eq!(result.errors, [format!("{said}: connection problem: the server took too long to answer")], "{silent_at}");
+        // (Once the password went out, it is the sign-in that failed, #2804.)
+        let kind = if silent_at == "LOGIN" { "sign-in failed" } else { "connection problem" };
+        assert_eq!(result.errors, [format!("{said}: {kind}: the server took too long to answer")], "{silent_at}");
         assert_eq!(result.new_count(), 0, "{silent_at}");
     }
     // While changes go up: what was done is said, the rest waits.
@@ -3656,3 +3747,54 @@ fn checking_an_account_uses_the_outgoing_servers_own_password() {
 
 #[path = "special_folders_tests.rs"]
 mod special_folders;
+
+#[path = "big_move_tests.rs"]
+mod big_move;
+
+/// Fourth review (#2426, #2804): a server that is still letting go of the old session cuts the
+/// replacement off at its sign-in, once. The run goes on over the next connection.
+#[test]
+fn r4_a_replacement_cut_off_at_its_sign_in_is_tried_again() {
+    let imap = Fake::imap(batch_inbox());
+    imap.world().hang_up_on = Some("UID FETCH 1:11 (".into());
+    let ask = request(account(Some(&imap), None), local_folders());
+    let mut result = SyncResult::default();
+    sync_as(&ask, Limits::kept_whole(), Host::default(), &AtomicBool::new(false), &mut |piece| {
+        if piece.new_count() != 0 && result.new_count() == 0 {
+            imap.world().password_replies = vec!["DROP".into()];
+        }
+        result.absorb(piece);
+    });
+    assert!(
+        delta(&result, "INBOX").complete,
+        "{} of 12 came, {} connections, wait {:?}, {:?}",
+        delta(&result, "INBOX").new.len(),
+        imap.world().connections,
+        result.sign_in_unclear,
+        result.errors
+    );
+}
+
+/// Fifth review: a server that cuts every replacement off at its sign-in is shown the password a few
+/// times and no more; one that refuses it, once.
+#[test]
+fn r5_a_replacement_that_never_gets_in_is_bounded() {
+    for (reply, most) in [("DROP", 4), ("NO [LIMIT] too many", 4), ("NO [AUTHENTICATIONFAILED] wrong", 1), ("NO LOGIN failed.", 1), ("BAD what", 1)] {
+        let imap = Fake::imap(batch_inbox());
+        imap.world().hang_up_on = Some("UID FETCH 1:11 (".into());
+        let ask = request(account(Some(&imap), None), local_folders());
+        let mut result = SyncResult::default();
+        let mut scripted = false;
+        sync_as(&ask, Limits::kept_whole(), Host::default(), &AtomicBool::new(false), &mut |piece| {
+            if piece.new_count() != 0 && !scripted {
+                scripted = true;
+                imap.world().password_replies = vec![reply.into(); 100];
+            }
+            result.absorb(piece);
+        });
+        let shown = 100 - imap.world().password_replies.len();
+        eprintln!("{reply}: shown {shown}, {:?} {:?}", result.sign_in_unclear, result.auth_refused);
+        assert!((1..=most).contains(&shown), "{reply}: {shown}");
+        assert_ne!(result.auth_refused, Some(true));
+    }
+}

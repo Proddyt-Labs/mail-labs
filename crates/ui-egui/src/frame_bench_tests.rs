@@ -235,15 +235,7 @@ fn frame_bench() {
     eprintln!("FRAME_BENCH the conversations, worked out for the window: {} in {:.1} ms", if built { "built" } else { "in step" }, ms(t.elapsed()));
     app.autosave = false;
     app.session.driver.set_auto_sync(false);
-    let mut harness =
-        egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut MailApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut harness = crate::testing::TestWindow::new(1600.0, 1000.0).show(app);
     let first = Instant::now();
     harness.run_steps(4);
     eprintln!("FRAME_BENCH first four frames: {:.0} ms", ms(first.elapsed()));

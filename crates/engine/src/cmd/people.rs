@@ -440,11 +440,10 @@ pub fn sorted_of(s: &Session, query: &str, account: AccountChoice) -> Vec<Id> {
     let mut v: Vec<&Contact> =
         s.mailbox.contacts.values().map(|c| c.as_ref()).filter(|c| account.shows(&c.origin)).filter(|c| c.matches(query)).collect();
     let by_name = |a: &Contact, b: &Contact| a.file_as().to_lowercase().cmp(&b.file_as().to_lowercase()).then(a.id.cmp(&b.id));
-    // By first name: by the name as the row shows it ("Aisha Rahman", or a display name), #1702.
-    let by_first = |a: &Contact, b: &Contact| a.name().to_lowercase().cmp(&b.name().to_lowercase()).then(a.id.cmp(&b.id));
     match s.view.people_sort {
         PeopleSort::Name => v.sort_by(|a, b| b.favorite.cmp(&a.favorite).then_with(|| by_name(a, b))),
-        PeopleSort::FirstName => v.sort_by(|a, b| b.favorite.cmp(&a.favorite).then_with(|| by_first(a, b))),
+        // By first name: by the name as the row shows it ("Aisha Rahman", or a display name), #1702.
+        PeopleSort::FirstName => v.sort_by_cached_key(|c| (!c.favorite, c.shown_name(crate::columns::SHOWN_NAME).to_lowercase(), c.id)),
         PeopleSort::Categories => v.sort_by(|a, b| by_name(a, b)),
     }
     v.into_iter().map(|c| c.id).collect()
@@ -589,10 +588,12 @@ fn from_message(s: &mut Session, v: &Value) -> CmdResult {
         s.view.module = Module::People;
         return Ok(json!({"id": existing, "existing": true}));
     }
-    // "First Last" splits at the last space; a single word is a first name.
-    let (first, last) = match from.name.trim().rsplit_once(' ') {
+    // "First Last" splits at the last space; a single word is a first name. The name as one
+    // coming in (#454), as `item_from_message` has it.
+    let name = mailcraft_names::incoming(&from.name, 200).unwrap_or_default();
+    let (first, last) = match name.rsplit_once(' ') {
         Some((f, l)) => (f.trim().to_string(), l.trim().to_string()),
-        None => (from.name.trim().to_string(), String::new()),
+        None => (name, String::new()),
     };
     let id = s.mailbox.add_contact(Contact { first, last, emails: vec![Labeled::new("work", from.email)], ..Default::default() });
     s.sel.contact = Some(id);

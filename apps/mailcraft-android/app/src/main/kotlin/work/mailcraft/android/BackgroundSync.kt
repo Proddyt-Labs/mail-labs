@@ -3,11 +3,16 @@
 package work.mailcraft.android
 
 import android.content.Context
+import android.os.Build
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequest
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequest
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -59,6 +64,52 @@ internal fun scheduleBackgroundSync(context: Context) {
         .enqueueUniquePeriodicWork(SYNC_WORK, ExistingPeriodicWorkPolicy.KEEP, syncRequest())
 }
 
+/** The one run that takes what the owner did to its server while the app is closed (unique by this name). */
+internal const val SEND_WORK = "mailcraft-send-changes"
+
+/** How often such a run is tried before the periodic one is left to it, and how long between two. */
+internal const val MOST_SEND_TRIES = 3
+internal const val SEND_BACKOFF_SECONDS = 30L
+
+/**
+ * The request: once, as soon as there is a network. On Android 12 and later ([sdk]) the system is
+ * asked to run it at once (expedited, or as any other when the app has had its share); before, that
+ * would take a foreground service, which this app has none of.
+ */
+internal fun sendRequest(sdk: Int = Build.VERSION.SDK_INT): OneTimeWorkRequest =
+    OneTimeWorkRequestBuilder<SendWorker>()
+        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+        .setBackoffCriteria(BackoffPolicy.LINEAR, SEND_BACKOFF_SECONDS, TimeUnit.SECONDS)
+        .apply {
+            if (sdk >= Build.VERSION_CODES.S) setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        }
+        .build()
+
+/**
+ * Has what the owner did taken to its server now: the system may stop the app at any moment once
+ * no window is on screen. Several asks share the run that is there already, which looks again
+ * as it ends ([sendVerdict]); what is done in the moment after that look goes with the next ask,
+ * or the periodic run.
+ */
+internal fun sendChangesSoon(context: Context) {
+    WorkManager.getInstance(context).enqueueUniqueWork(SEND_WORK, ExistingWorkPolicy.KEEP, sendRequest())
+}
+
+/** What a run that takes changes to the server tells the system. */
+internal enum class SendVerdict { Over, Again, Failed }
+
+/**
+ * What is said after a run that came to [outcome], its [tries] so far counted from 1: again while
+ * something is still [waiting] (done meanwhile, or refused) or the run didn't go through, up to
+ * [MOST_SEND_TRIES]; the periodic run has the rest.
+ */
+internal fun sendVerdict(outcome: RunOutcome, waiting: Boolean, tries: Int): SendVerdict = when {
+    outcome == RunOutcome.NoCore -> SendVerdict.Failed
+    outcome != RunOutcome.Retry && !waiting -> SendVerdict.Over
+    tries < MOST_SEND_TRIES -> SendVerdict.Again
+    else -> SendVerdict.Over
+}
+
 /** What a background run needs of the core: one round within a budget, and a save. */
 internal interface SyncTarget {
     /** One round to its end or until [budgetMs] runs out; throws [CoreException] when it can't. */
@@ -66,6 +117,9 @@ internal interface SyncTarget {
 
     /** Writes the mailbox; true when it is on disk. */
     suspend fun save(): Boolean
+
+    /** Whether something the owner did still waits to go to its server (true when the core can't say). */
+    suspend fun changesWaiting(): Boolean
 }
 
 /** What a background run came to, for the system's scheduler. */
@@ -120,6 +174,8 @@ internal class CoreSyncTarget(
     }
 
     override suspend fun save(): Boolean = hub.saveNow()
+
+    override suspend fun changesWaiting(): Boolean = core.hasChangesWaiting()
 }
 
 /**
@@ -139,6 +195,27 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         }
     }
 }
+
+/** The system's worker for [sendRequest]: a run as [SyncWorker]'s, tried again soon while something waits. */
+class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        val target = (applicationContext as? MailCraftApplication)?.syncTarget() ?: return Result.failure()
+        val outcome = runBackgroundSync(target, SYNC_BUDGET_MS)
+        return when (sendVerdict(outcome, target.changesWaiting(), runAttemptCount + 1)) {
+            SendVerdict.Over -> Result.success()
+            SendVerdict.Again -> Result.retry()
+            SendVerdict.Failed -> Result.failure()
+        }
+    }
+}
+
+/** [Core.changesWaiting]; true when the core can't say: a run too many does no harm, a change left behind does. */
+internal suspend fun Core.hasChangesWaiting(): Boolean =
+    try {
+        changesWaiting()
+    } catch (_: CoreException) {
+        true
+    }
 
 /** The application's one core as a [SyncTarget], once it is open; null when it couldn't be. */
 internal suspend fun MailCraftApplication.syncTarget(): SyncTarget? {

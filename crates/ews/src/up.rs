@@ -56,6 +56,29 @@ const LACKS_PROPERTY: [&str; 3] = ["ErrorInvalidPropertyRequest", "ErrorInvalidP
 /// Most moves asked in one request.
 const MOVE_BATCH: usize = 25;
 
+/// The changes made to messages are handed over once there are this many, not only when all that
+/// goes up has: a message that was moved has a new id, which only the server's answer says, and
+/// one whose new id isn't heard of is taken for gone and downloaded again (the program closed in
+/// the middle of a big move, say).
+const HANDED_OVER: usize = 250;
+
+/// Hand over what was done of `request` so far, when there is something, before more goes up that
+/// can take long: what the program doesn't hear of before it closes is found out only by the next
+/// run, and a message that was sent is then held as one that may have been.
+fn hand_over(request: &EwsMailRequest, piece: &mut EwsMailResult, emit: &mut dyn FnMut(EwsMailResult)) {
+    if piece.changes.is_empty() && piece.messages.is_empty() && piece.drafts.is_empty() && piece.sent.is_empty() {
+        return;
+    }
+    log::info!(
+        "ews up: so far {} folder changes, {} message changes, {} drafts, {} sends",
+        piece.changes.len(),
+        piece.messages.len(),
+        piece.drafts.len(),
+        piece.sent.len()
+    );
+    emit(std::mem::replace(piece, EwsMailResult { partial: true, ..base(request) }));
+}
+
 /// The moves at the head of `changes` that can go up in one request: into one folder that is
 /// known to the server already, each a different message. (A copy, a move into a folder made in
 /// this run, and anything else is asked by itself, so the order of the changes holds.)
@@ -123,6 +146,10 @@ fn plain(code: &ResponseCode) -> String {
         "ErrorInvalidRecipients" | "ErrorMessageDispositionRequired" | "ErrorRecipientNotFound" => {
             "a recipient's address isn't one the server accepts".to_owned()
         }
+        "ErrorExceededMessageLimitShowTierUpgrade" => "the server takes no more messages from this account for now".to_owned(),
+        "ErrorExceededMaxRecipientLimit" | "ErrorExceededMaxRecipientLimitBlock" | "ErrorExceededMaxRecipientLimitShowTierUpgrade" => {
+            "it is for more recipients than the server takes".to_owned()
+        }
         _ => {
             log::warn!("ews sending: the server turned a send away with {}", code.logged());
             Error::Server(code.clone()).to_string()
@@ -131,7 +158,9 @@ fn plain(code: &ResponseCode) -> String {
 }
 
 impl<E: HttpExchange> Run<'_, E> {
-    /// Everything of `request` that goes up, emitted as one piece (before it is read from).
+    /// Everything of `request` that goes up, emitted before it is read from: in one piece, or in
+    /// more where many messages are changed ([`HANDED_OVER`]) and before each draft and each
+    /// message sent ([`hand_over`]).
     pub(crate) async fn push(&mut self, request: &EwsMailRequest, emit: &mut dyn FnMut(EwsMailResult)) -> Result<(), Asked> {
         if request.changes.is_empty()
             && request.messages.is_empty()
@@ -142,7 +171,7 @@ impl<E: HttpExchange> Run<'_, E> {
             return Ok(());
         }
         let mut piece = EwsMailResult { partial: true, ..base(request) };
-        let outcome = self.push_into(request, &mut piece).await;
+        let outcome = self.push_into(request, &mut piece, emit).await;
         log::info!(
             "ews up: {} folder changes, {} message changes, {} drafts, {} messages sent of those asked",
             piece.changes.len(),
@@ -154,7 +183,7 @@ impl<E: HttpExchange> Run<'_, E> {
         outcome
     }
 
-    async fn push_into(&mut self, request: &EwsMailRequest, piece: &mut EwsMailResult) -> Result<(), Asked> {
+    async fn push_into(&mut self, request: &EwsMailRequest, piece: &mut EwsMailResult, emit: &mut dyn FnMut(EwsMailResult)) -> Result<(), Asked> {
         // The folders made in this run, by the id they have here.
         let mut made: HashMap<Id, String> = HashMap::new();
         for change in request.changes.iter().take(MAX_FOLDER_CHANGES) {
@@ -188,6 +217,9 @@ impl<E: HttpExchange> Run<'_, E> {
         }
         let mut rest: &[&MessageChange] = &changes;
         while let Some((change, after)) = rest.split_first() {
+            if piece.messages.len() >= HANDED_OVER {
+                hand_over(request, piece, emit);
+            }
             // Moves that go to one folder (what Delete does, into Deleted Items) go up together.
             // So do deletes, one request for each run of them.
             let together = plain_moves(rest);
@@ -217,19 +249,52 @@ impl<E: HttpExchange> Run<'_, E> {
             rest = after;
         }
         for draft in request.drafts.iter().take(MAX_DRAFTS) {
+            hand_over(request, piece, emit);
             let (done, ended) = self.draft(draft).await;
             if !done.id.is_empty() || done.refused.is_some() || done.conflict {
                 piece.drafts.push(done);
             }
             ended?;
         }
+        let mut limited = false;
         for send in request.sends.iter().take(MAX_SENDS) {
+            // (Over a limit that passes, the rest would only meet it as well: they wait with it for
+            // a later run. Each is told of, so that none is left marked as being sent.)
+            if limited {
+                piece.sent.push(SendDone { message: send.message, ..SendDone::default() });
+                continue;
+            }
+            hand_over(request, piece, emit);
             let (done, ended) = self.send(send).await;
+            let left = done.draft_left.clone();
+            if let Err(Asked::Code(code)) = &ended {
+                log::info!("ews sending: the server takes no more messages for now ({}); what waits goes with a later run", code.logged());
+                piece.errors.push(LIMITED.to_owned());
+                piece.sent.push(done);
+                limited = true;
+                continue;
+            }
             if done.draft.is_some() || done.outcome != SendOutcome::Waits || !done.blind_sent.is_empty() {
                 piece.sent.push(done);
             }
             ended?;
+            if left.is_empty() {
+                continue;
+            }
+            // It went, whatever becomes of its draft: told of first, with the draft as one the next
+            // run is to delete, which this one does now if it can (a soft delete, kept
+            // recoverable; gone already is as good). One the server won't delete stays for the
+            // next run; the send is not made again.
+            hand_over(request, piece, emit);
+            let change = MessageChange::Delete { id: left };
+            match self.message_change(&change, &made).await? {
+                Some(outcome @ (MessageOutcome::Done { .. } | MessageOutcome::Gone)) => {
+                    piece.messages.push(MessageChangeDone { change, outcome, there: None });
+                }
+                _ => log::info!("ews sending: the draft of a message sent stays on the server for now; it is taken away next run"),
+            }
         }
+        hand_over(request, piece, emit);
         // The clear copies a save whose answer was lost may have left of a message sent or kept
         // Encrypted (#30 part 7): found in Drafts by the marker and moved to Deleted Items, as for
         // a Microsoft account. One that can't be looked for is looked for next run.
@@ -836,7 +901,8 @@ impl<E: HttpExchange> Run<'_, E> {
     // ---- sending ----
 
     /// One message sent (a saved draft is brought up to date and sent as the draft; one never saved
-    /// goes as its MIME). Never twice: a lost answer is held.
+    /// goes as its MIME). Never twice: a lost answer is held. It ends with a code only over a limit
+    /// that passes ([`PASSES`]): the message waits, and others would meet the same.
     pub(crate) async fn send(&mut self, send: &SendUp) -> (SendDone, Result<(), Asked>) {
         let mut done = SendDone {
             message: send.message,
@@ -884,47 +950,17 @@ impl<E: HttpExchange> Run<'_, E> {
                         done.outcome = SendOutcome::Sent;
                     }
                 }
+                Err(Asked::Code(code)) if PASSES.contains(&code.to_string().as_str()) => return Err(Asked::Code(code)),
                 Err(error) => return self.sent(error, done, plain_or_lost),
             }
         }
-        // The draft it was saved as goes only after a clear success, as a soft delete (kept
-        // recoverable); never a hard one. Gone already is as good. A draft whose make was not
-        // answered has no id here: it is found by its marker first. One that could not be
-        // found or taken away is named (by its id, or its marker), and goes with the next run as
-        // an ordinary delete: the send is not made again.
-        let Some(draft) = send.draft.as_ref().filter(|d| !d.id.is_empty() || !d.marker.is_empty()) else { return Ok(()) };
-        let id = if draft.id.is_empty() {
-            let find = FindDraft::new(None, &draft.marker);
-            match self.ask(&find.element(), &|reply| find.answer(reply)).await {
-                Ok(Some(found)) => found.id,
-                // (None: it was never made.)
-                Ok(None) => return Ok(()),
-                Err(Asked::Stop(stop)) => {
-                    done.draft_left = marker_id(&draft.marker);
-                    return Err(Asked::Stop(stop));
-                }
-                Err(_) => {
-                    done.draft_left = marker_id(&draft.marker);
-                    log::info!("ews sending: the draft of a message sent could not be looked for; it is taken away next run");
-                    return Ok(());
-                }
-            }
-        } else {
-            draft.id.clone()
-        };
-        let op = DeleteItem::new(&id, DeleteMode::SoftDelete);
-        match self.ask(&op.element(), &|reply| op.answer(reply)).await {
-            Ok(()) | Err(Asked::Code(ResponseCode::ItemNotFound)) => Ok(()),
-            Err(Asked::Stop(stop)) => {
-                done.draft_left = id;
-                Err(Asked::Stop(stop))
-            }
-            Err(_) => {
-                done.draft_left = id;
-                log::info!("ews sending: the draft of a message sent stays on the server for now; it is taken away next run");
-                Ok(())
-            }
+        // The draft it was saved as goes only after a clear success, and once the send is told of
+        // ([`Run::push_into`]): named here as one that is left, by its id, or by its marker where
+        // its make was not answered.
+        if let Some(draft) = send.draft.as_ref().filter(|d| !d.id.is_empty() || !d.marker.is_empty()) {
+            done.draft_left = if draft.id.is_empty() { marker_id(&draft.marker) } else { draft.id.clone() };
         }
+        Ok(())
     }
 
     /// What an error of a send means: held (the answer was lost, or the server refused it), or the
@@ -944,9 +980,20 @@ impl<E: HttpExchange> Run<'_, E> {
     }
 }
 
+/// The codes that say a send was turned away over a limit that passes by itself, before anything was
+/// done with it: more requests at once than the account may make, or more messages in a time than
+/// it may send ([MS-OXWSCDATA] section 2.2.5.24: "more concurrent requests ... than are allowed",
+/// "cannot immediately send more", "number of submitted messages exceeded the limit"). The message
+/// waits for a later run, never held. (Too many recipients is no such limit: that message would be
+/// turned away each time.)
+const PASSES: [&str; 3] = ["ErrorExceededConnectionCount", "ErrorSubmissionQuotaExceeded", "ErrorExceededMessageLimit"];
+
+/// What the run says when a send met one of [`PASSES`].
+const LIMITED: &str = "The server takes no more messages from this account for now; what waits in the Outbox goes by itself later";
+
 /// The codes that say a send was turned away before anything was done with it. Any other (an
 /// internal error, a timeout, a code not known here) may follow the server having sent it.
-const NOT_SENT: [&str; 10] = [
+const NOT_SENT: [&str; 14] = [
     "ErrorSendAsDenied",
     "ErrorAccessDenied",
     "ErrorQuotaExceeded",
@@ -957,6 +1004,11 @@ const NOT_SENT: [&str; 10] = [
     "ErrorItemNotFound",
     "ErrorSchemaValidation",
     "ErrorInvalidRequest",
+    // Over a limit of how many messages the kind of account may send, or how many recipients.
+    "ErrorExceededMessageLimitShowTierUpgrade",
+    "ErrorExceededMaxRecipientLimit",
+    "ErrorExceededMaxRecipientLimitBlock",
+    "ErrorExceededMaxRecipientLimitShowTierUpgrade",
 ];
 
 fn plain_or_lost(error: &Asked) -> SendOutcome {

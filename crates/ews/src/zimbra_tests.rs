@@ -8,7 +8,7 @@
 use std::sync::atomic::AtomicBool;
 
 use mailcraft_model::FlagStatus;
-use mailcraft_model::sync::{EwsFolderState, EwsMailRequest, EwsMailResult};
+use mailcraft_model::sync::{ChangeOutcome, EwsFolderState, EwsMailRequest, EwsMailResult, FolderChange, GraphFolder, Shown};
 
 use crate::standin::{AUTHORIZATION, Hostile, StandIn, block_on};
 use crate::*;
@@ -335,4 +335,88 @@ fn an_item_the_server_always_refuses_blocks_its_folder_and_the_others_go_on() {
     let messages: Vec<_> = result.pages.iter().flat_map(|p| &p.messages).collect();
     assert!(messages.iter().any(|m| m.subject == "Agenda"), "the folder after them is read");
     assert!(messages.iter().all(|m| m.subject != "Answered" && m.subject != "Refused"), "a blocked folder's page is held back");
+}
+
+/// Before a folder is deleted for good, the server is asked for the ids of what it holds there
+/// (AU3-H7) and for nothing more (#3189): asked for the recipients too, Exchange 2010 refuses the
+/// page and Zimbra leaves the ids out of it, and the check ended there with the folder kept. In each
+/// row the owner is shown what one run brought down, and then deletes the folder, in a run that
+/// reads and in one that only goes up.
+#[test]
+fn a_folder_deleted_for_good_is_checked_by_the_ids_alone() {
+    let page = usize::try_from(crate::run::PAGE).unwrap();
+    let mut wrong = Vec::new();
+    for (server, exchange2010, zimbra_ids) in
+        [("a newer one", false, false), ("Exchange 2010", true, false), ("Zimbra", false, true), ("both", true, true)]
+    {
+        // How many messages of the folder under it were shown, and whether one arrived since, which
+        // the server lists last: on a page of its own when those shown fill one.
+        for (shown, since) in [(2, false), (2, true), (page, true), (page + 1, false)] {
+            for push_only in [false, true] {
+                let standin = StandIn::new();
+                let (top, sub) = {
+                    let mut s = standin.state();
+                    (s.exchange2010, s.zimbra_ids) = (exchange2010, zimbra_ids);
+                    let (top, sub) = (s.add_folder("Old projects"), s.add_folder("2025"));
+                    s.folders.iter_mut().filter(|f| f.id == sub).for_each(|f| f.parent = top.clone());
+                    s.deliver(&top, "Plan", true);
+                    (0..shown).for_each(|n| drop(s.deliver(&sub, &format!("Plan {n}"), true)));
+                    (top, sub)
+                };
+                let first = pieces(&standin, &request());
+                let ids = first.iter().flat_map(|p| &p.pages).flat_map(|p| &p.messages).map(|m| m.server.id.as_str());
+                let what = Shown::of("Old projects", [top.as_str(), sub.as_str()], ids);
+                if since {
+                    standin.state().deliver(&sub, "Arrived since", false);
+                }
+                standin.state().requests.clear();
+                let changes = vec![FolderChange::Delete { id: top.clone(), shown: what }];
+                let result = whole(pieces(&standin, &EwsMailRequest { changes, push_only, ..from(&first) }));
+
+                let state = standin.state();
+                // The check's requests for the folders' items: one for each page, for the ids alone.
+                let asked = state.requests.iter().skip_while(|r| r.operation != "SyncFolderItems").take_while(|r| r.operation == "SyncFolderItems");
+                let asked: Vec<bool> = asked.map(|r| r.code == "NoError" && r.body.contains(">IdOnly<") && !r.body.contains("FieldURI")).collect();
+                let listed = result.folders.iter().flat_map(|f| &f.changed).any(|f| f.id == top);
+                let arrived = result.pages.iter().flat_map(|p| &p.messages).filter(|m| m.subject == "Arrived since").count();
+                let there = state.folders.iter().any(|f| f.id == top);
+                let got = (&result.changes[0].outcome, state.deletes.len(), there, asked, listed, arrived, result.whole);
+                // Kept, the folder comes back in a run that reads, and the message with it.
+                let back = since && !push_only;
+                let outcome = if since { ChangeOutcome::NotShown { items: 1 } } else { ChangeOutcome::Done { folder: GraphFolder::default() } };
+                let pages = vec![true; if shown < page { 2 } else { 3 }];
+                let want = (&outcome, usize::from(!since), since, pages, back, usize::from(back), !push_only);
+                if got != want {
+                    wrong.push(format!("{server}, {shown} shown, one since {since}, only up {push_only}: {got:?}, not {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Items that come without an id that can be used, asked for the ids alone, are no check: the folder
+/// stays on the server (AU3-H7, #3189).
+#[test]
+fn a_folder_whose_items_have_no_usable_id_is_not_deleted() {
+    for (server, exchange2010, zimbra_ids) in [("a newer one", false, false), ("Exchange 2010", true, false), ("Zimbra", false, true)] {
+        let standin = StandIn::new();
+        let folder = {
+            let mut s = standin.state();
+            (s.exchange2010, s.zimbra_ids) = (exchange2010, zimbra_ids);
+            let folder = s.add_folder("Old projects");
+            s.deliver(&folder, "Plan", true);
+            folder
+        };
+        let first = pieces(&standin, &request());
+        let ids = first.iter().flat_map(|p| &p.pages).flat_map(|p| &p.messages).map(|m| m.server.id.as_str());
+        let shown = Shown::of("Old projects", [folder.as_str()], ids);
+        standin.state().hostile = Some(Hostile::BadItems);
+        let changes = vec![FolderChange::Delete { id: folder.clone(), shown }];
+        let result = whole(pieces(&standin, &EwsMailRequest { changes, push_only: true, ..from(&first) }));
+        let outcome = &result.changes[0].outcome;
+        assert!(matches!(outcome, ChangeOutcome::Refused { why } if why.contains("couldn't be checked first")), "{server}: {outcome:?}");
+        let state = standin.state();
+        assert!(state.deletes.is_empty() && state.folders.iter().any(|f| f.id == folder), "{server}");
+    }
 }

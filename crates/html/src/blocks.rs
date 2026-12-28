@@ -874,6 +874,8 @@ struct BoxBuild {
 
 #[derive(Debug)]
 struct TableBuild {
+    /// Spacing already queued when an implied table opened.
+    before: (u8, u8, u8),
     rows: Vec<Row>,
     compose_grid: bool,
     row_group_start: usize,
@@ -984,8 +986,8 @@ enum Kind {
         /// A paragraph gap follows the list (it has a bottom margin).
         margin: bool,
     },
-    /// With the depth of its list.
-    Item(u8),
+    /// A list item: the depth of its list, and which one it is ([`Block::item`]).
+    Item(u8, u32),
     /// `margin`: a paragraph gap follows it.
     Quote {
         margin: bool,
@@ -1064,6 +1066,10 @@ struct Builder {
     dir: Dir,
     /// It is part of a list item ([`Block::in_item`]).
     in_item: bool,
+    /// Which one ([`Block::item`]).
+    in_which: u32,
+    /// The list items opened so far.
+    items: u32,
     line_height: Option<LineHeight>,
     /// The enclosing block's value, when an inline element supplies a tentative override.
     block_line_height: Option<LineHeight>,
@@ -1166,6 +1172,8 @@ impl Builder {
             align_from: AlignFrom::Nothing,
             dir: Dir::Ltr,
             in_item: false,
+            in_which: 0,
+            items: 0,
             line_height: None,
             block_line_height: None,
             inline_line_height: None,
@@ -1487,6 +1495,7 @@ impl Builder {
             let loose = self.loose_style();
             (self.align, self.align_from, self.dir) = (loose.align, loose.align_from, loose.dir);
             self.in_item = matches!(self.kind, BlockKind::ListItem { .. }) || self.inside_item();
+            self.in_which = self.which_item();
             self.start_line_height();
             self.fresh = true;
         }
@@ -1674,8 +1683,16 @@ impl Builder {
         let dir = if beside && self.dir == Dir::Auto { Dir::Ltr } else { self.dir };
         let rtl = bidi::rtl(dir, spans.iter().flat_map(|s| s.text.chars()));
         let align = bidi::placed(self.align, self.align_from, rtl);
-        let block =
-            Block { quote: self.quote_depth(), align, rtl, beside, in_item: self.in_item, line_height: self.line_height, ..Block::new(kind, spans) };
+        let block = Block {
+            quote: self.quote_depth(),
+            align,
+            rtl,
+            beside,
+            in_item: self.in_item,
+            item: self.in_which,
+            line_height: self.line_height,
+            ..Block::new(kind, spans)
+        };
         self.emit(block, false);
         // `text<br><br>` ends with an empty line.
         if !pre && breaks >= 2 {
@@ -1785,7 +1802,18 @@ impl Builder {
         }
         self.flush();
         self.settle();
-        let block = Block { quote: self.quote_depth(), line, ..Block::new(BlockKind::Rule, Vec::new()) };
+        let leads = match self.pending_item() {
+            Some(BlockKind::ListItem { marker, depth }) => Some((marker.clone(), *depth)),
+            _ => None,
+        };
+        let block = Block {
+            quote: self.quote_depth(),
+            in_item: self.inside_item(),
+            line,
+            item: self.which_item(),
+            leads,
+            ..Block::new(BlockKind::Rule, Vec::new())
+        };
         self.emit(block, false);
         self.put = self.put.saturating_add(1);
     }
@@ -1990,11 +2018,15 @@ impl Builder {
     /// stay open, as in a browser (`<p><b>a</p><p>b</b>` is bold twice), unless `all` is set (the
     /// end of a table cell ends everything in it).
     fn close_at(&mut self, index: usize, all: bool) {
+        self.close_at_retaining(index, |kind| !all && matches!(kind, Kind::Format));
+    }
+
+    fn close_at_retaining(&mut self, index: usize, retain: impl Fn(&Kind) -> bool) {
         let mut kept = Vec::new();
         while self.nodes.len() > index {
             let Some(node) = self.nodes.pop() else { break };
             let target = self.nodes.len() == index;
-            if !all && !target && !node.hidden && matches!(node.kind, Kind::Format) {
+            if !target && !node.hidden && retain(&node.kind) {
                 kept.push(node);
             } else {
                 self.leave(node);
@@ -2007,16 +2039,56 @@ impl Builder {
     }
 
     /// The nearest open node that `wanted` accepts, looking no further out than one `barrier` accepts.
-    fn find(&self, wanted: impl Fn(&Node) -> bool, barrier: impl Fn(&Kind) -> bool) -> Option<usize> {
+    fn find(&self, wanted: impl Fn(&Node) -> bool, barrier: impl Fn(&Node) -> bool) -> Option<usize> {
         for (i, node) in self.nodes.iter().enumerate().rev() {
             if wanted(node) {
                 return Some(i);
             }
-            if barrier(&node.kind) {
+            if barrier(node) {
                 return None;
             }
         }
         None
+    }
+
+    /// Find an open element, settling a cell-less implied table if it is the only
+    /// barrier. Leave unmatched lookups and real tables alone.
+    fn find_end(&mut self, wanted: impl Fn(&Node) -> bool, barrier: impl Fn(&Kind) -> bool) -> Option<usize> {
+        self.find_end_if(wanted, |node| barrier(&node.kind), |_| true)
+    }
+
+    /// Apply the extra condition to the nearest match before settling a table.
+    fn find_end_if(&mut self, wanted: impl Fn(&Node) -> bool, barrier: impl Fn(&Node) -> bool, accepts: impl Fn(&Node) -> bool) -> Option<usize> {
+        let accepted = |builder: &Self, index| builder.nodes.get(index).is_some_and(&accepts);
+        if let Some(index) = self.find(&wanted, &barrier) {
+            return accepted(self, index).then_some(index);
+        }
+        let table = self.settle_index()?;
+        // A CSS-implied grid still holds its row's styles. Closing it here
+        // could reveal content that the row leaves out.
+        if matches!(&self.nodes.get(table)?.kind, Kind::Table(grid) if grid.css_implied)
+            || self.nodes.iter().skip(table + 1).any(|node| matches!(node.kind, Kind::Row(_)) && !matches!(node.name, "" | "tr"))
+        {
+            return None;
+        }
+        // Look at the stack as it will be after settlement, including retained
+        // elements above the table. A nearer match or barrier still takes precedence.
+        let (index, after) = self
+            .nodes
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|&(index, node)| index < table || (index > table && !node.hidden && Self::kept_when_settling(&node.kind)))
+            .find(|(_, node)| wanted(node) || barrier(node))?;
+        if !wanted(after) || !accepts(after) {
+            return None;
+        }
+        if index > table {
+            // The caller can close this element without ending the native row.
+            return Some(index);
+        }
+        self.settle();
+        self.find(wanted, barrier).filter(|&index| accepted(self, index))
     }
 
     /// The nearest open table.
@@ -2047,7 +2119,7 @@ impl Builder {
     fn item_depth(&self) -> Option<u8> {
         for node in self.nodes.iter().rev() {
             match &node.kind {
-                Kind::Item(depth) => return Some(*depth),
+                Kind::Item(depth, _) => return Some(*depth),
                 Kind::Cell(_) => return None,
                 Kind::Block(block) if block.boxed.is_some() => return None,
                 Kind::InlineBox(..) => return None,
@@ -2059,7 +2131,28 @@ impl Builder {
 
     /// Whether a list item is open, however far inside it: in a table or a box of its own too.
     fn inside_item(&self) -> bool {
-        self.nodes.iter().any(|n| matches!(n.kind, Kind::Item(_)))
+        self.which_item() != 0
+    }
+
+    /// The marker of the innermost list item, while none of its text has been read: with what
+    /// stands around the cell or the box being read, when the item was opened outside it.
+    fn pending_item(&self) -> Option<&BlockKind> {
+        let mut out = 0usize;
+        for node in self.nodes.iter().rev() {
+            match &node.kind {
+                Kind::Item(..) if out > 0 => return self.frames.get(self.frames.len().checked_sub(out)?)?.outer.item.as_ref(),
+                Kind::Item(..) => break,
+                Kind::Cell(_) | Kind::InlineBox(..) => out = out.saturating_add(1),
+                Kind::Block(block) if block.boxed.is_some() => out = out.saturating_add(1),
+                _ => {}
+            }
+        }
+        self.item.as_ref()
+    }
+
+    /// Which list item is open, the innermost one; 0 for none ([`Block::item`]).
+    fn which_item(&self) -> u32 {
+        self.nodes.iter().rev().find_map(|n| if let Kind::Item(_, which) = n.kind { Some(which) } else { None }).unwrap_or(0)
     }
 
     /// Whether something open has a background of its own.
@@ -2084,29 +2177,54 @@ impl Builder {
         })
     }
 
-    /// Text or a picture outside every cell of a table that only a stray `<tr>` or `<td>` started
-    /// ends that table: it comes after it, not before. Never under hidden content: closing the
-    /// table there would close what hides it too, and show what it hides.
-    fn settle(&mut self) {
+    /// The implied table that the next visible content outside a cell can end.
+    fn settle_index(&self) -> Option<usize> {
         if self.implied == 0 || self.hidden > 0 || self.template > 0 {
-            return;
+            return None;
         }
-        let mut target = None;
         for (i, node) in self.nodes.iter().enumerate().rev() {
             match &node.kind {
-                Kind::Cell(_) => return,
-                Kind::Block(block) if block.boxed.is_some() => return,
-                Kind::Table(table) => {
-                    if table.implied {
-                        target = Some(i);
-                    }
-                    break;
-                }
+                Kind::Cell(_) => return None,
+                Kind::Block(block) if block.boxed.is_some() => return None,
+                Kind::Table(table) => return table.implied.then_some(i),
                 _ => {}
             }
         }
-        if let Some(index) = target {
-            self.close_at(index, true);
+        None
+    }
+
+    fn kept_when_settling(kind: &Kind) -> bool {
+        matches!(
+            kind,
+            Kind::Format | Kind::Inline | Kind::Block(_) | Kind::Quote { .. } | Kind::Pre | Kind::Heading(_) | Kind::List { .. } | Kind::Item(..)
+        )
+    }
+
+    /// Visible text or a picture outside the cells of an implied table ends it.
+    fn settle(&mut self) {
+        if let Some(index) = self.settle_index() {
+            // Keep the inline and unboxed block elements that enclose the content after the
+            // table. Their quote, preformatted mode and inset apply once the table has been emitted.
+            let (mut quote, mut pre, mut inset) = (0usize, 0usize, [0u16; 2]);
+            for node in self.nodes.iter().skip(index + 1) {
+                match &node.kind {
+                    Kind::Block(block) => {
+                        quote = quote.saturating_add(usize::from(block.quote));
+                        inset[0] = inset[0].saturating_add(u16::from(block.inset[0]));
+                        inset[1] = inset[1].saturating_add(u16::from(block.inset[1]));
+                    }
+                    Kind::Quote { .. } => quote = quote.saturating_add(1),
+                    Kind::Pre => pre = pre.saturating_add(1),
+                    _ => {}
+                }
+            }
+            self.quote = self.quote.saturating_sub(quote);
+            self.pre = self.pre.saturating_sub(pre);
+            self.inset = std::array::from_fn(|side| self.inset[side].saturating_sub(inset[side]));
+            self.close_at_retaining(index, Self::kept_when_settling);
+            self.quote = self.quote.saturating_add(quote);
+            self.pre = self.pre.saturating_add(pre);
+            self.inset = std::array::from_fn(|side| self.inset[side].saturating_add(inset[side]));
         }
     }
 
@@ -2246,7 +2364,7 @@ impl Builder {
                     self.want_space(1);
                 }
             }
-            Kind::Item(_) => {
+            Kind::Item(..) => {
                 self.flush();
                 self.item = None;
                 self.marker_due = None;
@@ -2273,11 +2391,20 @@ impl Builder {
             }
             Kind::Table(table) => {
                 self.flush();
+                let below = table.gap_below;
                 if table.implied {
                     self.implied = self.implied.saturating_sub(1);
+                    let frame = self.frame();
+                    let after = (frame.space, frame.gap, frame.spacer);
+                    (frame.space, frame.gap, frame.spacer) = table.before;
+                    self.end_table(*table);
+                    let frame = self.frame();
+                    frame.space = frame.space.max(after.0);
+                    frame.gap = frame.gap.max(after.1);
+                    frame.spacer = frame.spacer.max(after.2);
+                } else {
+                    self.end_table(*table);
                 }
-                let below = table.gap_below;
-                self.end_table(*table);
                 self.want_gap(below);
             }
             Kind::Row(row) => {
@@ -2612,6 +2739,7 @@ impl Builder {
     fn imply_table(&mut self, css_implied: bool) -> Option<usize> {
         self.flush();
         let build = TableBuild {
+            before: (0, 0, 0),
             rows: Vec::new(),
             compose_grid: false,
             row_group_start: 0,
@@ -2643,6 +2771,11 @@ impl Builder {
         if !self.push_node("table", Kind::Table(Box::new(build)), Delta::default(), false) {
             return None;
         }
+        let frame = self.frame();
+        let before = (std::mem::take(&mut frame.space), std::mem::take(&mut frame.gap), std::mem::take(&mut frame.spacer));
+        if let Some(Kind::Table(table)) = self.nodes.last_mut().map(|n| &mut n.kind) {
+            table.before = before;
+        }
         self.implied = self.implied.saturating_add(1);
         Some(self.nodes.len().saturating_sub(1))
     }
@@ -2662,6 +2795,7 @@ impl Builder {
         // (A table after a stray cell ends the table that cell started, as text there does.)
         self.settle();
         let build = TableBuild {
+            before: (0, 0, 0),
             rows: Vec::new(),
             row_group_start: 0,
             compose_grid: match self.compose_tables {
@@ -2927,7 +3061,7 @@ impl Builder {
             self.overflow -= 1;
             return;
         }
-        let Some(cell) = self.find(|n| matches!(n.kind, Kind::Cell(_)), |k| matches!(k, Kind::Table(_))) else { return };
+        let Some(cell) = self.find(|n| matches!(n.kind, Kind::Cell(_)), |n| matches!(n.kind, Kind::Table(_))) else { return };
         // A cell that takes what is left of a capped row or table stays open.
         let stays = self.nodes.iter().take(cell).rev().find_map(|n| match &n.kind {
             Kind::Row(row) => Some(row.full),
@@ -2946,7 +3080,7 @@ impl Builder {
             self.overflow -= 1;
             return;
         }
-        let Some(row) = self.find(|n| matches!(n.kind, Kind::Row(_)), |k| matches!(k, Kind::Table(_))) else { return };
+        let Some(row) = self.find(|n| matches!(n.kind, Kind::Row(_)), |n| matches!(n.kind, Kind::Table(_))) else { return };
         if self.table_index().and_then(|t| self.nodes.get(t)).is_some_and(|n| matches!(&n.kind, Kind::Table(t) if t.full)) {
             self.flush();
         } else {
@@ -3094,6 +3228,8 @@ impl Builder {
         // (Not in the middle of a sentence: there it is a run of text with a highlight, as before.)
         let parent = if has_box_look(&css) && !hidden { self.can_box(tag, &css) } else { None };
         if let Some(parent) = parent {
+            // End a stray table before the frame saves and resets the surrounding inset.
+            self.settle();
             // (White space in front of it is not a line of its own.)
             self.spans.clear();
             self.forget_looks();
@@ -3149,7 +3285,7 @@ impl Builder {
             self.inline_overflow -= 1;
             return;
         }
-        let Some(index) = self.find(
+        let Some(index) = self.find_end(
             |n| n.name == name && matches!(n.kind, Kind::Format | Kind::InlineBox(_, true)),
             |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)),
         ) else {
@@ -3163,12 +3299,39 @@ impl Builder {
     fn close_format(&mut self, index: usize) {
         // (A box, or a link opened as a block, ends as a block does.)
         if self.nodes.get(index).is_some_and(|n| matches!(n.kind, Kind::InlineBox(..) | Kind::Block(_))) {
-            self.close_at(index, false);
+            self.close_end_at(index);
             return;
         }
+        self.drop_open_element(index);
+    }
+
+    fn drop_open_element(&mut self, index: usize) {
         let node = self.nodes.remove(index);
         self.leave(node);
         self.restyle(index);
+    }
+
+    /// An end tag can close an element between an implied table and its
+    /// current native row without closing the row itself.
+    fn close_end_at(&mut self, index: usize) {
+        if let Some(table) = self.settle_index().filter(|&table| index > table)
+            && let Some(row) = self.above(index, |kind| matches!(kind, Kind::Row(_)))
+        {
+            if matches!(&self.nodes[table].kind, Kind::Table(grid) if !grid.css_implied) && matches!(self.nodes[row].name, "" | "tr") {
+                // Close the element's children from the inside out, keeping visible formatting
+                // open as in close_at. The native row and its contents stay on the stack.
+                for child in (index + 1..row).rev() {
+                    let node = &self.nodes[child];
+                    if node.hidden || !matches!(node.kind, Kind::Format) {
+                        let node = self.nodes.remove(child);
+                        self.leave(node);
+                    }
+                }
+            }
+            self.drop_open_element(index);
+        } else {
+            self.close_at(index, false);
+        }
     }
 
     fn end_inline(&mut self, name: &str) {
@@ -3177,19 +3340,10 @@ impl Builder {
             return;
         }
         // As in a browser, the end tag is ignored when a block was opened inside the element.
-        let mut target = None;
-        for (i, node) in self.nodes.iter().enumerate().rev() {
-            match &node.kind {
-                Kind::Inline | Kind::Marker | Kind::InlineBox(_, false) if node.name == name => {
-                    target = Some(i);
-                    break;
-                }
-                Kind::Inline | Kind::Marker | Kind::Format | Kind::InlineBox(..) => {}
-                _ => break,
-            }
-        }
-        if let Some(index) = target {
-            self.close_at(index, false);
+        let inline = |k: &Kind| matches!(k, Kind::Inline | Kind::Marker | Kind::InlineBox(_, false));
+        let barrier = |k: &Kind| !matches!(k, Kind::Inline | Kind::Marker | Kind::Format | Kind::InlineBox(..));
+        if let Some(index) = self.find_end(|n| n.name == name && inline(&n.kind), barrier) {
+            self.close_end_at(index);
         }
     }
 
@@ -3200,9 +3354,8 @@ impl Builder {
         // end the `<p>` round them: closed with it, the link and its box would go, where a browser
         // opens the link again inside the block. The block is laid out inside the link's box.)
         let barrier = |n: &Node| matches!(n.kind, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)) || is_block_box(n);
-        let nearest = self.nodes.iter().rposition(|n| wanted(n) || barrier(n));
-        if let Some(index) = nearest.filter(|i| self.nodes.get(*i).is_some_and(wanted)) {
-            self.close_at(index, false);
+        if let Some(index) = self.find_end_if(wanted, barrier, |_| true) {
+            self.close_end_at(index);
         }
     }
 
@@ -3247,13 +3400,16 @@ impl Builder {
         }
         // The nearest open element of that name, whatever it is: an inline `<span>` inside a
         // `<span>` opened as a block ends itself, not the block around it.
-        let named = self.find(|n| n.name == name, |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)));
-        match named {
-            Some(index) if self.nodes.get(index).is_some_and(|n| matches!(n.kind, Kind::Block(_))) => {
-                self.close_at(index, false);
-                true
-            }
-            _ => false,
+        let named = self.find_end_if(
+            |n| n.name == name,
+            |n| matches!(n.kind, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)),
+            |n| matches!(n.kind, Kind::Block(_)),
+        );
+        if let Some(index) = named {
+            self.close_end_at(index);
+            true
+        } else {
+            false
         }
     }
 
@@ -3349,8 +3505,8 @@ impl Builder {
                 bg_picture,
             }),
         };
-        // (A box after a stray cell ends the table that cell started, as text there does: it
-        // comes after that table, not before it.)
+        // A box has its own frame and may draw even with no text. Plain blocks settle the table
+        // only once they show content.
         if boxed {
             self.settle();
         }
@@ -3390,8 +3546,8 @@ impl Builder {
             return;
         }
         let wanted = |n: &Node| n.name == name && matches!(n.kind, Kind::Block(_));
-        match self.find(wanted, |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_))) {
-            Some(index) => self.close_at(index, false),
+        match self.find_end(wanted, |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_))) {
+            Some(index) => self.close_end_at(index),
             None => {
                 self.flush();
                 // A stray `</p>` is an empty paragraph in a browser.
@@ -3409,8 +3565,8 @@ impl Builder {
             return;
         }
         let barrier = |k: &Kind| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)) || (stop_at_list && matches!(k, Kind::List { .. }));
-        if let Some(index) = self.find(|n| wanted(&n.kind), barrier) {
-            self.close_at(index, false);
+        if let Some(index) = self.find_end(|n| wanted(&n.kind), barrier) {
+            self.close_end_at(index);
         }
     }
 
@@ -3435,16 +3591,16 @@ impl Builder {
 
     fn open_item(&mut self, tag: &Tag<'_>) {
         if let Some(index) =
-            self.find(|n| matches!(n.kind, Kind::Item(_)), |k| matches!(k, Kind::List { .. } | Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)))
+            self.find_end(|n| matches!(n.kind, Kind::Item(..)), |k| matches!(k, Kind::List { .. } | Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)))
         {
-            self.close_at(index, false);
+            self.close_end_at(index);
         }
         self.close_paragraph();
         self.flush();
         let depth = u8::try_from(self.lists.saturating_sub(1)).unwrap_or(u8::MAX);
         let value = tag.attr("value").and_then(|v| v.trim().parse::<u32>().ok());
         let barrier = |k: &Kind| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_));
-        let list = self.find(|n| matches!(n.kind, Kind::List { .. }), barrier);
+        let list = self.find_end(|n| matches!(n.kind, Kind::List { .. }), barrier);
         let mut marker = Marker::Bullet;
         if let Some(index) = list
             && let Some(Node { kind: Kind::List { next: Some(next), numbering, .. }, .. }) = self.nodes.get_mut(index)
@@ -3453,7 +3609,8 @@ impl Builder {
             *next = number.saturating_add(1);
             marker = numbered(*numbering, number);
         }
-        if self.open_structure("li", Kind::Item(depth), tag) {
+        self.items = self.items.saturating_add(1);
+        if self.open_structure("li", Kind::Item(depth, self.items), tag) {
             self.item = Some(BlockKind::ListItem { marker, depth });
             self.marker_due = None;
         }
@@ -3490,7 +3647,7 @@ impl Builder {
             }
             "a" => {
                 // A link doesn't nest in a link.
-                if let Some(index) = self.find(|n| n.name == "a", |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_))) {
+                if let Some(index) = self.find_end(|n| n.name == "a", |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_))) {
                     self.close_format(index);
                 }
                 let link: Option<Arc<str>> = match self.own_link {
@@ -3532,10 +3689,8 @@ impl Builder {
                 let level = tag.name.as_bytes().get(1).map_or(1, |d| d.saturating_sub(b'0')).clamp(1, 6);
                 self.close_paragraph();
                 // A heading does not nest in a heading.
-                if let Some(index) =
-                    self.nodes.len().checked_sub(1).filter(|i| self.nodes.get(*i).is_some_and(|n| matches!(n.kind, Kind::Heading(_))))
-                {
-                    self.close_at(index, false);
+                if let Some(index) = self.find_end(|n| matches!(n.kind, Kind::Heading(_)), |_| true) {
+                    self.close_end_at(index);
                 }
                 self.flush();
                 self.want_space(1);
@@ -3628,7 +3783,7 @@ impl Builder {
             "br" => self.line_break(),
             "h1" => self.end_structure(|k| matches!(k, Kind::Heading(_)), false),
             "ul" => self.end_structure(|k| matches!(k, Kind::List { .. }), false),
-            "li" => self.end_structure(|k| matches!(k, Kind::Item(_)), true),
+            "li" => self.end_structure(|k| matches!(k, Kind::Item(..)), true),
             "blockquote" => self.end_structure(|k| matches!(k, Kind::Quote { .. }), false),
             "pre" => self.end_structure(|k| matches!(k, Kind::Pre), false),
             "table" => self.end_table_tag(),

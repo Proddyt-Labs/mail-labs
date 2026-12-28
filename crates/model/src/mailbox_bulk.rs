@@ -87,6 +87,21 @@ impl Mailbox {
     /// how many went for good. A message named twice is deleted once (not moved and then removed
     /// for good). The messages that move are moved first, then the others are removed.
     pub fn delete_messages(&mut self, ids: &[Id]) -> Result<usize, ModelError> {
+        let (moves, removals) = self.sort_deletes(ids)?;
+        self.move_each(&moves)?;
+        self.remove_messages(&removals)
+    }
+
+    /// How many of `ids` [`Mailbox::delete_messages`] would remove for good (one that isn't here is
+    /// passed over).
+    pub fn deletes_for_good(&self, ids: &[Id]) -> usize {
+        let here: Vec<Id> = ids.iter().copied().filter(|id| self.message(*id).is_some()).collect();
+        self.sort_deletes(&here).map_or(here.len(), |(_, removals)| removals.len())
+    }
+
+    /// What deleting `ids` does: the messages that move, each with its account's Deleted Items, and
+    /// those that are removed for good.
+    fn sort_deletes(&self, ids: &[Id]) -> Result<(Vec<(Id, Id)>, Vec<Id>), ModelError> {
         // Each account's Deleted Items and the folders under it, looked for once.
         let mut bins: HashMap<Id, Option<(Id, HashSet<Id>)>> = HashMap::new();
         let mut moves = Vec::new();
@@ -101,8 +116,7 @@ impl Mailbox {
                 _ => removals.push(id),
             }
         }
-        self.move_each(&moves)?;
-        self.remove_messages(&removals)
+        Ok((moves, removals))
     }
 
     /// Move each message of `moves` to its own folder ([`Mailbox::move_message`]), unless it is there
@@ -228,7 +242,7 @@ impl Mailbox {
         match waiting.and_then(|at| self.pending.get_mut(at)) {
             Some(op) => {
                 if let Pending::Move { account, from, uid, .. } = &mut *op {
-                    let delete = Pending::Delete { account: *account, from: std::mem::take(from), uid: *uid, message_id, seen };
+                    let delete = Pending::Delete { account: *account, from: std::mem::take(from), uid: *uid, message_id, seen, original: false };
                     *op = delete;
                 }
             }
@@ -239,7 +253,7 @@ impl Mailbox {
                 if let Some(gone_after) = self.sent_copy_gone_after(id) {
                     self.pending.push(gone_after);
                 } else if let Some(from) = from.filter(|_| uid != 0 || (awaiting && seen.is_some())) {
-                    self.pending.push(Pending::Delete { account, from, uid, message_id, seen });
+                    self.pending.push(Pending::Delete { account, from, uid, message_id, seen, original: false });
                 }
             }
         }

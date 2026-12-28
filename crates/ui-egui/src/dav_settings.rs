@@ -551,6 +551,9 @@ pub(crate) fn status(app: &MailApp, a: &Account) -> Option<String> {
     });
     let contacts_missing = contacts == Some(&DavProblem::NotCalendarServer);
     let said = match trouble {
+        _ if app.dav_sign_in_waits().contains(&a.id) => {
+            tl!("Calendars and contacts wait until the mail server accepts the password they share with it.")
+        }
         None if contacts_missing => {
             tl!("No contacts were found at the contacts address: it may not be the address books' folder. Check it in Change….")
         }
@@ -568,6 +571,7 @@ pub(crate) fn status(app: &MailApp, a: &Account) -> Option<String> {
             tl!("The address doesn't lead to calendars or contacts. Check it in Change….")
         }
         Some(DavProblem::ServerErrors) => tl!("The server answered some requests with errors. MailCraft asks again later."),
+        Some(DavProblem::CutShort) => tl!("The server gives only part of a calendar or an address book at a time: some of it is missing here."),
         Some(DavProblem::Full) => tl!("The mailbox holds as much from this server as it may."),
         Some(DavProblem::None | DavProblem::Limits) | None => {
             // (Address books only where they are read: an Exchange server's account has its contacts there.)

@@ -65,7 +65,7 @@ fn microsoft(mut mb: Mailbox) -> Mailbox {
 /// Message `id`'s text rewritten to `text`, as a change of its own.
 fn rewrite(s: &mut Session, v: &Value) -> crate::CmdResult {
     let id = v["id"].as_u64().unwrap_or(0);
-    s.load_message(id)?;
+    s.load_where(id, |_| true)?;
     if let Ok(m) = s.mailbox.message_mut(id) {
         m.body.text = v["text"].as_str().unwrap_or_default().into();
         m.body.html = None;
@@ -93,7 +93,7 @@ fn opened_and_changed(path: &Path, mb: &Mailbox) -> (Session, Vec<Id>, Vec<Id>, 
     let mut moved = Vec::new();
     for (n, id) in kept.iter().enumerate() {
         s.sel.messages = vec![*id];
-        s.load_message(*id).unwrap();
+        s.load_where(*id, |_| true).unwrap();
         s.run("mail.flag", &json!({"id": id})).unwrap();
         if n % 5 == 0 {
             s.run("mail.move", &json!({"ids": [id], "folder": other})).unwrap();
@@ -176,14 +176,14 @@ fn a_step_older_than_a_change_of_the_text_keeps_the_text_it_had() {
         let path = tmp.file();
         let (mut s, kept, _, _) = opened_and_changed(&path, &mb);
         let id = kept[0];
-        s.load_message(id).unwrap();
+        s.load_where(id, |_| true).unwrap();
         // Long enough to be kept on disk beside the mailbox, not in it.
         let rewritten = "Rewritten. ".repeat(INLINE_MAX);
         s.run("test.rewrite", &json!({"id": id, "text": rewritten})).unwrap();
         saved_and_swept(&mut s, &path);
         // The others opened again: the budget lets go of the rewritten one in the mailbox.
         for other in &kept[1..] {
-            s.load_message(*other).unwrap();
+            s.load_where(*other, |_| true).unwrap();
         }
         assert!(s.mailbox.message(id).unwrap().body_is_kept());
         assert_eq!(text_of(&s, id), rewritten);
@@ -211,7 +211,7 @@ fn a_window_out_of_sight_lets_go_of_every_body_but_those_kept() {
     // Everything brought in, under a budget that holds it all, and a step to undo for each flag.
     s.loaded_budget = u64::MAX;
     for id in &kept {
-        s.load_message(*id).unwrap();
+        s.load_where(*id, |_| true).unwrap();
         s.run("mail.flag", &json!({"id": id})).unwrap();
     }
     let open = kept[0];
@@ -267,7 +267,7 @@ fn a_slice_counts_what_it_could_not_let_go_of() {
     let kept: Vec<Id> = newest_first(&mb).into_iter().filter(|id| s.mailbox.message(*id).unwrap().body_is_kept()).collect();
     assert!(kept.len() > 6);
     for id in &kept {
-        s.load_message(*id).unwrap();
+        s.load_where(*id, |_| true).unwrap();
         let m = s.mailbox.message_mut(*id).unwrap();
         m.body.text.push_str("Changed here, not saved.\n");
         (m.body.html, m.attachments, m.original) = (None, Vec::new(), None);
@@ -291,7 +291,7 @@ fn what_is_let_go_of_isnt_kept_by_the_counts() {
     let kept: Vec<Id> = newest_first(&mb).into_iter().filter(|id| s.mailbox.message(*id).unwrap().body_is_kept()).collect();
     assert!(kept.len() > 2);
     for id in &kept {
-        s.load_message(*id).unwrap();
+        s.load_where(*id, |_| true).unwrap();
     }
     let counted = s.folder_counts();
     let whole: Vec<std::sync::Weak<Message>> = kept.iter().map(|id| Arc::downgrade(s.mailbox.messages.get(id).unwrap())).collect();
@@ -328,7 +328,7 @@ fn a_change_not_yet_told_is_counted_after_content_is_let_go_of() {
     let inbox = s.mailbox.inbox().unwrap();
     let other = s.mailbox.folders.iter().find(|f| f.id != inbox && f.account == s.mailbox.accounts[0].id).unwrap().id;
     for id in &kept[..3] {
-        s.load_message(*id).unwrap();
+        s.load_where(*id, |_| true).unwrap();
     }
     s.folder_counts();
     // Moved and marked by a sync, as many messages as before, and not told yet.
@@ -340,12 +340,12 @@ fn a_change_not_yet_told_is_counted_after_content_is_let_go_of() {
     // The budget's eviction, at the next message brought in.
     moved(&mut s, kept[6]);
     s.loaded_budget = 0;
-    s.load_message(kept[3]).unwrap();
+    s.load_where(kept[3], |_| true).unwrap();
     s.mailbox_changed();
     assert_eq!(*s.folder_counts(), crate::counts::FolderCounts::of(&s.mailbox), "after the budget's eviction");
     // A window out of sight letting go of what it brought in.
     s.loaded_budget = u64::MAX;
-    s.load_message(kept[4]).unwrap();
+    s.load_where(kept[4], |_| true).unwrap();
     s.folder_counts();
     moved(&mut s, kept[7]);
     let mut from = None;

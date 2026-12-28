@@ -74,7 +74,7 @@ pub(super) fn take_in(s: &mut Session, account: Id, up: &WentUp, taken: &mut Tak
         }
     }
     errors.extend(refused.iter().cloned());
-    s.graph_said.extend(refused);
+    s.graph_said.entry(account).or_default().extend(refused);
     sent
 }
 

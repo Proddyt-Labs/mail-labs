@@ -142,6 +142,15 @@ impl Stamp {
     }
 }
 
+/// The `time-range` of a query (RFC 4791 §9.9): it has a start, an end or both.
+fn time_range(start: Option<&Stamp>, end: Option<&Stamp>) -> Result<String, RequestError> {
+    if start.is_none() && end.is_none() || start.zip(end).is_some_and(|(start, end)| start.as_str() >= end.as_str()) {
+        return Err(RequestError::Invalid);
+    }
+    let said = |name: &str, at: Option<&Stamp>| at.map(|at| format!(" {name}=\"{}\"", at.as_str())).unwrap_or_default();
+    Ok(format!("<c:time-range{}{}/>", said("start", start), said("end", end)))
+}
+
 /// The account's DAV server as far as requests go: its origin and, when there is one, the
 /// credential. `Debug` shows only whether a credential is held.
 #[derive(Clone)]
@@ -181,11 +190,6 @@ impl Endpoint {
     /// An endpoint that sends no credential: a probe, or anything on an origin a server named.
     pub fn anonymous(origin: Origin) -> Self {
         Self { origin, auth: None }
-    }
-    /// The same endpoint without a credential.
-    #[must_use]
-    pub fn without_credential(&self) -> Self {
-        Self { origin: self.origin.clone(), auth: None }
     }
     /// The origin every request is held to.
     pub fn origin(&self) -> &Origin {
@@ -256,17 +260,18 @@ impl Endpoint {
     }
 
     /// `calendar-query` for the events that overlap `start`..`end`, asking for `getetag` only
-    /// (RFC 4791 §7.8).
-    pub fn calendar_query(&self, collection: &str, start: &Stamp, end: &Stamp) -> Result<HttpRequest, RequestError> {
-        if start.as_str() >= end.as_str() {
-            return Err(RequestError::Invalid);
-        }
+    /// (RFC 4791 §7.8). One of the two may be left out: from the first event on, or to the last.
+    pub fn calendar_query<'s>(
+        &self,
+        collection: &str,
+        start: impl Into<Option<&'s Stamp>>,
+        end: impl Into<Option<&'s Stamp>>,
+    ) -> Result<HttpRequest, RequestError> {
+        let range = time_range(start.into(), end.into())?;
         let body = document(
             "c:calendar-query",
             &format!(
-                "<d:prop><d:getetag/></d:prop><c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VEVENT\"><c:time-range start=\"{}\" end=\"{}\"/></c:comp-filter></c:comp-filter></c:filter>",
-                start.as_str(),
-                end.as_str()
+                "<d:prop><d:getetag/></d:prop><c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VEVENT\">{range}</c:comp-filter></c:comp-filter></c:filter>"
             ),
         );
         self.xml(Method::Report, collection, Some("1"), body)

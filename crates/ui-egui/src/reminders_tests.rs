@@ -390,3 +390,19 @@ fn a_card_names_the_days_about_today() {
     let said: Vec<String> = [12, 13, 14, 15, 16].iter().map(|d| day_label(day(*d), Some(day(14)))).collect();
     assert_eq!(said, ["Oct 12", "Yesterday", "Today", "Tomorrow", "Oct 16"]);
 }
+
+/// Carried to another time zone with the window minimized, the calendar is read by the new clock
+/// before its server is told anything or a download is taken in.
+#[test]
+fn a_minimized_window_follows_the_time_zone() {
+    let mut app = app();
+    let zone = |name: &str| mailcraft_time::Zone::named(name);
+    (app.session.clock.offset, app.session.clock.zone) = (None, zone("America/Chicago"));
+    app.session.settle_zone();
+    let made = app.execute("calendar.new", json!({"title": "Lunch", "start": "2026-10-13T12:00", "end": "2026-10-13T13:00"})).unwrap();
+    let lunch = made["id"].as_u64().unwrap();
+    app.session.clock.zone = zone("Europe/London");
+    logic_only(&egui::Context::default(), &mut app);
+    assert_eq!(app.session.mailbox.zone, "Europe/London");
+    assert_eq!(app.session.mailbox.event(lunch).unwrap().start.hour, 18);
+}

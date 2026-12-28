@@ -100,8 +100,12 @@ pub fn specs() -> Vec<CommandSpec> {
             .when_writing(needs_doc),
         CommandSpec::new("edit.paste", "Paste", "Message › Clipboard", paste)
             .pure()
-            .params(r#"{"html"?: string, "text"?: string} — over the selection; supported HTML formatting includes bold, italic, underline, font, size, colours, links, lists and a paragraph's indent and alignment. The HTML composer keeps bounded tables as selectable objects. Tables flatten to text in plain-text messages and signatures. A plain-text message takes `text` when it comes to something, and the HTML's text otherwise. HTML that comes to no text gives way to `text`, and nothing to paste changes nothing. Web and email addresses in pasted text, or in unlinked pasted HTML, become links in HTML messages and signatures"#)
+            .params(r#"{"html"?: string, "text"?: string} — over the selection; supported HTML formatting includes bold, italic, underline, font, size, colours, links, lists and a paragraph's indent and alignment. The HTML composer keeps bounded tables as selectable objects. One cell copied alone in a spreadsheet goes in as text. Tables flatten to text in plain-text messages and signatures. A plain-text message takes `text` when it comes to something, and the HTML's text otherwise. HTML that comes to no text gives way to `text`, and nothing to paste changes nothing. Web and email addresses in pasted text, or in unlinked pasted HTML, become links in HTML messages and signatures"#)
             .when_writing(needs_doc),
+        CommandSpec::new("edit.pastedLook", "Pasted Look", "Message › Clipboard", pasted_look)
+            .pure()
+            .params(r#"{"keep": bool} — what the last paste put in had a look of its own (bold, italic, underline, a colour, highlight, font or size, or a table cell's background), and nothing was edited since. `keep: false` takes that look off that text alone, as one undo step: it is written as the rest of the message is (bold, italic, underline, highlights and cell backgrounds go; colour, font and size are the message's own), and a link keeps its address, a list its bullets and a table its cells; `keep: true` leaves it and drops the offer. Answers the selection, as the edits do"#)
+            .when_writing(has_pasted_look),
         CommandSpec::new("compose.formatHtml", "HTML", "Format Text › Format", format_html).pure().when_writing(needs_compose),
         CommandSpec::new("compose.formatPlain", "Plain Text", "Format Text › Format", format_plain).pure().when_writing(needs_compose),
     ]
@@ -536,6 +540,28 @@ fn clear(s: &mut Session, v: &Value) -> CmdResult {
     Ok(state(s))
 }
 
+/// Enabled while the last paste put text with a look of its own into an HTML message, and nothing
+/// was edited since.
+fn has_pasted_look(s: &Session) -> Option<&'static str> {
+    match s.doc() {
+        Some((body, false)) if body.pasted_look().is_some() => None,
+        _ => Some("nothing was pasted with a look of its own"),
+    }
+}
+
+fn pasted_look(s: &mut Session, v: &Value) -> CmdResult {
+    let keep = p::bool(v, "keep").ok_or_else(|| bad("`keep` (true or false) is required"))?;
+    if let Some(why) = has_pasted_look(s) {
+        return Err(fail(why));
+    }
+    if keep {
+        doc_mut(s)?.body.keep_pasted_look();
+    } else {
+        edit(s, &json!({}), |b| b.drop_pasted_look())?;
+    }
+    Ok(state(s))
+}
+
 fn link(s: &mut Session, v: &Value) -> CmdResult {
     let url = match v.get("url") {
         None | Some(Value::Null) => None,
@@ -592,13 +618,13 @@ pub(crate) const MAX_PASTE: usize = 4 << 20;
 
 /// Web and mail addresses in pasted rich text become links, keeping each run's formatting.
 ///
-/// A run that is already a link, a picture, or a table is left as it is, and an address never
+/// A run that is already a link, a picture, a table or a horizontal line is left as it is, and an address never
 /// reaches across one. The unlinked text between them is read as one with
 /// [`mailcraft_html::autolink`], so an address whose formatting changes part way is one link, and
 /// each run it covers keeps its own formatting. [`RichText::from_paragraphs`] then cleans styles
 /// and keeps the document within its caps.
 fn autolink_rich(text: RichText) -> RichText {
-    let linkable = |run: &Run| run.picture.is_none() && run.table.is_none() && run.style.link.is_none();
+    let linkable = |run: &Run| !run.is_object() && run.style.link.is_none();
     let mut paragraphs = Vec::new();
     for p in text.paragraphs() {
         let mut runs = Vec::new();
@@ -612,6 +638,25 @@ fn autolink_rich(text: RichText) -> RichText {
         paragraphs.push(Paragraph { runs, list: p.list, level: p.level, align: p.align, signature: p.signature });
     }
     RichText::from_paragraphs(paragraphs)
+}
+
+/// `text` with each horizontal line, an object character in it, as dashes on a line of their own.
+fn lines_as_dashes(text: &str) -> String {
+    let breaks = ['\n', mailcraft_model::rich::LINE_BREAK];
+    let mut out = String::new();
+    for (i, part) in text.split(mailcraft_model::rich::OBJECT).enumerate() {
+        if i > 0 {
+            if !out.is_empty() && !out.ends_with(breaks) {
+                out.push('\n');
+            }
+            out.push_str("----------");
+            if !part.is_empty() && !part.starts_with(breaks) {
+                out.push('\n');
+            }
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// `runs`, unlinked text side by side, onto `out` with the addresses their joined text spells
@@ -686,7 +731,8 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
             } else {
                 mailcraft_mime_model::rich::from_html(html)
             };
-            Some(if plain { RichText::from_plain(&rich.text()) } else { rich }).filter(|rich| !rich.is_empty())
+            // (The only object this HTML gives a plain message is a horizontal line.)
+            Some(if plain { RichText::from_plain(&lines_as_dashes(&rich.text())) } else { rich }).filter(|rich| !rich.is_empty())
         }
         None => None,
     };
@@ -731,6 +777,9 @@ fn format_plain(s: &mut Session, _: &Value) -> CmdResult {
 #[cfg(test)]
 #[path = "highlight_tests.rs"]
 mod highlight_tests;
+#[cfg(test)]
+#[path = "paste_cell_tests.rs"]
+mod paste_cell_tests;
 #[cfg(test)]
 #[path = "paste_link_tests.rs"]
 mod paste_link_tests;

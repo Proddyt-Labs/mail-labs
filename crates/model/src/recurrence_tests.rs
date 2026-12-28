@@ -23,7 +23,7 @@ fn rules() -> Vec<Recurrence> {
                 (vec![Weekday::Wed, Weekday::Sun, Weekday::Wed], Some(-1)),
                 (vec![Weekday::Fri], Some(5)),
             ] {
-                out.push(Recurrence { freq, interval, by_day, nth, count: Some(150), until: None });
+                out.push(Recurrence { freq, interval, by_day, nth, count: Some(150), ..Default::default() });
             }
         }
     }
@@ -63,4 +63,43 @@ fn many_excluded_days_are_cheap() {
         rule.dates(d(2000, 1, 1), d(2000, 1, 1), d(2020, 1, 1), &excluded);
     }
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+/// A mailbox written before a rule could say how it counts its days has them as it did, and a rule
+/// that has nothing to say of it is written as it was then.
+#[test]
+fn a_rule_saved_before_it_said_how_it_counts_is_as_it_was() {
+    let old = r#"{"freq":"monthly","interval":1,"byDay":[]}"#;
+    let rule: Recurrence = serde_json::from_str(old).unwrap();
+    assert_eq!(rule, Recurrence::every(Freq::Monthly));
+    let on = [d(2027, 1, 31), d(2027, 2, 28), d(2027, 3, 31)];
+    assert_eq!(rule.dates(d(2027, 1, 31), d(2027, 1, 1), d(2027, 3, 31), &[]), on);
+    let written = serde_json::to_value(&rule).unwrap();
+    for key in ["skipShortMonths", "weekStart", "startCounts"] {
+        assert!(written.get(key).is_none(), "{written}");
+    }
+    let counted = Recurrence { skip_short_months: true, week_start: Weekday::Sun, start_counts: true, ..rule };
+    let written = serde_json::to_string(&counted).unwrap();
+    assert_eq!(serde_json::from_str::<Recurrence>(&written).unwrap(), counted, "{written}");
+}
+
+/// However far into a series the calendar looks, and however the rule counts its days, they are
+/// those of the walk from its start.
+#[test]
+fn a_series_that_counts_as_a_calendar_document_does_is_the_same_from_anywhere() {
+    for start in [d(2020, 1, 31), d(2020, 2, 29), d(2020, 1, 7)] {
+        for rule in rules() {
+            for week_start in [Weekday::Mon, Weekday::Sun, Weekday::Thu] {
+                let rule = Recurrence { skip_short_months: true, week_start, start_counts: true, ..rule.clone() };
+                let all = rule.dates(start, start, d(2150, 1, 1), &[]);
+                assert_eq!(all.first(), Some(&start), "{rule:?}");
+                assert!(all.len() <= 150 && all.is_sorted_by(|a, b| a < b), "{rule:?}");
+                for from in [d(2020, 3, 1), d(2024, 2, 29), d(2035, 7, 7)] {
+                    let to = from.add_days(400);
+                    let expected: Vec<Date> = all.iter().copied().filter(|day| *day >= from && *day <= to).collect();
+                    assert_eq!(rule.dates(start, from, to, &[]), expected, "{rule:?} from {from:?}");
+                }
+            }
+        }
+    }
 }

@@ -21,19 +21,7 @@ fn app() -> MailApp {
 
 /// The whole window, its frames a sixtieth of a second apart.
 fn window(app: MailApp) -> Harness {
-    let mut harness = egui_kittest::Harness::builder()
-        .with_accessibility_check(false)
-        .allow_missing_glyphs()
-        .with_size(egui::vec2(1400.0, 900.0))
-        .with_step_dt(1.0 / 60.0)
-        .build_ui_state(
-            |ui, app: &mut MailApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut harness = crate::testing::TestWindow::new(1400.0, 900.0).frame_time(1.0 / 60.0).show(app);
     harness.run_steps(3);
     harness
 }

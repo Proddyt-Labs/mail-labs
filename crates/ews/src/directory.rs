@@ -62,6 +62,56 @@ impl std::fmt::Debug for ItemsPage {
     }
 }
 
+/// `SyncFolderItems` for a calendar or contacts folder, asking only how many of its items changed
+/// since a state, by their ids ([MS-OXWSSYNC]): what a run reads of those folders is read by
+/// `FindItem` and `GetItem`, and this says whether there is anything to read again (#2594).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChangesSince {
+    folder: String,
+    state: String,
+}
+
+/// One page of [`ChangesSince`]: the state to go on from, whether it reaches the last change, and
+/// how many changes of any kind it holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// The state to go on from.
+    pub state: String,
+    /// The page reaches the last change the server has (`IncludesLastItemInRange`).
+    pub last: bool,
+    /// How many changes the page holds.
+    pub changes: usize,
+}
+
+impl ChangesSince {
+    /// The changes of `folder` (its server id) since `state` (empty: from its start).
+    pub fn new(folder: &str, state: &str) -> Self {
+        Self { folder: folder.to_owned(), state: state.to_owned() }
+    }
+
+    /// The operation: the items' ids alone, as many changes as a page may hold.
+    pub fn element(&self) -> Element {
+        let shape = Element::new("m:ItemShape").child(Element::new("t:BaseShape").text("IdOnly"));
+        let folder = Element::new("m:SyncFolderId").child(Element::new("t:FolderId").attr("Id", &self.folder));
+        let mut operation = Element::new("m:SyncFolderItems").child(shape).child(folder);
+        if !self.state.is_empty() {
+            operation = operation.child(Element::new("m:SyncState").text(&self.state));
+        }
+        operation.child(Element::new("m:MaxChangesReturned").text(&MAX_PAGE.to_string())).child(Element::new("m:SyncScope").text("NormalItems"))
+    }
+
+    /// The server's answer: a state it no longer knows is [`Error::Server`], as any refusal.
+    pub fn answer(&self, reply: &Reply) -> Result<Changed, Error> {
+        let messages = reply.messages("SyncFolderItems")?;
+        let [message] = messages.as_slice() else { return Err(Error::Unexpected) };
+        let node = message.ok()?;
+        let state = node.child_in(MESSAGES, "SyncState").map(|n| n.text.trim().to_owned()).filter(|s| !s.is_empty()).ok_or(Error::Unexpected)?;
+        let last = node.child_in(MESSAGES, "IncludesLastItemInRange").is_none_or(|n| n.text.trim() != "false");
+        let changes = node.child_in(MESSAGES, "Changes").map_or(0, |changes| changes.children.iter().filter(|c| *c.namespace == *TYPES).count());
+        Ok(Changed { state, last, changes })
+    }
+}
+
 /// The request `FindItem` for a folder, with all of an item's properties.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FindItems {
@@ -934,7 +984,7 @@ fn read_recurrence(node: &Node) -> Option<Recurrence> {
                 "" => Weekday::Sun,
                 named => weekday_named(named)?,
             };
-            if interval > 1 && !same_weeks(&rule.by_day, first, week_start) {
+            if !rule.same_weeks(first, week_start) {
                 return None;
             }
         }
@@ -1016,19 +1066,6 @@ fn days_of_week(text: &str) -> Option<Vec<Weekday>> {
     days.sort();
     days.dedup();
     (!days.is_empty()).then_some(days)
-}
-
-/// Whether every other (third, ...) week on `days`, from `first`, falls on the same days with
-/// weeks that start on `week_start` as with weeks that start on Monday, as the model counts them:
-/// so when the days (and the first one's) all lie on the same side of `week_start`.
-fn same_weeks(days: &[Weekday], first: Option<Date>, week_start: Weekday) -> bool {
-    let start = week_start.index();
-    let mut all = days.iter().copied().chain(first.map(Date::weekday));
-    let after = |day: Weekday| day.index() >= start;
-    match all.next() {
-        Some(one) => all.all(|day| after(day) == after(one)),
-        None => true,
-    }
 }
 
 /// The weekday a `DayOfWeekType` names, when it is one day.
@@ -1314,7 +1351,7 @@ fn recurrence_element(rule: &Recurrence, first: Option<Date>) -> Option<Element>
     let first = first.unwrap_or(Date { year: 1970, month: 1, day: 1 });
     // (0 reads as 1, as the model has it.)
     let interval = rule.interval.max(1);
-    if interval > MAX_INTERVAL {
+    if interval > MAX_INTERVAL || !rule.as_outlook_counts(first) {
         return None;
     }
     let mut days = if rule.by_day.is_empty() { vec![first.weekday()] } else { rule.by_day.clone() };
@@ -1323,10 +1360,11 @@ fn recurrence_element(rule: &Recurrence, first: Option<Date>) -> Option<Element>
     let names = || days.iter().map(|day| weekday_name(*day)).collect::<Vec<_>>().join(" ");
     let interval_element = || Element::new("t:Interval").text(&interval.to_string());
     let weekly = |every: u32| {
-        // Weeks are counted from Monday here, and the schema's oldest versions can't say so: a
-        // server counts them from Sunday, and every other week on a Sunday and another day
-        // would fall on other days there.
-        if every > 1 && !same_weeks(&days, Some(first), Weekday::Sun) {
+        // The schema's oldest versions can't say which day the weeks are counted from: a server
+        // counts them from Sunday, and what comes back is read as weeks from Monday
+        // ([`read_recurrence`]). Every other week on a Sunday and another day would fall on
+        // other days by one of the two.
+        if every > 1 && ![Weekday::Sun, Weekday::Mon].iter().all(|day| rule.same_weeks(Some(first), *day)) {
             return None;
         }
         Some(

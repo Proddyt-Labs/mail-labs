@@ -78,26 +78,27 @@ mod os {
     /// (KeePassXC answers with success and no items), so finding nothing has to be told apart (#3186).
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn secret_service_state() -> StoreState {
-        use zbus::blocking::{Proxy, connection, proxy};
-        use zbus::zvariant::OwnedObjectPath;
+        use zbus::{OwnedObjectPath, Proxy, block_on, connection, proxy};
         /// Longest all of it may take, connecting included.
         const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
         const BUS_NAME: &str = "org.freedesktop.secrets";
         let ask = || -> zbus::Result<StoreState> {
-            let bus = connection::Builder::session()?.method_timeout(WAIT).build()?;
+            let bus = block_on(connection::Builder::session().method_timeout(WAIT).build())?;
             let at = |path: OwnedObjectPath, interface: &'static str| -> zbus::Result<Proxy<'_>> {
-                proxy::Builder::new(&bus)
-                    .destination(BUS_NAME)?
-                    .path(path)?
-                    .interface(interface)?
-                    .cache_properties(zbus::proxy::CacheProperties::No)
-                    .build()
+                block_on(
+                    proxy::Builder::new(&bus)
+                        .destination(BUS_NAME)
+                        .path(path)
+                        .interface(interface)
+                        .cache_properties(proxy::CacheProperties::No)
+                        .build(),
+                )
             };
             let root = OwnedObjectPath::try_from("/org/freedesktop/secrets")?;
-            let collections: Vec<OwnedObjectPath> = at(root, "org.freedesktop.Secret.Service")?.get_property("Collections")?;
+            let collections: Vec<OwnedObjectPath> = block_on(at(root, "org.freedesktop.Secret.Service")?.get_property("Collections"))?;
             let paths = collections.iter().map(|path| path.as_str().to_string()).collect();
             Ok(seen(paths, |path| {
-                let locked = || at(OwnedObjectPath::try_from(path)?, "org.freedesktop.Secret.Collection")?.get_property("Locked");
+                let locked = || block_on(at(OwnedObjectPath::try_from(path)?, "org.freedesktop.Secret.Collection")?.get_property("Locked"));
                 locked().unwrap_or(true)
             }))
         };

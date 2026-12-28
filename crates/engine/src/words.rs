@@ -21,7 +21,8 @@
 //!   longer has is taken out.
 //! - **The file** is a header and a log of records, each with its length and a checksum, written
 //!   as the index changes (appended; [`Index::flush`]): the words not yet in it, the messages
-//!   read (each a list of word numbers and the parts they are in), and the messages taken out.
+//!   read (each a list of word numbers and the parts they are in), the messages taken out, and
+//!   the slots failed inserts used up (as `SLOTS` records).
 //!   When what was taken out outweighs what is left, an account is removed, or mail is found
 //!   gone that went while the file was closed (removed where no index is kept, as by
 //!   `mailcraft-cli`), the file is written again whole without it ([`Index::compact`]), to a
@@ -42,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
-use mailcraft_model::messages::Chunk;
+use mailcraft_model::chunk_follower::{ChangedChunk, ChunkFollower};
 use mailcraft_model::shown::ShownBudget;
 use mailcraft_model::{Id, Mailbox, Message, words};
 
@@ -218,19 +219,13 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// The text of a message's body the index reads, what the reading pane shows of it
-/// ([`Message::shown_text`]): `None` when its text or its HTML is kept on disk and must be read
-/// from there first ([`body_text`]).
-pub fn body_in_memory(m: &Message) -> Option<std::borrow::Cow<'_, str>> {
-    (!body_on_disk(m)).then(|| m.shown_text())
-}
-
-/// Whether some of what [`body_in_memory`] reads is kept on disk.
+/// Whether some of what [`body_text`] reads is kept on disk and not in memory.
 pub fn body_on_disk(m: &Message) -> bool {
     text_kept(m) || html_kept(m)
 }
 
-/// [`body_in_memory`], its text and HTML read with `read` from where they are kept when they
+/// The text of a message's body the index reads, what the reading pane shows of it
+/// ([`Message::shown_text`]), its text and HTML read with `read` from where they are kept when they
 /// aren't in memory (a text that can't be read is taken to be empty, and so is the body when its
 /// HTML can't be: never its text part instead, which the pane may not show).
 pub fn body_text(m: &Message, read: &dyn Fn(&mailcraft_model::ContentRef) -> Option<Vec<u8>>) -> String {
@@ -514,6 +509,9 @@ pub struct Index {
     /// Forces word arena allocation failure in unit tests.
     #[cfg(test)]
     fail_word_alloc: bool,
+    /// Forces a posting to fail in unit tests, once this many more have gone in.
+    #[cfg(test)]
+    fail_posting_after: Option<usize>,
 }
 
 impl Index {
@@ -641,6 +639,11 @@ impl Index {
     }
 
     fn push_posting(&mut self, word_id: u32, slot: u32, mask: u8) -> bool {
+        #[cfg(test)]
+        if let Some(left) = &mut self.fail_posting_after {
+            let Some(fewer) = left.checked_sub(1) else { return false };
+            *left = fewer;
+        }
         let Some(range) = self.slab_ranges.get(word_id as usize) else { return false };
         match self.overflow.entry(word_id) {
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -1005,9 +1008,22 @@ impl Index {
         let _ = self.try_insert(doc, seen);
     }
 
-    /// Put `doc` in, returning `false` if the slot limit or an arena allocation failure prevented
-    /// indexing it. On failure, any prior slot for `doc.id` is invalidated so searches fall back to
-    /// the message text instead of trusting a stale entry.
+    /// Use up the next slot as one already taken out, here and in the file: the postings that
+    /// went in for it before one failed must not become a later message's.
+    fn add_dead_slot(&mut self, id: Id, fp: u64) {
+        let mut p = Vec::with_capacity(18);
+        put_varint(&mut p, 1);
+        p.extend_from_slice(&id.to_le_bytes());
+        p.extend_from_slice(&fp.to_le_bytes());
+        p.push(0);
+        record(&mut self.pending, SLOTS, &p);
+        let slot = self.add_slot(id, fp);
+        self.kill(slot, false);
+    }
+
+    /// Put `doc` in, returning `false` if the slot limit, an arena allocation or a posting that
+    /// couldn't be added prevented indexing it. On failure, any prior slot for `doc.id` is
+    /// invalidated so searches fall back to the message text instead of trusting a stale entry.
     fn try_insert(&mut self, doc: Doc, seen: Option<&Arc<Message>>) -> bool {
         if self.slots.len() >= MAX_SLOTS {
             if let Some(old) = self.by_id.get(&doc.id).copied() {
@@ -1045,7 +1061,11 @@ impl Index {
         p.extend_from_slice(&doc.fp.to_le_bytes());
         put_varint(&mut p, entries.len() as u64);
         for (id, mask) in entries {
-            self.push_posting(id, slot, mask);
+            if !self.push_posting(id, slot, mask) {
+                self.add_dead_slot(doc.id, doc.fp);
+                log::warn!("search: a word's posting can't be added; leaving document for later retry");
+                return false;
+            }
             put_varint(&mut p, u64::from(id));
             p.push(mask);
         }
@@ -1361,10 +1381,9 @@ pub struct Words {
     left: usize,
     /// The chunks of the mailbox's messages (`Messages::chunks`) whose every message the index
     /// was found to hold as it is, at the last [`Words::in_step`], and how many of them go on the
-    /// disk: a chunk that is the same allocation now holds the same messages, held as they were,
-    /// and isn't looked into again (#2594: a search brings the index in step at each key, and
-    /// looked at every message each time).
-    held: HashMap<Id, (Weak<Chunk>, usize)>,
+    /// disk: one unchanged since isn't looked into again (#2594: a search brings the index in
+    /// step at each key, and looked at every message each time).
+    held: ChunkFollower<usize>,
     /// The archive accounts when `held` was found, whose mail doesn't go on the disk
     /// ([`on_disk`]): other ones, and every chunk is looked into again.
     archives: Vec<Id>,
@@ -1441,7 +1460,7 @@ impl Words {
             accounts: Vec::new(),
             stepped: false,
             left: 1,
-            held: HashMap::new(),
+            held: ChunkFollower::default(),
             archives: Vec::new(),
         };
         words.build(messages, true);
@@ -1543,7 +1562,6 @@ impl Words {
             };
             let first = !self.stepped;
             self.stepped = true;
-            let mut held = 0;
             let mut went = false;
             let mut left: Vec<(&Arc<Message>, u64)> = Vec::new();
             let archives: Vec<Id> = mb.accounts.iter().filter(|a| a.is_archive()).map(|a| a.id).collect();
@@ -1553,15 +1571,11 @@ impl Words {
             }
             // What the background wrote since, as it had it: not known to be as it is now.
             for id in std::mem::take(&mut *lock(&self.shared.written)) {
-                self.held.remove(&mailcraft_model::Messages::chunk_key(id));
+                self.held.look_again(id);
             }
-            let chunks = mb.messages.chunks();
-            self.held.retain(|key, (seen, _)| chunks.get(key).is_some_and(|chunk| std::ptr::eq(seen.as_ptr(), Arc::as_ptr(chunk))));
-            for (key, chunk) in chunks {
-                if let Some((_, n)) = self.held.get(key) {
-                    held += n;
-                    continue;
-                }
+            let step = self.held.step(&mb.messages);
+            let mut held: usize = self.held.values().sum();
+            for ChangedChunk { chunk, .. } in step.changed {
                 let (mut here, mut all) = (0, true);
                 for m in chunk.values().filter(|m| on_disk(mb, m)) {
                     if index.seen(m) {
@@ -1578,8 +1592,9 @@ impl Words {
                     }
                 }
                 held += here;
+                // (One that isn't held whole is looked into again at the next step.)
                 if all {
-                    self.held.insert(*key, (Arc::downgrade(chunk), here));
+                    self.held.keep(chunk, here);
                 }
             }
             if index.len() > held {
@@ -1766,6 +1781,10 @@ pub fn remove(mailbox: &Path) -> std::io::Result<()> {
         done => done,
     }
 }
+
+#[cfg(test)]
+#[path = "words_follow_tests.rs"]
+mod follow_tests;
 
 #[cfg(test)]
 #[path = "words_tests.rs"]

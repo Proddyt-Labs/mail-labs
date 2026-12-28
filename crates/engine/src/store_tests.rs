@@ -1497,9 +1497,9 @@ fn content_beyond_the_budget_stays_on_disk_and_comes_when_wanted() {
     assert!(cached_bytes() >= 40_000);
     // The whole of a message, in the mailbox itself.
     let with_file = first_with(&mb, |m| m.attachments.iter().any(|a| a.data.len() > INLINE_MAX) && !order[..6].contains(&m.id));
-    assert_eq!(s.load_message(with_file), Ok(true));
+    assert_eq!(s.load_where(with_file, |_| true), Ok(true));
     assert!(s.mailbox.message(with_file).unwrap() == mb.message(with_file).unwrap());
-    assert_eq!(s.load_message(with_file), Ok(false));
+    assert_eq!(s.load_where(with_file, |_| true), Ok(false));
 
     // A file whose bytes aren't what its name says is refused, however right its length.
     let victim = first_with(&mb, |m| m.attachments.iter().any(|a| a.name.starts_with("file-")) && m.id != with_file);
@@ -1724,6 +1724,48 @@ fn what_a_command_reads_of_a_message_is_fetched_from_disk() {
     assert!(err.to_string().contains("missing") && !tmp.0.join("gone.bin").exists(), "{err}");
 }
 
+/// The files inside an attached message kept on disk (#3026) are read from its bytes there; one
+/// whose content file has gone is still marked (nothing of it is read for that), and its list is
+/// refused, never given as having no files.
+#[test]
+fn the_files_inside_an_attached_message_kept_on_disk_are_read_from_it() {
+    use crate::cmd::mail::attached_tests::{forwarded, plans_pdf};
+    let tmp = Temp::new("attached");
+    let path = tmp.file();
+    let mut mb = Mailbox::with_local_account("Avery Quinn", "avery@example.org");
+    let inbox = mb.inbox().unwrap();
+    let eml = forwarded(&plans_pdf());
+    assert!(eml.len() > INLINE_MAX);
+    let m = Message {
+        folder: inbox,
+        subject: "Fw: The plans".into(),
+        attachments: vec![Attachment::new("The plans.eml", "message/rfc822", eml.clone())],
+        ..Default::default()
+    };
+    let id = mb.add_message(m).unwrap();
+    save(&path, &mb).unwrap();
+    clear_cache();
+    let mut s = Session::new(with_budget(1, || open(&path).unwrap()).mailbox);
+    s.path = Some(path.clone());
+    assert!(!s.mailbox.message(id).unwrap().attachments[0].is_loaded());
+    let got = s.run("mail.get", &json!({"id": id})).unwrap();
+    assert_eq!(got["attachments"][0]["attachedMessage"], true);
+    let got = s.run("mail.get", &json!({"id": id, "index": 0})).unwrap();
+    assert_eq!(got["attachments"][0]["name"], "plans.pdf");
+    let saved = s.run("mail.saveAttachment", &json!({"id": id, "index": 0, "inner": 0})).unwrap();
+    assert_eq!(crate::cmd::base64_decode(saved["data"].as_str().unwrap()).unwrap(), plans_pdf());
+    // Nothing of it was kept in memory for it.
+    assert!(!s.mailbox.message(id).unwrap().attachments[0].is_loaded());
+    fs::remove_file(blob_file(&path, &eml)).unwrap();
+    clear_cache();
+    let mut fresh = Session::new(with_budget(1, || open(&path).unwrap()).mailbox);
+    fresh.path = Some(path.clone());
+    let got = fresh.run("mail.get", &json!({"id": id})).unwrap();
+    assert_eq!(got["attachments"][0]["attachedMessage"], true);
+    assert!(fresh.run("mail.get", &json!({"id": id, "index": 0})).is_err());
+    assert!(fresh.run("mail.saveAttachment", &json!({"id": id, "index": 0, "inner": 0})).is_err());
+}
+
 #[test]
 fn a_picture_that_can_t_be_read_is_asked_for_once_not_every_frame() {
     let tmp = Temp::new("picture");
@@ -1828,7 +1870,7 @@ fn what_a_session_brings_in_stays_within_its_budget_and_comes_back_when_wanted()
     // A body changed since the last save is never let go of; the rest saves as it was.
     let changed = kept[1];
     s.sel.messages.clear();
-    s.load_message(changed).unwrap();
+    s.load_where(changed, |_| true).unwrap();
     s.mailbox.message_mut(changed).unwrap().body.text.push_str("A line added here.\n");
     let added = s.mailbox.message(changed).unwrap().body.text.clone();
     for id in &kept[2..] {
@@ -2159,6 +2201,9 @@ mod original;
 
 #[path = "store_lost_content_tests.rs"]
 mod lost_content;
+
+#[path = "store_unreadable_tests.rs"]
+mod unreadable;
 
 #[path = "store_send_state_tests.rs"]
 mod send_state;

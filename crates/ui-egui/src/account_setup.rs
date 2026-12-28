@@ -874,26 +874,7 @@ impl AccountSetup {
     /// service the owner picked. `None` while the text isn't an address.
     pub fn preset_command(&self, found: Option<&Discovered>, service: Option<&str>) -> Option<(&'static str, Value)> {
         let (email, _) = address(&self.email)?;
-        let mut m = object(json!({"email": email}));
-        if let Some(found) = found {
-            m.insert("mx".into(), json!(found.exchangers.iter().take(20).map(|host| line(host, 255)).collect::<Vec<_>>()));
-            let server = |server: &provider::FoundServer| json!({"host": line(&server.server.host, HOST), "port": server.server.port, "security": server.server.security.code(), "via": server.via.code()});
-            let mut records = Map::new();
-            if let Some(incoming) = &found.incoming {
-                records.insert("incoming".into(), server(incoming));
-            }
-            if let Some(outgoing) = &found.outgoing {
-                records.insert("outgoing".into(), server(outgoing));
-            }
-            if !records.is_empty() {
-                records.insert("username".into(), json!(line(&found.username, LINE)));
-                if !found.oauth_issuer.is_empty() {
-                    // (Whole, up to the longest address taken: a cut one would name another.)
-                    records.insert("oauthIssuer".into(), json!(line(&found.oauth_issuer, mailcraft_model::oauth::MAX_ENDPOINT)));
-                }
-                m.insert("found".into(), Value::Object(records));
-            }
-        }
+        let mut m = mailcraft_engine::cmd::account::preset_request(email, found);
         if let Some(service) = service {
             m.insert("service".into(), json!(service));
         }
@@ -1729,7 +1710,7 @@ impl AccountSetup {
 
     /// Add the account the owner just signed in to, with the tokens that brought back. One that
     /// signed in as somebody other than the address typed is not added: the owner is asked
-    /// whether to sign in again, set up that account, or confirm a personal custom-domain alias.
+    /// whether to sign in again, set up that account, or confirm a personal account's alias.
     fn add_signed_in(&mut self, app: &mut MailApp, tokens: mailcraft_model::sync::Tokens) {
         // (An own identity provider's names needn't be the address: its mail servers judge the token.)
         let own = self.oauth.as_ref().is_some_and(|o| o.provider == OAuthProvider::Custom);
@@ -1771,12 +1752,15 @@ impl AccountSetup {
         }
     }
 
-    /// Offer alias confirmation only for custom-domain Outlook.com setup and a personal Microsoft identity.
+    /// Offer alias confirmation only for Outlook.com setup and a personal Microsoft identity, of
+    /// which the address typed can be another name: one at a custom domain, or one of Microsoft's
+    /// own consumer addresses (#1890). An address of another provider's never is.
     fn can_keep_alias(&self) -> bool {
         self.edit.is_none()
             && self.service == "Outlook.com"
             && self.oauth.as_ref().is_some_and(|oauth| oauth.provider == OAuthProvider::Microsoft)
-            && address(&self.email).is_some_and(|(_, domain)| provider::by_domain(domain).is_none())
+            && address(&self.email)
+                .is_some_and(|(_, domain)| provider::by_domain(domain).is_none_or(|preset| preset.oauth == Some(OAuthProvider::Microsoft)))
             && self.someone_else.as_ref().is_some_and(|tokens| {
                 Directory::of_tenant(&tokens.tenant) == Directory::Personal
                     && address(tokens.email.trim()).is_some()
@@ -2546,6 +2530,15 @@ impl AccountSetup {
                 } else {
                     note(ui, tl!("This build can't connect to mail servers. The account can still be added."), t.text_dim);
                 }
+                // An IMAP account with a password has no sign-in to take the owner's name from
+                // (#1628). Below the password: the page opens with the keyboard in the first field.
+                if self.edit.is_none() && self.oauth.is_none() {
+                    let name = field(ui, pass, "name", tl!("Your name"), &mut self.name, tl!("The name people you write to will see"), LINE);
+                    // In a short window it can be out of view when Tab reaches it.
+                    if name.gained_focus() {
+                        name.scroll_to_me(None);
+                    }
+                }
                 if can_own && !own && app.services.sign_in.is_some() {
                     if !self.own.offered.is_empty() {
                         note(
@@ -2625,7 +2618,7 @@ impl AccountSetup {
             note(ui, &next, t.text_dim);
             if can_keep_alias {
                 ui.add_space(4.0);
-                note(ui, tl!("Only keep your custom-domain address if both addresses are aliases of the same Microsoft mailbox."), t.text_dim);
+                note(ui, tl!("Only keep the address you typed if both addresses are aliases of the same Microsoft mailbox."), t.text_dim);
                 let label = fmt(tl!("Keep {address}"), &[("address", &shown(typed, 40))]);
                 keep_alias = button(ui, &label, false, true).clicked();
             }
@@ -3445,13 +3438,15 @@ mod tests {
     mod google_signin_outcome_tests;
     /// What the wizard says about a sign-in on Microsoft's page, and the approval help (M4.4).
     mod help;
-    /// Explicit confirmation of personal Outlook.com custom-domain aliases.
+    /// Explicit confirmation of a personal Outlook.com mailbox's aliases, either way round.
     mod legacy_alias;
     /// An outgoing server with sign-in details of its own (#1089).
     mod outgoing_own_sign_in;
     /// An account with its own identity provider: the OAuth settings, Discover, the client
     /// secret, and a Microsoft or Google account set up for an own provider.
     mod own_provider;
+    /// "Your name" on the password page of a new account (#1628).
+    mod owners_name_tests;
     /// An outgoing server that needs no sign-in (#836).
     mod relay_without_sign_in;
     /// The password's eye (#438).

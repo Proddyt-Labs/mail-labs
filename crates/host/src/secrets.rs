@@ -152,6 +152,19 @@ pub fn legacy_secret_key_for(kind: &str, account: &mailcraft_model::Account) -> 
         .then(|| legacy_secret_key(kind, &account.email))
 }
 
+/// The name a host with no window keeps an IMAP account's `password`, or its outgoing server's own
+/// (`smtp`), under: [`secret_key`], and the name the server knows the owner by, so that a password typed
+/// for one user is never sent for another (#2804). What the session holds is held to it too
+/// ([`crate::sync::SendReceive`]).
+pub fn mail_password_key(kind: &str, a: &mailcraft_model::Account) -> String {
+    let key = secret_key(kind, a);
+    if kind != "password" || a.kind != mailcraft_model::AccountKind::Imap {
+        // (An outgoing server's own names its user already.)
+        return key;
+    }
+    format!("{key}|user={}", a.login().replace('%', "%25").replace('|', "%7C"))
+}
+
 /// The name an account's secret of `kind` (`password`, `refresh` or `smtp`) is kept under in the
 /// credential store: bound to the address and to the server it is for, so that a secret remembered
 /// for one server is never handed to another. (`smtp` is the outgoing server's own password,

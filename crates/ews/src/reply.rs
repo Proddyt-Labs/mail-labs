@@ -11,7 +11,7 @@ use std::fmt;
 
 use crate::error::{DEFAULT_BACK_OFF_MS, Error, MAX_BACK_OFF_MS, MIN_BACK_OFF_MS, PolicyReason, ResponseClass, ResponseCode};
 use crate::http::HttpResponse;
-use crate::soap::{MESSAGES, SOAP};
+use crate::soap::{MESSAGES, SOAP, TYPES};
 use crate::xml::{self, Node};
 
 /// The body of a SOAP answer that was not a fault.
@@ -162,6 +162,53 @@ impl<'n> Message<'n> {
             return Ok(self.node);
         }
         Err(if self.busy { Error::Busy { back_off_ms: self.back_off_ms.unwrap_or(DEFAULT_BACK_OFF_MS) } } else { Error::Server(self.code.clone()) })
+    }
+}
+
+/// How far an answer of `SyncFolderHierarchy` or `SyncFolderItems` takes its list. The check before a
+/// folder is deleted for good goes by it (AU3-H7, #3141, #3189): it needs proof that it saw the whole
+/// list. A run's read ends by the page's `last` alone, as what a list cut short misses comes in the next
+/// run; of the folder list it asks here only for [`Reach::Unread`], as nothing is removed for not being in
+/// such a one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// More may follow.
+    #[default]
+    More,
+    /// To the end: the server says so.
+    End,
+    /// The server doesn't say, but the answer brings nothing and has the very state it was asked from.
+    /// Asking on would be the same request, so there is no more to be read.
+    Still,
+    /// The answer isn't whole, or its reader passes over something in it: either may be of what the owner
+    /// wasn't shown.
+    Unread,
+}
+
+impl Reach {
+    /// How far the answer `message` takes its list. `flag` is the name of its last-page flag, `last`
+    /// whether a run's read takes it for the last page, and `same_state` whether it has the state it was
+    /// asked from.
+    pub(crate) fn of(message: &Message<'_>, flag: &str, last: bool, same_state: bool) -> Self {
+        // (A `Warning` is a request that wasn't carried through to its end, whatever the flag says.)
+        if message.class() != ResponseClass::Success {
+            return Self::Unread;
+        }
+        let node = message.node();
+        // (The readers take the first of a name in the messages' namespace, and the first item, folder or
+        // id of a change: with another beside it, that one is passed over.)
+        let alone = |name: &str| node.all(name).count() == node.child_in(MESSAGES, name).iter().count();
+        let changes = node.child_in(MESSAGES, "Changes").map(|changes| changes.children.as_slice()).unwrap_or_default();
+        // (A read-state change has the state beside its item.)
+        let holds_one = |change: &Node| change.children.len() <= if change.name == "ReadFlagChange" { 2 } else { 1 };
+        if !alone(flag) || !alone("Changes") || !changes.iter().all(|change| *change.namespace == *TYPES && holds_one(change)) {
+            return Self::Unread;
+        }
+        match node.child_in(MESSAGES, flag) {
+            Some(_) if last => Self::End,
+            None if same_state && changes.is_empty() => Self::Still,
+            _ => Self::More,
+        }
     }
 }
 

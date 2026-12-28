@@ -519,17 +519,36 @@ pub(crate) mod kit {
             resp
         }
 
-        /// A date typed as `YYYY-MM-DD`, outlined in red while the text isn't a date. An empty
-        /// field is wrong only when `required`.
+        /// A date typed in the order the window writes numeric dates in (`30.12.2026`, `12/30/2026`,
+        /// #2517), or as `YYYY-MM-DD`, outlined in red while the text isn't a date. `text` is the
+        /// form's date at once: `YYYY-MM-DD` while what is typed is a day, what was typed otherwise.
+        /// What the field shows while it has the keyboard is what was typed (kept for the typing
+        /// only: another way of changing `text`, the day buttons or the calendar, shows its own day
+        /// in the regional order again). A recurrence follows a start only once the typing is over
+        /// ([`date_typing`]).
         pub fn date_text(&mut self, ui: &mut Ui, key: impl Hash + Debug, text: &mut String, required: bool) -> Response {
+            let id = field_id(key);
+            let memory = id.with("typed");
+            let typed = ui.data_mut(|d| d.get_temp::<(String, String)>(memory)).filter(|(_, made)| made == text).map(|(typed, _)| typed);
+            let mut shown = typed.unwrap_or_else(|| Date::parse_iso(text.trim()).map_or_else(|| text.clone(), crate::dates::editable));
             let resp = ui.add(
-                egui::TextEdit::singleline(text)
-                    .id(field_id(key))
+                egui::TextEdit::singleline(&mut shown)
+                    .id(id)
                     .desired_width(100.0)
-                    .char_limit(10)
-                    .hint_text(egui::RichText::new(tl!("YYYY-MM-DD")).size(10.5)),
+                    .char_limit(32)
+                    .hint_text(egui::RichText::new(crate::dates::numeric_hint()).size(10.5)),
             );
+            if resp.changed() {
+                *text = crate::dates::parse_numeric(&shown).map_or_else(|| shown.clone(), |d| d.iso());
+                ui.data_mut(|d| d.insert_temp(memory, (shown, text.clone())));
+            }
             let resp = crate::text_menu::field(resp);
+            // The typing ends when the field is left for good: not while its own menu has the
+            // keyboard (a screen reader moves there), as `text_menu::left` says (#2621 review). Asked
+            // after the menu is drawn: in the pass the keyboard moves to an item, only then is it known.
+            if crate::text_menu::left(&resp) {
+                ui.data_mut(|d| d.remove_temp::<(String, String)>(memory));
+            }
             self.field(&resp);
             if !date_ok(text, required) {
                 mark_wrong(ui, &resp, &self.t);
@@ -543,12 +562,18 @@ pub(crate) mod kit {
             let before = text.clone();
             let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 2.0);
             self.date_text(ui, key, text, required);
+            let typed = text.clone();
             for (icon, step, tip) in [("previous", -1, tl!("The day before")), ("next", 1, tl!("The day after"))] {
                 if icon_button(ui, icon, tip, 12.0, true).clicked() {
                     *text = Date::parse_iso(text).map_or(self.today, |d| d.add_days(step)).iso();
                 }
             }
             self.calendar(ui, key, text, required);
+            // A day set by a button or the calendar ends what was typed, also when the field was
+            // closed while typed and so never saw itself left.
+            if *text != typed {
+                ui.data_mut(|d| d.remove_temp::<(String, String)>(field_id(key).with("typed")));
+            }
             ui.spacing_mut().item_spacing.x = gap;
             *text != before
         }
@@ -627,6 +652,15 @@ pub(crate) mod kit {
         ui.painter().rect_stroke(resp.rect, 4.0, Stroke::new(1.0, t.red), StrokeKind::Inside);
     }
 
+    /// Whether a typing of its own is in progress in the date field `key`, which holds `text`:
+    /// from its first change until it is left for good ([`crate::text_menu::left`], so not while
+    /// its menu has the keyboard), as long as nothing else has set the day. The recurrence of a
+    /// start waits until then. Each window has its own field ([`field_id`]).
+    pub fn date_typing(ctx: &egui::Context, key: impl Hash + Debug, text: &str) -> bool {
+        let memory = field_id(key).with("typed");
+        ctx.data_mut(|d| d.get_temp::<(String, String)>(memory)).is_some_and(|(_, made)| made == text)
+    }
+
     /// What a date field says after itself: the weekday, or how to write a date when the text
     /// isn't one.
     pub fn date_note(ui: &mut Ui, text: &str, required: bool) {
@@ -643,7 +677,7 @@ pub(crate) mod kit {
     pub fn date_hint(ui: &mut Ui, text: &str, required: bool) {
         if !date_ok(text, required) {
             let t = Tokens::get(ui.ctx());
-            ui.label(egui::RichText::new(tl!("Use YYYY-MM-DD")).color(t.red));
+            ui.label(egui::RichText::new(crate::i18n::fmt(tl!("Use {format}"), &[("format", &crate::dates::numeric_hint())])).color(t.red));
         }
     }
 
@@ -775,7 +809,9 @@ pub(crate) mod kit {
         let t = Tokens::get(ui.ctx());
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 0.0);
         for (i, (option, label)) in options.iter().enumerate() {
-            let (r, resp) = ui.allocate_exact_size(vec2(78.0, ROW_H), Sense::click());
+            // As wide as its word needs: "Hebdomadaire" is longer than "Weekly".
+            let word = crate::theme::text_width(ui.painter(), label, &regular(12.0), 0.0, t.text);
+            let (r, resp) = ui.allocate_exact_size(vec2((word + 12.0).max(78.0), ROW_H), Sense::click());
             let on = *value == *option;
             let (left, right) = (if i == 0 { 4 } else { 0 }, if i + 1 == options.len() { 4 } else { 0 });
             let corners = CornerRadius { nw: left, sw: left, ne: right, se: right };
@@ -809,8 +845,10 @@ pub(crate) mod kit {
     /// that the list doesn't have (no colour), each once whatever the case of its letters.
     pub fn chips_of(all: &[Category], chosen: &[String]) -> Vec<(String, Option<Color32>)> {
         let mut chips: Vec<(String, Option<Color32>)> = all.iter().map(|c| (c.name.clone(), Some(c32(c.color)))).collect();
+        // (By the key of each name, made once: comparing each pair of names spells both out again.)
+        let mut seen: std::collections::HashSet<String> = all.iter().map(|c| mailcraft_model::category_key(&c.name)).collect();
         for name in chosen {
-            if !chips.iter().any(|(n, _)| mailcraft_model::sync::same_category(n, name)) {
+            if seen.insert(mailcraft_model::category_key(name)) {
                 chips.push((name.clone(), None));
             }
         }
@@ -828,8 +866,10 @@ pub(crate) mod kit {
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            // (What is chosen as the frame begins, by key, as in [`chips_of`].)
+            let on: std::collections::HashSet<String> = chosen.iter().map(|c| mailcraft_model::category_key(c)).collect();
             for (name, color) in chips {
-                let on = chosen.iter().any(|c| mailcraft_model::sync::same_category(c, &name));
+                let on = on.contains(&mailcraft_model::category_key(&name));
                 if chip(ui, &name, on, color) {
                     toggle_chip(chosen, &name);
                 }
@@ -1291,12 +1331,12 @@ mod event {
 
     fn ordinal(nth: i8) -> &'static str {
         match nth {
-            1 => "first",
-            2 => "second",
-            3 => "third",
-            4 => "fourth",
-            5 => "fifth",
-            _ => "last",
+            1 => tl_later!("first"),
+            2 => tl_later!("second"),
+            3 => tl_later!("third"),
+            4 => tl_later!("fourth"),
+            5 => tl_later!("fifth"),
+            _ => tl_later!("last"),
         }
     }
 
@@ -1321,15 +1361,19 @@ mod event {
         /// The fields for an event's rule; the series starts on `start`.
         pub fn of(rule: Option<&Recurrence>, start: Date) -> Repeat {
             let Some(r) = rule else { return Repeat::default() };
+            // (A series from a calendar document may start on a day that isn't its rule's.)
+            let own = r.nth.is_some() && !r.by_day.is_empty() && !r.names(start);
             Repeat {
                 freq: Some(r.freq),
                 interval: r.interval.clamp(1, 999),
                 days: match r.freq {
                     Freq::Weekly if r.by_day.is_empty() => vec![start.weekday()],
                     Freq::Daily | Freq::Weekly => r.by_day.clone(),
+                    Freq::Monthly | Freq::Yearly if own => r.by_day.clone(),
                     Freq::Monthly | Freq::Yearly => Vec::new(),
                 },
                 nth: match r.freq {
+                    Freq::Monthly | Freq::Yearly if own => r.nth,
                     Freq::Monthly | Freq::Yearly => r.nth.filter(|n| *n != 0).map(|n| fit_nth(start, n)),
                     Freq::Daily | Freq::Weekly => None,
                 },
@@ -1353,7 +1397,8 @@ mod event {
                 Freq::Daily => self.days.clone(),
                 Freq::Weekly if self.days.is_empty() => vec![start.weekday()],
                 Freq::Weekly => self.days.clone(),
-                Freq::Monthly | Freq::Yearly if self.nth.is_some() => vec![start.weekday()],
+                Freq::Monthly | Freq::Yearly if self.nth.is_some() && self.days.is_empty() => vec![start.weekday()],
+                Freq::Monthly | Freq::Yearly if self.nth.is_some() => self.days.clone(),
                 Freq::Monthly | Freq::Yearly => Vec::new(),
             };
             by_day.sort();
@@ -1363,11 +1408,15 @@ mod event {
                 interval: self.interval.clamp(1, 999),
                 by_day,
                 nth: match freq {
+                    // (A weekday of its own isn't counted by the start.)
+                    Freq::Monthly | Freq::Yearly if !self.days.is_empty() => self.nth,
                     Freq::Monthly | Freq::Yearly => self.nth.map(|n| fit_nth(start, n)),
                     Freq::Daily | Freq::Weekly => None,
                 },
                 count: (self.ends == Ends::After).then_some(self.count.clamp(1, 9999)),
                 until: if self.ends == Ends::Until { Date::parse_iso(&self.until) } else { None },
+                // (How it counts its days otherwise isn't shown, and `calendar.edit` leaves it.)
+                ..Default::default()
             })
         }
 
@@ -1393,7 +1442,10 @@ mod event {
             {
                 self.days = vec![now.weekday()];
             }
-            self.nth = self.nth.map(|n| fit_nth(now, n));
+            // (A weekday of its own isn't counted by the start.)
+            if self.days.is_empty() {
+                self.nth = self.nth.map(|n| fit_nth(now, n));
+            }
         }
     }
 
@@ -1427,10 +1479,10 @@ mod event {
 
     fn freq_label(freq: Freq) -> &'static str {
         match freq {
-            Freq::Daily => "Daily",
-            Freq::Weekly => "Weekly",
-            Freq::Monthly => "Monthly",
-            Freq::Yearly => "Yearly",
+            Freq::Daily => tl_later!("Daily"),
+            Freq::Weekly => tl_later!("Weekly"),
+            Freq::Monthly => tl_later!("Monthly"),
+            Freq::Yearly => tl_later!("Yearly"),
         }
     }
 
@@ -1523,13 +1575,15 @@ mod event {
                 job.append("; ", 0.0, plain.clone());
             }
             let known = who.is_valid();
-            let name: String = if !who.name.is_empty() || !known || !look_up {
-                who.display().to_string()
-            } else {
-                let contact = s.mailbox.contacts.values().find(|c| c.has_email(&who.email)).map(|c| c.name()).filter(|name| !name.trim().is_empty());
-                contact.unwrap_or_else(|| who.email.clone())
-            };
-            let name: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).take(120).collect();
+            // As names are shown (#454): a name that shows nothing is none.
+            let shown = |text: &str| crate::forms::kit::shown(text, 120);
+            let mut name = shown(&who.name);
+            if name.is_empty() && known && look_up {
+                name = s.mailbox.contacts.values().find(|c| c.has_email(&who.email)).map(|c| c.shown_name(120)).unwrap_or_default();
+            }
+            if name.is_empty() {
+                name = shown(&who.email);
+            }
             let format = if known {
                 egui::TextFormat { underline: egui::Stroke::new(1.0, t.text_dim), ..plain.clone() }
             } else {
@@ -1763,11 +1817,30 @@ mod event {
             }
         }
 
+        /// Whether the series is on the days it was on when the dialog opened: only when it ends,
+        /// or its time of day, is another.
+        fn same_days(&self) -> bool {
+            let days = |d: &RecurrenceDialog| {
+                let r = &d.repeat;
+                (d.start.clone(), r.freq, r.interval, r.days.clone(), r.nth, d.day, d.weekday, d.month)
+            };
+            self.had_rule && self.opened.as_deref().is_some_and(|opened| days(opened) == days(self))
+        }
+
+        /// The day the series starts on: [`first_day`](Self::first_day) from the range's start, or
+        /// that start itself while its days are as they were (a series from a calendar document may
+        /// start on a day that isn't its rule's).
+        fn begins(&self) -> Option<Date> {
+            let from = Date::parse_iso(&self.start)?;
+            if self.same_days() { Some(from) } else { self.first_day(from) }
+        }
+
         /// The rule as the form keeps it.
         fn as_repeat(&self) -> Repeat {
             let freq = self.freq();
             let mut days = match freq {
                 Freq::Daily | Freq::Weekly => self.repeat.days.clone(),
+                Freq::Monthly | Freq::Yearly if self.same_days() => self.repeat.days.clone(),
                 Freq::Monthly | Freq::Yearly => Vec::new(),
             };
             days.sort();
@@ -1808,7 +1881,7 @@ mod event {
                 Some(tl_later!("The range needs a day to start on"))
             } else if self.repeat.ends == Ends::Until && !date_ok(&self.repeat.until, true) {
                 Some(tl_later!("The range needs a day to end by"))
-            } else if from.and_then(|from| self.first_day(from)).is_none() {
+            } else if self.begins().is_none() {
                 Some(tl_later!("No day fits this pattern"))
             } else {
                 None
@@ -1915,7 +1988,7 @@ mod event {
                     // The rule in words, and the day the series starts on when that is not
                     // the day the range does.
                     let from = Date::parse_iso(&self.start);
-                    if let Some((from, first)) = from.and_then(|from| Some((from, self.first_day(from)?)))
+                    if let Some((from, first)) = from.and_then(|from| Some((from, self.begins()?)))
                         && let Some(rule) = self.as_repeat().rule(first)
                     {
                         let words = rule.describe(first);
@@ -2556,11 +2629,27 @@ mod event {
                 self.end_date = end.date.iso();
                 self.end_time = end.time_short(twelve);
             }
-            // (One occurrence that moves to another day leaves the rule of its series alone.)
-            if self.apart == 0 {
-                self.repeat.follow(self.last_start, start.date);
+        }
+
+        /// The rule of the series follows the start once the start is settled (not while a date
+        /// is typed, #2517 review): it is the start's own day, and an occurrence that moves to
+        /// another day leaves the rule of its series alone.
+        fn settle_repeat(&mut self) {
+            if let Some(start) = self.start() {
+                self.repeat = self.settled_repeat();
+                self.last_start = Some(start.date);
             }
-            self.last_start = Some(start.date);
+        }
+
+        /// The rule as it stands with the start as it is now: what is saved, whatever is typed.
+        fn settled_repeat(&self) -> Repeat {
+            let mut rule = self.repeat.clone();
+            if let Some(start) = self.start()
+                && self.apart == 0
+            {
+                rule.follow(self.last_start, start.date);
+            }
+            rule
         }
 
         /// The end changed: an end after the start is the length to keep from now on.
@@ -2686,7 +2775,7 @@ mod event {
                 "start": start,
                 "end": end,
                 "allDay": self.all_day,
-                "recurrence": self.repeat.rule(self.series_start()).as_ref().map(rule_json),
+                "recurrence": self.settled_repeat().rule(self.series_start()).as_ref().map(rule_json),
                 "reminder": self.reminder,
                 "showAs": self.show_as.code(),
                 "categories": self.categories,
@@ -2865,6 +2954,9 @@ mod event {
             if self.guest || self.apart != 0 || matches!(self.scope, Some(Scope::One(_))) || self.recurrence.is_some() {
                 return;
             }
+            // The dialog shows the series the start as typed makes, which is what a save stores
+            // (#2621 review).
+            self.settle_repeat();
             let dialog = RecurrenceDialog::open(&self.repeat, self.series_start(), &self.start_time, &self.end_time, self.minutes, self.all_day);
             self.recurrence = Some(dialog);
         }
@@ -2881,7 +2973,7 @@ mod event {
             if !dialog.touched() && dialog.had_rule {
                 return;
             }
-            let Some(first) = Date::parse_iso(&dialog.start).and_then(|from| dialog.first_day(from)) else { return };
+            let Some(first) = dialog.begins() else { return };
             if !self.all_day {
                 if let Some((h, m)) = parse_clock(&dialog.start_time) {
                     self.start_time = time_short(h, m, twelve);
@@ -2890,8 +2982,11 @@ mod event {
             }
             self.start_date = first.iso();
             self.start_moved(twelve);
+            self.settle_repeat();
             self.repeat = dialog.as_repeat();
-            self.repeat.nth = self.repeat.nth.map(|n| fit_nth(first, n));
+            if self.repeat.days.is_empty() {
+                self.repeat.nth = self.repeat.nth.map(|n| fit_nth(first, n));
+            }
         }
 
         /// The rule in a line: how it repeats, from when, and at what time of day.
@@ -3019,8 +3114,10 @@ mod event {
         /// grey what the event has off it, as its chips do.
         pub(crate) fn offered_categories(&self, s: &Session) -> Vec<(String, egui::Color32)> {
             let account = self.category_account(s);
-            let listed = s.mailbox.categories_of(account).iter().map(|c| (c.name.clone(), c32(c.color)));
-            let off_list = self.categories.iter().filter(|name| s.mailbox.category_of(account, name).is_none());
+            let list = s.mailbox.categories_of(account);
+            let known: std::collections::HashSet<String> = list.iter().map(|c| mailcraft_model::category_key(&c.name)).collect();
+            let listed = list.iter().map(|c| (c.name.clone(), c32(c.color)));
+            let off_list = self.categories.iter().filter(|name| !known.contains(&mailcraft_model::category_key(name.trim())));
             listed.chain(off_list.map(|name| (name.clone(), c32(mailcraft_model::GREY_CATEGORY)))).take(200).collect()
         }
 
@@ -3300,6 +3397,9 @@ mod event {
                 }
                 if changed {
                     self.start_moved(twelve);
+                }
+                if !kit::date_typing(ui.ctx(), "start_date", &self.start_date) {
+                    self.settle_repeat();
                 }
                 date_note(ui, &self.start_date, true);
                 ui.add_space(8.0);
@@ -5033,7 +5133,7 @@ pub(crate) mod rules {
                         && (from.is_some() || to.is_some())
                         && from.zip(to).is_none_or(|(f, t)| f <= t);
                     if !days {
-                        return Some(tl!("Received between takes one day or two (YYYY-MM-DD), the earlier first."));
+                        return Some(tl!("Received between takes one day or two, the earlier first."));
                     }
                     true
                 }
@@ -5281,6 +5381,9 @@ pub(crate) mod rules {
                     pass.calendar(ui, (part, key, i), day, false);
                     ui.spacing_mut().item_spacing.x = gap;
                 }
+                // The order is named where a day is wrong, also when both fields have text.
+                let wrong = if !super::kit::date_ok(&c.from, false) { &c.from } else { &c.to };
+                super::kit::date_hint(ui, wrong, false);
             }
             When::Category => {
                 let current = if c.category.is_empty() { tl!("Choose a category").to_string() } else { shown(&c.category, 200) };
@@ -5339,7 +5442,7 @@ pub(crate) mod rules {
         mb.accounts_in_order()
             .into_iter()
             .filter(|a| has_rules(a))
-            .map(|a| (a.id, if a.email.trim().is_empty() { a.name.clone() } else { a.email.trim().to_string() }))
+            .map(|a| (a.id, if a.email.trim().is_empty() { a.shown_name(200) } else { a.email.trim().to_string() }))
             .collect()
     }
 
@@ -5793,9 +5896,10 @@ pub(crate) mod rules {
             }
         }
 
-        /// The name Always Move Messages From This Sender gives a rule.
+        /// The name Always Move Messages From This Sender gives a rule, as a rule's name is kept.
         fn always_move_name(sender: &str, folder: &str) -> String {
-            crate::i18n::fmt(tl!("{sender} to {folder}"), &[("sender", sender), ("folder", folder)]).chars().take(mailcraft_model::MAX_NAME).collect()
+            let name = crate::i18n::fmt(tl!("{sender} to {folder}"), &[("sender", sender), ("folder", folder)]);
+            mailcraft_model::clean_name(&name).unwrap_or_default()
         }
 
         /// Fill the builder in for the mail of message `id`'s sender to go to `folder`, for the
@@ -5814,8 +5918,10 @@ pub(crate) mod rules {
                 return;
             }
             self.choose(mb, account);
-            self.name = Self::always_move_name(m.from.display(), &target.name);
-            self.named_for = Some((m.from.display().to_string(), self.name.clone()));
+            // (The sender as names are shown, as `rules.fromMessage` names the rule, #454.)
+            let shown = m.from.shown_name(mailcraft_model::MAX_NAME);
+            self.name = Self::always_move_name(&shown, &target.name);
+            self.named_for = Some((shown, self.name.clone()));
             // By the whole address, as `rules.fromMessage` makes it; a sender's that isn't one is
             // looked for as words.
             // (The address whole: one cut short would be somebody else's.)
@@ -5853,9 +5959,11 @@ pub(crate) mod rules {
                 // a sender's that isn't one is looked for as one text.
                 let kind = if by_address(sender) { When::Person } else { When::From };
                 let cond = Cond { kind, text: sender.to_string(), whole: Some(sender.to_string()), ..Default::default() };
-                let who = if m.from.name.trim().is_empty() { sender.to_string() } else { format!("{} <{sender}>", m.from.display()) };
+                // (The name as names are shown, #454; the address alone when it shows nothing.)
+                let name = mailcraft_names::shown(&m.from.name, mailcraft_model::MAX_NAME);
+                let who = if name.is_empty() { sender.to_string() } else { format!("{name} <{sender}>") };
                 let shown = crate::i18n::fmt(tl!("From {sender}"), &[("sender", &who)]);
-                offers.push(Offer { ticked: false, cond, shown, named: m.from.display().to_string() });
+                offers.push(Offer { ticked: false, cond, shown, named: m.from.shown_name(mailcraft_model::MAX_NAME) });
             }
             // A longer subject is looked for by its start: the rule still finds it, where
             // `rules.add` would refuse it whole.

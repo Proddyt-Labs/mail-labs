@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use mailcraft_engine::Module;
 use mailcraft_engine::cmd::folder::sort_as_listed;
-use mailcraft_model::{Account, Folder, FolderKind, GmailCategory, Id, Mailbox, SearchFavorite};
+use mailcraft_model::{Account, AccountKind, Folder, FolderKind, GmailCategory, Id, Mailbox, SearchFavorite};
 use serde_json::json;
 
 use crate::favorites_sync::Note;
@@ -487,6 +487,23 @@ fn heading(app: &mut MailApp, ui: &mut Ui, id: Id, name: &str, height: f32, text
     if movable {
         resp.dnd_set_drag_payload(AccountDrag(id));
     }
+    // A folder of this account's dragged onto it goes to its top level (#3173).
+    if let Some(drag) = resp.dnd_hover_payload::<FolderDrag>()
+        && !drag.favorite
+        && app.session.mailbox.folder(drag.id).is_some_and(|f| moves_to(&app.session.mailbox, f, id, None))
+    {
+        crate::drag_pointer::note_folder(ui.ctx(), true);
+        ui.painter().rect_stroke(r.shrink2(vec2(HIGHLIGHT_LEFT, 1.0)), 4.0, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+        app.hit.add("folderHeadingDrop", id, r);
+    }
+    // (Only while a folder is what is dragged: letting go takes whatever is, an account too.)
+    if egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ui.ctx())
+        && let Some(drag) = resp.dnd_release_payload::<FolderDrag>()
+        && !drag.favorite
+        && app.session.mailbox.folder(drag.id).is_some_and(|f| moves_to(&app.session.mailbox, f, id, None))
+    {
+        let _ = app.run("folder.move", json!({"id": drag.id, "parent": null}));
+    }
     if ruled {
         let y = r.min.y + 9.5;
         ui.painter().line_segment([pos2(r.min.x + HIGHLIGHT_LEFT, y), pos2(r.max.x - HIGHLIGHT_RIGHT, y)], Stroke::new(1.0, t.border));
@@ -571,6 +588,12 @@ fn heading(app: &mut MailApp, ui: &mut Ui, id: Id, name: &str, height: f32, text
                 }
                 ui.separator();
             }
+            // A folder of its own at the account's top level, beside Inbox rather than in it (#3173).
+            if ui.add(egui::Button::new(tl!("New Folder…")).min_size(vec2(180.0, 0.0))).clicked() {
+                let _ = app.run("ui.dialog", json!({"name": "folder", "mode": "new", "parent": null, "account": id}));
+                ui.close();
+            }
+            ui.separator();
             if ui.add(egui::Button::new(tl!("Properties…")).min_size(vec2(180.0, 0.0))).clicked() {
                 let _ = app.run("folder.properties", json!({"account": id}));
                 ui.close();
@@ -640,6 +663,48 @@ fn drop_before(peers: &[Id], dragged: Id, target: Id, upper: bool) -> Option<Opt
     let rest: Vec<Id> = peers.iter().copied().filter(|p| *p != dragged).collect();
     let at = rest.iter().position(|p| *p == target)?;
     Some(if upper { Some(target) } else { rest.get(at.saturating_add(1)).copied() })
+}
+
+/// Where a folder dragged over a row goes when let go there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FolderDrop {
+    /// Among the folders beside it, before this one (`None`: last).
+    Beside(Option<Id>),
+    /// Out of its parent, into `parent` (`None`: the account's top level), before `before` there
+    /// (#3173).
+    Into { parent: Option<Id>, before: Option<Id> },
+}
+
+/// Where `drag` goes when let go over the row of `target`, in its upper half (`upper`) or its
+/// lower: among its own folders (#1514), or among the folders of another level of the same
+/// account (#3173). `None` where it can't go.
+fn folder_drop(app: &MailApp, drag: FolderDrag, target: Id, favorite: bool, upper: bool) -> Option<FolderDrop> {
+    if drag.favorite != favorite {
+        return None;
+    }
+    let peers = reorder_peers(app, target, favorite);
+    if favorite || peers.contains(&drag.id) {
+        return drop_before(&peers, drag.id, target, upper).map(FolderDrop::Beside);
+    }
+    let mb = &app.session.mailbox;
+    let (dragged, there) = (mb.folder(drag.id)?, mb.folder(target)?);
+    if !moves_to(mb, dragged, there.account, there.parent) {
+        return None;
+    }
+    let at = peers.iter().position(|p| *p == target)?;
+    let before = if upper { Some(target) } else { peers.get(at.saturating_add(1)).copied() };
+    Some(FolderDrop::Into { parent: there.parent, before })
+}
+
+/// Whether the folder `f` can be dragged into `parent` of `account` (`None`: its top level), a
+/// place other than its own: where `folder.move` takes it (#3173).
+fn moves_to(mb: &Mailbox, f: &Folder, account: Id, parent: Option<Id>) -> bool {
+    f.account == account
+        && f.parent != parent
+        // (An IMAP server isn't told of the move yet, #2664: the folder would be in one place here
+        // and in another there, or be put back by the next listing when dragged to the top level.)
+        && (f.remote.is_empty() || mb.account(account).is_none_or(|a| a.kind != AccountKind::Imap))
+        && mb.may_move_folder(f.id, parent).is_ok()
 }
 
 /// How far the folder pane scrolls this frame while an account is dragged with the pointer at
@@ -743,7 +808,9 @@ fn drag_edge_scroll(ui: &mut Ui) {
 fn drag_ghost(app: &MailApp, ui: &Ui) {
     let name = if let Some(drag) = egui::DragAndDrop::payload::<AccountDrag>(ui.ctx()) {
         let Some(a) = app.session.mailbox.account(drag.0) else { return };
-        if a.name.trim().is_empty() { tl!("Mailbox").to_string() } else { a.name.clone() }
+        // (As its heading names it, #454.)
+        let name = a.shown_name(ACCOUNT_NAME);
+        if name.is_empty() { tl!("Mailbox").to_string() } else { name }
     } else if let Some(drag) = egui::DragAndDrop::payload::<FolderDrag>(ui.ctx()) {
         let Some(f) = app.session.mailbox.folder(drag.id) else { return };
         folder_name(f).to_string()
@@ -855,7 +922,7 @@ fn folder_row(app: &mut MailApp, ui: &mut Ui, f: &Folder, depth: usize, has_chil
         && let Some(pos) = ui.ctx().pointer_interact_pos()
     {
         let upper = pos.y < r.center().y;
-        if (upper || !subtree_shows) && drop_before(&reorder_peers(app, f.id, favorite_row), drag.id, f.id, upper).is_some() {
+        if (upper || !subtree_shows) && folder_drop(app, *drag, f.id, favorite_row, upper).is_some() {
             crate::drag_pointer::note_folder(ui.ctx(), true);
             let y = if upper { r.min.y + 0.5 } else { r.max.y - 0.5 };
             let (left, right) = (r.min.x + depth.min(MAX_INDENT_DEPTH) as f32 * INDENT + HIGHLIGHT_LEFT, r.max.x - HIGHLIGHT_RIGHT);
@@ -869,10 +936,15 @@ fn folder_row(app: &mut MailApp, ui: &mut Ui, f: &Folder, depth: usize, has_chil
         && drag.favorite == favorite_row
         && let Some(pos) = ui.ctx().pointer_interact_pos()
         && (pos.y < r.center().y || !subtree_shows)
-        && let Some(before) = drop_before(&reorder_peers(app, f.id, favorite_row), drag.id, f.id, pos.y < r.center().y)
+        && let Some(place) = folder_drop(app, *drag, f.id, favorite_row, pos.y < r.center().y)
     {
-        let cmd = if favorite_row { "folder.reorderFavorite" } else { "folder.reorder" };
-        let _ = app.run(cmd, json!({"id": drag.id, "before": before}));
+        let _ = match place {
+            FolderDrop::Beside(before) => {
+                let cmd = if favorite_row { "folder.reorderFavorite" } else { "folder.reorder" };
+                app.run(cmd, json!({"id": drag.id, "before": before}))
+            }
+            FolderDrop::Into { parent, before } => app.run("folder.move", json!({"id": drag.id, "parent": parent, "before": before})),
+        };
     }
     // (One of the server's own, Conversation History say, is left as it is, and takes no new
     // folder either: #756.)
@@ -1778,21 +1850,28 @@ pub(crate) fn account_label(a: &Account) -> String {
     if a.is_archive() {
         return crate::i18n::fmt(tl!("Online Archive – {address}"), &[("address", a.email.trim())]);
     }
-    if a.name.trim().is_empty() { a.email.trim().to_string() } else { a.name.trim().to_string() }
+    // (Its name as names are shown, #454.)
+    a.shown_name(ACCOUNT_NAME)
 }
 
-/// An account's name where it is shown as it was given (a window's title, the problems of a
-/// run): its name, and an online archive's [`account_label`], so that the name it is kept under
-/// is never shown (#1818).
+/// Most characters of an account's name the window shows: all that Account Settings keeps
+/// (`account.edit` takes 254), since a folder search reads the same name (the window cuts a long
+/// one to its width).
+const ACCOUNT_NAME: usize = 254;
+
+/// An account's name where it is shown by itself (a window's title, the problems of a run):
+/// [`account_label`], its name as names are shown or its address (#454), and an online
+/// archive's as Outlook names it, never the name it is kept under (#1818).
 pub(crate) fn account_title(a: &Account) -> String {
-    if a.is_archive() { account_label(a) } else { a.name.clone() }
+    account_label(a)
 }
 
 /// The account as a folder row away from the pane names it: [`account_label`], and its address
 /// too when the owner named it, so that two mailboxes are told apart.
 pub(crate) fn account_name(a: &Account) -> String {
     let label = account_label(a);
-    let email = a.email.trim();
+    // (The address as the label shows it for an account without a name, so that it isn't said twice.)
+    let email = mailcraft_model::Address::new("", a.email.as_str()).shown_name(ACCOUNT_NAME);
     // (An archive's label has its address in it already.)
     if email.is_empty() || email == label || a.is_archive() { label } else { format!("{label} ({email})") }
 }
@@ -1802,8 +1881,9 @@ pub(crate) fn account_name(a: &Account) -> String {
 /// mailbox it is in, so that its Inbox is never taken for the owner's (#70).
 pub(crate) fn folder_label(mb: &Mailbox, f: &Folder) -> String {
     let Some(a) = mb.account(f.account).filter(|a| a.is_shared()) else { return folder_name(f).to_string() };
-    let mailbox = if a.name.trim().is_empty() { a.email.trim() } else { a.name.trim() };
-    crate::i18n::fmt(tl!("{folder} - {mailbox}"), &[("folder", folder_name(f)), ("mailbox", mailbox)])
+    // (The mailbox as names are shown, #454.)
+    let mailbox = a.shown_name(ACCOUNT_NAME);
+    crate::i18n::fmt(tl!("{folder} - {mailbox}"), &[("folder", folder_name(f)), ("mailbox", &mailbox)])
 }
 
 /// A folder's name on a row of a search of every mailbox (#195): [`folder_label`], and for a
@@ -1818,13 +1898,7 @@ pub(crate) fn result_folder_label(mb: &Mailbox, f: &Folder) -> String {
         Some(a) if !shared && twin() => {
             // (An online archive by the name the interface gives it, never the one it is kept
             // under, #1834 review.)
-            let account = if a.is_archive() {
-                account_label(a)
-            } else if a.name.trim().is_empty() {
-                a.email.trim().to_owned()
-            } else {
-                a.name.trim().to_owned()
-            };
+            let account = account_label(a);
             crate::i18n::fmt(tl!("{folder} - {mailbox}"), &[("folder", folder_name(f)), ("mailbox", &account)])
         }
         _ => folder_label(mb, f),
@@ -1856,7 +1930,9 @@ pub(crate) fn heading_name(app: &MailApp, a: &mailcraft_model::Account) -> Strin
     if a.is_archive() {
         return account_label(a);
     }
-    if app.shared_refused.contains_key(&a.id) { crate::i18n::fmt(tl!("{account} · No access"), &[("account", &a.name)]) } else { a.name.clone() }
+    // (Its name as names are shown, #454: the address when the name shows nothing.)
+    let name = a.shown_name(ACCOUNT_NAME);
+    if app.shared_refused.contains_key(&a.id) { crate::i18n::fmt(tl!("{account} · No access"), &[("account", &name)]) } else { name }
 }
 
 #[cfg(test)]

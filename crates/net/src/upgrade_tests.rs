@@ -124,11 +124,12 @@ fn plain_only(answer: String) -> (SocketAddr, mpsc::Receiver<bool>) {
             let mut start = [0u8; 2048];
             let n = tcp.read(&mut start).unwrap_or(0);
             let handshake = !start[..n].starts_with(b"GET ");
-            if !handshake {
-                let _ = tcp.write_all(answer.as_bytes());
-            }
+            // (Noted before it is answered: whoever has the answer finds the note there.)
             if tx.send(handshake).is_err() {
                 return;
+            }
+            if !handshake {
+                let _ = tcp.write_all(answer.as_bytes());
             }
         }
     });

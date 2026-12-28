@@ -73,6 +73,7 @@ fn a_rule_that_couldnt_tell_acts_once_the_message_is_whole_and_one_that_acted_is
             folder: inbox,
             rules: vec![RuleWaiting { rule: 1, delete_only: false }],
             marked,
+            categorized: vec![],
             binned: false,
             deferred: false,
             found: false
@@ -346,4 +347,44 @@ fn a_hostile_file_cannot_load_too_many_header_lines() {
     assert!(rule.undecided_in(m, &Matching { me: "a@example.org", ..Default::default() }));
     let short = mb.message(4).unwrap();
     assert!(short.read_header == "To: a@example.org\n" && !short.read_header_cut);
+}
+
+/// #2804: a device with limits gets new IMAP mail as its start. A rule that copies it within its
+/// account waits until it is here whole, and copies it once.
+#[test]
+fn a_copy_within_an_imap_account_waits_for_the_whole_message_on_a_device() {
+    for limits in [Some(DeviceLimits::phone(None)), None] {
+        let (mut mb, _, _) = mailbox(vec![]);
+        mb.device_limits = limits;
+        let account = mb.add_account(Account { email: "bea@example.org".into(), kind: AccountKind::Imap, ..Default::default() });
+        let inbox = mb.folder_of_kind(account, FolderKind::Inbox).unwrap();
+        let kept = mb.add_folder(account, None, "Reports").unwrap();
+        let rule = |id, actions| Rule {
+            id,
+            enabled: true,
+            account,
+            conditions: vec![Condition::SubjectContains(words("report"))],
+            actions,
+            ..Default::default()
+        };
+        mb.rules = vec![rule(1, vec![Action::CopyTo(kept)]), rule(2, vec![Action::MarkRead])];
+        let m = listed(&mut mb, inbox);
+        mb.message_mut(m).unwrap().account = account;
+        mb.apply_imap_rules_told(m, true, false, &clock());
+        assert!(mb.message(m).unwrap().read, "the rule after it doesn't wait");
+        assert_eq!(mb.messages_in(kept).count(), 0);
+        assert_eq!(mb.message(m).unwrap().rules_waiting.is_some(), limits.is_some(), "on a computer a preview is older mail");
+        fetched(&mut mb, m, "The report, in full.");
+        mb.run_rules_due(m, &clock());
+        mb.run_rules_due(m, &clock());
+        let copies: Vec<_> = mb.messages_in(kept).collect();
+        assert_eq!(copies.len(), usize::from(limits.is_some()));
+        assert!(copies.iter().all(|c| !c.unfetched && c.body.text == "The report, in full."));
+        // One here whole as it arrives is copied at once, and only then.
+        let whole = listed(&mut mb, inbox);
+        (mb.message_mut(whole).unwrap().account, mb.message_mut(whole).unwrap().unfetched) = (account, false);
+        mb.apply_imap_rules_told(whole, true, false, &clock());
+        mb.run_rules_due(whole, &clock());
+        assert_eq!(mb.messages_in(kept).count(), usize::from(limits.is_some()) + 1);
+    }
 }

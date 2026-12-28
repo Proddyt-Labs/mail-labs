@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::Session;
 use crate::agent::{Verdict, access, check};
 use crate::cmd::account::{apply_sync, sync_request};
-use crate::gmail::{MOVES_NOT_YET, NEEDS_GOOGLE_SIGN_IN};
+use crate::gmail::NEEDS_GOOGLE_SIGN_IN;
 
 const ID: &str = "mail.setGmailCategory";
 
@@ -337,13 +337,13 @@ fn copies_of_one_gmail_message_move_together_and_the_last_move_wins() {
 
 #[test]
 fn the_reasons_compared_are_the_reasons_given() {
-    // The window compares with these: they must be what the two functions say.
+    // The window compares with this: it must be what the two functions say.
     let (mut s, account, _) = sorted_inbox(false);
     assert_eq!(crate::gmail::moves_offered(&s), Some(NEEDS_GOOGLE_SIGN_IN));
     let three = by_uid(&s, account, 3).clone();
     assert_eq!(crate::gmail::why_not_movable(&s, &three), Some(NEEDS_GOOGLE_SIGN_IN));
     s.gmail_category_moves = false;
-    assert_eq!(crate::gmail::moves_offered(&s), Some(MOVES_NOT_YET));
+    assert_eq!(crate::gmail::moves_offered(&s), Some("is switched off in this build"));
 }
 
 #[test]
@@ -435,7 +435,7 @@ fn only_a_google_sign_in_moves_and_only_while_moves_are_on() {
     let (mut s, account, _) = sorted_inbox(true);
     let three = id_of(&s, account, 3);
     s.gmail_category_moves = false;
-    assert_eq!(s.registry.get(ID).map(|c| (c.enabled)(&s)), Some(Some(MOVES_NOT_YET)));
+    assert_eq!(s.registry.get(ID).map(|c| (c.enabled)(&s)), Some(Some("is switched off in this build")));
     assert!(s.run(ID, &json!({"ids": [three], "category": "primary"})).is_err());
     assert_eq!(by_uid(&s, account, 3).gmail_category, Some(GmailCategory::Social));
     // Even a move made while they were on stays out of the request once they are off.

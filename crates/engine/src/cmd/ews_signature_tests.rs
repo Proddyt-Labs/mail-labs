@@ -362,3 +362,14 @@ fn html_that_shows_nothing_is_not_sent_as_written_and_the_text_goes_instead() {
     assert!(signature.html().is_none(), "no blank HTML for recipients who read HTML");
     assert_eq!(signature.plain().trim(), "Ada Lovelace");
 }
+
+#[test]
+fn a_signature_of_a_line_and_an_unnamed_picture_goes_by_its_text() {
+    for (text, line) in [("Jane Doe", false), ("________", true), ("", true)] {
+        let (mut s, account) = session();
+        let found = EwsSignature { html: "<hr>".into(), text: text.into(), ..server_signature() };
+        apply_ews_mail(&mut s, result(account, Some(found))).unwrap();
+        let plain = s.mailbox.signature(NAME).unwrap().plain();
+        assert_eq!(plain.trim(), if line { "----------" } else { "Jane Doe" }, "{text}");
+    }
+}

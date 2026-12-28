@@ -132,13 +132,21 @@ impl Core {
         let out = match replies.next().await {
             Some(Wake::Done(summary)) => Ok(summary),
             Some(Wake::Budget) => {
-                let sync = self.sync.clone();
-                self.call(move |session| Ok(sync.stop(session))).await
+                // (Its own round only: it may have ended meanwhile, and another begun.)
+                let (sync, round) = (self.sync.clone(), stop_on_drop.shared.round.load(Ordering::SeqCst).saturating_sub(1));
+                self.call(move |session| Ok(sync.stop_round(session, round))).await
             }
             None => Err(CoreError::Cancelled),
         };
         stop_on_drop.armed = false;
         out
+    }
+
+    /// Whether something done here (a message deleted, moved, marked or written) still waits to go
+    /// to its server. The app asks before the system may stop it, and has a run made when so.
+    pub async fn changes_waiting(&self) -> Result<bool, CoreError> {
+        let sync = self.sync.clone();
+        self.call(move |session| Ok(sync.changes_waiting(session))).await
     }
 
     /// Where Send/Receive stands: whether a round is under way, what the last said went wrong,
@@ -220,7 +228,7 @@ impl Core {
                     return Err(fail(lang, words("That account is gone.")));
                 };
                 if a.kind != AccountKind::Microsoft || a.is_shared() {
-                    return Err(fail(lang, words("Only a Microsoft account signs in on the phone for now.")));
+                    return Err(fail(lang, words("This account doesn't sign in on a page of its provider.")));
                 }
                 Ok(a.email.clone())
             })

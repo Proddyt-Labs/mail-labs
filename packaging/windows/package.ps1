@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 <#
 .SYNOPSIS
   Build, sign and package MailCraft for Windows.

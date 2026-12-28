@@ -671,8 +671,11 @@ fn what_a_signed_message_shows_is_not_worked_out_again_and_again() {
 /// The lines of an inline-signed text that say something, but for a `Hash:` line and the checksum a
 /// program may write or leave out.
 fn lines(text: &str, checksum: &str) -> Vec<String> {
-    let header =
-        |l: &str| ["SHA1", "SHA224", "SHA256", "SHA384", "SHA512"].iter().any(|h| l.strip_prefix("Hash:").is_some_and(|name| name.trim() == *h));
+    let header = |l: &str| {
+        ["SHA1", "SHA224", "SHA256", "SHA384", "SHA512"]
+            .iter()
+            .any(|h| l.strip_prefix("Hash:").is_some_and(|name| name.trim().eq_ignore_ascii_case(h)))
+    };
     text.lines().map(str::trim_end).filter(|l| !l.is_empty() && !header(l) && *l != checksum).map(str::to_string).collect()
 }
 

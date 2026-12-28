@@ -67,6 +67,11 @@ fn agent_triages_mail_and_books_a_meeting() {
     assert!(events["events"].as_array().unwrap().iter().any(|e| plain(&e["title"]) == "Prepare the Atlas estimate"));
     let tasks = tool(&mut s, "list_tasks", json!({"filter": "active"}));
     assert!(tasks["tasks"].as_array().unwrap().iter().any(|t| t["message"] == id));
+    // The To-Do List lists the to-do made from it, not the message a second time (#2369).
+    let todo = tool(&mut s, "list_tasks", json!({"filter": "active", "flagged": true}));
+    let items = todo["items"].as_array().unwrap();
+    assert!(items.iter().any(|t| t["kind"] == "task" && t["message"] == id), "{todo}");
+    assert!(!items.iter().any(|t| t["kind"] == "message" && t["id"] == id), "{todo}");
     // Reply through the commands a person would use.
     tool(&mut s, "execute", json!({"command": "mail.reply", "params": {"id": id}}));
     tool(&mut s, "execute", json!({"command": "compose.set", "params": {"body": "Thursday works. I'll bring a range."}}));
@@ -126,6 +131,42 @@ fn save_attachment_is_a_tool_and_returns_the_files_bytes() {
     assert_eq!(mailcraft_engine::cmd::base64_decode(data).unwrap(), expected);
 }
 
+/// The files inside an attached message (#3026): read_message marks the attached message, lists
+/// its files when asked by `index` (benandez on #3078), each with its `inner` number, and
+/// save_attachment hands one over by it.
+#[test]
+fn a_file_inside_an_attached_message_is_listed_and_saved_by_its_inner_number() {
+    use mailcraft_engine::model::{Attachment, Mailbox, Message};
+    let forwarded = b"From: Bo Brandt <bo@example.org>\r\nSubject: The plans\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nAttached.\r\n--b\r\nContent-Type: text/plain; name=\"plans.txt\"\r\nContent-Disposition: attachment; filename=\"plans.txt\"\r\n\r\nThe plans.\r\n--b--\r\n";
+    let mut mb = Mailbox::with_local_account("Ada", "ada@example.org");
+    let inbox = mb.inbox().unwrap();
+    let attachments = vec![Attachment::new("The plans.eml", "message/rfc822", forwarded.to_vec())];
+    let id = mb.add_message(Message { folder: inbox, subject: "Fw: The plans".into(), attachments, ..Default::default() }).unwrap();
+    let mut s = Server::new(Box::new(Headless::new(mailcraft_engine::Session::new(mb), Vec::new())));
+    let read = tool(&mut s, "read_message", json!({"id": id}));
+    assert_eq!(read["attachments"][0]["attachedMessage"], true, "{read}");
+    assert!(read["attachments"][0].get("attachments").is_none(), "nothing inside it is read: {read}");
+    let read = tool(&mut s, "read_message", json!({"id": id, "index": 0}));
+    assert_eq!((&read["id"], &read["index"]), (&json!(id), &json!(0)), "{read}");
+    let inner = &read["attachments"][0];
+    assert_eq!(inner["inner"], 0, "{read}");
+    // The sender chose the name: it comes framed.
+    assert_eq!(plain(&inner["name"]), "plans.txt");
+    assert_ne!(inner["name"].as_str(), Some("plans.txt"));
+    let saved = tool(&mut s, "save_attachment", json!({"id": id, "index": 0, "inner": 0}));
+    assert_eq!(plain(&saved["name"]), "plans.txt");
+    assert_eq!(mailcraft_engine::cmd::base64_decode(saved["data"].as_str().unwrap()).unwrap(), b"The plans.");
+    // A null `inner` is refused, never read as the attached message itself.
+    let r = call(&mut s, 9, "tools/call", json!({"name": "save_attachment", "arguments": {"id": id, "index": 0, "inner": null}}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    // So is an `index` that isn't a whole number, never read as the message itself; `0.0` is 0.
+    for junk in [json!(null), json!(-1), json!(0.5), json!("0")] {
+        let r = call(&mut s, 10, "tools/call", json!({"name": "read_message", "arguments": {"id": id, "index": junk}}));
+        assert_eq!(r["result"]["isError"], true, "{junk}: {r}");
+    }
+    assert_eq!(tool(&mut s, "read_message", json!({"id": id, "index": 0.0}))["index"], 0);
+}
+
 #[test]
 fn a_null_message_id_is_refused_not_read_as_the_message_in_the_window() {
     let mut session = mailcraft_engine::Session::new(mailcraft_engine::sample::mailbox(1_791_993_600, 0));
@@ -156,6 +197,28 @@ fn list_tasks_shows_every_account_whatever_the_window_shows() {
     assert_eq!(titles(&here), ["On this computer"]);
     let one = tool(&mut s, "list_tasks", json!({"account": work}));
     assert_eq!(titles(&one), ["In work"]);
+}
+
+/// With `flagged`, the To-Do List: the flagged messages among the tasks, their subjects framed as
+/// data (#2369).
+#[test]
+fn list_tasks_with_flagged_lists_the_flagged_mail_as_data() {
+    let session = mailcraft_engine::Session::at(mailcraft_engine::sample::mailbox(1_791_993_600, 0), 1_791_993_600, 0);
+    let mut s = Server::new(Box::new(Headless::new(session, Vec::new())));
+    let todo = tool(&mut s, "list_tasks", json!({"flagged": true}));
+    let items = todo["items"].as_array().unwrap();
+    let mail: Vec<&Value> = items.iter().filter(|i| i["kind"] == "message").collect();
+    assert_eq!(mail.len(), 2, "{todo}");
+    assert!(mail.iter().all(|m| m["subject"].as_str().unwrap().starts_with(crate::tools::UNTRUSTED_OPEN)), "{todo}");
+    assert!(items.iter().any(|i| i["kind"] == "task"));
+    let tasks = tool(&mut s, "list_tasks", json!({}));
+    assert!(tasks.get("items").is_none() && tasks["tasks"].is_array());
+    // `flagged` is true or false: anything else is refused, not taken for false.
+    for wrong in [json!("yes"), json!(1), json!([true])] {
+        let r = call(&mut s, 10, "tools/call", json!({"name": "list_tasks", "arguments": {"flagged": wrong}}));
+        assert_eq!(r["result"]["isError"], true, "{wrong}: {r}");
+    }
+    assert!(tool(&mut s, "list_tasks", json!({"flagged": null}))["tasks"].is_array());
 }
 
 #[test]

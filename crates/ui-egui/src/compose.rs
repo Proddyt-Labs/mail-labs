@@ -3,7 +3,7 @@
 //! Writing a message: recipients, subject, attachments and the body, in place of the reading pane.
 
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use mailcraft_engine::ComposeMode;
+use mailcraft_engine::{BodyFormat, ComposeMode};
 use serde_json::json;
 
 use crate::theme::{Tokens, paint_clipped, regular};
@@ -37,7 +37,7 @@ mod tests;
 
 const MIN_LABEL_WIDTH: f32 = 62.0;
 
-fn header_id(compose: u64, field: &str) -> egui::Id {
+pub(crate) fn header_id(compose: u64, field: &str) -> egui::Id {
     egui::Id::unique("mailcraft-compose-header").with((compose, field))
 }
 
@@ -92,6 +92,8 @@ fn line_edit<'t>(text: &'t mut String, id: egui::Id, hint: &str, width: f32) -> 
 /// is the line's `first`.
 /// The name takes at most this much of a suggestion's row; more is cut with an ellipsis.
 const SUGGESTED_NAME_WIDTH: f32 = 240.0;
+/// Most characters of a suggested person's name, as People shows a name.
+const SUGGESTED_NAME: usize = 200;
 
 /// A suggestion's row: the name, then the address at the far side. Both stay on one line. egui's
 /// own `content(..).description(..)` lets the name be the part that shrinks, so a long address
@@ -101,10 +103,12 @@ pub(crate) fn suggestion_row(insert: String, who: mailcraft_engine::cmd::compose
     use egui::{Atom, AtomExt as _, RichText};
     let address = Atom::from(RichText::new(who.email).weak()).atom_shrink(true).atom_max_size(vec2(100_000.0, f32::INFINITY));
     let row = egui::Suggestion::new(insert);
-    if who.name.is_empty() {
+    // (The name as names are shown, #454: one that shows nothing is none.)
+    let name = crate::forms::kit::shown(&who.name, SUGGESTED_NAME);
+    if name.is_empty() {
         return row.content(address);
     }
-    let name = Atom::from(who.name).atom_max_size(vec2(SUGGESTED_NAME_WIDTH, f32::INFINITY));
+    let name = Atom::from(name).atom_max_size(vec2(SUGGESTED_NAME_WIDTH, f32::INFINITY));
     row.content((name, Atom::grow(), address))
 }
 
@@ -262,11 +266,56 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
     show_in(app, ui, None, true);
 }
 
+/// Under the Subject, right after a paste that brought a look of its own (a colour, a font, a
+/// size…): keep it, or take it off that text alone, so that it is written as the rest of the
+/// message is (a link keeps its address). Text a page or another program
+/// wrote for its own background can be unreadable on the white one a message goes out on. It goes
+/// with the next edit.
+fn pasted_look_bar(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
+    // (The signature editor answers for the edits while it is open: the bar is the message's.)
+    if app.session.signature_edit.is_some() || !app.session.enabled("edit.pastedLook") {
+        return;
+    }
+    // (Set off from the line under the Subject, and ruled off from what is written below, like the
+    // attachments are.)
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 12, top: 10, bottom: 8 }).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            ui.label(egui::RichText::new(tl!("Pasted text has a look of its own.")).color(t.text));
+            // The theme's colour for what can be chosen, as Edit original and Remove original have it,
+            // and a line round each, so that they read as buttons.
+            let choice = |text: String| egui::Button::new(egui::RichText::new(text).color(t.accent_text)).stroke(Stroke::new(1.0, t.accent_text));
+            let keep = ui.add(choice(tl!("Keep Style").to_string()));
+            let remove = ui.add(choice(tl!("Remove Style").to_string()));
+            app.hit.add("pastedLookKeep", 0, keep.rect);
+            app.hit.add("pastedLookRemove", 0, remove.rect);
+            let keep_it = if keep.clicked() {
+                Some(true)
+            } else if remove.clicked() {
+                Some(false)
+            } else {
+                None
+            };
+            // The writing goes on in the message, not on the button; a failure shows in the status bar.
+            if let Some(keep_it) = keep_it
+                && app.run("edit.pastedLook", json!({"keep": keep_it})).is_ok()
+            {
+                app.want_body_focus();
+            }
+        });
+    });
+    let r = ui.available_rect_before_wrap();
+    ui.painter().line_segment([pos2(r.min.x + 16.0, r.min.y), pos2(r.max.x - 12.0, r.min.y)], Stroke::new(1.0, t.border));
+}
+
 /// The current message being written: in the reading pane, or in the window of its own numbered
 /// `window` (#286), which has its own way to close (and nothing to pop out of). `keyboard`: it may
 /// take the keyboard when it has just opened and nothing has it (not one that opened behind the
 /// owner's window).
 pub(crate) fn show_in(app: &mut MailApp, ui: &mut Ui, window: Option<u64>, keyboard: bool) {
+    // Before the frame is laid out, so an original that becomes body text is drawn at full height
+    // on the first frame, with no flash of the links above a read-only quote.
+    maybe_edit_quote_on_open(app);
     let t = Tokens::get(ui.ctx());
     let Some(c) = Shown::of(app) else { return };
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -284,7 +333,7 @@ pub(crate) fn show_in(app: &mut MailApp, ui: &mut Ui, window: Option<u64>, keybo
             ),
         );
     }
-    if app.session.compose.as_ref().is_some_and(|c| c.format == mailcraft_engine::BodyFormat::Plain && c.has_pictures()) {
+    if app.session.compose.as_ref().is_some_and(|c| c.format == BodyFormat::Plain && c.has_pictures()) {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(t.orange, tl!("Pictures are not included in plain-text messages. Switch to HTML to include them."));
             if ui.button(tl!("Switch to HTML")).clicked() {
@@ -321,6 +370,7 @@ pub(crate) fn show_in(app: &mut MailApp, ui: &mut Ui, window: Option<u64>, keybo
         header(app, ui, &c, focus_to);
     }
 
+    pasted_look_bar(app, ui, &t);
     signing_line(app, ui, &c);
     encryption_line(app, ui);
 
@@ -445,6 +495,52 @@ fn encryption_line(app: &mut MailApp, ui: &mut Ui) {
     ui.painter().line_segment([pos2(r.min.x + 16.0, r.max.y), pos2(r.max.x - 12.0, r.max.y)], Stroke::new(1.0, t.border));
 }
 
+/// With Edit the original on, a reply or forward the owner opened, that has not been touched
+/// yet, has its HTML original made into body text as it opens. A refusal (the original is too
+/// large to take in whole, over the editor's size, or a picture would be lost) is remembered
+/// for this compose id and left silent: the read-only original and its links stay.
+/// An open signature is not remembered, so the original converts once File › Signatures closes.
+/// A message an agent or a script started is left as it is, so `compose.set` of the body cannot
+/// wipe the original.
+fn maybe_edit_quote_on_open(app: &mut MailApp) {
+    if !app.session.prefs.edit_original || app.session.signature_edit.is_some() {
+        return;
+    }
+    let Some(id) = app
+        .session
+        .compose
+        .as_ref()
+        .filter(|c| c.quote.is_some() && c.format == BodyFormat::Html && !c.dirty && c.body.undo_len() == 0 && !c.body.can_redo() && !c.agent_started)
+        .map(|c| c.id)
+    else {
+        return;
+    };
+    if !app.quote_owner_opened.contains(&id) {
+        return;
+    }
+    if app.quote_auto_edited.contains(&id) {
+        return;
+    }
+    app.quote_auto_edited.retain(|&kept| app.session.composing_by_id(kept).is_some());
+    app.quote_auto_edited.insert(id);
+    // `session.run`, not `MailApp::run`: a refusal must not flash in the status bar or clear `last_error`.
+    if let Ok(answer) = app.session.run("compose.editQuote", &json!({"opening": true})) {
+        note_pictures_left_out(app, &answer);
+    }
+}
+
+/// Pictures from the web (or too large to keep) that Edit original left out of the text.
+fn note_pictures_left_out(app: &mut MailApp, answer: &serde_json::Value) {
+    let n = answer["picturesLeftOut"].as_u64().unwrap_or(0);
+    if n > 0 {
+        app.status(tln!(
+            n,
+            "{n} picture of the original couldn't be put in your text (from the web, or too large).",
+            "{n} pictures of the original couldn't be put in your text (from the web, or too large)."
+        ));
+    }
+}
+
 /// Above the original a reply or forward in HTML carries: Edit original makes it text of the
 /// message, to be cut, copied and deleted in part as any other, and Remove original leaves it
 /// out (#1006). Undo puts it back either way.
@@ -465,14 +561,7 @@ fn quote_links(app: &mut MailApp, ui: &mut Ui) {
     if edit.clicked()
         && let Ok(answer) = app.run("compose.editQuote", json!({}))
     {
-        let n = answer["picturesLeftOut"].as_u64().unwrap_or(0);
-        if n > 0 {
-            app.status(tln!(
-                n,
-                "{n} picture of the original couldn't be put in your text (from the web, or too large).",
-                "{n} pictures of the original couldn't be put in your text (from the web, or too large)."
-            ));
-        }
+        note_pictures_left_out(app, &answer);
     }
     if remove.clicked() {
         let _ = app.run("compose.removeQuote", json!({}));

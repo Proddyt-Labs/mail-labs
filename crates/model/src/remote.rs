@@ -464,6 +464,11 @@ pub struct EventsDownload {
     /// shown as such ([`crate::Rights::FreeBusy`]).
     #[serde(skip_serializing_if = "is_false")]
     pub free_busy: bool,
+    /// The server said nothing in the calendar changed since it was last read whole (#2594): the
+    /// stretch counts as read, and nothing here is changed or removed for it. `events` and `gone`
+    /// are empty.
+    #[serde(skip_serializing_if = "is_false")]
+    pub unchanged: bool,
 }
 
 impl EventsDownload {
@@ -1087,6 +1092,11 @@ pub struct EventsUploaded {
     /// The server stopped taking the sign-in part-way: a new one is needed for the rest.
     #[serde(skip_serializing_if = "is_false")]
     pub token_refused: bool,
+    /// The server is busy, or couldn't be reached: nothing more is to be asked of it now, for this
+    /// upload or another (#2353). A change that merely failed doesn't say so. (Only an upload to
+    /// Microsoft Graph says it: an Exchange server's stops by itself.)
+    #[serde(skip_serializing_if = "is_false")]
+    pub paused: bool,
     /// What the server made of the upload's rename of a category ([`EventsUpload::rename`], #851).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renamed: Option<CategoryRenamed>,

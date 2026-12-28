@@ -14,6 +14,11 @@ pub mod fetch;
 #[cfg(test)]
 mod fetch_tests;
 pub mod graph;
+pub mod imap;
+// (`cfg(test)` on its own line: that is how clippy knows test code.)
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod imap_tests;
 pub mod init;
 #[cfg(test)]
 mod init_tests;

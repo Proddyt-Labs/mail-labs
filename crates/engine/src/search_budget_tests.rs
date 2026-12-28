@@ -143,7 +143,7 @@ fn every_list_a_search_builds_keeps_to_its_budget() {
     assert_eq!(worked(&mut || assert_eq!(crate::list::rows_within(&s).1, MESSAGES)), 0);
     s.view.conversations = true;
     s.sel.messages = vec![ids[0]];
-    assert_eq!(worked(&mut || drop(s.acting_on_now())), 0);
+    assert_eq!(worked(&mut || drop(s.acting_on_in(&crate::list::rows(&s)))), 0);
     // Deleted during the search: the next row is picked from a list built within the budget.
     s.sel.messages = vec![ids[1]];
     assert_eq!(worked(&mut || drop(s.run("mail.delete", &serde_json::json!({"ids": [ids[1]]})).unwrap())), 0);

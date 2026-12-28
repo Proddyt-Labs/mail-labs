@@ -155,3 +155,17 @@ fn every_way_in_carries_the_cut_mark_and_the_lines_read() {
     let back = parse(&crate::write(&cut, &crate::WriteOptions::default()));
     assert!(!back.read_header.contains("keep-this") && back.read_header.contains("Subject: offer\n"));
 }
+
+/// #3139: the mark that parts were left unread goes into the model's message and back.
+#[test]
+fn the_parts_cut_mark_goes_both_ways() {
+    let mut text = String::from("Content-Type: multipart/mixed; boundary=w\r\n\r\n");
+    for i in 0..1100 {
+        text.push_str(&format!("--w\r\nContent-Type: text/plain; name=p{i}.txt\r\nContent-Disposition: attachment\r\n\r\nx\r\n"));
+    }
+    text.push_str("--w--\r\n");
+    let m = parse(text.as_bytes());
+    assert!(m.parts_cut && m.attachments.len() < 1100);
+    assert!(from_model(&m).parts_cut);
+    assert!(!parse(b"Subject: a\r\n\r\nbody").parts_cut);
+}

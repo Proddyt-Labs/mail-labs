@@ -274,3 +274,20 @@ fn the_drawn_galley_is_masked() {
         real.rows.iter().map(|r| r.visuals.mesh.vertices.len()).sum::<usize>()
     );
 }
+
+/// #2804: with nothing typed, Enter does what the Try Again button does; with no such question, nothing.
+#[test]
+fn enter_tries_again_as_the_button_does() {
+    for asked in [false, true] {
+        let (mut h, _tx) = sign_in();
+        let Some(Dialog::Password { account, .. }) = h.state().dialog else { panic!("no dialog") };
+        if asked {
+            let no = mailcraft_model::sync::SignInNo { said: "LOGIN failed.".into(), ask: true };
+            h.state_mut().session.note_sign_in_no(account, false, &no);
+            steps(&mut h, 2);
+        }
+        h.key_press(Key::Enter);
+        steps(&mut h, 3);
+        assert_eq!(h.state().dialog.is_none(), asked, "{asked}");
+    }
+}

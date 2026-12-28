@@ -42,6 +42,15 @@ fn every_body_is_well_formed_xml_in_the_right_shape() {
 #[test]
 fn calendar_query_asks_for_etags_only_in_a_time_range() {
     let e = ep();
+    // From the first event on, or to the last: with one of the two, not without both.
+    let at = Stamp::parse("20260101T000000Z").unwrap();
+    for (start, end, said) in
+        [(Some(&at), None, "<c:time-range start=\"20260101T000000Z\"/>"), (None, Some(&at), "<c:time-range end=\"20260101T000000Z\"/>")]
+    {
+        let r = e.calendar_query(COLL, start, end).unwrap();
+        assert!(String::from_utf8_lossy(r.body()).contains(said), "{said}");
+    }
+    assert_eq!(e.calendar_query(COLL, None, None).unwrap_err(), RequestError::Invalid);
     let r = e.calendar_query(COLL, &Stamp::parse("20260101T000000Z").unwrap(), &Stamp::parse("20270101T000000Z").unwrap()).unwrap();
     let b = body(&r);
     assert!(b.contains("<d:getetag/>") && !b.contains("calendar-data"));
@@ -172,7 +181,7 @@ fn sync_tokens_are_escaped_and_checked_and_limits_clamped() {
 fn anonymous_probes_carry_no_credential_and_debug_hides_it() {
     let e = Endpoint::anonymous(Origin::parse("https://dav.example.org").unwrap());
     assert!(e.propfind_principal("/").unwrap().field("authorization").is_none());
-    assert!(ep().without_credential().options("/").unwrap().field("authorization").is_none());
+    assert!(e.options("/").unwrap().field("authorization").is_none());
     assert!(!format!("{:?}", ep()).contains("Basic"));
 }
 

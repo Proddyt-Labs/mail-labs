@@ -5,21 +5,23 @@
 //! server come through here.
 //!
 //! - **Opened.** A message whose body isn't on the phone is fetched whole through the engine's
-//!   path (`graph_fetch_request`, the Graph fetch, `apply_fetch`), ahead of the background; the
+//!   path (`graph_fetch_request`, the Graph fetch, `apply_fetch`; for an IMAP account
+//!   `imap_fetch_request` and a fetch by its UID, #2804), ahead of the background; the
 //!   app hears `MessageFetched` or `FetchFailed` with the reason.
 //! - **Background.** Between Send/Receive rounds, on a connection that isn't metered and not while
 //!   the owner saves data, a few at a time, the newest messages within the account's window up to
 //!   its Download messages in full (1 MB on the phone): each message is
-//!   asked for within that size, and the batch within [`BACKGROUND_TOTAL`]. It rests while the
-//!   phone's storage is nearly full, so that it never fetches what keeping within the limits
-//!   would take back.
+//!   asked for within that size, and the batch within [`BACKGROUND_TOTAL`]. It leaves out what
+//!   keeping within the phone's storage would take back (the engine's fetch requests do), and
+//!   rests while the phone is past its limits.
 //! - **A search on the server** brings the headers of what it finds into their folders, kept on
 //!   the phone for the session whatever the window says.
 //!
 //! One job at a time per account, on a thread of the host's; its answer is taken in on the
 //! session's thread at the driver's next wake, so the mailbox has one writer. The owner's opens
 //! and searches wait in a small queue ([`QUEUE`]) ahead of the background. A job's Graph token is
-//! Send/Receive's ([`mailcraft_host::sync::SendReceive::mail_access`]); a token it renewed goes
+//! Send/Receive's ([`mailcraft_host::sync::SendReceive::mail_access`]), as is an IMAP account's
+//! password or token ([`mailcraft_host::sync::SendReceive::imap_access`]); a token it renewed goes
 //! back to Send/Receive, which keeps the newest refresh token as a round does.
 //!
 //! Nothing half: a job that is called off (shutdown, the account removed, the sign-ins forgotten,
@@ -31,13 +33,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use mailcraft_engine::Session;
-use mailcraft_engine::cmd::{device_limits, graph_mail, search_server};
+use mailcraft_engine::cmd::{device_limits, graph_mail, imap_fetch, search_server};
+use mailcraft_engine::sync_driver::SignInFor;
+use mailcraft_engine::{CmdError, Session};
 use mailcraft_host::NetworkState;
-use mailcraft_host::fetch::{Access, Renewal};
+use mailcraft_host::fetch::Renewal;
+use mailcraft_host::imap::Credential;
 use mailcraft_host::sync::Adopted;
-use mailcraft_model::sync::{GraphFetchRequest, GraphFetchResult, GraphSearchRequest, GraphSearchResult};
-use mailcraft_model::{AccountKind, Id};
+use mailcraft_model::secret::Secret;
+use mailcraft_model::sync::{GraphFetchRequest, GraphFetchResult, GraphSearchRequest, GraphSearchResult, ImapFetchRequest};
+use mailcraft_model::{Account, AccountKind, Id};
 
 use crate::CoreError;
 use crate::events::Event;
@@ -53,8 +58,6 @@ pub(crate) const OPEN_MOST_BYTES: u64 = 64 << 20;
 /// Most messages a background batch asks for, and most bytes it brings together.
 pub(crate) const BACKGROUND_BATCH: usize = 5;
 pub(crate) const BACKGROUND_TOTAL: u64 = 8 << 20;
-/// The background rests once the mail on the phone takes this share (in percent) of its storage.
-pub(crate) const STORAGE_FULL_PERCENT: u64 = 90;
 /// Most messages a search on the server brings onto the phone in a session.
 pub(crate) const MOST_SEARCH_KEPT: usize = 2_000;
 /// Most results taken from one page of a search, whatever the server sends.
@@ -122,7 +125,23 @@ pub struct ServerSearchAnswer {
 /// What a job asks of the server.
 pub(crate) enum Work {
     Messages(GraphFetchRequest),
+    /// The same of an IMAP account, by UID.
+    Imap(Box<ImapFetchRequest>),
     Search(GraphSearchRequest),
+}
+
+impl Work {
+    /// The messages of `account` to fetch, `message` or the next in the background, each within
+    /// `most_bytes` and all within `most_total`; `None` when there is nothing to ask for.
+    fn messages(session: &Session, account: Id, message: Option<Id>, (most_bytes, most_total): (u64, u64)) -> Result<Option<Work>, CmdError> {
+        let most = if message.is_some() { 1 } else { BACKGROUND_BATCH };
+        if session.mailbox.account(account).is_some_and(|a| a.kind == AccountKind::Imap) {
+            let request = imap_fetch::imap_fetch_request(session, account, message, most)?;
+            return Ok((!request.ids.is_empty()).then_some(Work::Imap(Box::new(ImapFetchRequest { most_bytes, most_total, ..request }))));
+        }
+        let request = graph_mail::graph_fetch_request(session, account, message, most)?;
+        Ok((!request.ids.is_empty()).then_some(Work::Messages(GraphFetchRequest { most_bytes, most_total, ..request })))
+    }
 }
 
 /// What it brought.
@@ -138,7 +157,7 @@ pub(crate) struct FetchDone {
 }
 
 /// How a job is run: over the network, or as a test says.
-pub(crate) type FetchRunner = Arc<dyn Fn(Access, Work, Arc<AtomicBool>) -> FetchDone + Send + Sync>;
+pub(crate) type FetchRunner = Arc<dyn Fn(Credential, Work, Arc<AtomicBool>) -> FetchDone + Send + Sync>;
 
 /// The runner a core starts with: over the network, and never in a test's build, where a test that
 /// doesn't swap its own in reaches nobody.
@@ -154,11 +173,22 @@ pub(crate) fn default_runner() -> FetchRunner {
 
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn real_runner() -> FetchRunner {
-    Arc::new(|access, work, cancel| {
-        let (answer, renewal) = mailcraft_host::fetch::with_access(access, |token| match work {
-            Work::Messages(request) => Answer::Messages(mailcraft_net::graph::fetch_messages(token, &request, &cancel)),
-            Work::Search(request) => Answer::Search(mailcraft_net::graph::search_messages(token, &request)),
-        });
+    Arc::new(|credential, work, cancel| {
+        let (answer, renewal) = match (work, credential) {
+            (Work::Imap(request), credential) => {
+                mailcraft_host::imap::with_credential(&request.account, credential, &mailcraft_net::oauth::refresh, |signed| {
+                    Answer::Messages(mailcraft_net::fetch_imap(&request, signed.secret(), &cancel))
+                })
+            }
+            (Work::Messages(request), Credential::Token(access)) => {
+                mailcraft_host::fetch::with_access(access, |token| Answer::Messages(mailcraft_net::graph::fetch_messages(token, &request, &cancel)))
+            }
+            (Work::Search(request), Credential::Token(access)) => {
+                mailcraft_host::fetch::with_access(access, |token| Answer::Search(mailcraft_net::graph::search_messages(token, &request)))
+            }
+            // (Microsoft Graph takes no password: never one to ask it with.)
+            (Work::Messages(_) | Work::Search(_), Credential::Password { .. }) => (None, Renewal::default()),
+        };
         FetchDone { answer, renewal }
     })
 }
@@ -194,8 +224,9 @@ struct Job {
     cancel: Arc<AtomicBool>,
     answer: Receiver<FetchDone>,
     /// What it asked for each message and the batch (held to it again when it comes).
-    most_bytes: u64,
-    most_total: u64,
+    most: (u64, u64),
+    /// The password it signed in with, for a server that refuses it.
+    password: Option<Secret>,
 }
 
 /// The last search on the server of an account, for its next page.
@@ -298,9 +329,9 @@ impl SyncHost {
     pub(crate) fn open(&self, session: &mut Session, message: Id) -> Result<OpenState, CoreError> {
         let lang = session.interface_language;
         let m = session.mailbox.message(message).ok_or_else(|| CoreError::BadRequest { reason: "there is no such message".to_string() })?;
-        let (account, whole, on_server) = (m.account, !m.unfetched, m.server.is_some());
+        let (account, to_fetch) = (m.account, session.mailbox.fetchable(m));
         session.sel.messages = vec![message];
-        if whole || !on_server {
+        if !to_fetch {
             return Ok(OpenState::Here);
         }
         if !self.runs(session, account) {
@@ -332,9 +363,9 @@ impl SyncHost {
         })
     }
 
-    /// Whether the phone fetches `account`'s mail: a Microsoft account of its own.
+    /// Whether the phone fetches `account`'s mail: a Microsoft account of its own, or one over IMAP.
     fn runs(&self, session: &Session, account: Id) -> bool {
-        session.mailbox.account(account).is_some_and(|a| a.kind == AccountKind::Microsoft && !a.is_shared())
+        session.mailbox.account(account).is_some_and(|a| fetched_here(a.kind) && !a.is_shared())
     }
 
     /// A call waits for `message` to come whole (asked for when it isn't yet). `None` when it is
@@ -363,6 +394,11 @@ impl SyncHost {
     /// A search on `account`'s server: `query` afresh, or (`None`) the next page of the last one.
     pub(crate) fn search(&self, session: &mut Session, account: Id, query: Option<String>) -> Result<SearchReply, CoreError> {
         let lang = session.interface_language;
+        // lean: an IMAP account's server isn't searched from the phone, as it isn't by the desktop's
+        // own search job; what is listed here is. `SEARCH` over the shared round if it is asked for.
+        if session.mailbox.account(account).is_some_and(|a: &Account| a.kind == AccountKind::Imap) {
+            return Err(CoreError::Failed { reason: lang.t(words("The server of this account can't be searched from the phone yet.")).to_string() });
+        }
         let a = session
             .mailbox
             .account(account)
@@ -516,14 +552,14 @@ impl SyncHost {
             match want {
                 Want::Open { account, message } => self.start_open(inner, session, account, message),
                 Want::Search { account, request, reply } => {
-                    let Some(access) = self.access(inner, session, account) else {
+                    let Some(access) = self.access(inner, session, account, SignInFor::Owner) else {
                         self.no_sign_in(inner, account);
                         reply.push(Err(CoreError::Failed {
                             reason: session.interface_language.t(words("The account has to be signed in again.")).to_string(),
                         }));
                         continue;
                     };
-                    self.start(inner, session, account, What::Search(reply), access, Work::Search(request), 0, 0);
+                    self.start(inner, session, account, What::Search(reply), access, Work::Search(request), (0, 0));
                 }
             }
         }
@@ -531,23 +567,18 @@ impl SyncHost {
     }
 
     fn start_open(&self, inner: &mut Inner, session: &mut Session, account: Id, message: Id) {
-        let mut request = match graph_mail::graph_fetch_request(session, account, Some(message), 1) {
-            Ok(request) => request,
-            Err(_) => return self.failed(inner, message, FetchFailure::Gone),
-        };
-        if request.ids.is_empty() {
+        let most = (OPEN_MOST_BYTES, OPEN_MOST_BYTES);
+        let work = match Work::messages(session, account, Some(message), most) {
+            Ok(Some(work)) => work,
             // Whole by now (a batch brought it), or no longer the server's to give.
-            return match session.mailbox.message(message) {
-                Some(m) if !m.unfetched => self.fetched(inner, message),
-                _ => self.failed(inner, message, FetchFailure::Gone),
-            };
-        }
-        let Some(access) = self.access(inner, session, account) else {
+            Ok(None) if session.mailbox.message(message).is_some_and(|m| !m.unfetched) => return self.fetched(inner, message),
+            Ok(None) | Err(_) => return self.failed(inner, message, FetchFailure::Gone),
+        };
+        let Some(access) = self.access(inner, session, account, SignInFor::Owner) else {
             self.no_sign_in(inner, account);
             return self.failed(inner, message, FetchFailure::SignInNeeded);
         };
-        (request.most_bytes, request.most_total) = (OPEN_MOST_BYTES, OPEN_MOST_BYTES);
-        self.start(inner, session, account, What::Open(message), access, Work::Messages(request), OPEN_MOST_BYTES, OPEN_MOST_BYTES);
+        self.start(inner, session, account, What::Open(message), access, work, most);
     }
 
     /// A background batch of one account, when it is due and the phone has room for it.
@@ -562,32 +593,32 @@ impl SyncHost {
         if !unmetered || !session.fetch_background_due(now) || !room_for_more(session) {
             return;
         }
-        let accounts = session.fetch_background_accounts(|kind| kind == AccountKind::Microsoft, now);
+        let accounts = session.fetch_background_accounts(fetched_here, now);
         for account in accounts {
             if inner.fetch.running.contains_key(&account) || !self.runs(session, account) || inner.sr.held(account) {
                 continue;
             }
-            let Ok(mut request) = graph_mail::graph_fetch_request(session, account, None, BACKGROUND_BATCH) else { continue };
-            if request.ids.is_empty() {
-                continue;
-            }
-            let Some(access) = self.access(inner, session, account) else { continue };
             // Each message within the account's Download messages in full (the server's size isn't
             // known before it comes: a delta gives none), the batch within its own room.
             let most = session.mailbox.account(account).and_then(|a| a.download_in_full.limit()).unwrap_or(OPEN_MOST_BYTES).min(OPEN_MOST_BYTES);
-            let total = BACKGROUND_TOTAL.max(most);
-            (request.most_bytes, request.most_total) = (most, total);
-            self.start(inner, session, account, What::Background, access, Work::Messages(request), most, total);
+            let most = most.min(device_limits::largest_whole(session));
+            let most = (most, BACKGROUND_TOTAL.max(most));
+            let Ok(Some(work)) = Work::messages(session, account, None, most) else { continue };
+            let Some(access) = self.access(inner, session, account, SignInFor::Background) else { continue };
+            self.start(inner, session, account, What::Background, access, work, most);
             return;
         }
         session.driver.fetch.found_nothing(now);
     }
 
-    /// How `account`'s job gets its token.
-    fn access(&self, inner: &mut Inner, session: &Session, account: Id) -> Option<Access> {
+    /// What `account`'s job signs in with, asked for by the owner or by nobody (`by`).
+    fn access(&self, inner: &mut Inner, session: &Session, account: Id, by: SignInFor) -> Option<Credential> {
         let secrets = self.host.platform().secrets();
         let ctx = self.context(session, secrets.as_deref());
-        inner.sr.mail_access(session, &ctx, account)
+        match inner.sr.mail_access(session, &ctx, account) {
+            Some(access) => Some(Credential::Token(access)),
+            None => inner.sr.imap_access(session, &ctx, account, by),
+        }
     }
 
     /// Nothing to sign in with: the app is told the account has to be signed in again.
@@ -598,12 +629,18 @@ impl SyncHost {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start(&self, inner: &mut Inner, session: &Session, account: Id, what: What, access: Access, work: Work, most_bytes: u64, most_total: u64) {
+    fn start(&self, inner: &mut Inner, session: &mut Session, account: Id, what: What, access: Credential, work: Work, most: (u64, u64)) {
+        let password = match &access {
+            Credential::Password { incoming, .. } => Some(incoming.clone()),
+            Credential::Token(_) => None,
+        };
+        // (An account has one job at a time here, whoever asked for it.)
+        session.sign_in_begins(account, SignInFor::Background);
         let cancel = Arc::new(AtomicBool::new(false));
         let runner = self.fetch_runner.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let flag = cancel.clone();
         let answer = self.host.run_job("mailcraft-fetch", move |_| runner(access, work, flag), || {});
-        inner.fetch.running.insert(account, Job { what, opening: session.openings(), cancel, answer, most_bytes, most_total });
+        inner.fetch.running.insert(account, Job { what, opening: session.openings(), cancel, answer, most, password });
     }
 
     /// Take in the answers that came.
@@ -663,9 +700,29 @@ impl SyncHost {
                 reply.push(taken);
             }
             (what @ (What::Open(_) | What::Background), Answer::Messages(result)) => {
-                let result = bounded(result, job.most_bytes, job.most_total);
+                let result = bounded(result, job.most.0, job.most.1);
                 if result.account != account {
                     return self.job_failed(inner, session, account, what, FetchFailure::Failed, &[]);
+                }
+                if result.auth_refused
+                    && let Some(used) = &job.password
+                {
+                    // (One typed since is another matter, the same one again too: what the owner opened
+                    // is asked for with it.)
+                    if !session.still_so(account, SignInFor::Background, false) {
+                        if let What::Open(message) = what {
+                            inner.fetch.wanted.push_back(Want::Open { account, message });
+                        }
+                        return;
+                    }
+                    self.password_refused(inner, session, account, used);
+                    return self.job_failed(inner, session, account, what, FetchFailure::SignInNeeded, &result.errors);
+                }
+                session.note_download(account, SignInFor::Background, &result);
+                // (It was let in: the password that was missing, or couldn't be read, is there. A token
+                // that reads mail may still lack what the owner is asked for.)
+                if job.password.is_some() && !result.fetched.is_empty() {
+                    inner.needs_sign_in.remove(&account);
                 }
                 self.took_messages(inner, session, account, what, result);
             }
@@ -726,7 +783,8 @@ impl SyncHost {
             session.keep_for_now([message]);
             return self.fetched(inner, message);
         }
-        let server = m.server.as_ref().map(|s| s.id.clone()).unwrap_or_default();
+        let imap = session.mailbox.imap_key(m).map(|key| key.write());
+        let server = m.server.as_ref().map(|s| s.id.clone()).or(imap).unwrap_or_default();
         let why = if too_large.contains(&server) {
             FetchFailure::TooLarge
         } else if missing.contains(&server) {
@@ -805,13 +863,17 @@ impl SyncHost {
     }
 }
 
-/// Whether the phone's storage has room for the background to fetch more: below
-/// [`STORAGE_FULL_PERCENT`] of its cap (no cap: always).
+/// The kinds of account whose mail the phone fetches whole by itself.
+fn fetched_here(kind: AccountKind) -> bool {
+    matches!(kind, AccountKind::Microsoft | AccountKind::Imap)
+}
+
+/// Whether the background may fetch more: while the phone is within its limits (none: always). What
+/// it then brings stays, the oldest mail going back to its headers for it.
 pub(crate) fn room_for_more(session: &Session) -> bool {
     let Some(limits) = session.mailbox.device_limits.map(|l| l.clamped()) else { return true };
     let used = session.mailbox.messages.values().map(|m| device_limits::local_bytes(m)).fold(0u64, u64::saturating_add);
-    let full = limits.storage / 100 * STORAGE_FULL_PERCENT;
-    used < full && session.mailbox.messages.len() as u64 <= limits.messages
+    used <= limits.storage && session.mailbox.messages.len() as u64 <= limits.messages
 }
 
 /// A runner the tests swap in.

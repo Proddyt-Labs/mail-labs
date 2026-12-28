@@ -285,6 +285,7 @@ const SAFE: &[&str] = &[
     "edit.copy",
     "edit.cut",
     "edit.paste",
+    "edit.pastedLook",
     "edit.find",
     "edit.replace",
     "edit.formatPainter",
@@ -450,7 +451,10 @@ const SAFE: &[&str] = &[
     "tasks.select",
     "tasks.get",
     "tasks.list",
-    // The To-Do List (#2369): Tasks shows the flagged messages among the tasks, or the tasks alone.
+    // The To-Do List (#2369): the tasks and the flagged messages, or the tasks alone; a selected
+    // message; a subject is message text, data.
+    "todo.list",
+    "todo.select",
     "view.todoList",
     "notes.list",
     "notes.get",
@@ -1580,7 +1584,7 @@ fn made_in_outlook_text(s: &Session, id: &str, params: &Value) -> String {
         }
         "people.categorize" => {
             let c = p::id_strict(params, "id").ok().and_then(|c| c.or(s.sel.contact)).and_then(|c| s.mailbox.contact(c));
-            format!("the contact {}", c.map(|c| quoted(&c.name())).unwrap_or_else(|| "(none selected)".to_string()))
+            format!("the contact {}", c.map(|c| quoted_name(&c.shown_name(80))).unwrap_or_else(|| "(none selected)".to_string()))
         }
         "calendar.categorize" => event_title(s, id, params),
         _ if made.made => {
@@ -2470,9 +2474,9 @@ pub(crate) fn sign_in_said(was_account: Option<&mailcraft_model::Account>, new: 
                     said(&page),
                     said(&token)
                 ));
-                // A token from Microsoft's or Google's sign-in (an account turned into an own
-                // provider's keeps their token address) is their credential, and it goes to the
-                // account's own mail servers: said in so many words (#1844 review).
+                // A token from Microsoft's or Google's sign-in (a mailbox file may name their token
+                // address, though such settings don't sign in) is their credential: said in so
+                // many words (#1844 review).
                 if mailcraft_model::is_microsoft_or_google_host(&url_host(&token)) {
                     text.push_str("; its tokens are Microsoft's or Google's, and go to its own mail servers");
                 }
@@ -2600,6 +2604,12 @@ fn address_said(address: &str) -> String {
 fn quoted(s: &str) -> String {
     let c = clip(s, 80);
     if c.is_empty() { "(no subject)".to_string() } else { format!("\u{201c}{c}\u{201d}") }
+}
+
+/// A person's name in quotes, as names are shown (#454): one line, without what shows nothing.
+fn quoted_name(name: &str) -> String {
+    let c = mailcraft_names::shown(name, 80);
+    if c.is_empty() { "(no name)".to_string() } else { format!("\u{201c}{c}\u{201d}") }
 }
 
 /// `{n} message` / `{n} messages` for `n`, by the language's plural rule.
@@ -3171,6 +3181,61 @@ pub fn describe(s: &Session, id: &str, params: &Value) -> String {
     what
 }
 
+/// The effect a folder-delete confirmation can authorize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FolderDeleteEffect {
+    MoveToDeletedItems(Id),
+    RecoverableOnExchange,
+    Permanent,
+}
+
+fn folder_delete_effect(s: &Session, id: Id, messages: &[Id]) -> FolderDeleteEffect {
+    let mailbox = &s.mailbox;
+    if let Some(destination) = mailbox.folder_delete_destination(id) {
+        return FolderDeleteEffect::MoveToDeletedItems(destination);
+    }
+    let Some(account) = mailbox.folder(id).and_then(|folder| mailbox.account(folder.account)) else {
+        return FolderDeleteEffect::Permanent;
+    };
+    if account.kind != mailcraft_model::AccountKind::Exchange {
+        return FolderDeleteEffect::Permanent;
+    }
+    // Exchange can only recover what its soft-deleted folders held on this server.
+    let mut server_folders = std::collections::HashSet::new();
+    for folder in mailbox.subtree(id) {
+        let Some(server) =
+            mailbox.folder(folder).filter(|f| f.account == account.id).and_then(|f| f.server.as_ref()).filter(|server| !server.id.is_empty())
+        else {
+            return FolderDeleteEffect::Permanent;
+        };
+        server_folders.insert(server.id.as_str());
+    }
+    if messages.iter().all(|&id| {
+        mailbox.message(id).is_some_and(|m| {
+            m.account == account.id
+                && m.moving_out.is_none()
+                // Exchange draft sync does not store MailCraft's saved send delay.
+                && !(m.draft && m.send_at.is_some())
+                && m.server.as_ref().is_some_and(|copy| !copy.gone && !copy.id.is_empty() && server_folders.contains(copy.folder.as_str()))
+                && !m.server_draft.as_ref().is_some_and(|draft| {
+                    // A save can be pending even when nothing needs to go up. Compare the whole
+                    // draft as sync does, including parts kept on disk. Without a readable draft
+                    // and a server baseline, we cannot promise that its contents are recoverable.
+                    draft.pending
+                        && (draft.synced.is_none()
+                            || s.loaded_message_where(id, |_| true)
+                                .ok()
+                                .and_then(|m| crate::cmd::graph_drafts::draft_up(&m))
+                                .is_none_or(|up| up.has_fields() || up.attachments.is_some()))
+                })
+        })
+    }) {
+        FolderDeleteEffect::RecoverableOnExchange
+    } else {
+        FolderDeleteEffect::Permanent
+    }
+}
+
 fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
     let label = s.registry.get(id).map(|c| c.label).unwrap_or(id);
     let st = |k: &str| p::str(params, k).unwrap_or("");
@@ -3294,13 +3359,36 @@ fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
             let ids = taken(params);
             format!("permanently delete {}", messages_text(s, &ids))
         }
-        "folder.empty" | "folder.delete" => {
+        "folder.empty" => {
             let f = p::id_strict(params, "id").map(|f| f.unwrap_or(s.view.folder)).unwrap_or_default();
             let name = s.mailbox.folder(f).map(|f| quoted(&f.name)).unwrap_or_else(|| "a folder".to_string());
-            // Every message that goes with it, those in the folders under it too.
-            let n = if id == "folder.empty" { crate::cmd::folder::emptied(s, f).len() } else { crate::cmd::folder::deleted_with(s, f).len() };
-            let verb = if id == "folder.empty" { "permanently empty" } else { "permanently delete the folder" };
-            format!("{verb} {name} and the {} in it", plural(n, "{n} message", "{n} messages"))
+            let n = crate::cmd::folder::emptied(s, f).len();
+            format!("permanently empty {name} and the {} in it", plural(n, "{n} message", "{n} messages"))
+        }
+        "folder.delete" => {
+            let f = p::id_strict(params, "id").map(|f| f.unwrap_or(s.view.folder)).unwrap_or_default();
+            let name = s.mailbox.folder(f).map(|f| quoted(&f.name)).unwrap_or_else(|| "a folder".to_string());
+            // Count the messages in its subfolders too, as the deletion does.
+            let messages = crate::cmd::folder::deleted_with(s, f);
+            let n = u64::try_from(messages.len()).unwrap_or(u64::MAX);
+            let text = match folder_delete_effect(s, f, &messages) {
+                FolderDeleteEffect::MoveToDeletedItems(_) => s.interface_language.tn(
+                    n,
+                    "move the folder {folder} and the {n} message in it to Deleted Items",
+                    "move the folder {folder} and the {n} messages in it to Deleted Items",
+                ),
+                FolderDeleteEffect::RecoverableOnExchange => s.interface_language.tn(
+                    n,
+                    "delete the folder {folder} and the {n} message in it and request a recoverable deletion on Exchange",
+                    "delete the folder {folder} and the {n} messages in it and request a recoverable deletion on Exchange",
+                ),
+                FolderDeleteEffect::Permanent => s.interface_language.tn(
+                    n,
+                    "permanently delete the folder {folder} and the {n} message in it",
+                    "permanently delete the folder {folder} and the {n} messages in it",
+                ),
+            };
+            mailcraft_i18n::fmt(text, &[("folder", &name), ("n", &n.to_string())])
         }
         // (#1401) Counted now: a different count on the yes is another question.
         "mail.removeImportedDuplicates" => {
@@ -3379,11 +3467,12 @@ fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
             let c = p::id_strict(params, "id").ok().and_then(|c| c.or(s.sel.contact)).and_then(|c| s.mailbox.contact(c));
             format!(
                 "permanently delete the contact {}; contacts don't go to Deleted Items",
-                c.map(|c| quoted(&c.name())).unwrap_or_else(|| "(none selected)".to_string())
+                c.map(|c| quoted_name(&c.shown_name(80))).unwrap_or_else(|| "(none selected)".to_string())
             )
         }
         "people.merge" => {
-            let name = |c: Option<u64>| c.and_then(|c| s.mailbox.contact(c)).map(|c| quoted(&c.name())).unwrap_or_else(|| "(none)".to_string());
+            let name =
+                |c: Option<u64>| c.and_then(|c| s.mailbox.contact(c)).map(|c| quoted_name(&c.shown_name(80))).unwrap_or_else(|| "(none)".to_string());
             let others: Vec<String> =
                 params.get("others").and_then(Value::as_array).into_iter().flatten().take(100).map(|o| name(o.as_u64())).collect();
             format!(
@@ -3401,7 +3490,7 @@ fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
                 Some(a) => a.iter().take(1000).filter_map(Value::as_u64).collect(),
                 None => s.sel.contact.into_iter().collect(),
             };
-            let names: Vec<String> = ids.iter().filter_map(|c| s.mailbox.contact(*c)).map(|c| quoted(&c.name())).collect();
+            let names: Vec<String> = ids.iter().filter_map(|c| s.mailbox.contact(*c)).map(|c| quoted_name(&c.shown_name(80))).collect();
             // 0 is On this computer, which `p::id` doesn't take.
             let into = match params.get("folder").and_then(Value::as_u64) {
                 Some(0) => "On this computer".to_string(),
@@ -3723,8 +3812,9 @@ fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
                 |f| match s.mailbox.account(f.account) {
                     Some(a) if a.is_archive() => format!("{}{}", quoted(&s.mailbox.folder_path(f.id)), in_archive(s, f.id)),
                     Some(a) if !a.email.is_empty() => format!("{} of {}", quoted(&s.mailbox.folder_path(f.id)), clip(&a.email, 80)),
-                    // (An account with no address by its name, as the Rules dialog shows it.)
-                    Some(a) if !a.name.trim().is_empty() => format!("{} of {}", quoted(&s.mailbox.folder_path(f.id)), quoted(&clip(&a.name, 80))),
+                    // (An account with no address by its name, as the Rules dialog shows it, and as
+                    // names are shown, #454: one whose name shows nothing isn't named.)
+                    Some(a) if !a.shown_name(80).is_empty() => format!("{} of {}", quoted(&s.mailbox.folder_path(f.id)), quoted(&a.shown_name(80))),
                     _ => quoted(&s.mailbox.folder_path(f.id)),
                 },
             );
@@ -3852,7 +3942,10 @@ fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
             let of = crate::cmd::junk::list_account(s, params)
                 .ok()
                 .and_then(|a| s.mailbox.account(a))
-                .map(|a| format!(" of the account {}", quoted(&clip(if a.email.is_empty() { &a.name } else { &a.email }, 80))))
+                // (Its name as names are shown, #454; none when nothing of it shows.)
+                .map(|a| if a.email.is_empty() { a.shown_name(80) } else { clip(&a.email, 80) })
+                .filter(|named| !named.is_empty())
+                .map(|named| format!(" of the account {}", quoted(&named)))
                 .unwrap_or_default();
             let beside = junk_beside_said(s, id, params);
             if id == "junk.add" {
@@ -4096,7 +4189,7 @@ fn starting_text(s: &Session, id: &str, params: &Value) -> Option<String> {
     let several = || messages_text(s, &crate::cmd::targets_now(s, params).unwrap_or_default());
     let contact = || {
         let c = p::id_strict(params, "id").ok().and_then(|c| c.or(s.sel.contact)).and_then(|c| s.mailbox.contact(c));
-        c.map(|c| quoted(&c.name())).unwrap_or_else(|| "(none selected)".to_string())
+        c.map(|c| quoted_name(&c.shown_name(80))).unwrap_or_else(|| "(none selected)".to_string())
     };
     Some(match id {
         "mail.new" => "start a new message".to_string(),
@@ -4261,7 +4354,7 @@ fn rule_text(s: &Session, params: &Value) -> String {
 fn whose(s: &Session, account: Id) -> String {
     match s.mailbox.account(account) {
         Some(a) if !a.email.is_empty() => format!(" for the mail of {}", quoted(&plain(&a.email))),
-        Some(a) if !a.name.trim().is_empty() => format!(" for the mail of {}", quoted(&clip(&a.name, 80))),
+        Some(a) if !a.shown_name(80).is_empty() => format!(" for the mail of {}", quoted(&a.shown_name(80))),
         None if account == 0 => " for the mail of every account".to_string(),
         _ => String::new(),
     }

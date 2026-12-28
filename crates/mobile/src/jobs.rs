@@ -147,7 +147,7 @@ impl SyncHost {
         let lang = session.interface_language;
         errors.extend(taken.problems.iter().chain(&taken.errors).map(|t| t.in_lang(lang)));
         for line in errors {
-            self.job_error(inner, session, line);
+            self.job_error(inner, session, account, line);
         }
     }
 
@@ -169,7 +169,7 @@ impl SyncHost {
             let _ = self.keep_refresh(inner, session, answer.account, tokens, &mut errors);
         }
         for line in errors {
-            self.job_error(inner, session, line);
+            self.job_error(inner, session, answer.account, line);
         }
     }
 
@@ -196,11 +196,11 @@ impl SyncHost {
 
     /// A line for the owner: in the round's summary while a round is under way, else in what the
     /// last one said ([`crate::SyncStatus::messages`]).
-    fn job_error(&self, inner: &mut Inner, session: &Session, line: String) {
+    fn job_error(&self, inner: &mut Inner, session: &Session, account: Id, line: String) {
         if inner.active {
-            crate::sync::add_error(&mut inner.errors, line);
+            crate::sync::add_error(inner.errors.entry(account).or_default(), line);
         } else {
-            crate::sync::add_error(&mut inner.last_errors, session.interface_language.t(&line).to_string());
+            crate::sync::add_error(inner.last_errors.entry(account).or_default(), session.interface_language.t(&line).to_string());
         }
     }
 
@@ -228,10 +228,10 @@ impl SyncHost {
 
         let look = session.calendar_due(&CalendarFacts { focused: false, backstage: false, reachable, busy }, now);
         for dropped in look.dropped.iter().filter(|d| !d.message.is_empty()).take(20) {
-            self.job_error(inner, session, dropped.message.clone());
+            self.job_error(inner, session, dropped.account, dropped.message.clone());
         }
-        for (_, line) in look.said.iter().take(20) {
-            self.job_error(inner, session, line.clone());
+        for (account, line) in look.said.iter().take(20) {
+            self.job_error(inner, session, *account, line.clone());
         }
         for plan in &look.plans {
             // (Only an account of the owner's own: a shared mailbox's calendars take a permission of their own.)

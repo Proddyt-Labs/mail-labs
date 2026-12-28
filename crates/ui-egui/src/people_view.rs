@@ -325,7 +325,7 @@ fn list_layout(app: &MailApp, ctx: &egui::Context) -> Arc<PeopleList> {
     let layout = match s.view.people_sort {
         PeopleSort::Name => Layout::new(ROW_H, contacts.map(|c| (c.id, group_of(c.favorite, &c.file_as())))),
         // By first name, each under the first letter of its name as the row shows it (#1702).
-        PeopleSort::FirstName => Layout::new(ROW_H, contacts.map(|c| (c.id, group_of(c.favorite, &c.name())))),
+        PeopleSort::FirstName => Layout::new(ROW_H, contacts.map(|c| (c.id, group_of(c.favorite, &c.shown_name(200))))),
         // As Outlook lists them: a contact under each of its categories, those with none first,
         // then the categories A to Z, the contacts by name under each (the order they come in).
         PeopleSort::Categories => {
@@ -362,17 +362,23 @@ pub(crate) fn clip_chars(s: &str, max: usize) -> String {
 }
 
 /// The name a row and the card show.
-fn shown_name(c: &Contact) -> String {
-    let name = one_line(&c.name(), 200);
+pub(crate) fn shown_name(c: &Contact) -> String {
+    let name = c.shown_name(200);
     if name.is_empty() { tl!("(no name)").to_string() } else { name }
+}
+
+/// Whether `text`, shown as the name is, says what the shown `name` already says (#454).
+fn says_the_name(text: &str, name: &str) -> bool {
+    one_line(text, 200).eq_ignore_ascii_case(name)
 }
 
 /// The second line of a row: company · e-mail, without repeating what the name already says.
 fn subtitle(c: &Contact) -> String {
-    let name = c.name();
+    // (The name as the row shows it above, #454.)
+    let name = c.shown_name(200);
     let company = c.company.trim();
     let email = c.primary_email().map(str::trim).unwrap_or("");
-    let parts: Vec<&str> = [company, email].into_iter().filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(name.trim())).collect();
+    let parts: Vec<&str> = [company, email].into_iter().filter(|p| !one_line(p, 200).is_empty() && !says_the_name(p, &name)).collect();
     one_line(&parts.join(" · "), 300)
 }
 
@@ -380,9 +386,8 @@ fn subtitle(c: &Contact) -> String {
 /// address, not from the address used as a name.
 fn avatar_address(c: &Contact) -> Address {
     let email = c.primary_email().unwrap_or("").trim();
-    let name = c.name();
-    let name = name.trim();
-    Address::new(if name.eq_ignore_ascii_case(email) { "" } else { name }, email)
+    let name = c.shown_name(200);
+    Address::new(if says_the_name(email, &name) { "" } else { &name }, email)
 }
 
 /// The recipient line for a message to one of the contact's addresses: `Name <address>`, or the
@@ -396,9 +401,11 @@ fn recipient(c: &Contact, email: &str) -> String {
 
 /// Title · company · department, skipping the empty ones and a company that is already the name.
 fn role_line(c: &Contact) -> String {
-    let name = c.name();
-    let company = Some(c.company.trim()).filter(|company| !company.eq_ignore_ascii_case(name.trim())).unwrap_or("");
-    let parts: Vec<&str> = [c.title.trim(), company, c.department.trim()].into_iter().filter(|p| !p.is_empty()).collect();
+    // (The name as the card shows it above, #454.)
+    let name = c.shown_name(200);
+    let company = Some(c.company.trim()).filter(|company| !says_the_name(company, &name)).unwrap_or("");
+    // (A part that shows nothing isn't one, #454.)
+    let parts: Vec<&str> = [c.title.trim(), company, c.department.trim()].into_iter().filter(|p| !one_line(p, 200).is_empty()).collect();
     one_line(&parts.join(" · "), 400)
 }
 
@@ -1169,6 +1176,7 @@ pub(crate) mod testing {
     use mailcraft_engine::Session;
     use serde_json::json;
 
+    use crate::testing::TestWindow;
     use crate::{MailApp, Services};
 
     pub type Window = Harness<'static, MailApp>;
@@ -1186,22 +1194,9 @@ pub(crate) mod testing {
 
     /// The window on `mailbox`. Frames are 1/60 s apart, so a double click is one.
     pub fn window_on(mailbox: mailcraft_model::Mailbox, module: &str) -> Harness<'static, MailApp> {
-        let mut app = MailApp::new(Session::at(mailbox, now(), 0), Services::default());
-        app.autosave = false;
-        app.execute(module, json!({})).unwrap();
-        let mut window = Harness::builder()
-            .with_accessibility_check(false)
-            .allow_missing_glyphs()
-            .with_size(egui::vec2(1280.0, 800.0))
-            .with_step_dt(1.0 / 60.0)
-            .build_ui_state(
-                |ui, app: &mut MailApp| {
-                    let ctx = ui.ctx().clone();
-                    app.logic(&ctx);
-                    app.ui(ui);
-                },
-                app,
-            );
+        let mut window = TestWindow::new(1280.0, 800.0).frame_time(1.0 / 60.0).open(Session::at(mailbox, now(), 0), Services::default(), |app| {
+            app.execute(module, json!({})).unwrap();
+        });
         window.run_steps(5);
         window
     }

@@ -515,6 +515,9 @@ pub struct State {
     /// The token may not read groups (#2353: no `Group.Read.All`): everything at `/groups` is
     /// 403 `ErrorAccessDenied`.
     pub groups_refused: bool,
+    /// The token may read groups but not change them (#2353: no `Group.ReadWrite.All`):
+    /// anything but a reading at `/groups/{id}/…` is 403 `ErrorAccessDenied`.
+    pub groups_read_only: bool,
     /// Calendars of the owner's list that somebody else shares, with the owner the list names for
     /// each (its id, the address, the name): an invitation accepted in Outlook ([`State::add_shared_by`]).
     /// Any other calendar that is shared names `else@example.org`.
@@ -2129,6 +2132,7 @@ impl State {
                 "ErrorInvalidRequest" => "ErrorInvalidRequest",
                 "ErrorInvalidUser" => "ErrorInvalidUser",
                 "ErrorGroupIsUsedInNonGroupURI" => "ErrorGroupIsUsedInNonGroupURI",
+                "ErrorInvalidIdMalformed" => "ErrorInvalidIdMalformed",
                 "ErrorQuotaExceeded" => "ErrorQuotaExceeded",
                 "ErrorSendAsDenied" => "ErrorSendAsDenied",
                 "ErrorMoveDistinguishedFolder" => "ErrorMoveDistinguishedFolder",
@@ -2159,6 +2163,7 @@ impl State {
             (_, ["beta", "me", "mailFolders", rest @ ..]) => self.user_configuration(asked, method, rest),
             (_, ["v1.0", "me", "mailFolders"]) => self.mail_folders(asked, method, None, &[]),
             (_, ["v1.0", "me", "mailFolders", folder, rest @ ..]) => self.mail_folders(asked, method, Some(folder), rest),
+            ("POST", ["v1.0", "me", "checkMemberGroups"]) => self.check_member_groups(asked),
             (_, ["v1.0", "me", rest @ ..]) => self.me(asked, method, rest),
             (_, ["v1.0", "users", user, rest @ ..]) => {
                 let user = user.to_string();

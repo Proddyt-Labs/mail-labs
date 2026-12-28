@@ -764,7 +764,8 @@ pub fn read<R: Read + Seek>(
                 let mut c = built.contact;
                 c.imported = key(&identity, nid);
                 c.imported_from = job.file.chars().take(mailcraft_model::MAX_NAME).collect();
-                let shown = if c.name().is_empty() { "contact".to_string() } else { format!("contact \"{}\"", c.name()) };
+                let named = c.shown_name(80);
+                let shown = if named.is_empty() { "contact".to_string() } else { format!("contact \"{named}\"") };
                 if let Some(n) = built.members {
                     report.note(&shown, &b.shown, &format!("a distribution list, kept as a contact listing its members ({n})"));
                 }

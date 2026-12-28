@@ -20,7 +20,7 @@ fn client() -> Client {
     Client::new(URL, Secret::new(AUTHORIZATION)).unwrap()
 }
 
-fn request(changes: Vec<FolderChange>) -> EwsMailRequest {
+pub(crate) fn request(changes: Vec<FolderChange>) -> EwsMailRequest {
     EwsMailRequest { email: "ada@example.org".into(), url: URL.into(), inbox_pass: false, changes, ..Default::default() }
 }
 
@@ -28,20 +28,24 @@ fn run_with<E: HttpExchange>(exchange: &E, changes: Vec<FolderChange>) -> EwsMai
     run_of(exchange, &request(changes))
 }
 
-fn run_of<E: HttpExchange>(exchange: &E, request: &EwsMailRequest) -> EwsMailResult {
+pub(crate) fn run_of<E: HttpExchange>(exchange: &E, request: &EwsMailRequest) -> EwsMailResult {
     run_waiting(exchange, request, &mut |_| true)
 }
 
 /// [`run_of`], where `wait` is what a busy server's wait is.
-fn run_waiting<E: HttpExchange>(exchange: &E, request: &EwsMailRequest, wait: &mut dyn FnMut(u32) -> bool) -> EwsMailResult {
+pub(crate) fn run_waiting<E: HttpExchange>(exchange: &E, request: &EwsMailRequest, wait: &mut dyn FnMut(u32) -> bool) -> EwsMailResult {
     let mut all = EwsMailResult::default();
     block_on(sync_mail(&client(), exchange, request, &AtomicBool::new(false), wait, &mut |piece| all.absorb(piece))).unwrap();
     all
 }
 
+/// A stand-in with "Old projects" and "2025" in it: the ids of those two folders, and of the messages
+/// in them that the owner is shown.
+pub(crate) type Made = (StandIn, String, String, Vec<String>);
+
 /// A stand-in with "Old projects" in Deleted Items, a subfolder "2025" in it, and two messages in
 /// each; the ids of the two folders and of the four messages.
-fn standin() -> (StandIn, String, String, Vec<String>) {
+fn standin() -> Made {
     let standin = StandIn::new();
     let mut s = standin.state();
     let deleted = s.folder_id("deleteditems").unwrap();
@@ -59,7 +63,7 @@ fn standin() -> (StandIn, String, String, Vec<String>) {
 
 /// [`standin`], whose mailbox has an online archive too, with the folders in the Deleted Items of
 /// that when `archive`, and else in the mailbox's.
-fn standin_in(archive: bool) -> (StandIn, String, String, Vec<String>) {
+pub(crate) fn standin_in(archive: bool) -> Made {
     let made = standin();
     let mut s = made.0.state();
     s.add_archive(true);
@@ -69,25 +73,42 @@ fn standin_in(archive: bool) -> (StandIn, String, String, Vec<String>) {
     made
 }
 
+/// What `make` makes for the mailbox and for the online archive, on each kind of server whose lists the
+/// check reads (#3189): the case in words, whether it is of the archive, and what was made. (Zimbra
+/// answers in Exchange 2010's version. That the newer version is refused first is left out here, as
+/// the tests count requests: `zimbra_tests.rs` has it.)
+pub(crate) fn on_each_server(make: impl Fn(bool) -> Made) -> Vec<(String, bool, Made)> {
+    let servers = [("a newer server", false, false), ("Exchange 2010", true, false), ("Zimbra", true, true)];
+    let cases = servers.into_iter().flat_map(|server| [(server, false), (server, true)]);
+    let on = |((name, exchange2010, zimbra_ids), archive): ((&str, bool, bool), bool)| {
+        let made = make(archive);
+        let mut s = made.0.state();
+        (s.exchange2010, s.takes_any_version, s.zimbra_ids) = (exchange2010, exchange2010, zimbra_ids);
+        drop(s);
+        (format!("{name}, archive {archive}"), archive, made)
+    };
+    cases.map(on).collect()
+}
+
 /// Puts the folder `id` in the folder `parent`.
-fn put(s: &mut State, id: &str, parent: &str) {
+pub(crate) fn put(s: &mut State, id: &str, parent: &str) {
     s.folders.iter_mut().filter(|f| f.id == id).for_each(|f| f.parent = parent.to_owned());
 }
 
 /// Makes a folder of the class `class` in the folder `parent`; its id.
-fn add(s: &mut State, name: &str, class: &str, parent: &str) -> String {
+pub(crate) fn add(s: &mut State, name: &str, class: &str, parent: &str) -> String {
     let id = s.add_folder(name);
     put(s, &id, parent);
     s.folders.iter_mut().filter(|f| f.id == id).for_each(|f| f.class = class.to_owned());
     id
 }
 
-fn delete(top: &str, folders: &[&String], messages: &[String]) -> FolderChange {
+pub(crate) fn delete(top: &str, folders: &[&String], messages: &[String]) -> FolderChange {
     let shown = Shown::of("Old projects", folders.iter().map(|f| f.as_str()), messages.iter().map(String::as_str));
     FolderChange::Delete { id: top.to_owned(), shown }
 }
 
-fn still_there(standin: &StandIn, id: &str) -> bool {
+pub(crate) fn still_there(standin: &StandIn, id: &str) -> bool {
     standin.state().folders.iter().any(|f| f.id == id)
 }
 
@@ -208,7 +229,7 @@ fn a_folder_already_gone_on_the_server_is_gone() {
 }
 
 /// A server whose answer to a page of more than one change is too heavy to read (#964's kind).
-struct Heavy<'a>(&'a StandIn);
+pub(crate) struct Heavy<'a>(pub(crate) &'a StandIn);
 
 impl HttpExchange for Heavy<'_> {
     fn exchange(&self, request: &HttpRequest) -> impl Future<Output = Result<HttpResponse, TransportError>> {
@@ -382,7 +403,7 @@ fn a_folder_is_checked_against_the_folder_list_of_its_own_store() {
 }
 
 /// The outcome of a check that couldn't be finished.
-fn unchecked() -> ChangeOutcome {
+pub(crate) fn unchecked() -> ChangeOutcome {
     ChangeOutcome::Refused { why: "what the server holds in it couldn't be checked first, so nothing was deleted".into() }
 }
 
@@ -431,7 +452,7 @@ fn a_folder_under_it_that_isnt_a_mail_folder_keeps_it() {
 struct Said<'a>(&'a StandIn, String, &'a str, &'a str);
 
 /// A folder's entry in the list, from its id on.
-fn entry(id: &str) -> String {
+pub(crate) fn entry(id: &str) -> String {
     format!("<t:FolderId Id=\"{id}\"")
 }
 
@@ -549,40 +570,42 @@ fn a_folder_moved_under_it_while_the_list_is_read_keeps_it() {
 const WAIT: u32 = 300_000;
 
 /// A server too busy for some of the requests a deletion is, by their place among them (from 0): the
-/// check's, `SyncFolderHierarchy` and a `SyncFolderItems` for each of the two folders, and then
-/// `DeleteFolder`.
-struct Busy<'a>(&'a StandIn, &'a [usize], std::cell::Cell<usize>);
+/// check's, `SyncFolderHierarchy` (one for each page of the list) and a `SyncFolderItems` for each of the
+/// two folders, and then `DeleteFolder`.
+struct Busy<'a>(Flagged<'a>, &'a StandIn, &'a [usize], std::cell::Cell<usize>);
 
 impl HttpExchange for Busy<'_> {
     async fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
         let asked = String::from_utf8_lossy(request.body()).into_owned();
         if ["SyncFolderHierarchy", "SyncFolderItems", "DeleteFolder"].iter().any(|op| asked.contains(&format!("<m:{op}"))) {
-            let at = self.2.replace(self.2.get() + 1);
-            if self.1.contains(&at) {
-                self.0.state().busy = (1, u64::from(WAIT));
+            let at = self.3.replace(self.3.get() + 1);
+            if self.2.contains(&at) {
+                self.1.state().busy = (1, u64::from(WAIT));
             }
         }
         self.0.exchange(request).await
     }
 }
 
-/// Deletes the folder in a run that only goes up, on a server too busy for the requests `busy`;
-/// `wait` is what each wait is. The run's result, the waits asked for, and how many requests the
-/// deletion took.
+/// Deletes the folder in a run that only goes up, on a server whose folder list has `pages` pages (one or
+/// two) and that is too busy for the requests `busy`; `wait` is what each wait is. The run's result, the
+/// waits asked for, and how many requests the deletion took.
 fn delete_when_busy(
-    (standin, top, sub, messages): &(StandIn, String, String, Vec<String>),
+    (standin, top, sub, messages): &Made,
     archive: bool,
+    pages: usize,
     busy: &[usize],
     wait: &mut dyn FnMut() -> bool,
 ) -> (EwsMailResult, Vec<u32>, usize) {
-    let server = Busy(standin, busy, std::cell::Cell::new(0));
+    let flags: &[&str] = if pages == 1 { &["true"] } else { &["false", "true"] };
+    let server = Busy(Flagged::new(standin, flags), standin, busy, std::cell::Cell::new(0));
     let deletion = EwsMailRequest { archive, push_only: true, ..request(vec![delete(top, &[top, sub], messages)]) };
     let mut waited = Vec::new();
     let result = run_waiting(&server, &deletion, &mut |ms| {
         waited.push(ms);
         wait()
     });
-    (result, waited, server.2.get())
+    (result, waited, server.3.get())
 }
 
 /// A busy server is waited for, up to five minutes a time, and what came into the folder in a wait
@@ -599,14 +622,14 @@ fn a_folder_is_checked_again_after_a_wait_before_it_is_deleted() {
         ("a folder", |s, top, _| drop(add(s, "Made on the phone", "IPF.Note", top)), ChangeOutcome::NotShown { items: 1 }),
         ("deleted elsewhere", |s, top, _| assert!(s.delete_folder(top)), ChangeOutcome::Gone),
     ];
-    // The request the server is too busy for, and how many the deletion takes when nothing happens:
-    // nothing was read before a wait for the first, so the check isn't made again.
-    for (at, asked) in [(0, 5), (1, 7), (2, 8), (3, 8)] {
-        for archive in [false, true] {
-            for (case, since, outcome) in &cases {
-                let case = format!("request {at}, archive {archive}, {case}");
-                let made = standin_in(archive);
-                let (result, waited, requests) = delete_when_busy(&made, archive, &[at], &mut || {
+    // The pages of the folder list, the request the server is too busy for, and how many the deletion
+    // takes when nothing happens: nothing was read before a wait for the first, so the check isn't made
+    // again. After one for the list's second page it is: the first was read before it.
+    for (pages, at, asked) in [(1, 0, 5), (1, 1, 7), (1, 2, 8), (1, 3, 8), (2, 0, 6), (2, 1, 9)] {
+        for (case, since, outcome) in &cases {
+            for (server, archive, made) in on_each_server(standin_in) {
+                let case = format!("{server}, {pages} pages, request {at}, {case}");
+                let (result, waited, requests) = delete_when_busy(&made, archive, pages, &[at], &mut || {
                     since(&mut made.0.state(), &made.1, &made.2);
                     true
                 });
@@ -640,7 +663,7 @@ fn a_folder_is_checked_four_times_at_most() {
         for (busy, outcome, asked) in &cases {
             let case = format!("archive {archive}, busy for {busy:?}");
             let made = standin_in(archive);
-            let (result, waited, requests) = delete_when_busy(&made, archive, busy, &mut || true);
+            let (result, waited, requests) = delete_when_busy(&made, archive, 1, busy, &mut || true);
             assert_eq!(result.changes.first().map(|c| &c.outcome), outcome.as_ref(), "{case}");
             // (The wait after the last try is the next run's.)
             let waits = if outcome.is_none() { busy.len() - 1 } else { busy.len() };
@@ -650,7 +673,7 @@ fn a_folder_is_checked_four_times_at_most() {
         }
         for at in 0..4 {
             let made = standin_in(archive);
-            let (result, waited, requests) = delete_when_busy(&made, archive, &[at], &mut || false);
+            let (result, waited, requests) = delete_when_busy(&made, archive, 1, &[at], &mut || false);
             assert!(result.stopped && result.changes.is_empty(), "archive {archive}, request {at}: {:?}", result.changes);
             assert_eq!((waited, requests), (vec![WAIT], at + 1), "archive {archive}, request {at}");
             assert!(still_there(&made.0, &made.1), "archive {archive}, request {at}");
@@ -659,7 +682,7 @@ fn a_folder_is_checked_four_times_at_most() {
 }
 
 /// How many requests of the operation `op` the stand-in was asked.
-fn asked(standin: &StandIn, op: &str) -> usize {
+pub(crate) fn asked(standin: &StandIn, op: &str) -> usize {
     standin.state().requests.iter().filter(|r| r.operation == op).count()
 }
 
@@ -703,20 +726,20 @@ fn mail_that_only_the_next_page_of_a_folder_has_keeps_it() {
 }
 
 /// On a server that never says which page is the last, of the folder list or of a folder's items, a
-/// folder as it was shown is still deleted (#3141): the check asks once more after a page that brings
-/// something, and takes the empty one that comes for the end.
+/// folder as it was shown is still deleted (#3141): the check asks on until a page brings nothing and has
+/// the state it was asked from.
 #[test]
 fn a_folder_is_deleted_on_a_server_that_never_says_which_page_is_the_last() {
-    for archive in [false, true] {
-        let (standin, top, sub, messages) = standin_in(archive);
+    for (server, archive, (standin, top, sub, messages)) in on_each_server(standin_in) {
         let empty = add(&mut standin.state(), "Empty", "IPF.Note", &top);
         let changes = vec![delete(&top, &[&top, &sub, &empty], &messages)];
         let silent = Flagged::new(&standin, &[UNSAID]);
         let result = run_of(&ItemFlags(&silent, None, None), &EwsMailRequest { archive, push_only: true, ..request(changes) });
-        assert!(matches!(result.changes[0].outcome, ChangeOutcome::Done { .. }), "archive {archive}: {:?}", result.changes);
-        assert!(!still_there(&standin, &top), "archive {archive}");
-        // The list and the two folders with mail in them twice, the empty one once.
-        assert_eq!((asked(&standin, "SyncFolderHierarchy"), asked(&standin, "SyncFolderItems")), (2, 5), "archive {archive}");
+        assert!(matches!(result.changes[0].outcome, ChangeOutcome::Done { .. }), "{server}: {:?}", result.changes);
+        assert!(!still_there(&standin, &top), "{server}");
+        // The list and each of the three folders twice, the empty one too: its first page is asked for
+        // from no state, and has one.
+        assert_eq!((asked(&standin, "SyncFolderHierarchy"), asked(&standin, "SyncFolderItems")), (2, 6), "{server}");
     }
 }
 

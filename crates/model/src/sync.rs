@@ -56,6 +56,12 @@ pub struct FolderState {
     /// below `uid_from` does.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub uid_gaps: Vec<(u32, u32)>,
+    /// How many messages of it wait on the server for room here ([`crate::Folder::older_there`]).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub older_there: u32,
+    /// The server wouldn't open it at the last try ([`crate::Folder::not_opened`]).
+    #[serde(skip_serializing_if = "is_false")]
+    pub not_opened: bool,
     /// UIDs of the messages the mailbox has in this folder (to notice deletions and flag changes).
     pub known_uids: Vec<u32>,
     /// UIDs of messages here that are to be downloaded again, whole, to be read anew (#650:
@@ -166,6 +172,10 @@ pub struct SyncRequest {
     /// change that should reach the server at once, without reading every folder for it.
     #[serde(skip_serializing_if = "is_false")]
     pub push_only: bool,
+    /// Only what waits in the Outbox goes: the incoming server is left alone, since it turned the
+    /// sign-in away lately (#2804).
+    #[serde(skip_serializing_if = "is_false")]
+    pub send_only: bool,
     /// Changes made here since the server last heard, to push before anything is downloaded.
     /// A change is only ever made in a mailbox whose `UIDVALIDITY` is still the one `folders`
     /// has for it.
@@ -181,6 +191,12 @@ pub struct SyncRequest {
     /// opened. Never in Drafts or the Outbox, never a draft. `None` brings everything whole.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_since: Option<Timestamp>,
+    /// The device can't hold a whole mailbox (a phone, [`crate::DeviceLimits`]): what the run may
+    /// bring. Every message comes as its header and the start of its text then, whatever its
+    /// date, Drafts and drafts too: what is to be here whole is fetched afterwards, on a
+    /// connection that isn't paid by the byte (#2804). `None` on a computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<crate::device_limits::DeviceRoom>,
     /// Messages of a Gmail account's Inbox the owner moved to another of Gmail's categories here
     /// (#911), for Gmail's API: after `ops`, before anything is read. Only for an account that
     /// signs in with Google, and only while moves are switched on; empty otherwise.
@@ -270,6 +286,17 @@ pub enum IdleNote {
     Ended(IdleEnd),
 }
 
+/// A server let a sign-in with a password in nowhere without saying that the password is wrong
+/// (#2804). No secret is in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SignInNo {
+    /// The problem as the run says it (a line of its `errors`), the server's words in it.
+    pub said: String,
+    /// The password may be the reason: the owner is asked. Not when the server named another one.
+    pub ask: bool,
+}
+
 /// Why a watch on an Inbox ended ([`IdleNote::Ended`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleEnd {
@@ -280,6 +307,9 @@ pub enum IdleEnd {
     /// The server wouldn't have the sign-in, or there was nothing to sign in with: asking again
     /// with the same credentials changes nothing.
     Refused,
+    /// The server turned the watch's sign-in away and named a reason that isn't the password (too
+    /// many connections, say), or hung up on it: a run may well be let in.
+    Busy,
     /// The connection kept dropping: the watch gave up for now, not to make a server's life hard.
     TooOften,
 }
@@ -656,6 +686,10 @@ pub struct GraphFetchResult {
     /// signs in again with Send/Receive (#653).
     #[serde(skip_serializing_if = "is_false")]
     pub auth_refused: bool,
+    /// An IMAP server let the password in nowhere without saying that it is wrong
+    /// ([`SyncResult::sign_in_unclear`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_unclear: Option<SignInNo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub busy_for: Option<u32>,
 }
@@ -734,6 +768,11 @@ pub struct FolderDelta {
     /// `complete` (#1884). The older ones a folder past the limit always leaves out don't set it.
     #[serde(skip_serializing_if = "is_false")]
     pub left_out: bool,
+    /// How many messages of the folder the server has that aren't here, and how many of them come
+    /// down once there is room: said by the piece that ends its reading
+    /// ([`crate::Folder::not_here`], [`crate::Folder::older_there`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_here: Option<(u32, u32)>,
     /// With the piece that ends a folder's reading whole: what the server's STATUS said of it
     /// before it was read ([`crate::Folder::imap_status`], #276).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -850,6 +889,10 @@ pub struct Moved {
     /// Nothing was moved: the message was no longer where it was to be moved from (#1884).
     #[serde(skip_serializing_if = "is_false")]
     pub gone: bool,
+    /// The server could only copy the message: its original is still in `from`, and is to be
+    /// deleted there ([`SyncResult::originals_gone`] says once it is). It is never copied again.
+    #[serde(skip_serializing_if = "is_false")]
+    pub original_left: bool,
 }
 
 /// A deletion that is finished ([`RemoteOp::Delete`]): the message is gone from the server, or
@@ -971,6 +1014,13 @@ pub struct SyncResult {
     /// same message sent again would be refused again. The run told the owner already.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<(Id, String)>,
+    /// Outbox messages found to not go as they are before anything of them was handed over (a
+    /// recipient that isn't an address, or none at all), with why (#1686): held in the Outbox,
+    /// and, when nothing of them went, takeable by Open Draft and Cancel Send to be corrected.
+    /// Kept apart from [`SyncResult::refused`] (a 5xx) so the engine can tell a hold that nothing
+    /// went from one that may have gone. The run told the owner already.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_unsent: Vec<(Id, String)>,
     /// What became of [`SyncRequest::ops`]. An op that isn't here failed (see `errors`) or wasn't
     /// tried, and is still to be pushed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -979,6 +1029,15 @@ pub struct SyncResult {
     pub moved: Vec<Moved>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deleted: Vec<Deleted>,
+    /// The originals of copied messages ([`Moved::original_left`]) that are deleted now. Not among
+    /// `deleted`: they are the end of a move, no deletion the owner made.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub originals_gone: Vec<Deleted>,
+    /// Messages the server refused to delete, in so many words (a lost connection is no refusal).
+    /// The owner's own deletions are asked for again; an original ([`Moved::original_left`]) isn't:
+    /// it stays, and is shown again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delete_refused: Vec<Deleted>,
     /// Mailboxes made on the server, whether or not the move they were made for went through.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub created: Vec<Created>,
@@ -1021,6 +1080,10 @@ pub struct SyncResult {
     /// `None` retains legacy host/provider token-expiry classification.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_refused: Option<bool>,
+    /// Folders the run left for the next one because the device had no room for more of them
+    /// ([`SyncRequest::device`]), and how many messages the server has in each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_read: Vec<(String, u32)>,
     /// The outgoing (SMTP) server refused the sign-in it was given (#1089): when that is the
     /// password of its own, the window forgets that one rather than the account's.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1029,6 +1092,20 @@ pub struct SyncResult {
     /// password, even when bringing mail down afterwards failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub smtp_signed_in: Option<bool>,
+    /// The incoming server let the password in nowhere without saying that it is wrong (too many
+    /// connections, a policy): it is kept, and what nobody asked for waits longer and longer before
+    /// it shows it to the server again ([`crate::SignInWait`], #2804).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_unclear: Option<SignInNo>,
+    /// The same of the outgoing server: what waits to go waits, and mail still comes in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smtp_sign_in_unclear: Option<SignInNo>,
+    /// The incoming server let the run in.
+    #[serde(skip_serializing_if = "is_false")]
+    pub signed_in: bool,
+    /// Folders the server lists and wouldn't open.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_opened: Vec<String>,
     /// The same problems as texts the window says in its language, for those a host said that
     /// way ([`SyncResult::problem`]); [`SyncResult::problems`] pairs them with `errors`. Never
     /// sent anywhere: an answer that crosses as JSON has the English only.
@@ -1107,8 +1184,13 @@ impl SyncResult {
             && self.blind_sent.is_empty()
             && self.unsigned.is_empty()
             && self.refused.is_empty()
+            && self.refused_unsent.is_empty()
             && self.gmail_refused.is_empty()
             && self.gmail_unsent == 0
+            && self.originals_gone.is_empty()
+            && self.delete_refused.is_empty()
+            && self.not_read.is_empty()
+            && self.not_opened.is_empty()
             && self.pushed_count() == 0)
     }
 
@@ -1134,9 +1216,12 @@ impl SyncResult {
             blind_sent: _,
             unsigned: _,
             refused: _,
+            refused_unsent: _,
             flagged: _,
             moved: _,
             deleted: _,
+            originals_gone: _,
+            delete_refused: _,
             created: _,
             placed: _,
             unplaced: _,
@@ -1147,8 +1232,13 @@ impl SyncResult {
             gmail_unsent: _,
             errors: _,
             auth_refused: _,
+            not_read: _,
             smtp_auth_refused: _,
             smtp_signed_in: _,
+            sign_in_unclear: _,
+            smtp_sign_in_unclear: _,
+            signed_in: _,
+            not_opened: _,
             said: _,
             partial: _,
             progress: _,
@@ -1166,6 +1256,11 @@ impl SyncResult {
         };
         self.smtp_auth_refused = self.smtp_auth_refused.or(later.smtp_auth_refused);
         self.smtp_signed_in = self.smtp_signed_in.or(later.smtp_signed_in);
+        self.sign_in_unclear = later.sign_in_unclear.or(self.sign_in_unclear.take());
+        self.signed_in |= later.signed_in;
+        self.not_opened.extend(later.not_opened);
+        self.not_read.extend(later.not_read);
+        self.smtp_sign_in_unclear = later.smtp_sign_in_unclear.or(self.smtp_sign_in_unclear.take());
         (self.account, self.email) = (later.account, later.email);
         (self.partial, self.progress, self.step, self.stopped) = (later.partial, later.progress, later.step, later.stopped);
         self.timings.absorb(&later.timings);
@@ -1184,9 +1279,12 @@ impl SyncResult {
         self.blind_sent.extend(later.blind_sent);
         self.unsigned.extend(later.unsigned);
         self.refused.extend(later.refused);
+        self.refused_unsent.extend(later.refused_unsent);
         self.flagged.extend(later.flagged);
         self.moved.extend(later.moved);
         self.deleted.extend(later.deleted);
+        self.originals_gone.extend(later.originals_gone);
+        self.delete_refused.extend(later.delete_refused);
         self.created.extend(later.created);
         self.placed.extend(later.placed);
         self.unplaced.extend(later.unplaced);
@@ -1216,6 +1314,7 @@ impl SyncResult {
                         removed,
                         complete,
                         left_out,
+                        not_here,
                         status,
                         refetched,
                         refetch_done,
@@ -1249,6 +1348,7 @@ impl SyncResult {
                     folder.gmail_labels.extend(gmail_labels);
                     folder.complete |= complete;
                     folder.left_out |= left_out;
+                    folder.not_here = not_here.or(folder.not_here);
                     if status.is_some() {
                         folder.status = status;
                     }
@@ -1829,7 +1929,7 @@ fn is_zero_usize(n: &usize) -> bool {
     *n == 0
 }
 
-fn is_zero_u32(n: &u32) -> bool {
+pub(crate) fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
 
@@ -2320,7 +2420,7 @@ mod tests {
         let result = SyncResult {
             flagged: vec![FlagsPushed { folder: "INBOX".into(), uid: 7, read: Some(true), ..Default::default() }],
             moved: vec![
-                Moved { message: 12, from: "INBOX".into(), uid: 7, to_folder: 4, new_uid: 31, uid_validity: 9, gone: false },
+                Moved { message: 12, from: "INBOX".into(), uid: 7, to_folder: 4, new_uid: 31, uid_validity: 9, ..Default::default() },
                 Moved { gone: true, ..Default::default() },
             ],
             deleted: vec![Deleted { from: "Trash".into(), uid: 2 }],

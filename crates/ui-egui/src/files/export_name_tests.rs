@@ -7,6 +7,7 @@
 use std::sync::mpsc;
 
 use mailcraft_engine::Session;
+use mailcraft_model::Attachment;
 use serde_json::json;
 
 use super::FileDialogRequest;
@@ -14,6 +15,32 @@ use crate::{MailApp, Services};
 
 /// Wednesday 2026-10-14 16:00 UTC.
 const NOW: i64 = 1_791_993_600;
+
+/// A message from Bo, as it is forwarded as an attachment, with `plans.txt` (#3026).
+const FORWARDED: &[u8] = b"From: Bo Brandt <bo@example.org>\r\nSubject: The plans\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nAttached.\r\n--b\r\nContent-Type: text/plain; name=\"plans.txt\"\r\nContent-Disposition: attachment; filename=\"plans.txt\"\r\n\r\nThe plans.\r\n--b--\r\n";
+
+/// Save As of a file inside an attached message (#3026) suggests that file's own name, not the
+/// message's; Save All Files in This Message asks for a folder.
+#[test]
+fn save_as_of_a_file_inside_an_attached_message_suggests_its_own_name() {
+    let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
+    let (tx, asked) = mpsc::channel();
+    app.services.file_dialog = Some(Box::new(move |request| {
+        let _ = tx.send(request);
+        mpsc::channel::<Option<Vec<String>>>().1
+    }));
+    let id = app.session.mailbox.messages.values().map(|m| m.id).min().unwrap();
+    app.session.mailbox.message_mut(id).unwrap().attachments = vec![Attachment::new("The plans.eml", "message/rfc822", FORWARDED.to_vec())];
+    app.run("mail.select", json!({"id": id})).unwrap();
+    app.run("mail.saveAttachment", json!({"id": id, "index": 0, "inner": 0})).unwrap();
+    assert_eq!(asked.try_recv().unwrap(), FileDialogRequest::Save { name: "plans.txt".into() });
+    app.file_dialog = None;
+    app.run("mail.saveAttachment", json!({"id": id, "index": 0})).unwrap();
+    assert_eq!(asked.try_recv().unwrap(), FileDialogRequest::Save { name: "The plans.eml".into() });
+    app.file_dialog = None;
+    app.run("mail.saveAllAttachments", json!({"id": id, "index": 0})).unwrap();
+    assert_eq!(asked.try_recv().unwrap(), FileDialogRequest::Folder);
+}
 
 #[test]
 fn save_message_as_suggests_the_name_of_the_message_it_saves() {

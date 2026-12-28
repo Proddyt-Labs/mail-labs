@@ -642,7 +642,7 @@ fn search_bar(app: &mut MailApp, ui: &mut Ui, found: usize) {
         // The account in view, by the name the folder pane gives it (#493).
         mailcraft_engine::Scope::Mailbox => folder
             .and_then(|f| mb.account(f.account))
-            .map(|a| if a.name.trim().is_empty() { a.email.trim().to_string() } else { a.name.trim().to_string() })
+            .map(crate::nav::account_label)
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| tl!("Current Mailbox").to_string()),
         mailcraft_engine::Scope::Subfolders => {
@@ -1419,7 +1419,7 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
         let count = if row.conversation() { row.size() } else { 1 };
         columns::paint(app, ui, &m, rect, unread, count, row.under.is_some(), false, under);
         if let Some((delete, flag)) = &quick {
-            let flag_icon = if complete { "complete" } else { "flag" };
+            let flag_icon = icons::row_flag(m.flag);
             for (resp, at, icon) in [(delete, delete_rect, "delete"), (flag, flag_target, flag_icon)] {
                 if resp.hovered() {
                     p.rect_filled(at, 4.0, t.pressed);
@@ -1557,13 +1557,13 @@ fn outgoing(s: &mailcraft_engine::Session, m: &Message, under: bool) -> bool {
     outgoing_folder(m.folder) && (!under || outgoing_folder(s.view.folder))
 }
 
-/// Who a row names (see [`outgoing`]).
+/// Who a row names (see [`outgoing`]), as names are shown (#454).
 fn who(s: &mailcraft_engine::Session, m: &Message, under: bool) -> String {
     if outgoing(s, m, under) {
-        let names: Vec<&str> = m.to.iter().map(|a| a.display()).collect();
-        if names.is_empty() { tl!("(no recipients)").to_string() } else { names.join("; ") }
+        let names = mailcraft_engine::columns::shown_names(&m.to);
+        if names.is_empty() { tl!("(no recipients)").to_string() } else { names }
     } else {
-        m.from.display().to_string()
+        m.from.shown_name(mailcraft_engine::columns::SHOWN_NAME)
     }
 }
 
@@ -1651,7 +1651,7 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
     if let Some((delete, flag)) = &quick {
         for (resp, at, icon_y, icon, color) in [
             (delete, delete_rect, line2, "delete", t.text_dim),
-            (flag, flag_target, line1, if complete { "complete" } else { "flag" }, if flagged || complete { t.icon } else { t.text_dim }),
+            (flag, flag_target, line1, icons::row_flag(m.flag), if flagged || complete { t.icon } else { t.text_dim }),
         ] {
             let shade = quick_shade(at, one, icon_y);
             if resp.hovered() {
@@ -2566,8 +2566,24 @@ mod tests {
             assert_eq!(picked.selection, Some(t.selection.gamma_multiply(crate::theme::LIST_FLAGGED_SELECTION)));
             let plain = t.list_row_layers(false, false, None, false);
             assert_eq!((plain.band, plain.flag, plain.selection, plain.hover), (None, None, None, None));
+            // Under the pointer it stays apart from a row with no flag, by its tint and by its button.
+            let over = |flagged| t.list_row_layers(false, flagged, None, true).hover;
+            assert_eq!(over(false), Some(t.hover_subtle));
+            assert!(over(true).is_some_and(|c| c != t.hover_subtle && c.a() < 32), "the tint shows through");
             assert!(![t.surface, t.selection, t.hover].contains(&t.flagged_row));
         }
+        let buttons = [FlagStatus::Flagged, FlagStatus::Complete, FlagStatus::None].map(icons::row_flag);
+        assert_eq!(buttons, ["flag", "complete", "flagOff"]);
+        // Told apart without their colours too: filled when it is flagged, an outline when it isn't.
+        let filled = |name: &str| {
+            let ctx = egui::Context::default();
+            ctx.begin_pass(egui::RawInput::default());
+            icons::paint(&ctx.debug_painter(), Rect::from_min_size(pos2(10.0, 10.0), vec2(20.0, 20.0)), name, Color32::GRAY, Color32::GRAY);
+            let mut drawn = ctx.end_pass();
+            drawn.textures_delta.clear();
+            drawn.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+        };
+        assert_eq!(buttons.map(filled), [true, false, false]);
     }
     /// #195: in a search of every mailbox a row names its folder, as a server's result does; in
     /// one folder, or with nothing searched, it doesn't. Two accounts' Inboxes are told apart.

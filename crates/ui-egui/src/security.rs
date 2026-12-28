@@ -394,7 +394,7 @@ fn remove_private_key(app: &mut MailApp, p: &Value) -> Result<Value, String> {
         return Err(tl!("No key imported here has that fingerprint").to_string());
     };
     if p.get("confirmed").and_then(Value::as_bool) != Some(true) {
-        let who = key.addresses.first().cloned().unwrap_or_else(|| key.name.clone());
+        let who = key.addresses.first().cloned().unwrap_or_else(|| crate::people_view::one_line(&key.name, 200));
         let text = crate::i18n::fmt(
             tl!(
                 "Remove your {format} key for {who} from this computer? It is deleted from the system's credential store, and MailCraft can't sign with it any more. Keep a copy of the file if you may need it again."
@@ -808,7 +808,9 @@ fn own_key_row(app: &mut MailApp, ui: &mut Ui, i: usize, key: &OwnKey, t: &Token
         ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
         ui.horizontal_wrapped(|ui| {
             badge(ui, format_name(key.format), t);
-            let who = if key.name.is_empty() { key.addresses.first().cloned().unwrap_or_default() } else { key.name.clone() };
+            // (The name as names are shown, #454.)
+            let name = crate::people_view::one_line(&key.name, 200);
+            let who = if name.is_empty() { key.addresses.first().cloned().unwrap_or_default() } else { name };
             ui.add(egui::Label::new(RichText::new(crate::own_keys::clip(&who)).font(semibold(12.5)).color(t.text)).truncate());
             if key.place == KeyPlace::Imported {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -948,7 +950,9 @@ pub(crate) fn card_key_line(app: &MailApp, ui: &mut Ui, key: &ContactKey, t: &To
             return;
         }
         // Who it is for: its name, else (a certificate that names only an address) its address.
-        let holder = if facts.name.is_empty() { facts.addresses.first().cloned().unwrap_or_default() } else { facts.name.clone() };
+        // (The name as names are shown, #454.)
+        let name = crate::people_view::one_line(&facts.name, 200);
+        let holder = if name.is_empty() { facts.addresses.first().cloned().unwrap_or_default() } else { name };
         if !holder.is_empty() {
             ui.add(egui::Label::new(RichText::new(crate::own_keys::clip(&holder)).color(t.text).size(12.0)).truncate());
         }

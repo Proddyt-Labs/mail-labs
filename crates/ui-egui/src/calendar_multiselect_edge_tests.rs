@@ -17,7 +17,6 @@
 //! `Session::in_zone` with a fixed clock. No files, servers, real accounts or wall clock.
 
 use egui::accesskit::Role;
-use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use mailcraft_model::{Calendar, Freq, Recurrence, Rights};
 use mailcraft_time::{Timestamp, Zone};
@@ -56,19 +55,7 @@ fn window_in(mailbox: mailcraft_model::Mailbox, zone: &str) -> Window {
     let mut app = MailApp::new(mailcraft_engine::Session::in_zone(mailbox, now(), zone), Services::default());
     app.autosave = false;
     app.execute("view.calendar", json!({})).expect("the calendar view opens");
-    let mut w = Harness::builder()
-        .with_accessibility_check(false)
-        .allow_missing_glyphs()
-        .with_size(egui::vec2(1280.0, 800.0))
-        .with_step_dt(1.0 / 60.0)
-        .build_ui_state(
-            |ui, app: &mut MailApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut w = crate::testing::TestWindow::new(1280.0, 800.0).frame_time(1.0 / 60.0).show(app);
     ready(&mut w);
     w
 }

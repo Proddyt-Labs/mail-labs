@@ -310,6 +310,166 @@ fn more_than_twenty_thousand_resources_are_capped_and_prove_nothing() {
     assert!(!work.complete && work.members.is_none(), "a listing cut short says nothing of what is gone");
     assert!(work.sync_token.is_empty(), "nothing is kept to go on from");
 }
+/// A calendar of `count` events, a week apart, on a server that names five at a time.
+fn a_large_calendar(quirks: Quirks, count: usize) -> StandIn {
+    let s = server();
+    for i in 0..count {
+        let start = mailcraft_time::DateTime::from_timestamp(NOW + i as i64 * 7 * 86_400, 0);
+        let start = format!("{:04}{:02}{:02}T090000Z", start.date.year, start.date.month, start.date.day);
+        s.put_directly("work", &format!("e{i:03}.ics"), &event(&format!("e{i:03}"), &start)).unwrap();
+        s.put_directly("people", &format!("p{i:03}.vcf"), &format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:p{i}\r\nFN:P {i}\r\nEND:VCARD\r\n")).unwrap();
+    }
+    s.set_quirks(Quirks { listing_size: Some(5), page_size: Some(5), ..quirks });
+    s
+}
+
+fn asking(href: String) -> DavAskCollection {
+    DavAskCollection { href, ..Default::default() }
+}
+
+/// Everything of `read` that isn't gone, as it is known at the next run.
+fn known_of(read: &DavRead) -> Vec<(&str, &str)> {
+    read.changes.iter().filter(|c| !c.gone).map(|c| (c.href.as_str(), c.etag.as_str())).collect()
+}
+
+/// A listing the server cuts short (507): the rest comes by a first `sync-collection`, page by page,
+/// which is proof of what is gone, and the next run goes on from its token.
+#[test]
+fn a_listing_cut_short_is_had_whole_by_its_changes() {
+    let s = a_large_calendar(Quirks::default(), 23);
+    let mut first = asking(s.collection_url("work"));
+    let gone = format!("{}long-gone.ics", first.href);
+    first.known = vec![DavKnown { href: gone.clone(), etag: "\"1\"".into() }];
+    let out = read(&s, &ask(&s, false, vec![first]));
+    let work = &out.collections[0];
+    assert_eq!(names(work).len(), 23);
+    assert!(work.complete && out.problem == DavProblem::None);
+    let members = work.members.as_ref().unwrap();
+    assert!(members.len() == 23 && !members.contains(&gone));
+    assert_eq!(Some(&work.sync_token), s.token("work").as_ref());
+    // A new event and a deletion: by the token.
+    s.put_directly("work", "new.ics", &event("new", "20261020T090000Z")).unwrap();
+    s.remove_directly("work", "e003.ics");
+    let out = read(&s, &ask(&s, false, vec![next(work, &known_of(work))]));
+    assert_eq!(names(&out.collections[0]), ["new.ics"]);
+    assert_eq!(out.collections[0].changes.iter().filter(|c| c.gone).count(), 1);
+}
+
+/// So does an address book's.
+#[test]
+fn an_address_book_cut_short_is_had_whole_by_its_changes() {
+    let s = a_large_calendar(Quirks::default(), 23);
+    let out = read(&s, &DavAsk { contacts: true, ..ask(&s, false, vec![asking(s.collection_url("people"))]) });
+    assert_eq!(names(&out.collections[0]).len(), 23);
+    assert!(out.collections[0].complete && out.problem == DavProblem::None);
+}
+
+/// Without `sync-collection`, a calendar comes by stretches of time: all of it, though that is no
+/// proof that what isn't named is gone, which is asked for by name.
+#[test]
+fn a_calendar_cut_short_without_sync_collection_comes_by_stretches_of_time() {
+    let s = a_large_calendar(Quirks { no_sync_collection: true, ..Quirks::default() }, 40);
+    let mut first = asking(s.collection_url("work"));
+    let gone = format!("{}long-gone.ics", first.href);
+    first.known = vec![DavKnown { href: gone.clone(), etag: "\"1\"".into() }];
+    let out = read(&s, &ask(&s, false, vec![first]));
+    let work = &out.collections[0];
+    assert_eq!(names(work).len(), 40);
+    assert!(work.complete && work.members.is_none() && !work.ctag.is_empty() && out.problem == DavProblem::None);
+    assert_eq!(work.changes.iter().filter(|c| c.gone).map(|c| c.href.as_str()).collect::<Vec<_>>(), [gone]);
+    // Unchanged until the server says otherwise.
+    let out = read(&s, &ask(&s, false, vec![next(work, &known_of(work))]));
+    assert_eq!(out.collections[0].state, DavReadState::Unchanged);
+}
+
+/// The stand-in, but for the requests `instead` answers.
+struct Partly<'a> {
+    server: &'a StandIn,
+    instead: Box<dyn Fn(&HttpRequest) -> Option<HttpResponse> + 'a>,
+}
+
+impl HttpExchange for Partly<'_> {
+    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        (self.instead)(request).map_or_else(|| self.server.exchange(request), Ok)
+    }
+}
+
+/// An event that is here and that no stretch of time named is asked for by name. Until the server
+/// says what became of it, the read isn't finished: nothing says "unchanged" at the next run.
+#[test]
+fn an_event_no_stretch_of_time_names_is_settled_before_the_read_is_done() {
+    let s = a_large_calendar(Quirks { no_sync_collection: true, ..Quirks::default() }, 12);
+    let gone = format!("{}long-gone.ics", s.collection_url("work"));
+    let mut asked = asking(s.collection_url("work"));
+    asked.known = vec![DavKnown { href: gone.clone(), etag: "\"1\"".into() }];
+    let by_name = |request: &HttpRequest, name: &str| {
+        let body = String::from_utf8_lossy(request.body()).to_string();
+        body.contains("multiget") && body.contains(name)
+    };
+    // (Refused, and answered without a word of it.)
+    for refusal in [HttpResponse::new(500, Vec::new()), multistatus("")] {
+        let x = Partly { server: &s, instead: Box::new(|request| by_name(request, "long-gone").then(|| refusal.clone())) };
+        let out = run(&ask(&s, false, vec![asked.clone()]), &Held::new(Some(PASSWORD)).lookup(), &x, NOW, &Limits::default());
+        let work = &out.collections[0];
+        assert_eq!((names(work).len(), out.problem), (12, DavProblem::CutShort));
+        assert!(!work.complete && work.ctag.is_empty() && work.changes.iter().all(|c| !c.gone));
+    }
+    // One that is still there, and changed, though the server names it in no stretch.
+    s.put_directly("work", "e011.ics", &event("e011", "20261020T090000Z")).unwrap();
+    asked.known = vec![DavKnown { href: format!("{}e011.ics", asked.href), etag: "\"old\"".into() }];
+    let hidden = |request: &HttpRequest| {
+        let body = String::from_utf8_lossy(request.body()).to_string();
+        (body.contains("calendar-query") || body.contains("resourcetype") && request.url().ends_with("work/")).then(|| {
+            let answer = s.exchange(request).unwrap();
+            let text = String::from_utf8_lossy(answer.body()).to_string();
+            let kept: String = text.split_inclusive("</d:response>").filter(|part| !part.contains("e011.ics")).collect();
+            HttpResponse::new(answer.status(), kept.into_bytes())
+        })
+    };
+    let x = Partly { server: &s, instead: Box::new(hidden) };
+    let out = run(&ask(&s, false, vec![asked]), &Held::new(Some(PASSWORD)).lookup(), &x, NOW, &Limits::default());
+    let work = &out.collections[0];
+    assert!(work.complete && names(work).iter().any(|n| n == "e011.ics"), "{:?}", names(work));
+}
+
+/// Events of any year there is are asked for, to the last second of the last one. When the server
+/// won't say what it has in some of them, the read isn't finished.
+#[test]
+fn no_year_is_left_out_when_a_calendar_comes_by_stretches_of_time() {
+    let s = a_large_calendar(Quirks { no_sync_collection: true, ..Quirks::default() }, 12);
+    for (name, start) in [("zz-far", "22500101T090000Z"), ("zz-last", "99991231T235959Z"), ("zz-old", "18500101T090000Z")] {
+        s.put_directly("work", &format!("{name}.ics"), &event(name, start)).unwrap();
+    }
+    let asked = ask(&s, false, vec![asking(s.collection_url("work"))]);
+    let out = read(&s, &asked);
+    assert!(names(&out.collections[0]).len() == 15 && out.collections[0].complete, "{:?}", names(&out.collections[0]));
+    for (missing, came) in [("<c:time-range end=", 14), ("<c:time-range start=\"22000101T000000Z\"/>", 13)] {
+        let refused = |request: &HttpRequest| String::from_utf8_lossy(request.body()).contains(missing).then(|| HttpResponse::new(403, Vec::new()));
+        let x = Partly { server: &s, instead: Box::new(refused) };
+        let out = run(&asked, &Held::new(Some(PASSWORD)).lookup(), &x, NOW, &Limits::default());
+        assert!(names(&out.collections[0]).len() <= came && !out.collections[0].complete, "{missing}");
+        assert_eq!(out.problem, DavProblem::CutShort);
+    }
+}
+
+/// What can't be had whole is said, keeps nothing to go on from, and takes nothing away: an address
+/// book without `sync-collection`, and more events on one day than the server names.
+#[test]
+fn what_stays_cut_short_is_said_and_takes_nothing_away() {
+    let s = a_large_calendar(Quirks { no_sync_collection: true, ..Quirks::default() }, 9);
+    for i in 0..9 {
+        s.put_directly("shared", &format!("s{i}.ics"), &event(&format!("s{i}"), "20261020T090000Z")).unwrap();
+    }
+    for (contacts, collection) in [(true, "people"), (false, "shared")] {
+        let out = read(&s, &DavAsk { contacts, ..ask(&s, false, vec![asking(s.collection_url(collection))]) });
+        let read = &out.collections[0];
+        assert_eq!(out.problem, DavProblem::CutShort, "{collection}");
+        assert_eq!(names(read).len(), 5, "what came is taken in");
+        assert!(!read.complete && read.members.is_none() && read.sync_token.is_empty() && read.ctag.is_empty());
+        assert!(s.seen().len() < 100, "within bounds");
+    }
+}
+
 /// A server whose answers are written by the test.
 struct Scripted {
     answer: Box<dyn Fn(&HttpRequest) -> HttpResponse>,

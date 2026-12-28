@@ -835,12 +835,35 @@ fn a_sent_encrypted_message_keeps_the_encrypted_message_and_never_the_clear_text
     s.run("sync.apply", &json!({"result": SyncResult { account: a, email, sent: vec![id], ..Default::default() }})).unwrap();
     // Sent Items holds the Encrypted message; its text is a note.
     let sent = s.mailbox.message(id).unwrap();
-    assert_eq!(sent.original_bytes(), Some(body.as_slice()));
+    let kept = String::from_utf8(sent.original_bytes().unwrap().to_vec()).unwrap();
+    // (Under the header it went with, #3106.)
+    assert!(kept.ends_with("\r\n\r\nMAMCAQE=\r\n") && kept.contains("To: maya@lumen.example\r\n"), "{kept}");
+    assert!(kept.contains("Subject: Rota\r\n") && !kept.contains("4417"), "{kept}");
+    for field in [
+        "MIME-Version: 1.0",
+        "Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"",
+        "Content-Transfer-Encoding: base64",
+        "Content-Disposition: attachment; filename=\"smime.p7m\"",
+    ] {
+        let name = field.split(':').next().unwrap();
+        assert_eq!(kept.lines().filter(|l| l.starts_with(name)).collect::<Vec<_>>(), [field]);
+    }
     assert!(!sent.body.text.contains("4417") && sent.attachments.is_empty());
     assert!(sent.sealed.take().is_none(), "handed back once");
     // It can't be sent again as a new message: there is no text to send.
     let e = s.run("mail.resend", &json!({"id": id})).unwrap_err().to_string();
     assert!(e.contains("Encrypted"), "{e}");
+}
+
+/// CodeRabbit on #3208: under a header with more fields than are read, the kept message would no
+/// longer be told for an Encrypted one: its body alone is kept.
+#[test]
+fn a_header_too_large_to_read_past_is_not_put_over_a_sent_body() {
+    let body = Original::new(mailcraft_mime::smime_enveloped(b"0\x03\x02\x01\x01").unwrap()).unwrap();
+    let with = |fields: usize| Message { headers: vec![("X-Note".into(), "a".into()); fields], ..Default::default() };
+    let kept = |fields| super::account::under_its_header(&with(fields), body.clone());
+    assert!(kept(5) != body && mailcraft_mime::is_encrypted(&kept(5).data));
+    assert!(kept(5_000) == body);
 }
 
 /// Review of #1116: sent Encrypted, and what it went as isn't handed back here (the slot was lost,
@@ -1787,6 +1810,23 @@ fn a_marker_is_kept_only_for_a_message_the_run_encrypts_signing_first() {
         .unwrap();
     assert!(!crate::cmd::graph_drafts::keep_marker(&mut s.mailbox, a, id, NOW));
     assert!(s.mailbox.clear_markers.is_empty());
+}
+
+/// #3277: a message that can be read again goes with the run that finds it so, recorded as to be
+/// Encrypted under its account's setting like any other that goes.
+#[test]
+fn a_message_that_can_be_read_again_is_recorded_as_encrypted_in_the_same_run() {
+    let (mut s, a) = imap();
+    import(&mut s, SMIME_OWNER);
+    import(&mut s, SMIME_MAYA);
+    s.mailbox.account_mut(a).unwrap().encryption.when_possible = true;
+    let outbox = s.mailbox.folder_of_kind(a, FolderKind::Outbox).unwrap();
+    let to = vec![mailcraft_model::Address::new("Maya", "maya@lumen.example")];
+    let held = crate::cmd::graph_send::UNREADABLE_HELD.to_string();
+    let id = s.mailbox.add_message(Message { folder: outbox, account: a, to, held, date: NOW, ..Default::default() }).unwrap();
+    assert_eq!(crate::cmd::graph_send::hold_what_cannot_go(&mut s, a), None);
+    let m = s.mailbox.message(id).unwrap();
+    assert_eq!((m.held.as_str(), m.encrypt), ("", Some(true)));
 }
 
 /// #2425: under "Encrypt when every recipient has a key", what a Microsoft account's saved draft is

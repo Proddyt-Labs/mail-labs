@@ -322,3 +322,30 @@ fn create_rule_on_an_archives_message_is_its_owners_rule() {
     assert_eq!(f.account, me);
     assert_eq!(offered(&f)[0], (false, When::Person, "alice@example.org"));
 }
+
+/// #454: a rule made from a message is named by its sender as names are shown, one line without
+/// what shows nothing, and by the address when the name shows nothing: in Create Rule… and in
+/// Always Move, which names it as `rules.fromMessage` does. The address it looks for is whole.
+#[test]
+fn a_rule_is_named_by_its_sender_as_names_are_shown() {
+    for (name, offer, named) in
+        [("Dana\nLevi\u{200b}", "From Dana Levi <dana@example.org>", "Dana Levi"), ("\u{200b}\u{202e}", "From dana@example.org", "dana@example.org")]
+    {
+        let mut s = Session::empty();
+        let me = account(&mut s, "me@example.org");
+        let inbox = s.mailbox.folder_of_kind(me, FolderKind::Inbox).unwrap();
+        let archive = s.mailbox.folder_of_kind(me, FolderKind::Archive).unwrap();
+        let from = Address { name: name.into(), email: "dana@example.org".into() };
+        let m = s.mailbox.add_message(Message { folder: inbox, account: me, from, ..Default::default() }).unwrap();
+        let mut f = RulesForm::new(&s, &json!({"message": m}));
+        assert_eq!(f.offers[0].shown, offer);
+        assert_eq!(f.offers[0].cond.text, "dana@example.org");
+        f.offers[0].ticked = true;
+        f.name_from_offers();
+        assert_eq!(f.name, named);
+        let f = RulesForm::new(&s, &json!({"folder": archive, "id": m}));
+        assert_eq!(f.name, format!("{named} to Archive"));
+        let id = s.run("rules.fromMessage", &json!({"id": m, "folder": archive})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(s.mailbox.rules.iter().find(|r| r.id == id).unwrap().name, f.name);
+    }
+}

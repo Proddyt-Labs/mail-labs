@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # The browser build, reproducibly, into dist/web (#1525): the same source gives the same files
 # from any folder. Used by package.sh and by the Reproducible build workflow.
 #

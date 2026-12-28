@@ -1280,7 +1280,7 @@ mod two_way {
     }
 
     fn moved(message: Id, from: &str, uid: u32, to_folder: Id, new_uid: u32, uid_validity: u32) -> Moved {
-        Moved { message, from: from.into(), uid, to_folder, new_uid, uid_validity, gone: false }
+        Moved { message, from: from.into(), uid, to_folder, new_uid, uid_validity, ..Default::default() }
     }
 
     fn apply(s: &mut Session, result: SyncResult) -> Value {
@@ -1734,6 +1734,121 @@ mod two_way {
                 message_id: String::new()
             }]
         );
+    }
+
+    /// A server that can't move copies, and may refuse to delete the original, or take too long
+    /// over it: the message is where it was moved to, and what is asked again is the original's
+    /// deletion, never the copy. The move can be undone all the while, as any other.
+    #[test]
+    fn an_original_left_by_a_copy_is_deleted_by_the_next_run_and_never_copied_again() {
+        // Deleted by the same run after all, or by the next one, which is asked to.
+        for by_the_next in [false, true] {
+            original_left_by_a_copy(by_the_next);
+        }
+    }
+
+    fn original_left_by_a_copy(by_the_next: bool) {
+        let (mut s, a, inbox, _) = synced();
+        let trash = folder(&s, a, FolderKind::Deleted);
+        let one = titled(&s, a, "One");
+        run(&mut s, "mail.delete", json!({"id": one}));
+        let copied = Moved { original_left: true, ..moved(one, "INBOX", 1, trash, 5, 10) };
+        apply(&mut s, SyncResult { account: a, moved: vec![copied], partial: true, ..Default::default() });
+        assert_eq!((state(&s, one).0, state(&s, one).1), (trash, 5));
+        let original = RemoteOp::Delete { from: "INBOX".into(), uid: 1 };
+        assert_eq!(request(&s, a).ops, std::slice::from_ref(&original));
+        // Still listed in the Inbox, it doesn't come down again.
+        let listed = news(Some(inbox), "INBOX", FolderKind::Inbox, 7, vec![from_server(1, "One")], vec![has(2, false, false), has(3, false, false)]);
+        assert_eq!(apply(&mut s, SyncResult { account: a, folders: vec![listed], ..Default::default() })["new"], 0);
+        // Undone, the message goes back from where it is now; the original still goes.
+        run(&mut s, "edit.undo", json!({}));
+        let ops = request(&s, a).ops;
+        assert!(ops.contains(&original) && ops.iter().any(|op| matches!(op, RemoteOp::Move { from, uid: 5, .. } if from == "Trash")), "{ops:?}");
+        run(&mut s, "edit.redo", json!({}));
+        let gone = vec![Deleted { from: "INBOX".into(), uid: 1 }];
+        let (originals_gone, deleted) = if by_the_next { (Vec::new(), gone) } else { (gone, Vec::new()) };
+        apply(&mut s, SyncResult { account: a, originals_gone, deleted, ..Default::default() });
+        assert!(request(&s, a).ops.is_empty(), "{:?}", request(&s, a).ops);
+        assert!(s.can_undo(), "no deletion the owner made, by the next run: {by_the_next}");
+    }
+
+    /// The server refuses to delete the original: it isn't asked again, and the message is shown
+    /// where it is as well as where it was moved to, as the owner was told. A rule that would move
+    /// it off again leaves it there, or every run would make another copy.
+    #[test]
+    fn an_original_the_server_wont_delete_is_shown_again_and_stays() {
+        let (mut s, a, inbox, archive) = synced();
+        let one = titled(&s, a, "One");
+        let ones =
+            json!({"name": "Ones", "conditions": [{"type": "subjectContains", "value": "One"}], "actions": [{"type": "moveTo", "value": archive}]});
+        run(&mut s, "rules.add", ones);
+        run(&mut s, "mail.archive", json!({"id": one}));
+        let copied = Moved { original_left: true, ..moved(one, "INBOX", 1, archive, 5, 8) };
+        let refused = vec![Deleted { from: "INBOX".into(), uid: 1 }];
+        apply(&mut s, SyncResult { account: a, moved: vec![copied], delete_refused: refused, ..Default::default() });
+        let asked = request(&s, a);
+        assert!(asked.ops.is_empty() && s.mailbox.pending.is_empty(), "{:?}", s.mailbox.pending);
+        // The next run asks for it, however far the folder has been read.
+        let state = asked.folders.iter().find(|f| f.id == inbox).unwrap();
+        assert!(!state.known_uids.contains(&1) && state.failing.get(&1) == Some(&0), "{state:?}");
+        let listed = news(Some(inbox), "INBOX", FolderKind::Inbox, 7, vec![from_server(1, "One")], vec![has(2, false, false), has(3, false, false)]);
+        assert_eq!(apply(&mut s, SyncResult { account: a, folders: vec![listed], ..Default::default() })["new"], 0, "nothing new came");
+        assert!(request(&s, a).ops.is_empty() && s.mailbox.pending.is_empty(), "{:?}", request(&s, a).ops);
+        let in_folder = |folder| s.mailbox.messages_in(folder).filter(|m| m.subject == "One").map(|m| m.uid).collect::<Vec<_>>();
+        assert_eq!((in_folder(inbox), in_folder(archive)), (vec![1], vec![5]));
+    }
+
+    /// The move undone while the server copied the message, and nothing heard of the original since:
+    /// the message goes back from the copy, and the original goes, so that one is left, where the
+    /// owner put it back. Also when the server didn't say where the copy is.
+    #[test]
+    fn a_move_undone_while_it_was_copied_leaves_one_message_where_it_was() {
+        for new_uid in [5, 0] {
+            let (mut s, a, inbox, archive) = synced();
+            let one = titled(&s, a, "One");
+            run(&mut s, "mail.archive", json!({"id": one}));
+            run(&mut s, "edit.undo", json!({}));
+            let copied = Moved { original_left: true, ..moved(one, "INBOX", 1, archive, new_uid, if new_uid == 0 { 0 } else { 8 }) };
+            apply(&mut s, SyncResult { account: a, moved: vec![copied], partial: true, ..Default::default() });
+            assert_eq!(state(&s, one).0, inbox);
+            assert!(request(&s, a).ops.contains(&RemoteOp::Delete { from: "INBOX".into(), uid: 1 }), "{:?}", request(&s, a).ops);
+            if new_uid == 0 {
+                // The copy comes down, and is known by its Message-ID.
+                let copy = Message { uid: 5, ..from_server(1, "One") };
+                let listed =
+                    FolderDelta { complete: true, ..news(Some(archive), "Archive", FolderKind::Archive, 8, vec![copy], vec![has(1, false, false)]) };
+                apply(&mut s, SyncResult { account: a, folders: vec![listed], ..Default::default() });
+            }
+            let ops = request(&s, a).ops;
+            assert!(ops.iter().any(|op| matches!(op, RemoteOp::Move { from, uid: 5, to, .. } if from == "Archive" && to == "INBOX")), "{ops:?}");
+            assert_eq!(s.mailbox.messages.values().filter(|m| m.account == a && m.subject == "One").count(), 1);
+        }
+    }
+
+    /// The original is known by its Message-ID and what it says of itself, as any message deleted
+    /// for good: the mailbox numbered anew, it is found again. Not once the message is back in
+    /// that folder: which of the two is the original can't be told then.
+    #[test]
+    fn an_original_left_by_a_copy_is_found_again_in_a_mailbox_numbered_anew() {
+        for back in [false, true] {
+            let (mut s, a, inbox, archive) = synced();
+            let one = titled(&s, a, "One");
+            run(&mut s, "mail.archive", json!({"id": one}));
+            let copied = Moved { original_left: true, ..moved(one, "INBOX", 1, archive, 5, 8) };
+            apply(&mut s, SyncResult { account: a, moved: vec![copied], partial: true, ..Default::default() });
+            if back {
+                run(&mut s, "edit.undo", json!({}));
+                apply(&mut s, SyncResult { account: a, moved: vec![moved(one, "Archive", 5, inbox, 9, 7)], ..Default::default() });
+            }
+            let anew = [(1, "One"), (2, "Two"), (3, "Three")].map(|(uid, subject)| Message { uid: uid + 20, ..from_server(uid, subject) }).to_vec();
+            let listed = FolderDelta { complete: true, ..news(Some(inbox), "INBOX", FolderKind::Inbox, 70, anew, vec![]) };
+            let listed = SyncResult { account: a, folders: vec![listed], ..Default::default() };
+            apply(&mut s, listed);
+            let asked = if back { Vec::new() } else { vec![RemoteOp::Delete { from: "INBOX".into(), uid: 21 }] };
+            assert_eq!(request(&s, a).ops, asked, "back: {back}");
+            let shown = s.mailbox.messages_in(inbox).filter(|m| m.subject == "One").count();
+            assert_eq!(shown, usize::from(back), "back: {back}");
+        }
     }
 
     /// Deleted for good while the run moved it into Deleted Items: the run's answer turns the
@@ -2427,7 +2542,14 @@ mod two_way {
             s.mailbox.pending,
             [
                 Pending::Move { account: a, message: two, from: "INBOX".into(), uid: 0, synced: Some(has(0, false, false)), to: archive },
-                Pending::Delete { account: a, from: "INBOX".into(), uid: 0, message_id: "three@mail.example".into(), seen: three_seen.clone() },
+                Pending::Delete {
+                    account: a,
+                    from: "INBOX".into(),
+                    uid: 0,
+                    message_id: "three@mail.example".into(),
+                    seen: three_seen.clone(),
+                    original: false
+                },
                 Pending::Move { account: a, message: filed, from: "Archive".into(), uid: 1, synced: Some(has(1, false, false)), to: deleted },
             ]
         );

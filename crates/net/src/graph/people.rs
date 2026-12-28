@@ -153,18 +153,49 @@ pub(super) fn group_of_at(base: &str, token: &str, address: &str) -> GroupLookup
     id.map_or(GroupLookup::NotFound, GroupLookup::Found)
 }
 
+/// Which of the Microsoft 365 groups `groups` (their ids) the owner of `token` is a member of
+/// (#2353): `POST /me/checkMemberGroups`, one request for all of them (Graph takes twenty at
+/// most, as many as can be opened). Only ids that are ones ([`mailcraft_model::remote::group_id`])
+/// are asked about. `None` when it couldn't be asked, or the answer isn't a list of some of those
+/// very ids: nothing is known. Nothing is changed.
+pub fn member_of(token: &str, groups: &[String]) -> Option<Vec<String>> {
+    member_of_at(&super::graph_base(), token, groups)
+}
+
+/// [`member_of`] from Graph at `base`.
+pub(super) fn member_of_at(base: &str, token: &str, groups: &[String]) -> Option<Vec<String>> {
+    let asked: Vec<String> =
+        groups.iter().filter_map(|id| mailcraft_model::remote::group_id(id)).take(mailcraft_model::MAX_OPENED_CALENDARS).collect();
+    if asked.is_empty() {
+        return Some(Vec::new());
+    }
+    let graph = Graph::at(base, token).ok()?;
+    let body = serde_json::json!({"groupIds": asked}).to_string();
+    let url = graph.url("/v1.0/me/checkMemberGroups");
+    let reply =
+        graph.ask(&url, "POST", &[("Content-Type", "application/json")], Some(&body), ASK_TIMEOUT, MAX_PAGE).ok().filter(|r| r.status == 200)?;
+    let said = json_of(&reply);
+    let ids = said.get("value").and_then(Value::as_array).filter(|ids| ids.len() <= asked.len())?;
+    let of = |id: &Value| id.as_str().and_then(|id| asked.iter().find(|group| group.eq_ignore_ascii_case(id)).cloned());
+    let members: Vec<String> = ids.iter().map(of).collect::<Option<_>>()?;
+    // (One id twice is no answer either: the other would be taken for a group he isn't in.)
+    let twice = members.iter().enumerate().any(|(at, id)| members.iter().take(at).any(|before| before == id));
+    (!twice).then_some(members)
+}
+
 /// Ask the server for the calendar of the Microsoft 365 group `group` (its id) that the owner
 /// opened by its address `address` (#2353): `GET /groups/{id}/calendar`, with a token that may
 /// read groups. It is kept under the id a calendar opened by `address` has, named and owned as
-/// the server says (the group), with the group's id beside it, and it can only be read: Graph
-/// says a group's calendar can't be changed (`canEdit` is false) even to a member who may, and
-/// MailCraft writes nothing to one. Nothing is changed.
-pub fn open_group_calendar(token: &str, address: &str, group: &str) -> Opened {
-    open_group_calendar_at(&super::graph_base(), token, address, group)
+/// the server says (the group), with the group's id beside it. It can be changed only with `edit`
+/// (#2353: the owner is a member, and the token may change groups): Graph says a group's
+/// calendar can't be changed (`canEdit` is false) even to a member who may, so that isn't asked.
+/// Nothing is changed.
+pub fn open_group_calendar(token: &str, address: &str, group: &str, edit: bool) -> Opened {
+    open_group_calendar_at(&super::graph_base(), token, address, group, edit)
 }
 
 /// [`open_group_calendar`] from Graph at `base`.
-pub(super) fn open_group_calendar_at(base: &str, token: &str, address: &str, group: &str) -> Opened {
+pub(super) fn open_group_calendar_at(base: &str, token: &str, address: &str, group: &str, edit: bool) -> Opened {
     let Some(address) = mailcraft_model::mailbox_address(address) else { return Opened::Refused(OpenedWhy::NoSuchPerson) };
     let Some(group) = mailcraft_model::remote::group_id(group) else { return Opened::Refused(OpenedWhy::IsGroup) };
     let id = mailcraft_model::remote::opened_id(&address);
@@ -181,7 +212,7 @@ pub(super) fn open_group_calendar_at(base: &str, token: &str, address: &str, gro
             let entry = json_of(&reply);
             match listed_as(&entry, &address, &id) {
                 Some(mut calendar) => {
-                    calendar.rights = Rights::Read;
+                    calendar.rights = if edit { Rights::Edit } else { Rights::Read };
                     calendar.group_id = group;
                     Opened::Read(Box::new(calendar))
                 }

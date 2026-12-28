@@ -137,7 +137,10 @@ fn the_running_total_of_originals_follows_every_change() {
     m.original = Some(Original { data: Arc::default(), kept: Some(ContentRef { sha256: [2; 32], len: 12_345 }) });
     mb.messages.insert(id, Arc::new(m));
     check(&mut mb);
-    while mb.messages.pop_first().is_some() && mb.messages.len() > 10 {}
+    while mb.messages.len() > 10 {
+        let first = *mb.messages.keys().next().unwrap();
+        mb.messages.remove(&first);
+    }
     check(&mut mb);
     mb.messages.clear();
     check(&mut mb);

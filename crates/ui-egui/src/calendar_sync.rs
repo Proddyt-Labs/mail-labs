@@ -495,7 +495,7 @@ impl MailApp {
             .session
             .mailbox
             .account(account)
-            .map(|a| if a.email.trim().is_empty() { a.name.clone() } else { a.email.clone() })
+            .map(|a| if a.email.trim().is_empty() { a.shown_name(200) } else { a.email.clone() })
             .unwrap_or_default();
         let mut lines: Vec<String> = Vec::new();
         let verdict = if !result.error.is_empty() {

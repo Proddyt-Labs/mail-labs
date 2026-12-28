@@ -822,3 +822,22 @@ fn a_rule_for_every_account_leaves_a_shared_mailbox_s_arriving_mail_alone() {
     let m = s.mailbox.messages.values().find(|m| m.subject == "offers@shop.example").unwrap();
     assert_eq!((m.folder, m.flag), (inbox, FlagStatus::None));
 }
+
+/// #2804: mail a device had no room for when it came, and gets with a later run, is new all the same.
+#[test]
+fn mail_that_comes_down_later_meets_the_lists_too() {
+    let (mut s, a) = imap();
+    s.run("junk.add", &json!({"account": a, "list": "blocked", "entry": "offers@shop.example"})).unwrap();
+    let from = |uid: u32, from: &str| Message { uid, from: Address::new("", from), subject: format!("M{uid}"), ..Default::default() };
+    let run = |s: &mut Session, seen: u32, gaps: Vec<(u32, u32)>, new: Vec<Message>| {
+        let folder = FolderDelta { uid_gaps: Some(gaps), complete: true, ..delta("INBOX", FolderKind::Inbox, seen, new) };
+        crate::cmd::account::apply_sync(s, SyncResult { account: a, folders: vec![folder], ..Default::default() }).unwrap();
+    };
+    run(&mut s, 60, vec![(2, 50)], vec![from(60, "bob@example.org")]);
+    run(&mut s, 60, vec![(2, 30)], vec![from(40, "offers@shop.example"), from(41, "bob@example.org")]);
+    let place = |s: &Session, uid: u32| {
+        let m = s.mailbox.messages.values().find(|m| m.subject == format!("M{uid}")).unwrap();
+        s.mailbox.folder(m.folder).unwrap().kind
+    };
+    assert_eq!((place(&s, 40), place(&s, 41)), (FolderKind::Junk, FolderKind::Inbox));
+}

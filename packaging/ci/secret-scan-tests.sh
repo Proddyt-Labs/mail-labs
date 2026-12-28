@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Tries secret-scan.sh on repositories made here, with a made-up key: a secret a change adds is
 # found whatever git takes the file for, and one that was there before is a warning.
 #

@@ -7,43 +7,13 @@
 //! here leaves this machine; every message is invented.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::sync::atomic::AtomicBool;
+mod graph_rig;
 
-use mailcraft_engine::Session;
-use mailcraft_engine::cmd::graph_mail::{apply_graph_mail, graph_mail_request};
-use mailcraft_model::{FolderKind, Id, Mailbox};
-use mailcraft_net::graph::standin::{StandIn, TOKEN};
-use serde_json::{Value, json};
-
-/// Friday 2027-01-15 08:00 UTC.
-const NOW: i64 = 1_800_000_000;
-
-struct Rig {
-    server: StandIn,
-    s: Session,
-    account: Id,
-}
+use graph_rig::Rig;
+use mailcraft_model::FolderKind;
+use serde_json::json;
 
 impl Rig {
-    fn new(address: &str) -> Rig {
-        let server = StandIn::start().unwrap();
-        let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
-        let account = s.run("account.add", &json!({"email": address, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
-        let mut rig = Rig { server, s, account };
-        rig.run();
-        rig
-    }
-
-    fn run(&mut self) -> Vec<Value> {
-        let request = graph_mail_request(&self.s, self.account).unwrap();
-        let _routed = self.server.route();
-        let cancel = AtomicBool::new(false);
-        let s = &mut self.s;
-        let mut answers = Vec::new();
-        mailcraft_net::graph::sync_mail(TOKEN, &request, &cancel, &mut |piece| answers.push(apply_graph_mail(s, piece).unwrap()));
-        answers
-    }
-
     fn in_folder(&self, kind: FolderKind) -> Vec<mailcraft_model::Message> {
         let folder = self.s.mailbox.folder_of_kind(self.account, kind).unwrap();
         self.s.mailbox.messages_in(folder).map(|m| m.as_ref().clone()).collect()
@@ -60,7 +30,7 @@ impl Rig {
 
 #[test]
 fn a_message_never_saved_goes_with_send_mail_and_its_copy_comes_down() {
-    let mut rig = Rig::new("send-mail@example.org");
+    let mut rig = Rig::in_step("send-mail@example.org");
     rig.compose("Lunch?");
     rig.s.run("compose.send", &json!({})).unwrap();
     assert_eq!(rig.in_folder(FolderKind::Outbox).len(), 1);
@@ -83,7 +53,7 @@ fn a_message_never_saved_goes_with_send_mail_and_its_copy_comes_down() {
 
 #[test]
 fn a_saved_draft_is_brought_up_to_date_and_sent_as_that_draft() {
-    let mut rig = Rig::new("send-draft@example.org");
+    let mut rig = Rig::in_step("send-draft@example.org");
     rig.compose("Report");
     let draft = rig.s.run("compose.saveDraft", &json!({})).unwrap()["draft"].as_u64().unwrap();
     rig.run();
@@ -106,7 +76,7 @@ fn a_saved_draft_is_brought_up_to_date_and_sent_as_that_draft() {
 
 #[test]
 fn a_send_whose_answer_is_lost_is_held_and_not_sent_again() {
-    let mut rig = Rig::new("send-lost@example.org");
+    let mut rig = Rig::in_step("send-lost@example.org");
     rig.compose("Contract");
     rig.s.run("compose.send", &json!({})).unwrap();
     rig.server.state().lose_next.push("POST /v1.0/me/sendMail".into());
@@ -131,7 +101,7 @@ fn a_send_whose_answer_is_lost_is_held_and_not_sent_again() {
 
 #[test]
 fn a_send_the_server_refuses_is_held_with_why_and_a_lost_draft_send_too() {
-    let mut rig = Rig::new("send-refused@example.org");
+    let mut rig = Rig::in_step("send-refused@example.org");
     rig.compose("Refused");
     rig.s.run("compose.send", &json!({})).unwrap();
     rig.server.state().fail_next.push(("POST /v1.0/me/sendMail".into(), 400, "ErrorInvalidRequest".into()));

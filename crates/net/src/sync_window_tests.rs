@@ -119,6 +119,45 @@ fn mail_older_than_the_window_comes_as_its_header_and_start() {
     assert!(world.mailboxes[0].messages.iter().all(|m| !m.has("\\Seen")));
 }
 
+/// The starts of old mail are asked for in groups too: a mailbox that is mostly old mail took a
+/// command a message, more than some servers answer in a minute.
+#[test]
+fn the_starts_of_old_mail_are_asked_for_in_groups() {
+    let long_header = format!("{}From: Bob <bob@example.org>\r\nSubject: m60\r\n\r\nShort.\r\n", "Received: from relay.example.org\r\n".repeat(700));
+    let mut messages: Vec<FakeMessage> = (1..=120).map(|uid| message(uid, "", OLD, eml(&format!("m{uid}"), &long_text()))).collect();
+    messages[59].body = long_header.into_bytes();
+    messages[29].internal_date = NEW.into();
+    messages[89].claimed_size = Some(200 * 1024 * 1024);
+    messages.push(message(121, "\\Seen", NEW, eml("m121", "Newest.")));
+    let imap = Fake::imap(ImapWorld {
+        user: "ada".into(),
+        password: PASSWORD.into(),
+        mailboxes: vec![mailbox("INBOX", "\\HasNoChildren", messages)],
+        ..Default::default()
+    });
+    let since = internal_date(NEW).unwrap() - 365 * 86_400;
+    let result = crate::sync(&request(&imap, Some(since)));
+    assert_eq!(result.errors, Vec::<String>::new());
+    let inbox: Vec<&Message> = result.folders.iter().filter(|f| f.remote == "INBOX").flat_map(|f| &f.new).collect();
+    let mut uids: Vec<u32> = inbox.iter().map(|m| m.uid).collect();
+    uids.sort_unstable();
+    assert_eq!(uids, (1..=121).collect::<Vec<_>>());
+    for m in &inbox {
+        assert_eq!(m.subject, format!("m{}", m.uid));
+        match m.uid {
+            30 => assert!(!m.unfetched && m.body.text.len() > 40_000, "newer than the window: whole"),
+            60 => assert!(m.unfetched && m.from.email == "bob@example.org" && m.body.text.is_empty(), "the header alone: {}", m.body.text),
+            90 => assert!(!m.unfetched && m.not_downloaded > 0),
+            121 => assert!(!m.unfetched && m.read),
+            uid => assert!(m.unfetched && m.body.text.starts_with("Words of a long letter.") && m.body.text.len() < START_BYTES as usize, "{uid}"),
+        }
+    }
+    let world = imap.world();
+    let bodies = world.log.iter().filter(|line| line.contains("BODY.PEEK")).count();
+    assert!(bodies <= 12, "{bodies} commands for 121 messages");
+    assert!(world.mailboxes[0].messages.iter().all(|m| m.uid == 121 || !m.has("\\Seen")));
+}
+
 #[test]
 fn without_a_window_everything_comes_whole() {
     let imap = server();

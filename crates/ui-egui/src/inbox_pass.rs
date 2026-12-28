@@ -216,9 +216,8 @@ impl MailApp {
         } else {
             String::new().into()
         };
-        let cancel = if check { Arc::new(AtomicBool::new(false)) } else { self.services.sync_cancel.clone() };
         let (pieces, taken) = std::sync::mpsc::sync_channel(8);
-        let ask = GraphRequest {
+        let mut ask = GraphRequest {
             account: mailbox,
             oauth: self.effective_oauth(oauth),
             refresh: refresh.to_string(),
@@ -234,18 +233,19 @@ impl MailApp {
             favorites_scopes: false,
             mail: Some(mail),
             mail_pieces: Some(pieces),
-            cancel: cancel.clone(),
+            cancel: Default::default(),
             // A renewed sign-in that isn't the account's own (a shared mailbox's: its owner's)
             // stops the run before anything is read.
             signer: Some(owner.clone()),
             contacts: None,
         };
         let graph = self.services.graph.as_ref()?;
-        if !check {
-            self.services.sync_cancel.store(false, Ordering::Relaxed);
-        }
+        let cancel = if check { Arc::new(AtomicBool::new(false)) } else { self.services.sync_cancel.begin() };
+        ask.cancel = cancel.clone();
         let opening = self.session.openings();
         let job = graph(ask);
+        // (It only reads: what an earlier run left with is not this one's.)
+        self.left_with_changes.remove(&account);
         self.graph_pieces = Some(taken);
         self.graph_problems.clear();
         self.graph_pieces_taken = 0;

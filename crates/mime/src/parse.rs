@@ -105,6 +105,7 @@ pub(crate) fn parse_opening(bytes: &[u8], opaque_limit: usize) -> Message {
     };
     message.body.html = walk.html;
     message.attachments = walk.attachments;
+    message.parts_cut = walk.cut;
     message
 }
 
@@ -321,6 +322,8 @@ struct Walk {
     html: Option<String>,
     attachments: Vec<Attachment>,
     parts: usize,
+    /// Parts were left unread: past [`MAX_PARTS`], or in a multipart deeper than [`MAX_DEPTH`].
+    cut: bool,
     /// Opaque signed parts opened so far, and the bytes of what they held ([`MAX_OPAQUE`],
     /// [`MAX_OPAQUE_BYTES`]).
     opaque: usize,
@@ -335,6 +338,7 @@ struct Walk {
 impl Walk {
     fn part(&mut self, headers: &Headers, body: &[u8], depth: usize, parent: Parent) {
         if self.parts >= MAX_PARTS {
+            self.cut = true;
             return;
         }
         self.parts += 1;
@@ -344,6 +348,7 @@ impl Walk {
 
         if let Some(subtype) = media_type.strip_prefix("multipart/") {
             if depth >= MAX_DEPTH {
+                self.cut = true;
                 return;
             }
             let Some(boundary) = content_type.get("boundary").filter(|b| !b.is_empty()) else {
@@ -356,7 +361,11 @@ impl Walk {
                 "related" => Parent::Related,
                 _ => Parent::Other,
             };
-            for piece in split_multipart(body, boundary, MAX_PARTS.saturating_sub(self.parts)) {
+            // One piece more than there is room for says whether any were left out.
+            let room = MAX_PARTS.saturating_sub(self.parts);
+            let pieces = split_multipart(body, boundary, room.saturating_add(1));
+            self.cut |= pieces.len() > room;
+            for piece in pieces.into_iter().take(room) {
                 let (part_headers, part_body) = header::split(piece, false);
                 self.part(&part_headers, part_body, depth + 1, kind);
             }

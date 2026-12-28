@@ -59,6 +59,9 @@ pub(crate) struct Touched {
     /// Of those, the ones it took away: an undo brings back only these, not one a server
     /// removed since ([`imap_back`]).
     removed_messages: BTreeSet<Id>,
+    /// Of those, the ones whose read mark, flag, answered mark or flag's date it changed, and
+    /// which of the four: undone, only those go back, and the others stay as they are by then.
+    changed_flags: BTreeMap<Id, [bool; 4]>,
     /// The messages whose reminder the change itself changed (#948).
     follow_up_changed: BTreeSet<Id>,
     changed_folders: BTreeSet<Id>,
@@ -73,6 +76,9 @@ pub(crate) struct Touched {
     pending_removed: HashSet<String>,
     /// What the change did to each account's own list of categories (#661).
     categories: BTreeMap<Id, CategoryStep>,
+    /// The categories of the list the other accounts share that it made, changed or took away, by
+    /// [`mailcraft_model::category_key`] (#2171).
+    shared_categories: BTreeSet<String>,
     /// What the changes the step added or took away were while they waited for their copy.
     waiting: HashSet<String>,
     /// The Public keys it imported, removed or changed (#30): an undo puts back only those.
@@ -165,7 +171,7 @@ impl Touched {
 /// whose changes go up as the difference to what the server last said: kept in step through
 /// Graph, through Exchange Web Services, or over JMAP.
 fn graph_accounts(mb: &Mailbox) -> BTreeSet<Id> {
-    mb.accounts.iter().filter(|a| matches!(a.kind, AccountKind::Microsoft | AccountKind::Exchange | AccountKind::Jmap)).map(|a| a.id).collect()
+    mb.accounts.iter().filter(|a| a.kind.sends_differences()).map(|a| a.id).collect()
 }
 
 /// Whether `m` is one of those accounts' (or is being moved out of one).
@@ -186,7 +192,7 @@ fn key(p: &Pending) -> String {
 fn loose_key(p: &Pending) -> Option<String> {
     match p {
         Pending::Move { account, message, from, uid: 0, to, .. } => Some(format!("move {account} {message} {from:?} {to}")),
-        Pending::Delete { account, from, uid: 0, message_id, seen: Some(seen) } if !message_id.is_empty() => {
+        Pending::Delete { account, from, uid: 0, message_id, seen: Some(seen), .. } if !message_id.is_empty() => {
             Some(format!("delete {account} {from:?} {message_id:?} {seen:?}"))
         }
         _ => None,
@@ -230,6 +236,10 @@ pub(crate) fn touched(before: &Mailbox, after: &Mailbox) -> Touched {
                 }
                 if a.follow_up != b.follow_up {
                     t.follow_up_changed.insert(id);
+                }
+                let flags = [a.read != b.read, a.flag != b.flag, a.answered != b.answered, a.flag_due != b.flag_due];
+                if flags.contains(&true) {
+                    t.changed_flags.insert(id, flags);
                 }
                 if relevant(b, &g) || relevant(a, &g) {
                     t.messages.insert(id, Some(a.clone()));
@@ -356,6 +366,10 @@ pub(crate) fn touched(before: &Mailbox, after: &Mailbox) -> Touched {
     let (was, is) = (calendars(before), calendars(after));
     t.changed_calendars = was.keys().chain(is.keys()).filter(|id| was.get(id) != is.get(id)).copied().collect();
     t.categories = touched_categories(before, after);
+    if before.categories != after.categories {
+        let (was, is) = (by_key(&before.categories), by_key(&after.categories));
+        t.shared_categories = was.keys().chain(is.keys()).filter(|k| was.get(*k) != is.get(*k)).cloned().collect();
+    }
     t.keys = after.public_keys.differences(&before.public_keys);
     t
 }
@@ -599,6 +613,7 @@ pub(crate) fn keep_in_step(mut out: Mailbox, touched: &Touched, now: &Mailbox, l
     dav_stay(&mut out, touched, now);
     events_stay(&mut out, touched, now);
     subscribed_stay(&mut out, now);
+    shared_categories_stay(&mut out, touched, now);
     // A message handed to a server to be sent (AU3-26) is the run's until its answer comes: undo
     // and redo leave it as it is now, or its mark would be lost and it could be sent twice (#950).
     for m in now.messages.values().filter(|m| m.sending) {
@@ -862,7 +877,8 @@ pub(crate) fn subscribed_as_now(out: &mut Mailbox, now: &Mailbox) {
 /// moved to this one again after the undo (`Session::settle_zone`): times by two clocks in one
 /// mailbox would be hours out.
 fn events_stay(out: &mut Mailbox, touched: &Touched, now: &Mailbox) {
-    if out.zone != now.zone {
+    // (Without a time in `now` there are no two clocks: what a download took away stays away.)
+    if out.zone != now.zone && now.has_times() {
         return;
     }
     let mine = |id: &Id| touched.changed_events.contains(id);
@@ -1060,6 +1076,52 @@ fn by_events<T: Clone>(then: Vec<T>, now: &[T], event: impl Fn(&T) -> Id, mine: 
     }
     out.extend(theirs.cloned());
     out
+}
+
+/// A category that came onto the list the accounts share since the change, given by a rule to mail
+/// that arrived meanwhile, stays on it (#2171): only what the change itself did to the list goes
+/// back. A name the change put there that a rule gave such mail too stays, in grey, as that rule
+/// would have listed it.
+fn shared_categories_stay(out: &mut Mailbox, touched: &Touched, now: &Mailbox) {
+    if out.categories == now.categories {
+        return;
+    }
+    let mut have: HashSet<String> = out.categories.iter().map(|c| category_key(&c.name)).collect();
+    for c in &now.categories {
+        let key = category_key(&c.name);
+        if out.categories.len() >= mailcraft_model::MAX_CATEGORIES || have.contains(&key) {
+            continue;
+        }
+        let color = if !touched.shared_categories.contains(&key) {
+            c.color
+        } else if given_by_a_rule_since(out, touched, now, &c.name) {
+            mailcraft_model::GREY_CATEGORY
+        } else {
+            continue;
+        };
+        have.insert(key);
+        out.categories.push(mailcraft_model::Category { name: c.name.clone(), color });
+    }
+}
+
+/// Whether a rule here gave the category `name` to mail that uses the shared list since the
+/// change: mail the change didn't touch, which hadn't the category before it (in `out`), and which
+/// a rule that gives it is for.
+fn given_by_a_rule_since(out: &Mailbox, touched: &Touched, now: &Mailbox, name: &str) -> bool {
+    let gives = |action: &mailcraft_model::Action| matches!(action, mailcraft_model::Action::Categorize(n) if same_category(n, name));
+    let accounts: BTreeSet<Id> = now
+        .accounts
+        .iter()
+        .map(|a| a.id)
+        .filter(|a| now.category_list_owner(*a).is_none() && now.rules.iter().any(|r| r.is_for(*a) && r.actions.iter().any(gives)))
+        .collect();
+    !accounts.is_empty()
+        && now.messages.values().any(|m| {
+            accounts.contains(&m.account)
+                && !touched.changed_messages.contains(&m.id)
+                && m.has_category(name)
+                && !out.message(m.id).is_some_and(|was| was.has_category(name))
+        })
 }
 
 /// Each account's list of categories in `out` with what reads have done to it since kept, and
@@ -1339,6 +1401,59 @@ fn returned(out: &mut Mailbox, now: &Mailbox) {
     }
 }
 
+/// Of a message's read mark, flag and answered mark, only those the change changed go back: the
+/// others are as they are now (read by opening it since, or flagged elsewhere). And what an IMAP
+/// server last said of them is the server's, not the change's: a mark goes back against what the
+/// server says now, so that one that has gone up is taken back there too at the next run. For a
+/// message waiting to be moved, what it said is with the move ([`Pending::Move`]), before the
+/// undo and after it. A flag's date is this computer's alone, so a change of it by itself never
+/// brings the flag back: it goes back on a message that still has the flag it had.
+fn flags_back(out: &mut Mailbox, touched: &Touched, now: &Mailbox, g: &BTreeSet<Id>) {
+    let (was, is) = (waiting_moves(out), waiting_moves(now));
+    // (Once for all of them: an undo of a big move has thousands.)
+    let mut said: HashMap<Id, Option<RemoteFlags>> = HashMap::new();
+    for id in &touched.changed_messages {
+        let (Some(t), Some(c)) = (out.messages.get(id), now.messages.get(id)) else { continue };
+        if relevant(t, g) || relevant(c, g) {
+            continue;
+        }
+        let imap = now.account(c.account).is_some_and(|a| a.kind == AccountKind::Imap);
+        // (Of one that is elsewhere on the server now, `imap_back` sees to it.)
+        let place = server_place(now, &is, c);
+        let same_place = imap && t.account == c.account && place.is_some() && server_place(out, &was, t) == place;
+        let last = is.get(id).map_or(c.synced, |(_, _, synced)| *synced);
+        if same_place && was.contains_key(id) {
+            said.insert(*id, last);
+        }
+        let synced = if same_place && t.uid != 0 { last } else { t.synced };
+        let [read, flag, answered, due] = touched.changed_flags.get(id).copied().unwrap_or_default();
+        let marks = (
+            if read { t.read } else { c.read },
+            match (flag, due && t.flag == c.flag) {
+                (true, _) => (t.flag, t.flag_due),
+                (false, true) => (c.flag, t.flag_due),
+                (false, false) => (c.flag, c.flag_due),
+            },
+            if answered { t.answered } else { c.answered },
+        );
+        if (t.read, (t.flag, t.flag_due), t.answered, t.synced) != (marks.0, marks.1, marks.2, synced)
+            && let Some(t) = out.messages.get_mut(id)
+        {
+            let t = Arc::make_mut(t);
+            (t.read, (t.flag, t.flag_due), t.answered) = marks;
+            t.synced = synced;
+        }
+    }
+    for p in &mut out.pending {
+        if let Pending::Move { account, message, synced, .. } = p
+            && let Some(last) = said.get(message)
+            && now.message(*message).is_some_and(|m| m.account == *account)
+        {
+            *synced = *last;
+        }
+    }
+}
+
 /// Everything but the Microsoft accounts' mail (the rest of `keep_in_step`'s work) stays as it is
 /// now, but for what the change touched (#605): mail that came down after it, a message the
 /// server took away since, and how far each IMAP folder has been read are not the change's to
@@ -1392,6 +1507,7 @@ fn leave_alone(out: &mut Mailbox, touched: &Touched, now: &Mailbox, g: &BTreeSet
             (t.gmail_synced, t.gmail_refusals) = (synced, 0);
         }
     }
+    flags_back(out, touched, now, g);
     // Gmail's refusals count against a move waiting, and nothing else.
     for id in &touched.changed_messages {
         if let Some(t) = out.messages.get_mut(id)
@@ -1431,6 +1547,7 @@ fn leave_alone(out: &mut Mailbox, touched: &Touched, now: &Mailbox, g: &BTreeSet
                 (f.whole, f.server, f.awaiting_listing, f.unlisted, f.unlisted_runs) =
                     (c.whole, c.server.clone(), c.awaiting_listing, c.unlisted, c.unlisted_runs);
                 (f.imap_status, f.theirs) = (c.imap_status, c.theirs);
+                (f.not_here, f.older_there, f.not_opened) = (c.not_here, c.older_there, c.not_opened);
                 kept.push(f);
             }
             (true, None) => kept.push(t),

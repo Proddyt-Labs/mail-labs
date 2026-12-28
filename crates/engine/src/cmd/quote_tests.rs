@@ -337,6 +337,36 @@ fn a_draft_quoted_in_any_shipped_language_reopens_with_its_quote() {
     }
 }
 
+/// #454: the header lines over the quoted original, in plain text and in HTML, name each person as
+/// names are shown: one line, without what shows nothing, and by the address alone when the name
+/// shows nothing. The people are made up.
+#[test]
+fn the_quoted_header_names_people_as_names_are_shown() {
+    let mut s = session();
+    let inbox = s.mailbox.inbox().unwrap();
+    let account = s.mailbox.accounts[0].id;
+    let who = |name: &str, email: &str| Address { name: name.into(), email: email.into() };
+    for html in [None, Some("<p>Hello</p>".to_string())] {
+        let m = Message {
+            account,
+            folder: inbox,
+            from: who("Dana\nLevi\u{200b}", "dana@example.org"),
+            to: vec![who("\u{200b}\u{202e}", "bo@example.org"), who("Ann\r\nLee", "ann@example.org")],
+            subject: "Plans".into(),
+            body: mailcraft_model::Body { text: "Hello".into(), html },
+            ..Default::default()
+        };
+        let id = s.mailbox.add_message(m).unwrap();
+        run(&mut s, "mail.reply", json!({"id": id}));
+        let c = compose(&s).clone();
+        let quoted = c.quote.as_ref().map_or_else(|| c.body.plain(), |q| format!("{}\n{}", q.text, q.html.replace("&lt;", "<").replace("&gt;", ">")));
+        assert!(quoted.contains("Dana Levi <dana@example.org>"), "{quoted}");
+        assert!(quoted.contains("bo@example.org; Ann Lee <ann@example.org>"), "{quoted}");
+        assert!(!quoted.contains('\u{200b}') && !quoted.contains('\u{202e}') && !quoted.contains("Ann\r"), "{quoted}");
+        run(&mut s, "compose.close", json!({}));
+    }
+}
+
 /// A quote keeps whether its original is an Encrypted message: its pictures are decrypted, and
 /// opening one is asked about first, also once the original is deleted (#288). Any other
 /// original's quote says it isn't.

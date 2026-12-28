@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use mailcraft_model::sync::{EwsMailRequest, EwsMailResult};
 
 use super::*;
+use crate::delete_check_end_tests::{Rewritten, SUCCESS, WARNING};
+use crate::delete_check_tests::{on_each_server, request, run_of, standin_in};
 use crate::http::{HttpExchange, HttpRequest, HttpResponse, TransportError};
 use crate::items_tests::StartsOver;
 use crate::standin::{AUTHORIZATION, StandIn, block_on};
@@ -20,6 +22,11 @@ const URL: &str = "https://mail.example.org/EWS/Exchange.asmx";
 /// An answer with a folder of each name, whose `IncludesLastFolderInRange` says `flag` (`None`:
 /// the answer has no such element).
 fn page_with(flag: Option<&str>, names: &[&str]) -> HierarchyPage {
+    page_asked_from("", flag, names)
+}
+
+/// [`page_with`], asked for from the state `from`; its own is "s1".
+fn page_asked_from(from: &str, flag: Option<&str>, names: &[&str]) -> HierarchyPage {
     let folders: String = names
         .iter()
         .enumerate()
@@ -31,7 +38,7 @@ fn page_with(flag: Option<&str>, names: &[&str]) -> HierarchyPage {
          <m:SyncFolderHierarchyResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>s1</m:SyncState>{flag}<m:Changes>{folders}</m:Changes></m:SyncFolderHierarchyResponseMessage>\
          </m:ResponseMessages></m:SyncFolderHierarchyResponse></s:Body></s:Envelope>"
     );
-    SyncFolderHierarchy::new("").answer(&Reply::parse(body.as_bytes()).unwrap()).unwrap()
+    SyncFolderHierarchy::new(from).answer(&Reply::parse(body.as_bytes()).unwrap()).unwrap()
 }
 
 fn page_of(names: &[&str]) -> HierarchyPage {
@@ -76,13 +83,25 @@ fn a_flag_that_says_neither_true_nor_false_is_not_the_last_page() {
 
 /// An answer without the flag is taken as the last page, as before. This pins today's reading:
 /// whether it should be is what #2589 settles for `IncludesLastItemInRange` in `SyncFolderItems`,
-/// and the folder list follows its answer in a change of its own (#3001). One that brings a folder
-/// says that it didn't say, for the check before a folder is deleted for good (#3141).
+/// and the folder list follows its answer in a change of its own (#3001). For the check before a folder
+/// is deleted for good it is no proof of that (#3141): more may follow, unless it brings nothing and has
+/// the state it was asked from, "s1". Then no more can be read, but the server still didn't say (#3189).
 #[test]
 fn an_answer_without_the_flag_is_still_the_last_page() {
-    for (flag, names, unsaid) in [(None, &["Plans"][..], true), (None, &[], false), (Some("1"), &["Plans"], false), (Some(""), &["Plans"], false)] {
-        let page = page_with(flag, names);
-        assert_eq!((page.last, page.unsaid), (flag != Some(""), unsaid), "{flag:?}, {names:?}");
+    let plans = &["Plans"][..];
+    for (from, flag, names, reach) in [
+        ("", None, plans, Reach::More),
+        ("s1", None, plans, Reach::More),
+        ("", None, &[], Reach::More),
+        ("s0", None, &[], Reach::More),
+        ("s1", None, &[], Reach::Still),
+        ("", Some("1"), plans, Reach::End),
+        ("s1", Some("true"), &[], Reach::End),
+        ("", Some(""), plans, Reach::More),
+        ("s1", Some("0"), &[], Reach::More),
+    ] {
+        let page = page_asked_from(from, flag, names);
+        assert_eq!((page.last, page.reach), (!matches!(flag, Some("" | "0")), reach), "{from:?}, {flag:?}, {names:?}");
     }
 }
 
@@ -194,6 +213,199 @@ fn a_folder_list_whose_first_page_says_0_is_read_to_its_end() {
         assert!(names.contains(&"Inbox") && names.contains(&"Later"), "{first:?}: {names:?}");
         // And the Inbox's mail is read.
         assert!(!all.pages.is_empty(), "{first:?}");
+    }
+}
+
+/// A folder list read afresh that isn't whole doesn't say that the server lacks what it leaves out: its
+/// class is `Warning`, or its reader passes over something in one of its pages. Nor does one with more
+/// folders that aren't mail folders than are held to see where they lie. Nothing here is removed for not
+/// being in it (CodeRabbit on #3241): the folders it left out went, with their mail. The rest is as after a
+/// whole one: its state is kept, so the next run goes on from there, and the list isn't read afresh for that.
+#[test]
+fn a_folder_list_read_afresh_that_isnt_whole_removes_nothing() {
+    let calendars = |many| format!("<m:Changes>{}", "<t:Create><t:CalendarFolder/></t:Create>".repeat(many));
+    let most = mailcraft_model::sync::MAX_LISTED_FOLDERS;
+    let cases = [
+        ("whole", "", "", true),
+        // (The stand-in has a few of its own.)
+        ("nearly as many calendars as are held", "<m:Changes>", &calendars(most - 100), true),
+        ("one more than are held", "<m:Changes>", &calendars(most + 1), false),
+        ("a warning", SUCCESS, WARNING, false),
+        ("a kind of change it doesn't know", "<m:Changes>", "<m:Changes><t:Restore/>", false),
+        ("a change with nothing in it", "<m:Changes>", "<m:Changes><t:Create/>", false),
+        ("a change of another namespace's", "<m:Changes>", "<m:Changes><t:Create><o:Folder xmlns:o=\"urn:example:other\"/></t:Create>", false),
+    ];
+    for (case, from, to, whole) in cases {
+        for of_page in [0, 1] {
+            for (server, archive, made) in on_each_server(standin_in) {
+                let case = format!("{server}, {case}, page {of_page}");
+                let list = Flagged::new(&made.0, &["false", "true"]);
+                // (Each read from the start, and the delta after it, is of two pages.)
+                let page = std::cell::Cell::new(0);
+                let says = |text: &str| if page.replace(page.get() + 1) % 2 == of_page { text.replacen(from, to, 1) } else { text.to_owned() };
+                let server = Rewritten(&list, "SyncFolderHierarchy", &says);
+                let read = |hierarchy: &str| {
+                    let result = run_of(&server, &EwsMailRequest { archive, list_folders: true, hierarchy: hierarchy.into(), ..request(Vec::new()) });
+                    assert!(!result.hierarchy.is_empty(), "{case}: {:?}", result.errors);
+                    let folders = result.folders.unwrap();
+                    // (What it has is taken in, whole or not.)
+                    assert!(!folders.afresh || folders.changed.iter().any(|f| f.id == made.1), "{case}");
+                    ((folders.afresh, folders.unreadable_anywhere), result.hierarchy)
+                };
+                // From the start, and for a state the server no longer knows.
+                assert_eq!(read("").0, (true, !whole), "{case}");
+                let (lost, state) = read("S9|h|1");
+                assert_eq!(lost, (true, !whole), "{case}, for a lost state");
+                assert_eq!(list.answers(), 5, "{case}");
+                // The next goes on from there, and a delta removes nothing for not being in it anyway.
+                assert_eq!(read(&state).0, (false, false), "{case}, the next");
+            }
+        }
+    }
+}
+
+/// What a list says of a folder made or changed: one of the element `kind`, with the id `id`, in `place`.
+fn made(kind: &str, id: &str, place: &str) -> String {
+    format!(
+        "<t:Create><t:{kind}><t:FolderId Id=\"{id}\"/><t:ParentFolderId Id=\"{place}\"/><t:DisplayName>Plans</t:DisplayName></t:{kind}></t:Create>"
+    )
+}
+
+/// A folder list read afresh says which folders it has only as the place of another, a mail folder or not, or as
+/// a mail folder that can't be read: the server has those, so they aren't removed here for not being in it
+/// (CodeRabbit on #3241; `ews_mail_tests.rs` in the engine). One that the list has as no mail folder isn't left
+/// out. An ordinary list has none, and a delta says none.
+#[test]
+fn a_folder_list_read_afresh_says_which_folders_it_names_and_doesnt_have() {
+    use crate::standin::{error_message, response};
+    let (mail, calendar) = (|id: &str, place: &str| made("Folder", id, place), |id: &str, place: &str| made("CalendarFolder", id, place));
+    let unnamed = |id: &str, place: &str| mail(id, place).replace("Plans", "");
+    let lost = response("SyncFolderHierarchy", &error_message("SyncFolderHierarchy", "ErrorInvalidSyncStateData"));
+    // What the first page has more, and the second: that, or another answer.
+    let cases: [(&str, String, String, &[&str]); 12] = [
+        ("an ordinary list", String::new(), String::new(), &[]),
+        ("a mail folder in it", mail("A", "P"), String::new(), &["P"]),
+        ("a mail folder in it that can't be read", unnamed("A", "P"), String::new(), &["A", "P"]),
+        ("a mail folder in it, and it can't be read", mail("A", "P"), unnamed("P", "Q"), &["P", "Q"]),
+        ("a calendar in it", String::new(), calendar("C", "P"), &["P"]),
+        ("some with no id, in two", calendar("", "Q") + &calendar("", "P") + &calendar("", "P"), String::new(), &["P", "Q"]),
+        ("one in the other, both left out but one", mail("A", "P") + &mail("B", "A"), String::new(), &["P"]),
+        ("it comes later", mail("A", "P"), mail("P", "A"), &[]),
+        ("it isn't a mail folder", mail("A", "P") + &calendar("P", "A"), String::new(), &[]),
+        ("the one in it is moved", mail("A", "P"), mail("Q", "A") + &mail("A", "Q"), &[]),
+        (
+            "those in it are deleted",
+            mail("A", "P") + &calendar("C", "P"),
+            ["A", "C"].map(|id| format!("<t:Delete><t:FolderId Id=\"{id}\"/></t:Delete>")).concat(),
+            &[],
+        ),
+        ("the state is lost on the way", mail("A", "P"), lost, &[]),
+    ];
+    for (case, first, second, named_only) in cases {
+        for (server, archive, made) in on_each_server(standin_in) {
+            let list = Flagged::new(&made.0, &["false", "true"]);
+            let page = std::cell::Cell::new(0);
+            let says = |text: &str| match page.replace(page.get() + 1) {
+                0 => text.replacen("<m:Changes>", &format!("<m:Changes>{first}"), 1),
+                1 if second.contains("Envelope") => second.clone(),
+                1 => text.replacen("<m:Changes>", &format!("<m:Changes>{second}"), 1),
+                _ => text.to_owned(),
+            };
+            let server_says = Rewritten(&list, "SyncFolderHierarchy", &says);
+            let read = |hierarchy: &str| {
+                let request = EwsMailRequest { archive, list_folders: true, hierarchy: hierarchy.into(), ..request(Vec::new()) };
+                let result = run_of(&server_says, &request);
+                (result.folders.unwrap(), result.hierarchy)
+            };
+            let (folders, state) = read("");
+            assert!(folders.afresh && !folders.changed.is_empty() && !folders.unreadable_anywhere, "{server}, {case}: {folders:?}");
+            assert_eq!(folders.named_only, named_only, "{server}, {case}");
+            page.set(0);
+            let (folders, _) = read(&state);
+            assert!(!folders.afresh && folders.named_only.is_empty(), "{server}, {case}, the next: {folders:?}");
+        }
+    }
+}
+
+/// Of a folder that a list read afresh names again, as moved, deleted, back again or of another kind, the last
+/// counts, on one page as on two, and in a list that isn't whole too (CodeRabbit on #3241). One that was a mail
+/// folder and then a calendar counted as in its first place when one page had both, and one that was deleted
+/// and then back went here. (Of two in `changed` the engine takes the last; `ews_mail_tests.rs`.) One that can't
+/// be read the second time stays as it was read, so the folder that it was read in is named too: that one went
+/// here, with its mail. A delta gives all as it came.
+#[test]
+fn of_a_folder_that_a_list_read_afresh_names_again_the_last_counts() {
+    let (mail, calendar) = (|place: &str| made("Folder", "A", place), |place: &str| made("CalendarFolder", "A", place));
+    let unnamed = |place: &str| mail(place).replace("Plans", "");
+    let gone = || "<t:Delete><t:FolderId Id=\"A\"/></t:Delete>".to_owned();
+    // What the list says of it, one after the other; then where it is as a mail folder, whether it is deleted, and
+    // which folder is named only.
+    let cases: [(Vec<String>, Option<&str>, bool, &[&str]); 10] = [
+        (vec![mail("P"), mail("Q")], Some("Q"), false, &["Q"]),
+        (vec![mail("P"), calendar("Q")], None, false, &["Q"]),
+        (vec![calendar("P"), mail("Q")], Some("Q"), false, &["Q"]),
+        (vec![mail("P"), unnamed("Q")], Some("P"), false, &["P", "Q"]),
+        (vec![mail("P"), gone(), unnamed("Q")], Some("P"), false, &["P", "Q"]),
+        (vec![mail("P"), gone()], None, true, &[]),
+        (vec![gone(), mail("P")], Some("P"), false, &["P"]),
+        (vec![gone(), calendar("P")], None, false, &["P"]),
+        (vec![calendar("P"), gone()], None, true, &[]),
+        (vec![mail("P"), gone(), mail("Q")], Some("Q"), false, &["Q"]),
+    ];
+    for (n, (entries, place, deleted, named_only)) in cases.iter().enumerate() {
+        for (on_the_first, whole) in (0..=entries.len()).flat_map(|n| [(n, true), (n, false)]) {
+            for (server, archive, made) in on_each_server(standin_in) {
+                let case = format!("{server}, case {n}, {on_the_first} on the first page, whole {whole}");
+                let list = Flagged::new(&made.0, &["false", "true"]);
+                let (page, parted) = (std::cell::Cell::new(0), std::cell::Cell::new(on_the_first));
+                let says = |text: &str| {
+                    let first = page.replace(page.get() + 1) == 0;
+                    let brings = if first { &entries[..parted.get()] } else { &entries[parted.get()..] };
+                    let text = text.replacen("<m:Changes>", &format!("<m:Changes>{}", brings.concat()), 1);
+                    if first && !whole { text.replacen(SUCCESS, WARNING, 1) } else { text }
+                };
+                let server_says = Rewritten(&list, "SyncFolderHierarchy", &says);
+                let read = |hierarchy: &str| {
+                    page.set(0);
+                    let request = EwsMailRequest { archive, list_folders: true, hierarchy: hierarchy.into(), ..request(Vec::new()) };
+                    let result = run_of(&server_says, &request);
+                    (result.folders.unwrap(), result.hierarchy)
+                };
+                let (folders, state) = read("");
+                assert_eq!((folders.afresh, folders.unreadable_anywhere), (true, !whole), "{case}");
+                assert_eq!(folders.changed.iter().rfind(|f| f.id == "A").map(|f| f.parent.as_str()), *place, "{case}");
+                assert_eq!(folders.deleted.contains(&"A".to_owned()), *deleted, "{case}");
+                // (Nothing is removed for missing in a list that isn't whole, so what it names only doesn't matter.)
+                assert!(!whole || folders.named_only == *named_only, "{case}: {:?}", folders.named_only);
+                assert!(folders.changed.len() > 1, "{case}: the others");
+                // (The delta is one page.)
+                parted.set(entries.len());
+                let (folders, _) = read(&state);
+                let count = |what: &str| entries.iter().filter(|e| e.contains(what)).count();
+                let read = count("<t:Folder>") - count("<t:DisplayName></t:DisplayName>");
+                let of_it = (folders.changed.iter().filter(|f| f.id == "A").count(), folders.deleted.iter().filter(|id| *id == "A").count());
+                assert_eq!((folders.afresh, of_it), (false, (read, count("<t:Delete>"))), "{case}, the next");
+            }
+        }
+    }
+}
+
+/// A list read afresh that names more folders that it doesn't have than the engine takes says that any may be
+/// missing, not which: else the engine would refuse the whole list, run after run (CodeRabbit on #3241).
+#[test]
+fn a_folder_list_that_names_more_folders_than_are_taken_in_is_still_taken_in() {
+    let most = mailcraft_model::sync::MAX_LISTED_FOLDERS;
+    for (names, whole) in [(most, true), (most + 1, false)] {
+        let stand_in = with_mail();
+        let list = Flagged::new(&stand_in, &["true"]);
+        // (Half of them are of mail folders: more of the others than are held would say it too.)
+        let more: String =
+            (0..names).map(|n| made(if n % 2 == 0 { "Folder" } else { "CalendarFolder" }, &format!("F{n}"), &format!("P{n}"))).collect();
+        let says = |text: &str| text.replacen("<m:Changes>", &format!("<m:Changes>{more}"), 1);
+        let result = run_of(&Rewritten(&list, "SyncFolderHierarchy", &says), &EwsMailRequest { list_folders: true, ..request(Vec::new()) });
+        assert_eq!(result.check(), Ok(()), "{names}");
+        let folders = result.folders.unwrap();
+        assert_eq!((folders.named_only.len(), folders.unreadable_anywhere), (if whole { names } else { 0 }, !whole), "{names}");
     }
 }
 

@@ -595,6 +595,9 @@ impl MailApp {
             ));
         }
         self.passwords.clear();
+        self.outgoing_passwords.clear();
+        self.older_passwords.clear();
+        self.fetching.with.clear();
         self.dav_passwords.clear();
         self.subscribed.forget_addresses();
         self.tokens.clear();

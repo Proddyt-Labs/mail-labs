@@ -129,12 +129,12 @@ impl MetadataRead {
         Err(DiscoveryError::Unavailable)
     }
 
-    fn introspect(&mut self, bus: &zbus::blocking::Connection, path: &str) -> Result<String, DiscoveryError> {
-        self.call(|| uncached(bus, path, "org.freedesktop.DBus.Introspectable")?.call("Introspect", &()))
+    fn introspect(&mut self, bus: &zbus::Connection, path: &str) -> Result<String, DiscoveryError> {
+        self.call(|| zbus::block_on(uncached(bus, path, "org.freedesktop.DBus.Introspectable")?.call("Introspect", &())))
     }
 }
 
-pub(super) fn snapshot(bus: &zbus::blocking::Connection) -> Result<zbus::fdo::ManagedObjects, DiscoveryError> {
+pub(super) fn snapshot(bus: &zbus::Connection) -> Result<zbus::fdo::ManagedObjects, DiscoveryError> {
     let mut read = MetadataRead { started: Instant::now(), retried: false };
     let mut objects = zbus::fdo::ManagedObjects::new();
     if !names(&read.introspect(bus, PATH)?, "node", 256)?.iter().any(|child| child == "Accounts") {
@@ -154,7 +154,7 @@ pub(super) fn snapshot(bus: &zbus::blocking::Connection) -> Result<zbus::fdo::Ma
         let proxy = read.call(|| uncached(bus, &path, "org.freedesktop.DBus.Properties"))?;
         let mut metadata = std::collections::HashMap::new();
         for interface in [ACCOUNT, MAIL] {
-            let props: Properties = read.call(|| proxy.call("GetAll", &(interface,)))?;
+            let props: Properties = read.call(|| zbus::block_on(proxy.call("GetAll", &(interface,))))?;
             if props.len() > 64 {
                 return Err(DiscoveryError::TooManyAccounts);
             }

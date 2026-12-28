@@ -37,11 +37,11 @@ fn a_spreadsheet_range_copied_on_windows_keeps_its_table() {
     assert_eq!(fragment(whole), "<table><tr><td>a</td></tr></table>");
     let closed = "Version:0.9\r\n<table><tr><td>x</td></tr></table><!--StartFragment--><td>b</td><!--EndFragment-->";
     assert_eq!(fragment(closed), "<td>b</td>");
-    let unclosed = "Version:0.9\r\n<table><!--StartFragment--><tr><td>c</td></tr><!--EndFragment-->";
-    assert_eq!(fragment(unclosed), "<table><tr><td>c</td></tr></table>");
+    let unclosed = "Version:0.9\r\n<table><!--StartFragment--><tr><td>c</td><td>d</td></tr><!--EndFragment-->";
+    assert_eq!(fragment(unclosed), "<table><tr><td>c</td><td>d</td></tr></table>");
     // Rows of the table outside the markers were not copied, and stay out.
-    let part = "Version:0.9\r\n<TABLE width=9><COL width=4><TR><td>outside</td></TR><!--StartFragment--><tr><td>picked</td></tr><!--EndFragment--><tr><td>after</td></tr></table>";
-    assert_eq!(fragment(part), "<TABLE width=9><COL width=4><tr><td>picked</td></tr></table>");
+    let part = "Version:0.9\r\n<TABLE width=9><COL width=4><TR><td>outside</td></TR><!--StartFragment--><tr><td>picked</td><td>too</td></tr><!--EndFragment--><tr><td>after</td></tr></table>";
+    assert_eq!(fragment(part), "<TABLE width=9><COL width=4><tr><td>picked</td><td>too</td></tr></table>");
     let text = "Version:0.9\r\n<table><tr><td><!--StartFragment-->only words<!--EndFragment--></td></tr></table>";
     assert_eq!(fragment(text), "only words");
 }
@@ -51,11 +51,11 @@ fn rows_handed_over_without_their_table_are_put_in_one() {
     // What Windows' reader gives for a range copied in Excel: the fragment alone.
     let rows = "\r\n <tr height=20>\r\n  <td class=xl65>PC55</td>\r\n  <td>HP ZBook</td>\r\n </tr>\r\n";
     assert_eq!(html_of(rows).as_deref(), Some(format!("<table>{rows}</table>").as_str()));
-    assert_eq!(html_of("<TD>a</TD>").as_deref(), Some("<table><TD>a</TD></table>"));
+    assert_eq!(html_of("<TD>a</TD><TD>b</TD>").as_deref(), Some("<table><TD>a</TD><TD>b</TD></table>"));
     assert_eq!(html_of("<table><tr><td>a</td></tr></table>").as_deref(), Some("<table><tr><td>a</td></tr></table>"));
     assert_eq!(html_of("<p>tr</p>").as_deref(), Some("<p>tr</p>"));
     // A table inside a cell keeps the rows loose ones all the same.
-    let nested = "<tr><td><table><tr><td>in</td></tr></table></td></tr>";
+    let nested = "<tr><td><table><tr><td>in</td></tr></table></td><td>b</td></tr>";
     assert_eq!(html_of(nested).as_deref(), Some(format!("<table>{nested}</table>").as_str()));
     assert_eq!(html_of(&format!("<td>{}</td>", "x".repeat(MAX_HTML))), None);
 }
@@ -156,9 +156,10 @@ fn html_goes_on_the_system_clipboard_and_comes_back() {
 #[test]
 fn copied_rows_go_into_the_table_open_around_them_without_the_rest_of_it() {
     let copied = |before: &str| {
-        html_of(&format!("Version:0.9\r\n<html><body>{before}<!--StartFragment--><tr><td>picked</td></tr><!--EndFragment--></table>")).unwrap()
+        html_of(&format!("Version:0.9\r\n<html><body>{before}<!--StartFragment--><tr><td>picked</td><td>too</td></tr><!--EndFragment--></table>"))
+            .unwrap()
     };
-    let rows = "<tr><td>picked</td></tr></table>";
+    let rows = "<tr><td>picked</td><td>too</td></tr></table>";
     let nested = "<table border=0><col width=64><tr><td><table><col width=9><tr><td>in</td></tr></table></td></tr>";
     assert_eq!(copied(nested), format!("<table border=0><col width=64>{rows}"));
     assert_eq!(copied("<table><!-- <tr> --><col width=5>"), format!("<table><col width=5>{rows}"));
@@ -186,8 +187,59 @@ fn copied_rows_go_into_the_table_open_around_them_without_the_rest_of_it() {
     for other in ["<track src=x>", "<tr-x>a</tr-x>", "<thing>a</thing>", "<colour>a</colour>"] {
         assert_eq!(html_of(other).as_deref(), Some(other));
     }
-    assert_eq!(html_of("<TR\n><td>a</td></TR>").as_deref(), Some("<table><TR\n><td>a</td></TR></table>"));
+    assert_eq!(html_of("<TR\n><td>a</td><td>b</td></TR>").as_deref(), Some("<table><TR\n><td>a</td><td>b</td></TR></table>"));
     // Rows as large as is taken aren't lost for want of room for the table around them.
-    let most = format!("<td>{}", "x".repeat(MAX_HTML - 4));
+    let most = format!("<td><td>{}", "x".repeat(MAX_HTML - 8));
     assert_eq!(html_of(&most).as_deref(), Some(most.as_str()));
+}
+
+/// #3249: one cell is handed on as it came, so that it is pasted as text in the line; when the header
+/// came with it, in its own table, marked as one cell.
+#[test]
+fn one_cell_copied_on_windows_is_told_from_a_range() {
+    for cell in [
+        "\r\n  <td height=20 class=xl65>PC55</td>\r\n",
+        "\r\n <col width=64>\r\n <tr height=20>\r\n  <td height=20>PC55</td>\r\n </tr>\r\n",
+        "<TR><TH>one<br>\r\n two</TH></TR>",
+        "<tr><td colspan=2 rowspan=2>merged</td></tr><tr></tr>",
+        "<td></td>",
+        "<td>never closed",
+        "<!-- <td> --><td title=\"<td>\">a</td>",
+        "<td><table><tr><td>in</td><td>it</td></tr></table></td>",
+    ] {
+        assert_eq!(html_of(cell).as_deref(), Some(cell));
+        let whole = format!(
+            "Version:1.0\r\n<html><body>\r\n<table border=0 width=64>\r\n<!--StartFragment-->{cell}<!--EndFragment-->\r\n</table></body></html>"
+        );
+        assert_eq!(html_of(&whole).as_deref(), Some(format!("{COPIED_CELL_MARK}<table border=0 width=64>{cell}</table>").as_str()));
+    }
+    // Two cells, whichever way they lie and whatever is in them.
+    for cells in
+        ["<td>a</td><td></td>", "<tr><td>a</td></tr><tr><td>b</td></tr>", "<td><table><tr><td>in</td></tr></table></td><td>b</td>", "<td>a<td>b"]
+    {
+        assert_eq!(html_of(cells).as_deref(), Some(format!("<table>{cells}</table>").as_str()));
+    }
+}
+
+/// #3249: one cell that comes with the table around it is read inside that table and only then taken
+/// out of it: it keeps the look the table gives it, and what a hidden table left out stays out.
+#[test]
+fn one_cell_is_read_in_its_own_table_before_it_is_taken_out_of_it() {
+    use mailcraft_mime_model::rich::from_html_for_compose;
+    let pasted = |table: &str, cell: &str| {
+        let whole = format!(
+            "Version:1.0\r\n<html><body>\r\n<{table}>\r\n<col width=64>\r\n<!--StartFragment-->{cell}<!--EndFragment-->\r\n</table></body></html>"
+        );
+        from_html_for_compose(&html_of(&whole).unwrap())
+    };
+    for cell in ["<tr><td align=right>A1</td></tr>", "<td>A1</td>", "<col width=9><tr><th>A1</th></tr>", "<!-- c -->\r\n<td>A1</td>"] {
+        let shown = pasted("table style=\"color:#ff0000\"", cell);
+        assert_eq!(shown.text(), "A1", "{cell}");
+        assert!(shown.paragraphs().iter().flat_map(|p| &p.runs).all(|run| run.table.is_none()), "{cell}");
+        assert!(shown.all(0, 2, |style| style.color.as_deref() == Some("#ff0000")).unwrap(), "{cell}");
+        for hidden in ["hidden", "style=\"display:none\"", "style=\"visibility:hidden\"", "style=\"font-size:0\""] {
+            let left_out = pasted(&format!("table {hidden}"), cell);
+            assert!(left_out.is_empty(), "{hidden} {cell}: {left_out:?}");
+        }
+    }
 }

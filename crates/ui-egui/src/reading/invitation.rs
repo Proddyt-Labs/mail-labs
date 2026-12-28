@@ -249,11 +249,11 @@ fn is_calendar(part: &mailcraft_model::Attachment) -> bool {
     starts(b"text/calendar") || starts(b"application/ics") || ends
 }
 
-/// What the engine says of the meeting a message carries, asked now. `None` for a message that
-/// carries none.
-fn engine_says(app: &mut MailApp, message: Id) -> Option<Info> {
-    let said = app.session.run("calendar.invitation", &json!({"message": message})).ok()?;
-    serde_json::from_value::<Info>(said).ok()
+/// What the engine says of the meeting a message carries, asked now; or why it can't say: the
+/// message carries none, or isn't downloaded yet.
+fn engine_says(app: &mut MailApp, message: Id) -> Result<Info, mailcraft_engine::CmdError> {
+    let said = app.session.run("calendar.invitation", &json!({"message": message}))?;
+    serde_json::from_value::<Info>(said).map_err(|e| mailcraft_engine::CmdError::Failed(e.to_string()))
 }
 
 /// The meeting a message carries, as the engine reads it: asked once for each state of the
@@ -273,7 +273,7 @@ pub(super) fn info(app: &mut MailApp, ctx: &egui::Context, m: &Message) -> Optio
     }
     // (Asked with the store let go of: the command is the engine's, and may take its time.)
     let began = mailcraft_time::Stopwatch::start();
-    let info = engine_says(app, m.id).map(Arc::new);
+    let info = engine_says(app, m.id).ok().map(Arc::new);
     let slow = began.so_far() > SLOW;
     let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
     store.infos.retain(|kept| kept.message != m.id);
@@ -378,7 +378,14 @@ pub(crate) fn ui_command(app: &mut MailApp, id: &str, p: &Value) -> Option<Resul
         Some(id) => id.as_u64(),
     };
     let Some(message) = message else { return Some(Err(tl!("Select a message first").to_string())) };
-    let Some(info) = engine_says(app, message) else { return Some(Err(tl!("This message carries no invitation.").to_string())) };
+    let info = match engine_says(app, message) {
+        Ok(info) => info,
+        Err(why) => {
+            let said = why.to_string();
+            app.last_error = Some(why);
+            return Some(Err(said));
+        }
+    };
     if info.blocked.as_deref() != Some("calendar") {
         return Some(Ok(json!({"message": message, "asked": false})));
     }
@@ -387,15 +394,25 @@ pub(crate) fn ui_command(app: &mut MailApp, id: &str, p: &Value) -> Option<Resul
 }
 
 /// A person as the bar shows them: `Name <address>`, the address always whole (it is what an
-/// answer is mailed to), the name cut to fit and free of control characters.
+/// answer is mailed to) and free of control characters, the name as names are shown (#454), so
+/// one that shows nothing, or is the address itself (the engine's name for a person without
+/// one), is left out. An address that shows nothing is none either.
 fn person_text(who: &Person) -> String {
-    let clean = |text: &str, max: usize| text.chars().filter(|c| !c.is_control()).take(max).collect::<String>();
-    let (name, email) = (clean(who.name.trim(), 80), clean(who.email.trim(), 254));
-    match (name.is_empty(), email.is_empty()) {
+    let name = crate::forms::kit::shown(&who.name, 80);
+    let email = who.email.trim().chars().filter(|c| !c.is_control()).take(254).collect::<String>();
+    let email = if crate::forms::kit::shown(&email, 254).is_empty() { String::new() } else { email };
+    let same = who.name.trim().eq_ignore_ascii_case(who.email.trim());
+    match (name.is_empty() || same, email.is_empty()) {
         (_, true) => name,
         (true, false) => email,
         (false, false) => format!("{name} <{email}>"),
     }
+}
+
+/// A person's name as the bar shows it, as names are shown (#454): the address when the name
+/// shows nothing.
+fn shown_name(who: &Person, max: usize) -> String {
+    mailcraft_model::Address { name: who.name.clone(), email: who.email.clone() }.shown_name(max)
 }
 
 // ---- the question a plain click on an answer asks ----
@@ -413,7 +430,7 @@ pub(crate) fn question(app: &mut MailApp, id: &str, params: &Value) -> Option<Op
     if said("send") {
         return Some(None);
     }
-    let Some(info) = message.as_u64().and_then(|message| engine_says(app, message)) else { return Some(None) };
+    let Some(info) = message.as_u64().and_then(|message| engine_says(app, message).ok()) else { return Some(None) };
     // What can't be answered is refused by the command, in words; what can't be sent isn't asked about.
     if !info.answerable || !info.can_send {
         return Some(None);
@@ -581,10 +598,14 @@ fn names(people: &[Person], count: usize) -> String {
         if out.chars().count() > PEOPLE_CHARS * 6 {
             break;
         }
+        let name = shown_name(who, PEOPLE_CHARS);
+        if name.is_empty() {
+            continue;
+        }
         if !out.is_empty() {
             out.push_str("; ");
         }
-        out.push_str(if who.name.trim().is_empty() { who.email.trim() } else { who.name.trim() });
+        out.push_str(&name);
     }
     match count.saturating_sub(people.len()) {
         0 => out,
@@ -615,8 +636,7 @@ fn listed(slots: &[&Slot], twelve_hour: bool) -> String {
 fn headlines(app: &MailApp, info: &Info) -> Vec<(&'static str, String, bool)> {
     let mut lines: Vec<(&'static str, String, bool)> = Vec::new();
     let who = |person: &Option<Person>| {
-        let name = person.as_ref().map(|who| if who.name.trim().is_empty() { who.email.trim() } else { who.name.trim() }).unwrap_or("");
-        let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+        let name = person.as_ref().map(|who| shown_name(who, 80)).unwrap_or_default();
         if name.is_empty() { tl!("Somebody").to_string() } else { name }
     };
     match info.kind.as_str() {

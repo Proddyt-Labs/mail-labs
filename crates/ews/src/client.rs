@@ -104,10 +104,12 @@ impl Client {
 
     async fn send<E: HttpExchange>(&self, exchange: &E, request: HttpRequest, batch: bool) -> Result<Reply, Error> {
         let response = exchange.exchange(&request).await?;
-        // A bare 429 or 503 to a request that is never sent twice is no word of the service: it
-        // may have been done. Only a SOAP `ErrorServerBusy`, which comes before anything is done,
-        // is waited out and asked again.
-        if !request.is_repeatable() && matches!(response.status(), 429 | 503) && !matches!(Reply::parse(response.body()), Err(Error::Busy { .. })) {
+        // A bare 503 to a request that is never sent twice is no word of the service: it may have
+        // been done (something in front of the server gave up on it). A SOAP `ErrorServerBusy`
+        // comes before anything is done, and so does a 429, which says that there were too many
+        // requests and this one was turned away (RFC 6585 section 4): both are waited out and
+        // asked again.
+        if !request.is_repeatable() && response.status() == 503 && !matches!(Reply::parse(response.body()), Err(Error::Busy { .. })) {
             return Err(Error::Status(response.status()));
         }
         let reply = Reply::judge(&response, request.max_response_bytes())?;

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Whose `Authentication-Results` header is believed when a remembered sender's pictures are
-//! downloaded: only the topmost one, and only when the account's own server wrote it.
+//! downloaded: only one the account's own server wrote, as its place among the headers says.
 //!
 //! The hosts and addresses are invented.
 
@@ -287,8 +287,8 @@ fn the_servers_dmarc_verdict_is_never_overruled_by_a_signature() {
 
 /// A header longer than is read loses its last, cut-off clause, and one that ends inside a
 /// quoted string or a comment loses the clause left open: the signer's `d=` is the signer's to
-/// choose, and the start of `shop.example.evil.example` is not `shop.example`. Nor does a
-/// signature count in a header not read to its end, whose DMARC verdict may be in the rest.
+/// choose, and the start of `shop.example.evil.example` is not `shop.example`. Nor does a pass
+/// count in a header not read to its end: the rest may take it back.
 #[test]
 fn a_clause_cut_off_or_left_open_is_not_read() {
     let lumen = imap("imap.lumen.example");
@@ -307,8 +307,8 @@ fn a_clause_cut_off_or_left_open_is_not_read() {
     let dmarc_cut = format!("{head}dkim=pass header.s={}; {cut_dmarc}.evil.example", "x".repeat(fill));
     assert!(dmarc_cut.chars().take(4_000).collect::<String>().ends_with(cut_dmarc));
     assert!(!says(&dmarc_cut));
-    // A `dmarc=pass` before the cut still counts; a signature doesn't, as the verdict may follow.
-    assert!(says(&format!("{head}{PASS}; {pad}{cut_at}.evil.example")));
+    // Neither a `dmarc=pass` nor a signature before the cut counts: a failure may follow (#3280).
+    assert!(!says(&format!("{head}{PASS}; {pad}{cut_at}.evil.example")));
     assert!(!says(&format!("{head}dkim=pass header.d=shop.example; {pad}{cut_at}.evil.example")));
     // Left open: a quoted string or a comment that never ends.
     assert!(!says("mx.lumen.example; dkim=pass header.i=\"@shop.example"));

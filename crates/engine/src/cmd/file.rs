@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{} — whether the mailbox file is encrypted (`encrypted`), how many files in the clear MailCraft kept beside it, older copies of it and reports of imports (`plainCopies`), and whether something of before its encryption changed is still there (`unfinished`), and doesn't fit the mailbox file (`leftAlone`), the paths of what isn't encrypted beside an encrypted one (`inTheClear`), and of what a change of its encryption left (`left`), which stays until the owner removes it or moves it aside, and the folders that were moved aside (`aside`), which may hold mail that is missing. Doing that, turning it on or off, and seeing the recovery key, are the owner's own clicks in the window (File › Info)"#,
         ),
         CommandSpec::new("file.options", "Options", "File", options).pure().params(
-            r#"{"clock"?: "auto" (the interface language's) | "12" | "24" (independent of the language), "twelveHour"?: bool, "weekStart"?: "sun"|"mon"|…, "workDays"?: ["mon",…], "workStart"?: 0-23, "workEnd"?: 1-24, "markReadOnOpen"?: bool, "afterRemoval"?: "below" | "above" | "heading" (which message is selected after the selected one is archived, deleted or moved; "heading": the way the arrow keys last went, below after a click), "readDelay"?: 0-999 (seconds a message stays in the reading pane before it is marked read; 0: at once), "defaultReminder"?: minutes | null, "quoteOnReply"?: bool, "autoLists"?: bool, "autoCapitalize"?: bool, "previewLines"?: 0-3, "syncLimit"?: number, "syncMinutes"?: 0-1440 (0: only when asked)}"#,
+            r#"{"clock"?: "auto" (the interface language's) | "12" | "24" (independent of the language), "twelveHour"?: bool, "weekStart"?: "sun"|"mon"|…, "workDays"?: ["mon",…], "workStart"?: 0-23, "workEnd"?: 1-24, "markReadOnOpen"?: bool, "afterRemoval"?: "below" | "above" | "heading" (which message is selected after the selected one is archived, deleted or moved; "heading": the way the arrow keys last went, below after a click), "readDelay"?: 0-999 (seconds a message stays in the reading pane before it is marked read; 0: at once), "defaultReminder"?: minutes | null, "quoteOnReply"?: bool, "editOriginal"?: bool, "autoLists"?: bool, "autoCapitalize"?: bool, "previewLines"?: 0-3, "syncLimit"?: number, "syncMinutes"?: 0-1440 (0: only when asked)}"#,
         ),
     ]
 }
@@ -382,7 +382,7 @@ fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     let r = {
         refuse_while_importing(s)?;
-        let bytes = crate::store::save_single_with(std::path::Path::new(&path), &s.mailbox, |id| s.loaded_message(id).map_err(|e| e.to_string()))
+        let bytes = crate::store::save_single_with(std::path::Path::new(&path), &s.mailbox, |id| s.loaded_for_copy(id).map_err(|e| e.to_string()))
             .map_err(fail)?;
         json!({"path": path, "bytes": bytes})
     };
@@ -573,8 +573,26 @@ fn export_folder(s: &mut Session, v: &Value) -> CmdResult {
     let folder = s.mailbox.folder(id).ok_or_else(|| failed!("no folder with id {id}", id))?;
     // Each message whole: what the mailbox keeps outside memory goes into the file.
     let mut whole: Vec<std::sync::Arc<mailcraft_model::Message>> = Vec::new();
+    let mut unread: Vec<Id> = Vec::new();
     for m in s.mailbox.messages_in(id) {
-        whole.push(s.loaded_to_write(m.id)?);
+        match s.loaded_to_write(m.id) {
+            Ok(m) => whole.push(m),
+            // (Its text or a file can't be read here: it isn't in full on this computer either.)
+            // The log has its number alone: why may name its subject.
+            Err(_) => {
+                log::warn!("export: message {} can't be read whole", m.id);
+                unread.push(m.id);
+            }
+        }
+    }
+    // (Said apart from those a server still has: being online brings none of these back.)
+    if let Some(first) = unread.first().and_then(|id| s.mailbox.message(*id)) {
+        return Err(failed!(
+            "Can't export “{folder}” whole. Messages whose text or attachments can't be read on this computer: {n}. The first is “{subject}”.",
+            folder = folder.name.clone(),
+            n = unread.len(),
+            subject = super::compose::subject_of(first)
+        ));
     }
     // A preview is not the message (#653): a folder kept as a backup and then deleted on its
     // server would leave stubs. Nothing is written, and the owner is told how many are missing.
@@ -725,6 +743,9 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(b) = p::bool(v, "quoteOnReply") {
         prefs.quote_on_reply = b;
+    }
+    if let Some(b) = p::bool(v, "editOriginal") {
+        prefs.edit_original = b;
     }
     if let Some(b) = p::bool(v, "autoLists") {
         prefs.auto_lists = b;
