@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use egui::FontFamily;
 
-use super::{FALLBACK_FACES, FALLBACK_FONTS_MAX, GEORGIAN_FACES, SystemFont, font_definitions, font_definitions_with, is_font, with_extra_face};
+use super::{Cjk, FALLBACK_FACES, FALLBACK_FONTS_MAX, GEORGIAN_FACES, SystemFont, font_definitions, font_definitions_with, is_font, with_extra_face};
 
 /// A font that is certainly one: the bundled Inter, standing in for a system's face.
 const A_FONT: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
@@ -366,27 +366,25 @@ fn the_japanese_face_goes_in_front_of_the_fallbacks_only_in_japanese() {
     fonts.families.insert(FontFamily::Name("font-a-message".into()), vec!["AMessage".into(), "SystemFallback0".into()]);
     let before = fonts.clone();
     let face = std::sync::Arc::new(egui::FontData::from_static(A_FONT));
-    assert!(super::prefer_japanese(&mut fonts, Some(&face), true));
-    assert!(fonts.font_data.contains_key(super::JAPANESE_FACE));
+    let jp = Some((Cjk::Japanese, &face));
+    assert!(super::prefer_cjk(&mut fonts, jp));
+    assert!(fonts.font_data.contains_key("SystemCjkJP"));
     for (family, faces) in &fonts.families {
-        let japanese = faces.iter().position(|n| n == super::JAPANESE_FACE).expect("the Japanese face");
+        let japanese = faces.iter().position(|n| n == "SystemCjkJP").expect("the Japanese face");
         let chinese = faces.iter().position(|n| n == "SystemFallback0").expect("the fallback");
         assert_eq!(japanese + 1, chinese, "{family:?}");
-        assert_eq!(faces.iter().filter(|n| *n == super::JAPANESE_FACE).count(), 1, "{family:?}");
+        assert_eq!(faces.iter().filter(|n| *n == "SystemCjkJP").count(), 1, "{family:?}");
     }
     // Asked again, nothing changes and it is not put in twice.
-    assert!(!super::prefer_japanese(&mut fonts, Some(&face), true));
-    assert!(fonts.families.values().all(|faces| faces.iter().filter(|n| *n == super::JAPANESE_FACE).count() == 1));
+    assert!(!super::prefer_cjk(&mut fonts, jp));
+    assert!(fonts.families.values().all(|faces| faces.iter().filter(|n| *n == "SystemCjkJP").count() == 1));
     draws(fonts.clone());
     // Out of Japanese, the fonts are as they were, the face gone too.
-    assert!(super::prefer_japanese(&mut fonts, Some(&face), false));
+    assert!(super::prefer_cjk(&mut fonts, None));
     assert_eq!(fonts.families, before.families);
-    assert!(!fonts.font_data.contains_key(super::JAPANESE_FACE));
+    assert!(!fonts.font_data.contains_key("SystemCjkJP"));
     assert_eq!(fonts.font_data.keys().collect::<Vec<_>>(), before.font_data.keys().collect::<Vec<_>>());
-    assert!(!super::prefer_japanese(&mut fonts, None, false), "nothing to take out");
-    // Where the system has no Japanese face, nothing changes.
-    assert!(!super::prefer_japanese(&mut fonts, None, true));
-    assert_eq!(fonts.families, before.families);
+    assert!(!super::prefer_cjk(&mut fonts, None), "nothing to take out");
 }
 
 /// #1870: the Japanese face is found by any of its names, however cased; on macOS the system's
@@ -409,24 +407,184 @@ fn the_japanese_face_is_found_by_its_file_name() {
 #[test]
 fn the_language_changed_while_open_puts_the_japanese_face_in_and_out() {
     let ctx = egui::Context::default();
-    super::set_japanese_preferred(&ctx, true);
+    super::set_cjk_preferred(&ctx, Some(Cjk::Japanese));
     let pass = |ctx: &egui::Context| ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
-    super::install_fonts_preferring(&ctx, false);
+    super::install_fonts_preferring(&ctx, None);
     pass(&ctx);
-    assert!(!super::japanese_preferred(&ctx));
+    assert!(super::cjk_preferred(&ctx).is_none());
     let mut fonts = ctx.fonts(|f| f.definitions().clone());
     fonts.font_data.insert("AMessage".into(), std::sync::Arc::new(egui::FontData::from_static(A_FONT)));
     fonts.families.insert(FontFamily::Name("font-a-message".into()), vec!["AMessage".into()]);
     ctx.set_fonts(fonts);
     pass(&ctx);
     let has_message = |ctx: &egui::Context| ctx.fonts(|f| f.definitions().families.contains_key(&FontFamily::Name("font-a-message".into())));
-    let expected = super::japanese_face().is_some();
-    super::set_japanese_preferred(&ctx, true);
+    let expected = super::cjk_face(&super::font_definitions(), Cjk::Japanese).is_some();
+    super::set_cjk_preferred(&ctx, Some(Cjk::Japanese));
     pass(&ctx);
-    assert_eq!(super::japanese_preferred(&ctx), expected, "in Japanese, where this system has a Japanese face");
+    assert_eq!(super::cjk_preferred(&ctx).is_some(), expected, "in Japanese, where this system has a Japanese face");
     assert!(has_message(&ctx));
-    super::set_japanese_preferred(&ctx, false);
+    super::set_cjk_preferred(&ctx, None);
     pass(&ctx);
-    assert!(!super::japanese_preferred(&ctx));
+    assert!(super::cjk_preferred(&ctx).is_none());
     assert!(has_message(&ctx));
+}
+
+/// A collection of faces made up in code (#3358): the tables of the bundled Inter shared by all,
+/// each face with a name table of its own that gives `names[i]` as the family. Not a real CJK
+/// font: only its names, which are what the choice of a face reads.
+fn named_collection(names: &[&str]) -> Vec<u8> {
+    let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    let tables = usize::from(u16::from_be_bytes([A_FONT[4], A_FONT[5]]));
+    let dir_len = 12 + tables * 16;
+    let head = 12 + names.len() * 4;
+    let shared = head + names.len() * dir_len; // where Inter's bytes go
+    let mut names_at = shared + A_FONT.len();
+    names_at += names_at.wrapping_neg() & 3;
+    let name_table = |family: &str| {
+        let utf16: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let mut t = vec![0, 0, 0, 1, 0, 18, 0, 3, 0, 1, 0x04, 0x09, 0, 1];
+        t.extend((utf16.len() as u16).to_be_bytes());
+        t.extend([0, 0]);
+        t.extend(utf16);
+        t.resize(t.len() + (t.len().wrapping_neg() & 3), 0);
+        t
+    };
+    let name_tables: Vec<Vec<u8>> = names.iter().map(|n| name_table(n)).collect();
+    let mut out = b"ttcf".to_vec();
+    out.extend(0x0001_0000u32.to_be_bytes());
+    out.extend((names.len() as u32).to_be_bytes());
+    for i in 0..names.len() {
+        out.extend(((head + i * dir_len) as u32).to_be_bytes());
+    }
+    let mut at = names_at;
+    for table in &name_tables {
+        let mut dir = A_FONT[..dir_len].to_vec();
+        for t in 0..tables {
+            let rec = 12 + t * 16;
+            if &dir[rec..rec + 4] == b"name" {
+                dir[rec + 8..rec + 12].copy_from_slice(&(at as u32).to_be_bytes());
+                dir[rec + 12..rec + 16].copy_from_slice(&(table.len() as u32).to_be_bytes());
+            } else {
+                let offset = be32(&dir, rec + 8) as usize + shared;
+                dir[rec + 8..rec + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+            }
+        }
+        out.extend(dir);
+        at += table.len();
+    }
+    out.extend(A_FONT);
+    out.resize(names_at, 0);
+    for table in &name_tables {
+        out.extend(table);
+    }
+    out
+}
+
+/// #3358: the face of a collection is found by the family its name table gives, whatever its
+/// place; no match, a font of one face, or bytes that are not a font mean no choice (the first
+/// face, as before).
+#[test]
+fn a_cjk_face_is_found_by_its_name_not_its_place() {
+    let jp_first = named_collection(&["Noto Sans CJK JP", "Noto Sans CJK KR", "Noto Sans CJK SC", "Noto Sans CJK TC", "Noto Sans CJK HK"]);
+    for (region, at) in [(Cjk::Japanese, 0), (Cjk::Korean, 1), (Cjk::SimplifiedChinese, 2), (Cjk::TraditionalChinese, 3), (Cjk::HongKong, 4)] {
+        assert_eq!(super::cjk_face_index(&jp_first, region.tag()), Some(at), "{region:?}");
+    }
+    // Another order, and a family that is not Noto's.
+    let other = named_collection(&["Source Han Sans SC", "Source Han Sans JP", "Some Sans"]);
+    assert_eq!(super::cjk_face_index(&other, "JP"), Some(1));
+    assert_eq!(super::cjk_face_index(&other, "SC"), Some(0));
+    assert_eq!(super::cjk_face_index(&other, "KR"), None);
+    // The letters must be a word of the name: "SCRIPT" is not "SC".
+    assert_eq!(super::cjk_face_index(&named_collection(&["Sans SCRIPT"]), "SC"), None);
+    // One face, junk, cut off, empty.
+    assert_eq!(super::cjk_face_index(A_FONT, "SC"), None);
+    assert_eq!(super::cjk_face_index(b"ttcf\0\x01\0\0\xff\xff\xff\xff", "SC"), None);
+    assert_eq!(super::cjk_face_index(&jp_first[..jp_first.len() / 2], "SC"), None);
+    assert_eq!(super::cjk_face_index(&[], "SC"), None);
+}
+
+/// #3358: with the interface in Chinese, the Chinese face of the collection is put in front of the
+/// fallbacks, sharing the collection's bytes (read once), and the first face stays for the rest;
+/// out of Chinese it is gone again. A system with no collection, or none with that region, is left
+/// as it was.
+#[test]
+fn the_chinese_face_of_a_collection_goes_in_front_of_the_fallbacks() {
+    let dir = FontsDir::new("chinese-face");
+    dir.put("NotoSansCJK-Regular.ttc", &named_collection(&["Noto Sans CJK JP", "Noto Sans CJK KR", "Noto Sans CJK SC"]));
+    let system = SystemFont::none().with_fallbacks_from(&dir.dirs(), &[&["NotoSansCJK-Regular.ttc"]]);
+    let mut fonts = font_definitions_with(&system);
+    let before = fonts.clone();
+    let face = super::cjk_face(&fonts, Cjk::SimplifiedChinese).expect("the SC face");
+    assert_eq!(face.index, 2);
+    let fallback = &fonts.font_data["SystemFallback0"];
+    assert_eq!(fallback.index, 0, "the fallback itself is as it was");
+    assert!(std::sync::Arc::ptr_eq(&face.font, &fallback.font), "the bytes are shared, not read again");
+    assert!(super::prefer_cjk(&mut fonts, Some((Cjk::SimplifiedChinese, &face))));
+    for (family, faces) in &fonts.families {
+        let chinese = faces.iter().position(|n| n == "SystemCjkSC").expect("the Chinese face");
+        assert_eq!(faces.get(chinese + 1).map(String::as_str), Some("SystemFallback0"), "{family:?}");
+    }
+    draws(fonts.clone());
+    // Another region replaces it, not joins it.
+    let korean = super::cjk_face(&fonts, Cjk::Korean).unwrap();
+    assert!(super::prefer_cjk(&mut fonts, Some((Cjk::Korean, &korean))));
+    assert!(fonts.families.values().all(|f| f.iter().filter(|n| n.starts_with(super::CJK_FACE)).count() == 1));
+    assert!(super::prefer_cjk(&mut fonts, None));
+    assert_eq!(fonts.families, before.families);
+    assert_eq!(fonts.font_data.keys().collect::<Vec<_>>(), before.font_data.keys().collect::<Vec<_>>());
+    // No Traditional (Hong Kong) face in this collection: nothing to put in.
+    assert!(super::cjk_face(&before, Cjk::HongKong).is_none());
+    // A font of one face: nothing to choose.
+    let dir = FontsDir::new("chinese-single");
+    dir.put("wanted.ttf", A_FONT);
+    let single = font_definitions_with(&SystemFont::none().with_fallbacks_from(&dir.dirs(), &[&["wanted.ttf"]]));
+    assert!(super::cjk_face(&single, Cjk::SimplifiedChinese).is_none());
+}
+
+/// #3358: the region comes from the interface language when that is Chinese or Japanese, else from
+/// the system's locale; any other language leaves the fonts as they were.
+#[test]
+fn the_region_follows_the_language_then_the_locale() {
+    use mailcraft_i18n::Lang;
+    for (locale, region) in [
+        ("zh_CN.UTF-8", Cjk::SimplifiedChinese),
+        ("zh", Cjk::SimplifiedChinese),
+        ("zh-Hans-SG", Cjk::SimplifiedChinese),
+        ("zh_TW", Cjk::TraditionalChinese),
+        ("zh-Hant", Cjk::TraditionalChinese),
+        ("zh_HK.UTF-8", Cjk::HongKong),
+        ("zh-Hant-HK", Cjk::HongKong),
+        ("ja_JP", Cjk::Japanese),
+        ("ko-KR", Cjk::Korean),
+    ] {
+        assert_eq!(Cjk::from_locale(locale), Some(region), "{locale}");
+    }
+    for locale in ["", "en_US", "fr_FR.UTF-8", "zhx", "C"] {
+        assert_eq!(Cjk::from_locale(locale), None, "{locale}");
+    }
+    assert_eq!(Cjk::wanted(Lang::ChineseSimplified, Some("zh_TW")), Some(Cjk::SimplifiedChinese));
+    assert_eq!(Cjk::wanted(Lang::Japanese, Some("zh_TW")), Some(Cjk::Japanese));
+    assert_eq!(Cjk::wanted(Lang::English, Some("zh_TW")), Some(Cjk::TraditionalChinese));
+    assert_eq!(Cjk::wanted(Lang::English, Some("en_GB")), None);
+    assert_eq!(Cjk::wanted(Lang::French, None), None);
+}
+
+/// #3358: a static font is drawn as it is; a variable one with a weight axis, where this system
+/// has one, at the regular weight.
+#[test]
+fn a_variable_font_is_drawn_at_the_regular_weight() {
+    let tweak = |data: egui::FontData| data.tweak.coords;
+    assert_eq!(tweak(super::regular_weight(egui::FontData::from_static(A_FONT))), egui::epaint::text::VariationCoords::default());
+    // (Windows keeps its faces in one folder, which `font_dirs` doesn't name.)
+    #[cfg(not(windows))]
+    {
+        let found = super::find_font_files(&super::font_dirs(), &[&["Cantarell-VF.otf", "42dotSans[wght].ttf", "NotoSansCJK-VF.ttc"]]);
+        for path in found.values() {
+            let Some(bytes) = super::read_font(path, super::FALLBACK_FONT_CAP) else { continue };
+            let data = egui::FontData::from_owned(bytes);
+            let Some(axis) = data.variation_axes().into_iter().find(|a| a.tag.to_be_bytes() == *b"wght") else { continue };
+            let want = egui::epaint::text::VariationCoords::new([(b"wght", 400.0_f32.clamp(axis.range.min, axis.range.max))]);
+            assert_eq!(tweak(super::regular_weight(data)), want, "{path:?}");
+        }
+    }
 }

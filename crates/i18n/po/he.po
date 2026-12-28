@@ -23177,6 +23177,12 @@ msgstr "השרת לא שלח את ההודעות. יש לנסות שוב בעו�
 #. what a command says
 #: crates/engine/src/cmd/contacts_remote.rs
 #, fuzzy
+msgid "The server didn't take the change to {name}{why}: it is as the server has it again, and what was kept only on this computer still is."
+msgstr "השרת לא קיבל את השינוי עבור {name}{why}: המצב חזר כפי שהוא בשרת, ומה שנשמר רק במחשב הזה עדיין שמור בו."
+
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
 msgid "The server didn't take the change to {name}{why}: it is as the server has it again."
 msgstr "השרת לא קיבל את השינוי עבור {name}{why}: המצב חזר כפי שהוא בשרת."
 

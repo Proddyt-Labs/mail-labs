@@ -25,12 +25,18 @@ pub(super) struct WentUp<'a> {
     pub(super) drafts: &'a [DraftDone],
     pub(super) cleared: &'a [ClearCopies],
     pub(super) sent: &'a [SendDone],
+    /// What is said of the folders is kept for the end of the run too, as what else was refused is.
+    pub(super) folders_at_end: bool,
 }
 
 /// Take in what became of what went up from `account`. What the server refused is added to
 /// `errors`, and kept for the status at the end of the run. How many messages were sent.
 pub(super) fn take_in(s: &mut Session, account: Id, up: &WentUp, taken: &mut Taken, errors: &mut Vec<String>) -> usize {
-    errors.extend(graph_mail::changes_done(&mut s.mailbox, account, up.changes, s.interface_language, taken));
+    let folders = graph_mail::changes_done(&mut s.mailbox, account, up.changes, s.interface_language, taken);
+    if up.folders_at_end {
+        s.graph_said.entry(account).or_default().extend(folders.iter().cloned());
+    }
+    errors.extend(folders);
     // The changes of messages (R3.3): a refusal is said once per kind of change and reason, and
     // the status says it at the end of the run.
     let mut refusals = Refusals::default();

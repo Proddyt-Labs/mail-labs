@@ -165,6 +165,74 @@ fn a_folder_made_before_whose_answer_was_lost_is_found_not_made_twice() {
     assert_eq!(server.state().folders.iter().filter(|f| f.name.eq_ignore_ascii_case("receipts")).count(), 1);
 }
 
+/// #3382: a folder another change of the run names is one MailCraft knows, never the new one of its
+/// name. The new one is made once that change has gone up, in the same run, and so is what goes in it.
+#[test]
+fn a_new_folder_is_never_taken_for_one_that_goes_away_in_the_same_run() {
+    for (what, in_deleted) in [("deleted", false), ("deleted", true), ("moved", false), ("renamed", false)] {
+        let server = StandIn::start().unwrap();
+        let (deleted, parent, old, kickoff) = {
+            let mut state = server.state();
+            let deleted = state.well_known("deleteditems");
+            let parent = if in_deleted { deleted.clone() } else { state.well_known("inbox") };
+            let old = state.add_folder("Clients", Some(&parent));
+            let kickoff = state.mailbox.add(&parent, "Kickoff", 1_790_000_000);
+            (deleted, parent, old, kickoff)
+        };
+        let away = match what {
+            "deleted" => FolderChange::Delete { id: old.clone(), shown: Default::default() },
+            "moved" => FolderChange::Move { folder: 39, id: old.clone(), name: "Clients".into(), parent: deleted.clone() },
+            _ => FolderChange::Rename { folder: 39, id: old.clone(), name: "Customers".into() },
+        };
+        let request = GraphMailRequest {
+            changes: vec![
+                FolderChange::Create { folder: 40, name: "clients".into(), parent: parent.clone(), parent_folder: None },
+                FolderChange::Create { folder: 41, name: "2027".into(), parent: String::new(), parent_folder: Some(40) },
+                away,
+            ],
+            messages: vec![mailcraft_model::sync::MessageChange::Move { message: 1, id: kickoff.clone(), to: String::new(), to_folder: Some(40) }],
+            ..request(Vec::new())
+        };
+        let result = sync_folders_with(&server.url(), TOKEN, &request, Arc::new(Gate::new()), QUICK);
+        assert!(result.errors.is_empty(), "{what}: {:?}", result.errors);
+        let made: HashMap<u64, GraphFolder> = result
+            .changes
+            .iter()
+            .filter_map(|done| match (&done.change, &done.outcome) {
+                (FolderChange::Create { folder, .. }, ChangeOutcome::Done { folder: there }) => Some((*folder, there.clone())),
+                _ => None,
+            })
+            .collect();
+        // (Read before anything is asserted: no lock is held by a test that fails.)
+        let (folders, filed) = {
+            let state = server.state();
+            (state.folders.clone(), state.mailbox.messages[&kickoff].folder.clone())
+        };
+        let new = made.get(&40).unwrap_or_else(|| panic!("{what}: not made: {:?}", result.changes));
+        assert_ne!(new.id, old, "{what}: another folder than the old one");
+        assert_eq!(folders.iter().find(|f| f.id == new.id).map(|f| f.parent.as_str()), Some(parent.as_str()), "{what}");
+        assert_eq!(made.get(&41).map(|f| f.parent.as_str()), Some(new.id.as_str()), "{what}: the folder made in it");
+        assert_eq!(filed, new.id, "{what}: its mail");
+    }
+}
+
+/// #3382: while the old folder is still there (its deletion was turned down), the new one waits for
+/// the next run rather than being tied to it.
+#[test]
+fn a_new_folder_waits_while_the_old_one_of_its_name_stays() {
+    let server = StandIn::start().unwrap();
+    let old = server.state().add_folder("Clients", None);
+    // Mail the owner never saw: the folder isn't deleted (AU3-H7).
+    server.state().mailbox.add(&old, "Late", 1_790_000_000);
+    let changes = vec![
+        FolderChange::Create { folder: 40, name: "Clients".into(), parent: String::new(), parent_folder: None },
+        FolderChange::Delete { id: old.clone(), shown: Default::default() },
+    ];
+    let result = run(&server, changes);
+    assert!(matches!(result.changes.as_slice(), [FolderChangeDone { outcome: ChangeOutcome::NotShown { items: 1 }, .. }]), "{:?}", result.changes);
+    assert!(result.errors.is_empty() && server.state().folders.iter().any(|f| f.id == old));
+}
+
 #[test]
 fn a_folder_found_after_a_conflict_is_the_one_of_that_name() {
     // (#454) A folder named with nothing that shows is listed as "Folder": one made here as

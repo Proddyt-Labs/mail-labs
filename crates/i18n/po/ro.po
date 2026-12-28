@@ -23212,6 +23212,12 @@ msgstr "Serverul nu a trimis mesajele. Încercați din nou peste câteva minute.
 #. what a command says
 #: crates/engine/src/cmd/contacts_remote.rs
 #, fuzzy
+msgid "The server didn't take the change to {name}{why}: it is as the server has it again, and what was kept only on this computer still is."
+msgstr "Serverul nu a acceptat modificarea pentru {name}{why}: este din nou cum îl are serverul, iar ce era păstrat doar pe acest computer este în continuare aici."
+
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
 msgid "The server didn't take the change to {name}{why}: it is as the server has it again."
 msgstr "Serverul nu a acceptat modificarea pentru {name}{why}: este din nou cum îl are serverul."
 

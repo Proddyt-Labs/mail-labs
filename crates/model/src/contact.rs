@@ -235,6 +235,10 @@ pub struct Contact {
     /// comes back if the server won't. 0 for none. This computer's only: never sent or shown.
     #[serde(skip_serializing_if = "is_no_folder")]
     pub moved_from: Id,
+    /// Which of its entries its server would have a place for and doesn't have yet (#3113). This
+    /// computer's only: never sent or shown.
+    #[serde(skip_serializing_if = "crate::contact_sync::Waiting::is_empty")]
+    pub waiting: crate::contact_sync::Waiting,
     /// Made here, and an Exchange server said it made it (Unix seconds), but no list of its folder
     /// has shown it yet; 0 once one has, and for any other. One that a later whole list doesn't
     /// have was not deleted there: it is kept here ([`crate::remote::ContactsDownload::read_at`]).

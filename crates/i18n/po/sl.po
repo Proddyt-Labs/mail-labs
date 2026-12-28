@@ -23258,6 +23258,12 @@ msgstr "Strežnik ni poslal sporočil. Čez nekaj minut poskusite znova."
 #. what a command says
 #: crates/engine/src/cmd/contacts_remote.rs
 #, fuzzy
+msgid "The server didn't take the change to {name}{why}: it is as the server has it again, and what was kept only on this computer still is."
+msgstr "Strežnik ni sprejel spremembe za {name}{why}: spet je tako, kot ga ima strežnik, kar je bilo shranjeno samo v tem računalniku, pa je še vedno tu."
+
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
 msgid "The server didn't take the change to {name}{why}: it is as the server has it again."
 msgstr "Strežnik ni sprejel spremembe za {name}{why}: spet je tako, kot ga ima strežnik."
 

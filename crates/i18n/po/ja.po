@@ -23138,6 +23138,12 @@ msgstr "サーバーがメッセージを送信しませんでした。数分後
 #. what a command says
 #: crates/engine/src/cmd/contacts_remote.rs
 #, fuzzy
+msgid "The server didn't take the change to {name}{why}: it is as the server has it again, and what was kept only on this computer still is."
+msgstr "サーバーが {name}への変更を受け付けませんでした{why}。サーバー上の内容に戻っています。このコンピューターにのみ保存されていたものは、そのまま残っています。"
+
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
 msgid "The server didn't take the change to {name}{why}: it is as the server has it again."
 msgstr "サーバーが {name}への変更を受け付けませんでした{why}。サーバー上の内容に戻っています。"
 

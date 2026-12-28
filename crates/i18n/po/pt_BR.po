@@ -23176,6 +23176,12 @@ msgstr "O servidor não enviou as mensagens. Tente de novo em alguns minutos."
 #. what a command says
 #: crates/engine/src/cmd/contacts_remote.rs
 #, fuzzy
+msgid "The server didn't take the change to {name}{why}: it is as the server has it again, and what was kept only on this computer still is."
+msgstr "O servidor não aceitou a alteração de {name}{why}: ficou como o servidor tem de novo, e o que estava guardado só neste computador continua aqui."
+
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
 msgid "The server didn't take the change to {name}{why}: it is as the server has it again."
 msgstr "O servidor não aceitou a alteração de {name}{why}: ficou como o servidor tem de novo."
 

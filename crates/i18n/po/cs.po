@@ -23214,6 +23214,12 @@ msgstr "Server zprávy neodeslal. Zkuste to za několik minut znovu."
 #. what a command says
 #: crates/engine/src/cmd/contacts_remote.rs
 #, fuzzy
+msgid "The server didn't take the change to {name}{why}: it is as the server has it again, and what was kept only on this computer still is."
+msgstr "Server nepřijal změnu kontaktu {name}{why}: je opět takový, jak jej má server, a co bylo uloženo jen v tomto počítači, v něm zůstává."
+
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
 msgid "The server didn't take the change to {name}{why}: it is as the server has it again."
 msgstr "Server nepřijal změnu kontaktu {name}{why}: je opět takový, jak jej má server."
 

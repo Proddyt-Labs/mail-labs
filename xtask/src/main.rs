@@ -437,3 +437,6 @@ mod tests;
 
 #[cfg(test)]
 mod forks_tests;
+
+#[cfg(test)]
+mod windows_msi_tests;

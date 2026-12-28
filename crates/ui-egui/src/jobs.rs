@@ -160,6 +160,8 @@ impl MailApp {
         self.session.driver.round.push_only_next.clear();
         self.session.driver.round.light_next.clear();
         self.token_retried.clear();
+        // (Its account ids are other accounts in the mailbox that comes.)
+        self.ews_carried.clear();
         self.shared_checking.clear();
         self.session.sync_progress = Default::default();
         self.session.sync_status.clear();

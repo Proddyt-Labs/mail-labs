@@ -23125,6 +23125,12 @@ msgstr "服务器未发送邮件。请几分钟后重试。"
 #. what a command says
 #: crates/engine/src/cmd/contacts_remote.rs
 #, fuzzy
+msgid "The server didn't take the change to {name}{why}: it is as the server has it again, and what was kept only on this computer still is."
+msgstr "服务器未接受对 {name}{why} 的更改：它已恢复为服务器上的样子，仅保存在此计算机上的内容仍然保留。"
+
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
 msgid "The server didn't take the change to {name}{why}: it is as the server has it again."
 msgstr "服务器未接受对 {name}{why} 的更改：它已恢复为服务器上的样子。"
 

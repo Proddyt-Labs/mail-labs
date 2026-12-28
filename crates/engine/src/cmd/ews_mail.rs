@@ -608,6 +608,9 @@ fn take_in(s: &mut Session, result: EwsMailResult) -> CmdResult {
         drafts: &result.drafts,
         cleared: &result.cleared,
         sent: &result.sent,
+        // (Said at the run's end too, as what else was refused is: the status line would say "Up to
+        // date" over a folder that came back, #3303.)
+        folders_at_end: true,
     };
     let sent = went_up::take_in(s, account, &up, &mut taken, &mut errors);
     // The draft of a message told of as sent in this same answer, and taken away since: its

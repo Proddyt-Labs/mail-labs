@@ -23180,6 +23180,12 @@ msgstr "Sunucu iletileri göndermedi. Birkaç dakika sonra yeniden deneyin."
 #. what a command says
 #: crates/engine/src/cmd/contacts_remote.rs
 #, fuzzy
+msgid "The server didn't take the change to {name}{why}: it is as the server has it again, and what was kept only on this computer still is."
+msgstr "Sunucu {name} üzerindeki değişikliği kabul etmedi{why}: kişi yeniden sunucudaki hâline döndü; yalnızca bu bilgisayarda tutulanlar yerinde duruyor."
+
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
 msgid "The server didn't take the change to {name}{why}: it is as the server has it again."
 msgstr "Sunucu {name} üzerindeki değişikliği kabul etmedi{why}: kişi yeniden sunucudaki hâline döndü."
 

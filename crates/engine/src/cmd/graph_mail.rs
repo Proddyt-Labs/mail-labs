@@ -72,11 +72,14 @@ pub fn graph_mail_request(s: &Session, account: Id) -> Result<GraphMailRequest, 
     // with its own ids (#70: the host asks `/users/{address}/…`, never `/me`): its drafts in its
     // own Drafts, what is sent from it through its own address, the copy in its Sent Items.
     let (drafts, sends) = (super::graph_drafts::draft_changes(s, account, MAX_DRAFTS).0, super::graph_send::sends(s, account));
+    let changes = folder_changes(&s.mailbox, account, MAX_FOLDER_CHANGES).0;
+    let makes = changes.iter().any(|c| matches!(c, FolderChange::Create { .. }));
     Ok(GraphMailRequest {
         account,
         email: a.email.clone(),
         shared,
-        changes: folder_changes(&s.mailbox, account, MAX_FOLDER_CHANGES).0,
+        changes,
+        folders: if makes { known_there(&s.mailbox, account) } else { Vec::new() },
         links: links(&s.mailbox, account),
         background: false,
         messages: graph_up::message_changes(s, account, MAX_MESSAGE_CHANGES).0,
@@ -215,6 +218,12 @@ fn links(mb: &Mailbox, account: Id) -> Vec<GraphLink> {
         .collect()
 }
 
+/// The server ids of `account`'s folders here, and of those whose deletion waits.
+fn known_there(mb: &Mailbox, account: Id) -> Vec<String> {
+    let here = mb.folders.iter().filter(|f| f.account == account).filter_map(|f| f.server.as_ref()).map(|s| s.id.clone());
+    here.chain(Going::of(mb, account).ids).collect()
+}
+
 /// How many changes made in `account` its server hasn't heard of yet ([`super::account::unpushed`]
 /// for an account kept in step through Graph).
 pub fn unpushed(s: &Session, account: Id) -> usize {
@@ -239,11 +248,13 @@ fn moved_here(mb: &Mailbox, folder: &Folder) -> bool {
 }
 
 /// The folder changes made in `account` that its server hasn't heard of, parents before what lies
-/// in them: at most `limit` spelled out, and how many there are.
+/// in them: at most `limit` spelled out, and how many there are. When there are more, half of them
+/// at most are folders to make, as long as others wait: a deletion may free the name they wait for
+/// (#3382).
 pub(super) fn folder_changes(mb: &Mailbox, account: Id, limit: usize) -> (Vec<FolderChange>, usize) {
     let (mut changes, mut count) = (Vec::new(), 0usize);
     let mut note = |change: &dyn Fn() -> FolderChange| {
-        if changes.len() < limit {
+        if limit > 0 {
             changes.push(change());
         }
         count += 1;
@@ -294,6 +305,17 @@ pub(super) fn folder_changes(mb: &Mailbox, account: Id, limit: usize) -> (Vec<Fo
             // Changes of messages: sent with the message changes (R3.3.2).
             Queued::CopyMessage { .. } | Queued::DeleteMessage { .. } | Queued::PlaceMessage { .. } => {}
         }
+    }
+    if changes.len() > limit {
+        let makes = |c: &FolderChange| matches!(c, FolderChange::Create { .. });
+        let others = changes.iter().filter(|c| !makes(c)).count();
+        let mut room = limit.saturating_sub(others).max(limit / 2);
+        changes.retain(|c| {
+            let goes = !makes(c) || room > 0;
+            room = room.saturating_sub(usize::from(makes(c)));
+            goes
+        });
+        changes.truncate(limit);
     }
     (changes, count)
 }
@@ -485,6 +507,7 @@ fn apply_graph_news(s: &mut Session, result: GraphMailResult) -> CmdResult {
         drafts: &result.drafts,
         cleared: &result.cleared,
         sent: &result.sent,
+        folders_at_end: false,
     };
     let sent = went_up::take_in(s, account, &up, &mut taken, &mut errors);
     if let Some(listing) = &result.listing {
@@ -730,8 +753,10 @@ fn change_done(
             Some(format!("Couldn't delete a folder on the server: {why}"))
         }
         (FolderChange::Create { folder, name, .. }, ChangeOutcome::Done { folder: there }) => {
-            // Made already (an earlier answer that is taken in twice), or one this mailbox has.
-            if !mine(mb, *folder) || mb.folder_by_server(account, &there.id).is_some() {
+            // Made already (an earlier answer that is taken in twice), or one this mailbox has; or
+            // one whose deletion waits, which would take the new one with it (#3382).
+            let going = |q: &Queued| matches!(q, Queued::DeleteFolder { account: a, id, .. } if *a == account && *id == there.id);
+            if !mine(mb, *folder) || mb.folder_by_server(account, &there.id).is_some() || mb.queued.iter().any(going) {
                 return None;
             }
             // Made where it is now: a move made here before it was made waits on nothing (#1960).

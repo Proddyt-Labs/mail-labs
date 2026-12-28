@@ -19,10 +19,10 @@ use crate::{MailApp, Services};
 const URL: &str = "https://exchange.example.org/EWS/Exchange.asmx";
 
 /// Which runs the host was handed (account, whether it only goes up), and the end each answers through.
-type Jobs = Arc<Mutex<Vec<(u64, bool)>>>;
-type Pipes = Arc<Mutex<HashMap<u64, mpsc::Sender<EwsMailResult>>>>;
+pub(crate) type Jobs = Arc<Mutex<Vec<(u64, bool)>>>;
+pub(crate) type Pipes = Arc<Mutex<HashMap<u64, mpsc::Sender<EwsMailResult>>>>;
 
-fn app() -> (MailApp, Jobs, Pipes) {
+pub(crate) fn app() -> (MailApp, Jobs, Pipes) {
     let mut a = MailApp::new(Session::empty(), Services::default());
     a.autosave = false;
     let (jobs, pipes): (Jobs, Pipes) = Default::default();
@@ -36,12 +36,12 @@ fn app() -> (MailApp, Jobs, Pipes) {
     (a, jobs, pipes)
 }
 
-fn piece(account: u64, email: &str) -> EwsMailResult {
+pub(crate) fn piece(account: u64, email: &str) -> EwsMailResult {
     EwsMailResult { account, email: email.into(), url: URL.into(), partial: true, ..Default::default() }
 }
 
 /// An Exchange server account whose folders and one message in its Inbox are the server's.
-fn account(a: &mut MailApp, email: &str, message: &str) -> u64 {
+pub(crate) fn account(a: &mut MailApp, email: &str, message: &str) -> u64 {
     let added = a.execute("account.add", json!({"email": email, "kind": "exchange", "ews": {"url": URL}})).unwrap();
     let id = added["id"].as_u64().unwrap();
     let folder = |id: &str, name: &str, kind| GraphFolder { id: id.into(), name: name.into(), kind, ..Default::default() };
@@ -228,7 +228,7 @@ fn the_accounts_of_a_round_are_read_together_three_at_most() {
 }
 
 /// Two accounts of a round, the second read beside the first.
-fn two_together() -> (MailApp, Jobs, Pipes, u64, u64) {
+pub(crate) fn two_together() -> (MailApp, Jobs, Pipes, u64, u64) {
     let (mut a, jobs, pipes) = app();
     let first = account(&mut a, "ada@example.org", "M1");
     let second = account(&mut a, "bo@example.org", "M2");
