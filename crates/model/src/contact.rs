@@ -235,6 +235,20 @@ pub struct Contact {
     /// comes back if the server won't. 0 for none. This computer's only: never sent or shown.
     #[serde(skip_serializing_if = "is_no_folder")]
     pub moved_from: Id,
+    /// Made here, and an Exchange server said it made it (Unix seconds), but no list of its folder
+    /// has shown it yet; 0 once one has, and for any other. One that a later whole list doesn't
+    /// have was not deleted there: it is kept here ([`crate::remote::ContactsDownload::read_at`]).
+    #[serde(skip_serializing_if = "is_no_time")]
+    pub unlisted: mailcraft_time::Timestamp,
+}
+
+fn is_no_time(at: &mailcraft_time::Timestamp) -> bool {
+    *at == 0
+}
+
+/// The name that a first, a middle and a last name make; empty when none says anything.
+pub fn full_name(first: &str, middle: &str, last: &str) -> String {
+    [first.trim(), middle.trim(), last.trim()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 fn is_no_folder(id: &Id) -> bool {
@@ -250,7 +264,7 @@ impl Contact {
         if !self.display_name.trim().is_empty() {
             return self.display_name.trim().to_string();
         }
-        let full = [self.first.trim(), self.middle.trim(), self.last.trim()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+        let full = full_name(&self.first, &self.middle, &self.last);
         if !full.is_empty() {
             return full;
         }

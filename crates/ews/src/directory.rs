@@ -1485,6 +1485,22 @@ pub fn create_contact(folder: &str, mailbox: &str, contact: &RemoteContact) -> E
     operation.child(folder).child(Element::new("m:Items").child(contact_item(contact)))
 }
 
+/// `item` with a `name` of `value`, when that says anything: what a contact hasn't is left out of
+/// it, never written empty (the reference says these elements can't be).
+fn with(item: Element, name: &str, value: &str) -> Element {
+    if value.trim().is_empty() { item } else { item.child(Element::new(name).text(value)) }
+}
+
+/// The full name a server keeps of a contact ([MS-OXOCNTC] 2.2.1.1.8, `DisplayName` here): the one
+/// it has, else what its first, middle and last names make. The client works it out: one with
+/// name parts alone, as the contact form makes them, had none there (#2747).
+fn full_name(contact: &RemoteContact) -> String {
+    match contact.display_name.trim() {
+        "" => mailcraft_model::full_name(&contact.first, &contact.middle, &contact.last),
+        name => name.to_owned(),
+    }
+}
+
 /// The `t:Contact` element of a contact, whole: what the server has places for, in the order the
 /// schema has them. Entries beyond its places are left out here and kept on this computer
 /// ([`crate::contact_sync::ews_places`]).
@@ -1505,53 +1521,45 @@ pub fn contact_item(contact: &RemoteContact) -> Element {
     }
     // The contact's own fields in the order the schema has them: the names, the ways to reach
     // them, birthday and web page, then the rest of the labels.
-    item = item
-        .child(Element::new("t:DisplayName").text(&line(&contact.display_name, MAX_LINE)))
-        .child(Element::new("t:GivenName").text(&line(&contact.first, MAX_LINE)))
-        .child(Element::new("t:MiddleName").text(&line(&contact.middle, MAX_LINE)))
-        .child(Element::new("t:Nickname").text(&line(&contact.nickname, MAX_LINE)))
-        .child(Element::new("t:CompanyName").text(&line(&contact.company, MAX_LINE)));
-    if !places.emails.is_empty() {
-        item = item.child(places.emails.iter().fold(Element::new("t:EmailAddresses"), |list, (at, key)| match contact.emails.get(*at) {
-            Some(email) => list.child(Element::new("t:Entry").attr("Key", key).text(&line(&email.value, MAX_LINE))),
-            None => list,
-        }));
-    }
-    if !places.addresses.is_empty() {
-        item = item.child(places.addresses.iter().fold(Element::new("t:PhysicalAddresses"), |list, (at, key)| match contact.addresses.get(*at) {
-            Some(address) => list.child(address_entry(key, address)),
-            None => list,
-        }));
-    }
-    if !places.phones.is_empty() {
-        item = item.child(places.phones.iter().fold(Element::new("t:PhoneNumbers"), |list, (at, key)| match contact.phones.get(*at) {
-            Some(phone) => list.child(Element::new("t:Entry").attr("Key", key).text(&line(&phone.value, MAX_LINE))),
-            None => list,
-        }));
+    item = with(item, "t:DisplayName", &line(&full_name(contact), MAX_LINE));
+    item = with(item, "t:GivenName", &line(&contact.first, MAX_LINE));
+    item = with(item, "t:MiddleName", &line(&contact.middle, MAX_LINE));
+    item = with(item, "t:Nickname", &line(&contact.nickname, MAX_LINE));
+    item = with(item, "t:CompanyName", &line(&contact.company, MAX_LINE));
+    let entries = |list: &[mailcraft_model::Labeled], places: &[(usize, &'static str)]| {
+        let filled = places.iter().filter_map(|(at, key)| Some((*key, line(&list.get(*at)?.value, MAX_LINE)))).filter(|(_, value)| !value.is_empty());
+        filled.map(|(key, value)| Element::new("t:Entry").attr("Key", key).text(&value)).collect::<Vec<_>>()
+    };
+    let addresses = places.addresses.iter().filter_map(|(at, key)| Some(address_entry(key, contact.addresses.get(*at)?))).collect();
+    for (name, list) in [
+        ("t:EmailAddresses", entries(&contact.emails, &places.emails)),
+        ("t:PhysicalAddresses", addresses),
+        ("t:PhoneNumbers", entries(&contact.phones, &places.phones)),
+    ] {
+        if !list.is_empty() {
+            item = item.child(list.into_iter().fold(Element::new(name), Element::child));
+        }
     }
     if let Some(day) = contact.birthday {
         item = item.child(Element::new("t:Birthday").text(&format!("{}T00:00:00Z", day.iso())));
     }
     if let Some(site) = places.website.and_then(|at| contact.websites.get(at)) {
-        item = item.child(Element::new("t:BusinessHomePage").text(&line(site, MAX_LINE)));
+        item = with(item, "t:BusinessHomePage", &line(site, MAX_LINE));
     }
-    item = item
-        .child(Element::new("t:Department").text(&line(&contact.department, MAX_LINE)))
-        .child(Element::new("t:JobTitle").text(&line(&contact.title, MAX_LINE)))
-        .child(Element::new("t:Surname").text(&line(&contact.last, MAX_LINE)));
-    item
+    item = with(item, "t:Department", &line(&contact.department, MAX_LINE));
+    item = with(item, "t:JobTitle", &line(&contact.title, MAX_LINE));
+    with(item, "t:Surname", &line(&contact.last, MAX_LINE))
 }
 
 /// One postal address of the dictionary, under its server key.
 fn address_entry(key: &str, address: &PostalAddress) -> Element {
-    Element::new("t:Entry")
-        .attr("Key", key)
-        .child(Element::new("t:Street").text(&text(&address.street, MAX_LINE)))
-        .child(Element::new("t:City").text(&line(&address.city, MAX_LINE)))
-        .child(Element::new("t:State").text(&line(&address.region, MAX_LINE)))
-        // The schema's order in an address entry: the country stands before the postal code.
-        .child(Element::new("t:CountryOrRegion").text(&line(&address.country, MAX_LINE)))
-        .child(Element::new("t:PostalCode").text(&line(&address.postal_code, MAX_LINE)))
+    let mut entry = Element::new("t:Entry").attr("Key", key);
+    entry = with(entry, "t:Street", &text(&address.street, MAX_LINE));
+    entry = with(entry, "t:City", &line(&address.city, MAX_LINE));
+    entry = with(entry, "t:State", &line(&address.region, MAX_LINE));
+    // The schema's order in an address entry: the country stands before the postal code.
+    entry = with(entry, "t:CountryOrRegion", &line(&address.country, MAX_LINE));
+    with(entry, "t:PostalCode", &line(&address.postal_code, MAX_LINE))
 }
 
 /// The keys an Exchange server has for one contact's phone numbers.
@@ -1629,6 +1637,11 @@ pub fn update_contact(
     let places = mailcraft_model::contact_sync::ews_places(&contact.emails, &contact.phones, &contact.addresses, &contact.websites);
     let mut updates = Element::new("t:Updates");
     let mut put = |field: Element| updates = std::mem::take(&mut updates).child(field);
+    let mut fields = fields.clone();
+    // A full name made of the name parts changes with them ([MS-OXOCNTC] 3.1.5.1).
+    if contact.display_name.trim().is_empty() && [ContactField::First, ContactField::Middle, ContactField::Last].iter().any(|f| fields.contains(f)) {
+        fields.insert(ContactField::DisplayName);
+    }
     let named = |field: mailcraft_model::contact_sync::ContactField| fields.contains(&field);
     let mut simple = |field: mailcraft_model::contact_sync::ContactField, uri: &str, name: &str, value: &str| {
         if named(field) {
@@ -1638,7 +1651,7 @@ pub fn update_contact(
             }
         }
     };
-    simple(ContactField::DisplayName, "contacts:DisplayName", "t:DisplayName", &contact.display_name);
+    simple(ContactField::DisplayName, "contacts:DisplayName", "t:DisplayName", &full_name(contact));
     simple(ContactField::First, "contacts:GivenName", "t:GivenName", &contact.first);
     simple(ContactField::Middle, "contacts:MiddleName", "t:MiddleName", &contact.middle);
     simple(ContactField::Last, "contacts:Surname", "t:Surname", &contact.last);

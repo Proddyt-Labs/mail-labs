@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Graphics configuration, applied before wgpu can initialize any driver: the device limits on
-//! every platform, and on Windows the instance's backends and DirectX 12 presentation.
-// The Windows choices are built (and tested) everywhere, but called on Windows alone.
+//! every platform, on Windows the instance's backends and DirectX 12 presentation, and on an Intel Mac the
+//! indirect-call validation.
+// The Windows and macOS choices are built (and tested) everywhere, but called on their system alone.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use eframe::{
     NativeOptions,
     egui_wgpu::WgpuSetup,
-    wgpu::{Backends, DeviceType, Dx12SwapchainKind, Limits},
+    wgpu::{Backends, DeviceType, Dx12SwapchainKind, InstanceFlags, Limits},
 };
 
 /// The limits to ask the device for: the `wanted` ones, lowered to what the `adapter` offers
@@ -48,6 +49,39 @@ pub fn fit_limits_to_adapter(options: &mut NativeOptions) {
             descriptor.required_limits = fit_limits(&descriptor.required_limits, &adapter.limits());
             descriptor
         });
+    }
+}
+
+/// Whether to leave wgpu's validation of indirect calls out of the instance: on a Mac with an Intel
+/// processor (`macos`, `intel`), where Metal's shader compiler gives up on the compute shaders wgpu
+/// makes for it on older graphics chips (#1485).
+///
+/// That validation (`InstanceFlags::VALIDATION_INDIRECT_CALL`) checks, for a draw or dispatch whose
+/// arguments the GPU reads from a buffer (`draw_indirect`, `dispatch_workgroups_indirect` and
+/// their kin), that the arguments are in range, by running a small compute shader of wgpu's over
+/// them; without it, out-of-range arguments are undefined behaviour. wgpu compiles these shaders
+/// while it makes the device. On a Mac mini of 2014 (macOS 12) the compile aborts, the device is
+/// lost ("indirect-validation error: ComputePipeline(Internal) ... Parent device is lost"), and
+/// eframe ends before any window opens.
+///
+/// Leaving it out costs nothing here: neither MailCraft nor egui (egui-wgpu, eframe) makes an
+/// indirect draw or dispatch, so there is nothing for it to validate. Set
+/// `WGPU_VALIDATION_INDIRECT_CALL=1` to turn it back on ([`configure_indirect_validation`]).
+pub const fn skips_indirect_validation(macos: bool, intel: bool) -> bool {
+    macos && intel
+}
+
+/// With `skip` ([`skips_indirect_validation`]), takes `VALIDATION_INDIRECT_CALL` out of the flags
+/// of the wgpu instance eframe creates, then reads wgpu's environment variables again, so that
+/// `WGPU_VALIDATION_INDIRECT_CALL` set to anything but `0` puts it back. The other flags stay.
+pub fn configure_indirect_validation(options: &mut NativeOptions, skip: bool) {
+    if !skip {
+        return;
+    }
+    if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+        let flags = &mut create.instance_descriptor.flags;
+        flags.remove(InstanceFlags::VALIDATION_INDIRECT_CALL);
+        *flags = flags.with_env();
     }
 }
 

@@ -23313,6 +23313,12 @@ msgstr "Serverul sau organizația nu a oferit calendarele sau contactele. Între
 msgid "The server or the organisation wouldn't give its settings. Ask your administrator for the server's address and type it in Server settings."
 msgstr "Serverul sau organizația nu a vrut să-și dea setările. Cereți administratorului adresa serverului și scrieți-o în Setări server."
 
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
+msgid "The server said it added {name} to {folder}, but doesn't have it: it is kept on this computer."
+msgstr "Serverul a anunțat că a adăugat {name} în {folder}, dar nu îl are: este păstrat pe acest computer."
+
 #. interface
 #: crates/ui-egui/src/address_book.rs
 #, fuzzy

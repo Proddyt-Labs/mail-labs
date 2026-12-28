@@ -23315,6 +23315,12 @@ msgstr "Server nebo organizace své kalendáře či kontakty nevydala. Obraťte 
 msgid "The server or the organisation wouldn't give its settings. Ask your administrator for the server's address and type it in Server settings."
 msgstr "Server nebo organizace odmítly poskytnout nastavení. Požádejte správce o adresu serveru a zadejte ji v Nastavení serveru."
 
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
+msgid "The server said it added {name} to {folder}, but doesn't have it: it is kept on this computer."
+msgstr "Server uvedl, že kontakt {name} přidal do {folder}, ale nemá ho: kontakt zůstává v tomto počítači."
+
 #. interface
 #: crates/ui-egui/src/address_book.rs
 #, fuzzy

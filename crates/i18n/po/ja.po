@@ -23233,6 +23233,12 @@ msgstr "サーバーまたは組織が予定表や連絡先を提供しません
 msgid "The server or the organisation wouldn't give its settings. Ask your administrator for the server's address and type it in Server settings."
 msgstr "サーバーまたは組織が設定を提供しませんでした。管理者にサーバーのアドレスを問い合わせ、サーバー設定に入力してください。"
 
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
+msgid "The server said it added {name} to {folder}, but doesn't have it: it is kept on this computer."
+msgstr "サーバーは {name}を {folder}に追加したと応答しましたが、サーバー上にありません。このコンピューター上に保存されています。"
+
 #. interface
 #: crates/ui-egui/src/address_book.rs
 #, fuzzy

@@ -23220,6 +23220,12 @@ msgstr "服务器或组织不提供其日历或联系人。请联系管理员。
 msgid "The server or the organisation wouldn't give its settings. Ask your administrator for the server's address and type it in Server settings."
 msgstr "服务器或组织未提供其设置。请向管理员询问服务器地址，并在服务器设置中输入。"
 
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
+msgid "The server said it added {name} to {folder}, but doesn't have it: it is kept on this computer."
+msgstr "服务器称已将 {name} 添加到 {folder}，但服务器上没有它：它保留在此计算机上。"
+
 #. interface
 #: crates/ui-egui/src/address_book.rs
 #, fuzzy

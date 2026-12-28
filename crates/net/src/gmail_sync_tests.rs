@@ -72,6 +72,62 @@ fn gmail_labels_are_nested_under_missing_parents() {
     assert_eq!((shops.parent.as_str(), shops.name.as_str(), shops.holds_only), ("Home", "Shops", false));
 }
 
+/// #3250: a grouping folder made to stand in for a view (`hold`, `holds_only`) must not, on a
+/// later run, be read as a folder that follows the view and pull its every message down again.
+/// Two runs: the first lists All Mail as a holder; the second, built from the first's stored
+/// folders, must leave it a holder and still not read it. Removing the `holds_only` filter at
+/// `sync.rs` (where `tied` is built) makes run two read All Mail, and this fails.
+#[test]
+fn a_view_held_only_by_its_grouping_folder_is_not_pulled_down_on_the_next_run() {
+    let mut world = gmail_world();
+    // All Mail (a `\All` view, already in the world with its own message) now has a label under it.
+    world.mailboxes.push(mailbox("[Gmail]/All Mail/2023", "\\HasNoChildren", 82, vec![message(1, "", "Label")]));
+    let imap = Fake::imap(world);
+
+    // Build the next run's folders as the engine would: one per listed folder (its remote, kind and
+    // holds_only), with the UID state of any that was read.
+    let next_folders = |first: &SyncResult| -> Vec<FolderState> {
+        first
+            .listed
+            .iter()
+            .zip(200..)
+            .map(|(row, id)| {
+                let read = first.folders.iter().find(|d| d.remote == row.remote);
+                FolderState {
+                    id,
+                    remote: row.remote.clone(),
+                    kind: row.kind,
+                    holds_only: row.holds_only,
+                    uid_validity: read.map_or(0, |d| d.uid_validity),
+                    uid_seen: read.map_or(0, |d| d.uid_seen),
+                    uid_from: read.map_or(0, |d| d.uid_from),
+                    known_uids: read.map(|d| uids(&d.new)).unwrap_or_default(),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    };
+
+    // Run one: hold() makes a holder for All Mail; the view is not read; the label is.
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    assert!(first.errors.is_empty(), "run 1: {:?}", first.errors);
+    let holder = first.listed.iter().find(|f| f.remote == "[Gmail]/All Mail").unwrap_or_else(|| panic!("All Mail was not held"));
+    assert!(holder.holds_only, "run 1: All Mail is a holder");
+    assert!(!first.folders.iter().any(|f| f.remote == "[Gmail]/All Mail"), "run 1: the view is not read");
+    let label = first.folders.iter().find(|f| f.remote == "[Gmail]/All Mail/2023").unwrap_or_else(|| panic!("the label was not synced"));
+    assert_eq!(uids(&label.new), [1], "run 1: the label's own mail");
+
+    // Run two: its folders carry the holder, with holds_only kept.
+    let folders = next_folders(&first);
+    assert!(folders.iter().any(|f| f.remote == "[Gmail]/All Mail" && f.holds_only), "the holder is carried into run 2");
+    let second = whole(&request(account(Some(&imap), None), folders), Limits::in_pieces(), gmail());
+    assert!(second.errors.is_empty(), "run 2: {:?}", second.errors);
+    assert!(!second.folders.iter().any(|f| f.remote == "[Gmail]/All Mail"), "run 2: the view is still not read, so nothing comes down twice");
+    let holder = second.listed.iter().find(|f| f.remote == "[Gmail]/All Mail").unwrap_or_else(|| panic!("run 2: All Mail stopped being a holder"));
+    assert!(holder.holds_only, "run 2: All Mail is still a holder");
+    assert!(second.listed.iter().any(|f| f.remote == "[Gmail]/All Mail/2023"), "run 2: the label is still there");
+}
+
 #[test]
 fn an_inbox_on_gmail_comes_with_its_categories() {
     let imap = Fake::imap(gmail_world());

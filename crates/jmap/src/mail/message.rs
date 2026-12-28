@@ -155,6 +155,7 @@ pub(super) fn whole(id: &str, mailbox: &str, entry: &Value, marks: Marks, encryp
         // (A JMAP server's keywords are its marks, not categories.)
         categories_cut: false,
         sealed_listing: fields.listed,
+        reply_to: None,
     }
 }
 

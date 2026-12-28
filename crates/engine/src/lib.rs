@@ -93,6 +93,8 @@ mod signed_by_gnupg_tests;
 #[cfg(test)]
 mod signed_whole_tests;
 pub mod spelling;
+#[cfg(test)]
+mod steps_aside_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod store;
 #[cfg(not(target_arch = "wasm32"))]

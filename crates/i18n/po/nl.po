@@ -22680,6 +22680,12 @@ msgstr "De server of de organisatie wilde de agenda's of contactpersonen niet ge
 msgid "The server or the organisation wouldn't give its settings. Ask your administrator for the server's address and type it in Server settings."
 msgstr "De server of de organisatie wilde de instellingen niet geven. Vraag uw beheerder om het adres van de server en typ het bij Serverinstellingen."
 
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
+msgid "The server said it added {name} to {folder}, but doesn't have it: it is kept on this computer."
+msgstr "De server meldde dat {name} aan {folder} is toegevoegd, maar heeft het contact niet: het wordt op deze computer bewaard."
+
 #. interface
 #: crates/ui-egui/src/address_book.rs
 #, fuzzy

@@ -37,6 +37,9 @@ finish-args:
   - --talk-name=org.freedesktop.secrets
   # Desktop alerts (reminders, new mail) go to the notification service of the desktop.
   - --talk-name=org.freedesktop.Notifications
+  # The tray icon (Close to system tray) registers with the desktop's StatusNotifier watcher;
+  # only that one name is reachable, and the icon owns no bus name of its own in the sandbox.
+  - --talk-name=org.kde.StatusNotifierWatcher
   # Optional import and mail credentials for accounts explicitly linked to GNOME.
   - --talk-name=org.gnome.OnlineAccounts
   # Deliberately not granted: network (the optional --control server listens on 127.0.0.1 in

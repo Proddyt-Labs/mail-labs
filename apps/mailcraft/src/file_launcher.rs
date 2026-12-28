@@ -278,7 +278,7 @@ fn typer_output_within(command: &mut Command, deadline: Duration) -> std::io::Re
 
 /// Whether MailCraft runs in a Flatpak sandbox, where `gio open` hands the file to the portal,
 /// which types it again outside, by the computer's own database.
-fn in_flatpak() -> bool {
+pub(crate) fn in_flatpak() -> bool {
     std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists()
 }
 

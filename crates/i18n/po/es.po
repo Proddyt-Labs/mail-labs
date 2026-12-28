@@ -23247,6 +23247,12 @@ msgstr "El servidor o la organización no entregó sus calendarios o contactos. 
 msgid "The server or the organisation wouldn't give its settings. Ask your administrator for the server's address and type it in Server settings."
 msgstr "El servidor o la organización no dio su configuración. Pida a su administrador la dirección del servidor y escríbala en la configuración del servidor."
 
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
+msgid "The server said it added {name} to {folder}, but doesn't have it: it is kept on this computer."
+msgstr "El servidor indicó que había añadido {name} a {folder}, pero no lo tiene: se conserva en este equipo."
+
 #. interface
 #: crates/ui-egui/src/address_book.rs
 #, fuzzy

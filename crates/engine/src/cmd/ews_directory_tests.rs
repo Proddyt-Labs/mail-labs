@@ -660,3 +660,147 @@ fn a_calendar_left_out_at_the_cap_is_not_taken() {
     // The same list with nothing to add is taken whole.
     assert_eq!(apply_ews_directory(&mut s, &a_result(account)).unwrap()["calendarsTaken"], true);
 }
+
+/// An Exchange server account with a new contact, whose create goes up (at [`NOW`]) and is
+/// answered with `remote`: the contact, and what was sent.
+fn made_there(params: Value, remote: &str) -> (Session, Id, Id, RemoteContact) {
+    let mut s = Session::at(mailcraft_model::Mailbox::default(), NOW, 0);
+    let added = s.run("account.add", &json!({"email": ME, "kind": "exchange", "ews": {"url": URL}})).unwrap();
+    let account = added["id"].as_u64().unwrap();
+    listed(&mut s, account, NOW, Vec::new());
+    let id = s.run("people.new", &params).unwrap()["id"].as_u64().unwrap();
+    let sent = answered(&mut s, account, remote);
+    (s, account, id, sent)
+}
+
+/// What waits to go up is answered as made, under the id `remote`: what was sent.
+fn answered(s: &mut Session, account: Id, remote: &str) -> RemoteContact {
+    let op = ews_directory_request(s, account, None, None, Part::Whole, false).unwrap().contact_changes.expect("it waits to go").ops.remove(0);
+    let sent = op.values.clone();
+    let outcome = ContactOutcome { op, result: ContactResult::Done, remote: remote.into(), change_key: "k-1".into(), ..Default::default() };
+    let uploaded = ContactsUploaded { account, email: ME.into(), outcomes: vec![outcome], ..Default::default() };
+    apply_ews_directory(
+        s,
+        &EwsDirectoryResult { account, email: ME.into(), url: URL.into(), contacts_uploaded: Some(uploaded), ..Default::default() },
+    )
+    .unwrap();
+    sent
+}
+
+/// The whole list of the account's main contacts folder, read at `read_at`, is taken in: what is said.
+fn listed(s: &mut Session, account: Id, read_at: i64, contacts: Vec<RemoteContact>) -> Vec<Value> {
+    let list = ContactsDownload { account, email: ME.into(), complete: true, contacts, read_at, delta: "at-1".into(), ..Default::default() };
+    let said = apply_ews_directory(s, &EwsDirectoryResult { account, email: ME.into(), url: URL.into(), contacts: vec![list], ..Default::default() });
+    said.unwrap()["errors"].as_array().unwrap().clone()
+}
+
+/// The server says it made a new contact, and no list of the folder ever has it (#2747): it was
+/// taken for one deleted there, and went from here with nothing said. It is kept on this
+/// computer, and the owner told. A list read before the answer says nothing about it, and has the
+/// folder read again.
+#[test]
+fn a_contact_the_server_said_it_made_and_never_lists_is_kept_here_and_said() {
+    let (mut s, account, id, _) = made_there(json!({"first": "Grace", "last": "Hopper"}), "c-1");
+    assert_eq!(listed(&mut s, account, NOW, Vec::new()), Vec::<Value>::new());
+    assert_eq!(s.mailbox.contact(id).map(|c| c.origin.id.as_str()), Some("c-1"), "that list was read before the answer");
+    s.clock.now = Some(NOW + 60);
+    let next = ews_directory_request(&s, account, None, None, Part::Whole, false).unwrap();
+    assert!(next.contact_states.is_empty(), "the folder is read again, though nothing in it changed: {:?}", next.contact_states);
+
+    let said = listed(&mut s, account, NOW + 60, Vec::new());
+    let kept = s.mailbox.contact(id).expect("the contact is not lost");
+    assert_eq!((kept.folder, kept.origin.id.as_str(), kept.name()), (0, "", "Grace Hopper".to_string()));
+    assert!(said.len() == 1 && said[0].as_str().unwrap().contains("Grace Hopper"), "the owner is told: {said:?}");
+    // And that is that: neither said nor sent again.
+    assert_eq!(listed(&mut s, account, NOW + 120, Vec::new()), Vec::<Value>::new());
+    assert!(ews_directory_request(&s, account, None, None, Part::Whole, false).unwrap().contact_changes.is_none());
+}
+
+/// Once a list had it, a list without it says it was deleted there: it goes from here too.
+#[test]
+fn a_contact_the_server_listed_once_goes_when_it_is_deleted_there() {
+    let (mut s, account, id, sent) = made_there(json!({"first": "Grace", "last": "Hopper"}), "c-1");
+    let theirs = RemoteContact { id: "c-1".into(), change_key: "k-1".into(), ..sent };
+    listed(&mut s, account, NOW + 60, vec![theirs]);
+    assert_eq!(s.mailbox.contacts.len(), 1, "it is not there twice");
+    assert_eq!(listed(&mut s, account, NOW + 120, Vec::new()), Vec::<Value>::new());
+    assert!(s.mailbox.contact(id).is_none());
+}
+
+/// Undoing a step from before a list had the contact doesn't make it one no list has had: deleted
+/// on the server after that, it goes from here.
+#[test]
+fn an_undo_leaves_a_contact_the_server_has_listed_since_listed() {
+    let (mut s, account, id, sent) = made_there(json!({"first": "Grace", "last": "Hopper"}), "c-1");
+    s.run("people.favorite", &json!({"id": id})).unwrap();
+    let theirs = RemoteContact { id: "c-1".into(), change_key: "k-1".into(), ..sent };
+    listed(&mut s, account, NOW + 60, vec![theirs]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.mailbox.contact(id).map(|c| (c.favorite, c.unlisted)), Some((false, 0)));
+    assert_eq!(listed(&mut s, account, NOW + 120, Vec::new()), Vec::<Value>::new());
+    assert!(s.mailbox.contact(id).is_none());
+}
+
+/// A contact moved on before a list had it is another folder's to list.
+#[test]
+fn a_contact_moved_before_it_was_listed_is_not_waited_for_where_it_went() {
+    let (mut s, _, id, _) = made_there(json!({"first": "Grace", "last": "Hopper"}), "c-1");
+    assert_ne!(s.mailbox.contact(id).unwrap().unlisted, 0);
+    s.run("people.moveToFolder", &json!({"ids": [id], "folder": 0})).unwrap();
+    assert!(s.mailbox.contacts.values().all(|c| c.unlisted == 0) && s.mailbox.contacts.len() == 1);
+}
+
+/// The server's folder with a contact it only just said it made is gone: the contact stays.
+#[test]
+fn a_contact_made_in_a_folder_that_goes_before_it_was_listed_is_kept_here() {
+    let (mut s, account) = session();
+    let book = RemoteContactFolder { id: "ab-2".into(), name: "Suppliers".into(), writable: true, ..Default::default() };
+    let list = ContactsDownload { account, email: ME.into(), complete: true, folder: Some(book), ..Default::default() };
+    apply_ews_directory(&mut s, &EwsDirectoryResult { account, email: ME.into(), url: URL.into(), contacts: vec![list], ..Default::default() })
+        .unwrap();
+    let folder = s.mailbox.contact_folders.iter().find(|f| f.remote == "ab-2").unwrap().id;
+    let id = s.run("people.new", &json!({"displayName": "Grace", "folder": folder})).unwrap()["id"].as_u64().unwrap();
+    answered(&mut s, account, "c-1");
+    let place = mailcraft_model::sync::JmapContactPlace {
+        owner: mailcraft_model::contact_sync::FolderOwner::Own,
+        state: String::new(),
+        books: vec![String::new()],
+    };
+    let gone = EwsDirectoryResult { account, email: ME.into(), url: URL.into(), contact_listed: vec![place], ..Default::default() };
+    let said = apply_ews_directory(&mut s, &gone).unwrap();
+    assert_eq!(s.mailbox.contact(id).map(|c| c.folder), Some(0));
+    assert_eq!(said["errors"].as_array().unwrap().len(), 1, "{said}");
+}
+
+/// The answer to a create names somebody else's contact: linked to that, the new one went from
+/// here, as there twice. It waits to be found in a list instead.
+#[test]
+fn an_answer_that_names_another_contact_loses_neither() {
+    let (mut s, account, ada, sent) = made_there(json!({"displayName": "Ada"}), "c-1");
+    let ada_there = RemoteContact { id: "c-1".into(), change_key: "k-1".into(), ..sent };
+    listed(&mut s, account, NOW + 60, vec![ada_there.clone()]);
+    let grace = s.run("people.new", &json!({"displayName": "Grace"})).unwrap()["id"].as_u64().unwrap();
+    let sent = answered(&mut s, account, "c-1");
+    assert_eq!(s.run("people.get", &json!({"id": grace})).unwrap()["notSent"], true);
+    let grace_there = RemoteContact { id: "c-2".into(), change_key: "k-2".into(), ..sent };
+    listed(&mut s, account, NOW + 120, vec![ada_there, grace_there]);
+    let ids = |id: Id| s.mailbox.contact(id).map(|c| c.origin.id.clone());
+    assert_eq!((ids(ada), ids(grace), s.mailbox.contacts.len()), (Some("c-1".into()), Some("c-2".into()), 2));
+}
+
+/// A new contact's name parts make its full name on the server (#2747), and that comes back as a
+/// name of its own: it isn't taken for one the owner gave it, or a corrected last name would
+/// change nothing that is shown.
+#[test]
+fn the_full_name_made_of_the_parts_is_not_taken_for_a_name_the_owner_gave() {
+    let (mut s, account, id, sent) = made_there(json!({"first": "Grace", "last": "Hoper"}), "c-1");
+    let theirs = RemoteContact { id: "c-1".into(), change_key: "k-1".into(), display_name: "Grace Hoper".into(), ..sent };
+    listed(&mut s, account, NOW + 60, vec![theirs.clone()]);
+    assert_eq!(s.mailbox.contact(id).unwrap().display_name, "");
+    s.run("people.edit", &json!({"id": id, "last": "Hopper"})).unwrap();
+    assert_eq!(s.mailbox.contact(id).unwrap().name(), "Grace Hopper");
+    // One the owner gave there is taken.
+    let named = RemoteContact { display_name: "Amazing Grace".into(), ..theirs };
+    listed(&mut s, account, NOW + 120, vec![named]);
+    assert_eq!(s.mailbox.contact(id).unwrap().display_name, "Amazing Grace");
+}

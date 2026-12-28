@@ -1486,7 +1486,11 @@ fn refusal(mut outcome: EventOutcome, asked: Asked) -> EventOutcome {
 fn refusal_contact(mut outcome: ContactOutcome, asked: Asked) -> ContactOutcome {
     let (result, error) = match asked {
         Asked::Code(ResponseCode::ItemNotFound | ResponseCode::FolderNotFound) => (ContactResult::Gone, ""),
-        Asked::Code(ResponseCode::AccessDenied) => (ContactResult::Denied, ""),
+        // (Logged as any refusal below is: a contact not taken leaves a trace, #2747.)
+        Asked::Code(code @ ResponseCode::AccessDenied) => {
+            log::warn!("ews contacts: the server refused a contact change ({:?}) with {}", outcome.op.kind, code.logged());
+            (ContactResult::Denied, "")
+        }
         Asked::Code(
             ResponseCode::ServerBusy
             | ResponseCode::InternalServerError { .. }

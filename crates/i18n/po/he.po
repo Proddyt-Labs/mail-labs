@@ -23275,6 +23275,12 @@ msgstr "השרת או הארגון לא נתנו את לוחות השנה או �
 msgid "The server or the organisation wouldn't give its settings. Ask your administrator for the server's address and type it in Server settings."
 msgstr "השרת או הארגון לא מסרו את ההגדרות. יש לבקש ממנהל המערכת את כתובת השרת ולהקליד אותה בהגדרות שרת."
 
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
+msgid "The server said it added {name} to {folder}, but doesn't have it: it is kept on this computer."
+msgstr "השרת הודיע שהוסיף את {name} אל {folder}, אך הוא אינו נמצא בו: איש הקשר נשמר במחשב זה."
+
 #. interface
 #: crates/ui-egui/src/address_book.rs
 #, fuzzy

@@ -728,3 +728,32 @@ fn the_os_error_is_logged_as_a_number() {
     assert_eq!(os_code(&io::Error::from_raw_os_error(740)), "740");
     assert_eq!(os_code(&io::Error::other("x")), "none");
 }
+
+/// The `.msi` installs over an existing install into that install's folder (#3337): the update
+/// started by the program passes no folder, and neither does an owner running a newer `.msi` by
+/// hand. The folder is read from the per-machine `App Paths` value the package has always written
+/// (only an administrator can change it), by a search that runs before the folder is worked out,
+/// and an `INSTALLFOLDER` given on the command line still wins.
+#[test]
+fn the_package_keeps_the_folder_of_the_install_it_replaces() {
+    let wxs = include_str!("../../../packaging/windows/mailcraft.wxs");
+    // The search: HKLM only (never HKCU, which any user can write). The value is the
+    // program's file, whose folder a search of the type `file` gives.
+    let search = wxs.split("<RegistrySearch").nth(1).expect("a registry search");
+    let search = search.split("/>").next().unwrap_or_default();
+    assert!(search.contains(r#"Root="HKLM""#), "{search}");
+    assert!(search.contains(r"Software\Microsoft\Windows\CurrentVersion\App Paths\mailcraft.exe"), "{search}");
+    assert!(search.contains(r#"Type="file""#), "{search}");
+    // (WiX 5 has no such attribute: the package wouldn't build.)
+    assert!(!search.contains("Win64"), "{search}");
+    assert!(!wxs.contains("<FileSearch"), "it would give the file, not its folder");
+    assert!(wxs.matches("<RegistrySearch").count() == 1, "one search only");
+    // The folder it finds is taken only when none was given and nothing is installed yet.
+    let set = wxs.split("<SetProperty Id=\"INSTALLFOLDER\"").nth(1).expect("INSTALLFOLDER set from the search");
+    let set = set.split("/>").next().unwrap_or_default();
+    assert!(set.contains(r#"Value="[PREVIOUSINSTALLFOLDER]""#), "{set}");
+    assert!(set.contains(r#"Condition="PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER"#), "{set}");
+    assert!(set.contains("NOT Installed"), "{set}");
+    assert!(set.contains(r#"After="AppSearch""#), "{set}");
+    assert!(set.contains(r#"Sequence="both""#), "{set}");
+}

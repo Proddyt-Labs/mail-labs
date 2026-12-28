@@ -23241,6 +23241,12 @@ msgstr "A kiszolgáló vagy a szervezet nem adta ki a naptárait vagy névjegyei
 msgid "The server or the organisation wouldn't give its settings. Ask your administrator for the server's address and type it in Server settings."
 msgstr "A szerver vagy a szervezet nem adta meg a beállításokat. Kérje meg az adminisztrátort a szerver címére, és írja be a szerver beállításaiba."
 
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
+msgid "The server said it added {name} to {folder}, but doesn't have it: it is kept on this computer."
+msgstr "A kiszolgáló szerint {name} hozzáadva ehhez: {folder}, de nincs meg rajta; ezen a számítógépen marad."
+
 #. interface
 #: crates/ui-egui/src/address_book.rs
 #, fuzzy

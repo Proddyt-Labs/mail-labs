@@ -793,7 +793,12 @@ An `.eml`, `.mbox`, `.ics`, `.vcf` or `.mailcraft` file from somewhere else.
   is a `mailto:` link (which the compose command reads as RFC 6068 says, taking only the
   recipients, the subject and the body, without line breaks in a header) or the whole path of a
   message, calendar, contact, mbox or `.mailcraft` file that is there and can be read, at most 32
-  message files at a time; anything else is dropped, and only how many is logged. A file is opened
+  message files at a time; anything else is dropped, and only how many is logged. The desktop's
+  activation token the later start was given (`XDG_ACTIVATION_TOKEN`, else `DESKTOP_STARTUP_ID`;
+  Linux and the BSDs, #1059) goes with it as one more field, kept only as opaque text of at most 4 KB
+  without control characters or spaces, never logged, so that the window may come forward under
+  Wayland; a bad one is dropped and the links still open, and an older MailCraft ignores the
+  field. A file is opened
   once, without waiting (`O_NONBLOCK` on Unix), checked through that handle to be a regular file
   and read from it (`mailcraft_engine::io::read_regular_file`), so a pipe or device swapped in
   for it is refused rather than read or waited on; every open of a `.mailcraft` file

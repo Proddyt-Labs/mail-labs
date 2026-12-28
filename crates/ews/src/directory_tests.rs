@@ -615,3 +615,42 @@ fn a_second_mobile_or_pager_is_not_sent_as_a_business_number() {
         "the business key is cleared: {written}"
     );
 }
+
+/// A contact made here with a first and a last name alone, as the contact form leaves it (#2747):
+/// its full name is `DisplayName` ([MS-OXOCNTC] 2.2.1.1.8: the client makes it of the name parts),
+/// which the server was given empty. What the contact hasn't is left out, never written empty,
+/// in the order the schema has the rest.
+#[test]
+fn a_new_contact_is_given_its_full_name_and_nothing_empty() {
+    let contact = RemoteContact {
+        first: "Grace".into(),
+        last: "Hopper".into(),
+        company: "Navy".into(),
+        // (Each a control character alone: nothing is left of it.)
+        emails: vec![Labeled::new("work", "\u{7f}")],
+        phones: vec![Labeled::new("business", "\u{7f}")],
+        addresses: vec![PostalAddress { label: "home".into(), city: "Arlington".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    assert_eq!(
+        contact_item(&contact).write(),
+        "<t:Contact><t:DisplayName>Grace Hopper</t:DisplayName><t:GivenName>Grace</t:GivenName><t:CompanyName>Navy</t:CompanyName>\
+         <t:PhysicalAddresses><t:Entry Key=\"Home\"><t:City>Arlington</t:City></t:Entry></t:PhysicalAddresses>\
+         <t:Surname>Hopper</t:Surname></t:Contact>"
+    );
+    // The name the owner gave it stands as it is, and isn't taken apart.
+    let named = RemoteContact { display_name: "Grace - Navy".into(), ..Default::default() };
+    assert_eq!(contact_item(&named).write(), "<t:Contact><t:DisplayName>Grace - Navy</t:DisplayName></t:Contact>");
+}
+
+/// A name part changed of a contact with no name of its own to show: its full name on the server
+/// goes with it ([MS-OXOCNTC] 3.1.5.1), or it would keep the old one (#2747).
+#[test]
+fn a_changed_name_part_changes_the_full_name_made_of_it() {
+    let contact = RemoteContact { first: "Grace".into(), last: "Hopper".into(), ..Default::default() };
+    let written = |contact: &RemoteContact| update_contact(&[ContactField::Last].into(), contact, "c-1", "k-1").unwrap().write();
+    let full = written(&contact);
+    assert!(full.contains("<t:DisplayName>Grace Hopper</t:DisplayName>") && full.contains("<t:Surname>Hopper</t:Surname>"), "{full}");
+    let named = written(&RemoteContact { display_name: "Amazing Grace".into(), ..contact });
+    assert!(!named.contains("DisplayName"), "{named}");
+}

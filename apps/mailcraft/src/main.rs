@@ -232,6 +232,9 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             // Where the system won't let a window step in front by itself, its button says so.
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            // With the desktop's token from the start that was handed over, the main window may
+            // come forward where Focus alone isn't allowed (Wayland, #1059).
+            activate(frame, asked.token);
         }
         // The menu bar's choices run before the frame's own work (macOS).
         #[cfg(target_os = "macos")]
@@ -2066,6 +2069,12 @@ fn main() -> eframe::Result {
     // Ask the device for no more than the graphics chip offers, so a smaller one (a Raspberry Pi)
     // still opens the window (#2069). After the Windows probe, which judges by what eframe wants.
     graphics::fit_limits_to_adapter(&mut options);
+    // An Intel Mac's Metal compiler can't build wgpu's indirect-call validation shaders, which loses the
+    // device before a window opens (#1485). MailCraft makes no indirect calls to validate.
+    graphics::configure_indirect_validation(
+        &mut options,
+        graphics::skips_indirect_validation(cfg!(target_os = "macos"), cfg!(target_arch = "x86_64")),
+    );
     let (prefs, settings_unread) = load_prefs();
     let close_to_tray = prefs.as_ref().is_some_and(|ui| ui.close_to_tray);
     let restored = prefs.as_ref().and_then(UiState::restored_window);

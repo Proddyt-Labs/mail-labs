@@ -72,7 +72,7 @@ fn utc(t: mailcraft_model::time::Timestamp) -> String {
 }
 
 /// What is asked for of each message: what the message list needs (R3 spec S9).
-pub(super) const FIELDS: &str = "receivedDateTime,sentDateTime,subject,from,toRecipients,ccRecipients,bodyPreview,isRead,flag,categories,importance,parentFolderId,internetMessageId,hasAttachments,isDraft,isDeliveryReceiptRequested,changeKey,conversationId";
+pub(super) const FIELDS: &str = "receivedDateTime,sentDateTime,subject,from,toRecipients,ccRecipients,replyTo,bodyPreview,isRead,flag,categories,importance,parentFolderId,internetMessageId,hasAttachments,isDraft,isDeliveryReceiptRequested,changeKey,conversationId";
 /// A message's size on the server (`PidTagMessageSize`), which Graph gives only as an extended
 /// property: what "Download messages in full" is held against. Asked for of a message by its id,
 /// never of a delta, which refuses it.
@@ -720,7 +720,18 @@ fn entry_of(value: &Value, folder: &str) -> Option<Entry> {
     // end of a subject past what is kept of one (#566).
     let listed = |name: &str| value.get(name).and_then(Value::as_array).map_or(0, Vec::len);
     let (to, cc) = (people(value, "toRecipients"), people(value, "ccRecipients"));
-    let cut = to.len() < listed("toRecipients") || cc.len() < listed("ccRecipients") || subject_of(value, MAX_TEXT + 1).chars().count() > MAX_TEXT;
+    // Where replies go is read as the others are, and one with no address is none (a reply would
+    // be sent nowhere instead of to the sender). `None` when the listing didn't ask (a link from
+    // before #2835): nothing is known of it.
+    let reply_to = value.get("replyTo").filter(|v| v.is_array()).map(|_| {
+        let mut all = people(value, "replyTo");
+        all.retain(|a| !a.email.is_empty());
+        all
+    });
+    let cut = to.len() < listed("toRecipients")
+        || cc.len() < listed("ccRecipients")
+        || reply_to.as_ref().is_some_and(|r| r.len() < listed("replyTo"))
+        || subject_of(value, MAX_TEXT + 1).chars().count() > MAX_TEXT;
     let categories_cut = listed("categories") > MAX_CATEGORIES;
     let server = ServerMessage {
         id,
@@ -755,6 +766,7 @@ fn entry_of(value: &Value, folder: &str) -> Option<Entry> {
         from: value.get("from").and_then(address_of).unwrap_or_default(),
         to,
         cc,
+        reply_to,
         sent: when("sentDateTime").unwrap_or(received),
         received,
         preview: preview_of(value),

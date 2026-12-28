@@ -1683,6 +1683,7 @@ pub fn sync_request(s: &Session, account: Id) -> Result<SyncRequest, CmdError> {
             id: f.id,
             remote: f.remote.clone(),
             kind: f.kind,
+            holds_only: f.holds_only,
             uid_validity: f.uid_validity,
             uid_seen: f.uid_seen,
             uid_from: f.uid_from,
@@ -2541,7 +2542,7 @@ fn take_in_news(s: &mut Session, account: Id, result: &mut SyncResult) -> (Count
     let cannot_go = sent_copies_that_cannot_go(mb, account);
     give_up_sent_copies(mb, account, &cannot_go, false, lang, &mut result.errors);
     on_server.expect(mb, account);
-    adopt_listed(mb, account, &mut on_server, &result.listed);
+    adopt_listed(mb, account, &mut on_server, &result.listed, result.namespaces.as_ref());
     if !result.listed.is_empty() {
         mark_unlisted(mb, account, result);
     }
@@ -3824,9 +3825,15 @@ fn move_under_leaf(mb: &mut Mailbox, id: Id, parent: Id, leaf: &str, taken: &Has
 /// mail has come: the standard folder of its kind when that follows no mailbox yet, else a new
 /// folder under the one its parent has here. Move a flat folder into its parent once known,
 /// and repair an automatically derived label using the server's leaf name for a nested folder.
-fn adopt_listed(mb: &mut Mailbox, account: Id, on_server: &mut OnServer, listed: &[mailcraft_model::sync::ListedFolder]) {
+fn adopt_listed(
+    mb: &mut Mailbox,
+    account: Id,
+    on_server: &mut OnServer,
+    listed: &[mailcraft_model::sync::ListedFolder],
+    namespaces: Option<&mailcraft_model::sync::ServerNamespaces>,
+) {
     let listed = listed.get(..listed.len().min(mailcraft_model::sync::MAX_LISTED_FOLDERS)).unwrap_or_default();
-    let (freed, made) = jobs_given_up(mb, account, listed);
+    let (freed, made) = jobs_given_up(mb, account, listed, namespaces);
     // Each folder's parent by the folder's path, the first listed of a path being the one: one
     // pass, not a search of the whole list at every step up (#991).
     let mut parents: HashMap<&str, &str> = HashMap::with_capacity(listed.len());
@@ -3941,9 +3948,11 @@ fn adopt_listed(mb: &mut Mailbox, account: Id, on_server: &mut OnServer, listed:
         let parent = on_server.by_remote.get(&f.parent).copied().filter(|_| !f.parent.is_empty());
         match on_server.by_remote.get(&f.remote).copied() {
             Some(id) => {
-                // A synthetic level alone doesn't replace a real mailbox's cached mail.
+                // A synthetic level alone doesn't replace a real mailbox's cached mail, and a
+                // standard folder is never a holder (#3250): only a Custom folder stands in for a
+                // view or a parent level.
                 if let Some(here) = find(mb, &at, id).and_then(|i| mb.folders.get_mut(i)) {
-                    here.holds_only = f.holds_only && !has_mail.contains(&id);
+                    here.holds_only = f.holds_only && !has_mail.contains(&id) && here.kind == FolderKind::Custom;
                 }
                 let Some(here) = find(mb, &at, id).and_then(|i| mb.folders.get(i)) else { continue };
                 if here.kind != FolderKind::Custom {
@@ -4100,7 +4109,12 @@ pub(super) fn waiting_messages(mb: &Mailbox, account: Id) -> HashSet<Id> {
 /// job that can't be handed on (no name is free for the new folder) stays where it is. Returns
 /// the folders that gave theirs up, and the new folders with the jobs and the names they are to
 /// have once the folders that had them have moved away.
-fn jobs_given_up(mb: &mut Mailbox, account: Id, listed: &[mailcraft_model::sync::ListedFolder]) -> (HashSet<Id>, Vec<(Id, String)>) {
+fn jobs_given_up(
+    mb: &mut Mailbox,
+    account: Id,
+    listed: &[mailcraft_model::sync::ListedFolder],
+    namespaces: Option<&mailcraft_model::sync::ServerNamespaces>,
+) -> (HashSet<Id>, Vec<(Id, String)>) {
     let (mut freed, mut made) = (HashSet::new(), Vec::new());
     let tied: Vec<(Id, FolderKind, String)> = mb
         .folders
@@ -4115,14 +4129,31 @@ fn jobs_given_up(mb: &mut Mailbox, account: Id, listed: &[mailcraft_model::sync:
     // path it gives each standard kind.
     let mut kinds: HashMap<&str, FolderKind> = HashMap::with_capacity(listed.len());
     let mut doing: HashMap<FolderKind, &str> = HashMap::new();
+    // A path listed only as the account's own grouping holder stands in for a view that takes no
+    // mail (Gmail's All Mail, #3250); it must not take a standard folder's job, or the folder
+    // would be left an ordinary follower of the view and pull it down on the next run. A holder
+    // for another person's mailbox is not the account's own and still takes the job (#1863), as
+    // does a real folder of the account's own that the listing names at the path.
+    let mut own_holder: HashSet<&str> = HashSet::new();
+    let mut real: HashSet<&str> = HashSet::new();
     for f in listed {
         kinds.entry(f.remote.as_str()).or_insert(f.kind);
         if f.kind != FolderKind::Custom {
             doing.entry(f.kind).or_insert(f.remote.as_str());
         }
+        if f.holds_only {
+            if namespaces.is_some_and(|ns| ns.own(&f.remote)) {
+                own_holder.insert(f.remote.as_str());
+            }
+        } else {
+            real.insert(f.remote.as_str());
+        }
     }
     for (id, kind, remote) in tied {
         if kinds.get(remote.as_str()) != Some(&FolderKind::Custom) {
+            continue;
+        }
+        if own_holder.contains(remote.as_str()) && !real.contains(remote.as_str()) {
             continue;
         }
         // It gives its job up first: as an ordinary folder it can step aside below.

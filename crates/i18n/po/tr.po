@@ -23278,6 +23278,12 @@ msgstr "Sunucu veya kuruluş takvimlerini ya da kişilerini vermedi. Yöneticini
 msgid "The server or the organisation wouldn't give its settings. Ask your administrator for the server's address and type it in Server settings."
 msgstr "Sunucu veya kuruluş ayarlarını vermedi. Yöneticinizden sunucunun adresini isteyip Sunucu ayarları bölümüne yazın."
 
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
+msgid "The server said it added {name} to {folder}, but doesn't have it: it is kept on this computer."
+msgstr "Sunucu {name} kişisini {folder} klasörüne eklediğini bildirdi, ancak kişi sunucuda yok: bu bilgisayarda tutuluyor."
+
 #. interface
 #: crates/ui-egui/src/address_book.rs
 #, fuzzy

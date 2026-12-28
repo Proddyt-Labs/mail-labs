@@ -1330,8 +1330,12 @@ fn exchange<'a>(run: &mut Run<'a>, sent: &[Message], host: Host) -> Option<Imap<
             return alive.then_some(imap);
         }
     };
-    // Folders that already follow a server mailbox keep their job.
-    let tied: Vec<(&str, FolderKind)> = request.folders.iter().filter(|f| !f.remote.is_empty()).map(|f| (f.remote.as_str(), f.kind)).collect();
+    // Folders that already follow a server mailbox keep their job. A grouping folder that only
+    // holds others is left out: it stands in for a mailbox that takes no mail (a view such as
+    // Gmail's All Mail), so it must not tie that mailbox into a job or make a view look followed
+    // and pull every message down a second time (#3250).
+    let tied: Vec<(&str, FolderKind)> =
+        request.folders.iter().filter(|f| !f.remote.is_empty() && !f.holds_only).map(|f| (f.remote.as_str(), f.kind)).collect();
     let plan = planned(&mailboxes, &tied, host.microsoft, &others);
     if let Some(said) = left_out(&plan, dropped > 0) {
         run.out.problem(said);

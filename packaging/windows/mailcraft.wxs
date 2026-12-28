@@ -67,6 +67,22 @@
          removed again with the program. A Group Policy can set the same value instead. -->
     <Property Id="DISABLEAUTOMATICUPDATES" Secure="yes" />
 
+    <!-- An install over an existing one goes into the existing one's folder (#3337), whether the
+         program's own update runs it or somebody runs a newer .msi by hand, without
+         INSTALLFOLDER on the command line. The folder is read from the `App Paths` value every
+         version has written, per machine: HKLM only an administrator can change, so a user can't
+         steer where an elevated install writes (never HKCU, never a value the user can set). The
+         search runs before the old version is removed. An INSTALLFOLDER given on the command line
+         is already set and wins; the default under Program Files stays for a first install and
+         when the registered folder is gone (the search finds nothing then). The value names the
+         program's file: a search of the type `file` with no FileSearch in it gives that file's
+         folder. It looks in the registry of the package's own bitness, where the value is written. -->
+    <Property Id="PREVIOUSINSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\mailcraft.exe" Type="file" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" After="AppSearch" Sequence="both"
+        Condition="PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER AND NOT Installed" />
+
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="MailCraft" />
     </StandardDirectory>

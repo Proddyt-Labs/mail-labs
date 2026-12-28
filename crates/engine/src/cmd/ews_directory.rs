@@ -212,6 +212,8 @@ pub fn ews_directory_request(
                     .contact_changes
                     .iter()
                     .any(|c| c.folder == f.id && c.kind == mailcraft_model::contact_sync::ContactChangeKind::Create && (c.unconfirmed != 0 || c.sent))
+                    // (Nor one with a contact the server said it made and no list has shown, #2747.)
+                    && !s.mailbox.contacts.values().any(|c| c.folder == f.id && c.unlisted != 0)
             })
             .take(mailcraft_model::contact_sync::MAX_CONTACT_FOLDERS)
             .map(|f| EwsFolderState { folder: f.remote.clone(), state: f.delta.clone() })
@@ -469,9 +471,12 @@ pub fn apply_ews_directory(s: &mut Session, result: &EwsDirectoryResult) -> CmdR
             continue;
         }
         contacts = contacts.saturating_add(download.contacts.len());
-        if let Err(e) = super::remote::apply_contacts(s, download) {
-            refused = refused.saturating_add(1);
-            said.push(e.to_string());
+        match super::remote::take_in_contacts(s, download) {
+            Ok(merged) => said.extend(merged.messages),
+            Err(e) => {
+                refused = refused.saturating_add(1);
+                said.push(e.to_string());
+            }
         }
     }
     counts["contacts"] = json!(contacts);

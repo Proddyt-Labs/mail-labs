@@ -3833,11 +3833,16 @@ pub fn take_in_events(s: &mut Session, download: &EventsDownload) -> Result<Merg
 
 /// Take in the contacts a host downloaded ([`merge_contacts`]). Not an undo step, as [`apply_events`].
 pub fn apply_contacts(s: &mut Session, download: &ContactsDownload) -> CmdResult {
+    Ok(take_in_contacts(s, download)?.json(download.complete))
+}
+
+/// [`apply_contacts`]' work, and what it came to.
+pub(super) fn take_in_contacts(s: &mut Session, download: &ContactsDownload) -> Result<Merged, CmdError> {
     let merged = merge_contacts(&mut s.mailbox, download)?;
     if merged.changed() {
         s.mailbox_changed();
     }
-    Ok(merged.json(download.complete))
+    Ok(merged)
 }
 
 /// Remove everything that came from the server of `account`: its events, its contacts and the

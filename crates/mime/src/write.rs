@@ -472,22 +472,15 @@ fn quoted(s: &str) -> String {
 }
 
 /// The `filename` parameters of `Content-Disposition`: a quoted name when it is plain ASCII, else
-/// the RFC 2231 form (`filename*=utf-8''…`, in numbered pieces when long) after an ASCII stand-in
-/// for readers that don't know it.
+/// the RFC 2231 form (`filename*=utf-8''…`, in numbered pieces when long) alone. There is no plain
+/// `filename=` beside it (#3333): a reader that takes the plain one first (Python's `email`, some
+/// clients) would show an underscore stand-in, and RFC 2047 words are not allowed in a quoted
+/// string. A reader without RFC 2231 falls back to the encoded-word `name=` of `Content-Type`.
 pub(crate) fn file_name_params(name: &str) -> String {
     if is_plain(name) && name.len() <= 200 {
         return format!("; filename={}", quoted(name));
     }
-    let ascii = |s: &str| -> String { s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect() };
-    // The extension (at most 16 characters) is kept whole, so a reader that only knows `filename=`
-    // still opens the file with the right program; the stem is cut (at a character) to fit.
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if ext.chars().count() <= 16 => (stem, format!(".{}", ascii(ext))),
-        _ => (name, String::new()),
-    };
-    let room = NAME_PIECE.saturating_sub(ext.len());
-    let stand_in = format!("{}{ext}", ascii(stem).chars().take(room).collect::<String>());
-    let mut out = format!("; filename=\"{stand_in}\"");
+    let mut out = String::new();
     let mut pieces: Vec<String> = vec![String::new()];
     for b in name.bytes() {
         let token = if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") };
@@ -892,7 +885,7 @@ mod tests {
     fn file_names() {
         assert_eq!(file_name_params("report.pdf"), "; filename=\"report.pdf\"");
         assert_eq!(file_name_params("my \"best\" file\\x.txt"), r#"; filename="my \"best\" file\\x.txt""#);
-        assert_eq!(file_name_params("résumé €.txt"), "; filename=\"r_sum___.txt\"; filename*=utf-8''r%C3%A9sum%C3%A9%20%E2%82%AC.txt");
+        assert_eq!(file_name_params("résumé €.txt"), "; filename*=utf-8''r%C3%A9sum%C3%A9%20%E2%82%AC.txt");
         // Something that looks like an encoded-word must not be read as one.
         assert!(file_name_params("=?UTF-8?Q?x?=.txt").contains("filename*=utf-8''%3D%3FUTF-8%3FQ%3Fx%3F%3D.txt"));
         let long = file_name_params(&"ü".repeat(40));

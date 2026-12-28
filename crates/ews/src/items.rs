@@ -366,6 +366,7 @@ fn read_item_as(item: &Node, known: Option<&str>) -> Option<GraphMessage> {
         cut,
         categories_cut,
         sealed_listing: Default::default(),
+        reply_to: None,
     })
 }
 

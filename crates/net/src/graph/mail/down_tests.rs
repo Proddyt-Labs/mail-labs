@@ -541,6 +541,26 @@ fn a_persons_name_from_microsoft_is_kept_as_names_are() {
     assert_eq!(person(&long).map(|a| a.name), Some("Bo".into()));
 }
 
+#[test]
+fn a_listing_says_where_replies_go_and_that_nobody_is_named() {
+    // #2835: a reply to a message not downloaded yet goes by this.
+    let server = StandIn::start().unwrap();
+    let inbox = server.state().well_known("inbox");
+    {
+        let mut state = server.state();
+        let form = state.mailbox.add(&inbox, "Contact form", NOW);
+        assert!(state.mailbox.update(&form, |m| m.reply_to = vec!["visitor@example.net".into()]));
+        state.mailbox.add(&inbox, "Lunch", NOW - 60);
+    }
+    let pieces = run(&server, Vec::new(), &AtomicBool::new(false));
+    let reply_to = |subject: &str| {
+        let m = pieces.iter().flat_map(|p| &p.pages).flat_map(|p| &p.messages).find(|m| m.subject == subject).unwrap();
+        m.reply_to.as_ref().map(|all| all.iter().map(|a| a.email.clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(reply_to("Contact form"), Some(vec!["visitor@example.net".to_string()]));
+    assert_eq!(reply_to("Lunch"), Some(Vec::new()));
+}
+
 /// Graph's `bodyPreview` keeps the message's line breaks; a list shows it on one line (#2910).
 #[test]
 fn a_preview_keeps_the_words_of_two_lines_apart() {
@@ -613,4 +633,26 @@ fn a_subject_keeps_the_words_around_a_tab_or_a_line_break_apart() {
     assert_eq!(listed(&format!("{full}\r\n")), (full.clone(), false));
     assert_eq!(listed(&format!("{full}\tb")), (full.clone(), true));
     assert_eq!(listed(&format!("{full}b")), (full, true));
+}
+
+#[test]
+fn a_listed_reply_to_is_read_as_hostile_text_and_never_without_an_address() {
+    // #2835: a reply goes by it, so it is read as a To line is: no control characters, and a
+    // person with no address is no place to reply to (the sender would be passed over for it).
+    let listed = |reply_to: serde_json::Value| {
+        let mut value = serde_json::json!({"id": "AAA", "parentFolderId": "F", "receivedDateTime": "2026-01-02T03:04:05Z", "subject": "Form"});
+        if !reply_to.is_null() {
+            value["replyTo"] = reply_to;
+        }
+        super::down::message_of(&value).unwrap()
+    };
+    let who = |name: &str, address: &str| serde_json::json!({"emailAddress": {"name": name, "address": address}});
+    let m = listed(serde_json::json!([who("Visitor", "vis\r\nitor@example.net"), who("Only A Name", ""), who("", "")]));
+    assert_eq!(m.reply_to.as_ref().map(|all| all.iter().map(|a| a.email.as_str()).collect::<Vec<_>>()), Some(vec!["visitor@example.net"]));
+    assert!(m.cut, "a person left out is said to be");
+    assert_eq!(listed(serde_json::json!([])).reply_to, Some(Vec::new()));
+    // A listing that doesn't say (a link made before this) or says it oddly says nothing.
+    assert_eq!(listed(serde_json::Value::Null).reply_to, None);
+    assert_eq!(listed(serde_json::json!("visitor@example.net")).reply_to, None);
+    assert!(!listed(serde_json::Value::Null).cut);
 }

@@ -33,3 +33,44 @@ fn the_older_spam_flag_marks_the_junk_folder() {
     assert_eq!(kinds, [("Bulk", FolderKind::Junk), ("Junk E-mail", FolderKind::Custom)]);
     assert!(designated(&list[1], FolderKind::Junk));
 }
+
+fn planned_names(list: &[Mailbox], tied: &[(&str, FolderKind)], others: &Others) -> Vec<(String, FolderKind)> {
+    plan_for(list, tied, others).into_iter().map(|(m, kind)| (m.name.clone(), kind)).collect()
+}
+
+/// #2854: a view an ordinary folder here follows is still planned, as an ordinary folder: not
+/// given a job by its flags or its name. The flags are matched in any case.
+#[test]
+fn a_followed_view_stays_planned_as_an_ordinary_folder() {
+    let list = [
+        mailbox("Archive", &["\\aLL"]),
+        mailbox("Sent", &["\\flagged", "\\Sent"]),
+        mailbox("Junk", &["\\IMPORTANT"]),
+        mailbox("Unfollowed", &["\\All"]),
+    ];
+    let tied = [("Archive", FolderKind::Custom), ("Sent", FolderKind::Custom), ("Junk", FolderKind::Custom)];
+    assert_eq!(
+        planned_names(&list, &tied, &Others::default()),
+        [("Archive", FolderKind::Custom), ("Sent", FolderKind::Custom), ("Junk", FolderKind::Custom)].map(|(n, k)| (n.to_string(), k))
+    );
+}
+
+/// #2854: Gmail's All Mail, followed by the Archive folder here, is left out as before: the
+/// same for every standard job. Where two folders here follow a view, the first says which.
+#[test]
+fn a_view_a_standard_folder_follows_is_left_out() {
+    let list = [mailbox("[Gmail]/All Mail", &["\\All"])];
+    for kind in FolderKind::STANDARD {
+        let tied = [("[Gmail]/All Mail", kind), ("[Gmail]/All Mail", FolderKind::Custom)];
+        assert_eq!(planned_names(&list, &tied, &Others::default()), [], "{kind:?}");
+    }
+}
+
+/// #2854: a view in another's namespace is left out even when a folder here has its path, such
+/// as the one that only holds the folders under it.
+#[test]
+fn a_view_of_anothers_is_left_out() {
+    let list = [mailbox("shared/All", &["\\All"]), mailbox("shared/All/Old", &[])];
+    let others = Others { prefixes: vec![("shared/".to_string(), Some('/'))] };
+    assert_eq!(planned_names(&list, &[("shared/All", FolderKind::Custom)], &others), [("shared/All/Old".to_string(), FolderKind::Custom)]);
+}

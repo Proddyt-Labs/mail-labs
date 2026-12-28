@@ -49,6 +49,7 @@ pub(super) const PROPERTIES: &[&str] = &[
     "from",
     "toRecipients",
     "ccRecipients",
+    "replyTo",
     "bodyPreview",
     "isRead",
     "flag",
@@ -104,7 +105,7 @@ pub struct Message {
     pub draft: bool,
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
-    /// Where replies go (a draft's `replyTo`).
+    /// Where replies go (`replyTo`).
     pub reply_to: Vec<String>,
     /// It asks for a read receipt (`isReadReceiptRequested`).
     pub read_receipt: bool,
@@ -158,6 +159,7 @@ impl Message {
             "body": {"contentType": if self.html { "html" } else { "text" }, "content": self.text()},
         });
         all["ccRecipients"] = json!(self.cc.iter().map(|to| address(to)).collect::<Vec<_>>());
+        all["replyTo"] = json!(self.reply_to.iter().map(|to| address(to)).collect::<Vec<_>>());
         if let (Some(select), Some(map)) = (select, all.as_object_mut()) {
             map.retain(|name, _| name == "id" || select.iter().any(|s| s == name));
         }
@@ -208,8 +210,9 @@ impl Message {
             return super::drafts::mime_of(self);
         }
         let date = mailcraft_time::DateTime::from_timestamp(self.received, 0);
+        let reply_to = if self.reply_to.is_empty() { String::new() } else { format!("Reply-To: {}\r\n", self.reply_to.join(", ")) };
         format!(
-            "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: {}\r\n{}MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+            "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: {}\r\n{reply_to}{}MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
             self.from,
             self.to.join(", "),
             self.subject,

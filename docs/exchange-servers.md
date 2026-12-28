@@ -69,6 +69,13 @@ Exchange Server. Notes or people that MailCraft keeps only in part (notes longer
 somebody with no address it can write back) are never written back; that was tried only against
 made-up answers.
 
+A new contact is sent with what it has and nothing empty. Its full name (`DisplayName`) is the
+name to show it was given, else its first, middle and last names together, and follows them when
+one is changed ([MS-OXOCNTC] 2.2.1.1.8 and 3.1.5.1: the client makes it). A contact the server
+said it made is looked for in the next whole list of its folder: when it isn't there, it is kept
+on this computer and the owner told, as the server may never have kept it. Tried only against
+made-up answers, never an Exchange Server.
+
 ## Exchange Server 2019
 
 **Seen:** Exchange Server 2019 (a current cumulative update), on premises, reached through Exchange Web
