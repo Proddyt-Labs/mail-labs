@@ -388,7 +388,7 @@ impl Outcome {
             lines.push(format!("Couldn't send what waits in the Outbox: {why}"));
         }
         if let Some(why) = &self.identities {
-            lines.push(format!("Couldn't read the addresses the server sends from: {why}"));
+            lines.push(format!("{}{why}", JmapMailResult::IDENTITIES_UNREAD));
         }
         if let Some(why) = &self.listing {
             lines.push(format!("Couldn't list the mailboxes on the server: {why}"));

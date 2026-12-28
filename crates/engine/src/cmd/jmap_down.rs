@@ -282,6 +282,8 @@ pub(crate) fn bounded(mut result: JmapMailResult) -> JmapMailResult {
     if cut {
         result.pages.iter_mut().for_each(|page| page.afresh = false);
     }
+    // (As the host told them: a line left out below, an empty one say, is trouble all the same.)
+    let but_identities = result.errors.len() > 1 || result.errors.iter().any(|said| !said.starts_with(JmapMailResult::IDENTITIES_UNREAD));
     result.errors = lines(&result.errors);
     result.busy_for = result.busy_for.map(|seconds| seconds.min(MAX_BUSY));
     super::thread_ids::bounded(&mut result.threads, is_id);
@@ -290,8 +292,7 @@ pub(crate) fn bounded(mut result: JmapMailResult) -> JmapMailResult {
     }
     let trouble = !result.errors.is_empty() || result.stopped || result.auth_refused || result.busy_for.is_some();
     result.whole &= !cut && !trouble && !result.partial;
-    // (The identities' line is the only one such a run may tell.)
-    let mail_trouble = result.errors.len() > 1 || result.stopped || result.auth_refused || result.busy_for.is_some();
+    let mail_trouble = but_identities || result.stopped || result.auth_refused || result.busy_for.is_some();
     result.mail_whole &= !cut && !mail_trouble && !result.partial;
     result
 }

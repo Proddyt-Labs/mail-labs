@@ -306,13 +306,18 @@ fn nothing_is_removed_for_a_window_read_in_part_or_a_run_that_went_wrong() {
 #[test]
 fn what_the_server_no_longer_has_goes_though_its_identities_could_not_be_read() {
     let (mut s, account) = session();
-    let line = || "Couldn't read the addresses the server sends from: the server failed".to_string();
+    let line = || format!("{}the server failed", JmapMailResult::IDENTITIES_UNREAD);
     let ended = |errors: Vec<String>| JmapMailResult { errors, mail_whole: true, partial: false, ..piece(account) };
     let without_e1 = || JmapMailResult { pages: vec![window("M1", vec![marks("E2", false, false)], true)], ..piece(account) };
     run(&mut s, account, vec![window("M1", vec![email("E1", "One", 1_000), email("E2", "Two", 2_000)], true)], true);
     // A piece that says so and tells of more trouble than that is not taken at its word.
     let troubles = [
         ended(vec![line(), "Couldn't read the mail in 1 mailbox: the server failed".into()]),
+        // One line, and not the identities'; and one that is not even shown.
+        ended(vec!["Couldn't read the mail in 1 mailbox: the server failed".into()]),
+        ended(vec![format!("Couldn't list the mailboxes: {}", line())]),
+        ended(vec![String::new()]),
+        ended(vec![line(), String::new()]),
         JmapMailResult { stopped: true, ..ended(vec![line()]) },
         JmapMailResult { auth_refused: true, ..ended(vec![line()]) },
         JmapMailResult { busy_for: Some(30), ..ended(vec![line()]) },

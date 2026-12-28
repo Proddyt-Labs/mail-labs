@@ -373,6 +373,10 @@ pub struct JmapMailResult {
 }
 
 impl JmapMailResult {
+    /// How the line in `errors` begins that says the identities could not be read: the one trouble a
+    /// run with [`JmapMailResult::mail_whole`] may tell of, and what the engine knows it by.
+    pub const IDENTITIES_UNREAD: &'static str = "Couldn't read the addresses the server sends from: ";
+
     /// Take in the next piece of the same run, for a caller that takes a run in at once: the pages
     /// and the rest in the order they came, and what the last piece says of the end.
     pub fn absorb(&mut self, piece: JmapMailResult) {
