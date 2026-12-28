@@ -593,7 +593,9 @@ impl<H: HttpExchange> Run<'_, H> {
     /// The identities the server lists for the account, read when the request asks for them and
     /// it sends mail for the account: they are sent back as its From list (#2377), with the state they
     /// were read at, and the answer is kept for sending. With a state kept, `Identity/changes` is asked
-    /// first, and the list is read only when something changed since (or the server can't say). An `Identity/get` that fails is a line, and a run that is not whole (the list stays as it was);
+    /// first, and the list is read only when something changed since (or the server can't say).
+    /// An `Identity/get` that fails is a line, and a run that is not whole but, if nothing else went
+    /// wrong, [`JmapMailResult::mail_whole`] (the list stays as it was);
     /// an answer that can't be taken is logged only, the list staying as it was and the run whole;
     /// a stop that ends any step ends the run.
     pub(super) async fn identities(&self, out: &mut Outcome, emit: &mut dyn FnMut(JmapMailResult)) -> Result<Option<Value>, Stop> {

@@ -117,6 +117,7 @@ fn well_formed(pieces: &[JmapMailResult]) {
         }
     }
     assert!(!(last.whole && (last.stopped || last.auth_refused || last.busy_for.is_some() || !last.errors.is_empty())), "{last:?}");
+    assert!(last.mail_whole || !last.whole, "{last:?}");
 }
 
 /// Whether `text` is an id a server may hand out.

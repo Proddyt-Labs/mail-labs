@@ -427,13 +427,14 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     }
     s.graph_index = index;
     down.end_piece(s, account, result.partial);
-    // The run's end: what its complete windows left out goes, when it went well (and not after a
+    // The run's end: what its complete windows left out goes, when it went well, or only the
+    // server's identities could not be read, which this doesn't need (#2377) (and not after a
     // listing cut short: what left a mailbox may be in one it missed). Either way the next run
     // begins afresh.
     if !result.partial {
         let read: HashSet<String> =
             s.jmap_read.remove(&account).unwrap_or_default().into_iter().filter_map(|(mailbox, whole)| whole.then_some(mailbox)).collect();
-        if result.whole && !s.graph_listed_short.contains(&account) {
+        if (result.whole || result.mail_whole) && !s.graph_listed_short.contains(&account) {
             jmap_down::sweep(&mut s.mailbox, account, &read, &mut down);
         }
     }

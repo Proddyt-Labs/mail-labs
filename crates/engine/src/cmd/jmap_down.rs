@@ -258,7 +258,8 @@ fn bounded_listing(listing: &mut FolderListing) {
 
 /// A piece of a JMAP run held to its sizes, as the module documentation says; what became of
 /// changes and of mail sent too ([`super::jmap_up::bounded`]). A piece is the end of a run that
-/// went well (`whole`) only if it is the last, came whole, and tells of no trouble.
+/// went well (`whole`) only if it is the last, came whole, and tells of no trouble; one whose mail
+/// went well (`mail_whole`) may tell of one, the identities that could not be read.
 pub(crate) fn bounded(mut result: JmapMailResult) -> JmapMailResult {
     super::jmap_up::bounded(&mut result);
     if let Some(listing) = result.listing.as_mut() {
@@ -289,6 +290,9 @@ pub(crate) fn bounded(mut result: JmapMailResult) -> JmapMailResult {
     }
     let trouble = !result.errors.is_empty() || result.stopped || result.auth_refused || result.busy_for.is_some();
     result.whole &= !cut && !trouble && !result.partial;
+    // (The identities' line is the only one such a run may tell.)
+    let mail_trouble = result.errors.len() > 1 || result.stopped || result.auth_refused || result.busy_for.is_some();
+    result.mail_whole &= !cut && !mail_trouble && !result.partial;
     result
 }
 
