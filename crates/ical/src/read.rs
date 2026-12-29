@@ -11,7 +11,7 @@ use mailcraft_time::{Date, DateTime, Timestamp, Zone};
 use crate::IcsFile;
 use crate::lines::{ContentLine, Lines, prefix};
 use crate::rrule;
-use crate::values::{When, parse_duration, split_list, unescape_text};
+use crate::values::{When, parse_duration, parse_length, split_list, unescape_text};
 use crate::zones::{FileZones, MAX_NOTES, Source};
 
 /// Most events and to-dos read from one text.
@@ -490,8 +490,8 @@ struct EventBuilder {
     description: Option<String>,
     start: Option<Stamp>,
     end: Option<Stamp>,
-    /// `DURATION`, in seconds.
-    duration: Option<i64>,
+    /// `DURATION`: its days and its time, in seconds.
+    duration: Option<(i64, i64)>,
     /// `RECURRENCE-ID`: the value as written, and what it says.
     instance: Option<(String, Stamp)>,
     /// `RRULE`, as written: what its `UNTIL` means depends on the start, which may come later.
@@ -549,7 +549,7 @@ impl EventBuilder {
                     self.end = stamp_of(line, &line.value, zones, &mut self.notes);
                 }
             }
-            "DURATION" => self.duration = self.duration.or_else(|| parse_duration(&line.value)),
+            "DURATION" => self.duration = self.duration.or_else(|| parse_length(&line.value)),
             "RECURRENCE-ID" => {
                 if self.instance.is_none() {
                     self.instance =
@@ -626,12 +626,26 @@ impl EventBuilder {
         notes.extend(self.notes);
         let is_instant = |at: &Stamp| matches!(at.when, When::Utc(_));
         let mut start = first.when.local(offset_at);
+        let duration = self.duration.filter(|(days, time)| *days >= 0 && *time >= 0);
+        // So long after a start that is an instant: the days by the clock of the zone it is written
+        // in, then the time in seconds. A series has one length in seconds for all its times, so its
+        // days are 24 hours: the hour more or less of its first would be on every one.
+        // shortcut: by the offset at the start in a zone only the file defines, until a `Stamp` keeps its definition.
+        let until = duration.map(|(days, time)| {
+            let day = match first.zone {
+                Some(zone) if days > 0 && self.rule.is_none() => {
+                    zone.instant(DateTime::from_civil_seconds(first.written.civil_seconds().saturating_add(days)))
+                }
+                _ => first.when.timestamp(offset_at).saturating_add(days),
+            };
+            day.saturating_add(time)
+        });
         let end = match self.end {
             Some(end) => Some(end.when.local(offset_at)),
-            // So long after the start: by the clock for a time as written, in seconds for an instant.
-            None => self.duration.filter(|seconds| *seconds >= 0).map(|seconds| match first.when {
-                When::Utc(_) => wall_at(first.when.timestamp(offset_at).saturating_add(seconds), offset_at),
-                _ => DateTime::from_civil_seconds(start.civil_seconds().saturating_add(seconds)),
+            // By the clock for a time as written.
+            None => duration.zip(until).map(|((days, time), until)| match first.when {
+                When::Utc(_) => wall_at(until, offset_at),
+                _ => DateTime::from_civil_seconds(start.civil_seconds().saturating_add(days).saturating_add(time)),
             }),
         };
         let midnight = |t: DateTime| t.seconds_of_day() == 0;
@@ -668,9 +682,9 @@ impl EventBuilder {
         // whose clock is another than the one it is read by.
         let instants = (!all_day && is_instant(&first)).then(|| {
             let begins = first.when.timestamp(offset_at);
-            let ends = match (self.end, self.duration) {
+            let ends = match (self.end, until) {
                 (Some(end), _) if is_instant(&end) => end.when.timestamp(offset_at),
-                (None, Some(seconds)) if seconds >= 0 => begins.saturating_add(seconds),
+                (None, Some(until)) => until,
                 _ => instant_at(end, offset_at),
             };
             (begins, ends.max(begins))
