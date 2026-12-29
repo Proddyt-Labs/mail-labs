@@ -3814,6 +3814,8 @@ impl Builder {
         let mut marker = Marker::Bullet;
         if let Some(index) = list
             && let Some(Node { kind: Kind::List { next: Some(next), numbering, .. }, .. }) = self.nodes.get_mut(index)
+            // An item that isn't there takes no number, as in a browser (one that only keeps its room does).
+            && !(css_of(tag).display_none || tag.has("hidden"))
         {
             let number = value.unwrap_or(*next);
             *next = number.saturating_add(1);
