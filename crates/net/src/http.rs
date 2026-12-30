@@ -333,7 +333,7 @@ pub(crate) fn get_public(url: &Url, headers: &[(&str, &str)], patience: Duration
     let server = Server { host: url.host.clone(), port: url.port, security: if url.secure { Security::Tls } else { Security::None } };
     let reach = if transport::is_loopback(&url.host) { transport::Reach::Any } else { transport::Reach::Public };
     let waits = transport::Patience { connect: patience, io: patience, handshake: patience, ..Default::default() };
-    let (mut stream, _) = transport::open_reaching(&server, Service::Http, &waits, None, reach)?;
+    let (mut stream, _) = transport::open_reaching(&server, Service::Http, &waits, None, reach, None)?;
     let request = Request { method: "GET", headers, body: None, patience, max_body: MAX_BODY };
     let (reply, _) = exchange(&mut stream, url, &request, false)?;
     Ok(Answer { status: reply.status, body: reply.body })
@@ -400,6 +400,21 @@ pub(crate) fn connect_with(
     let server = Server { host: url.host.clone(), port: url.port, security: if url.secure { Security::Tls } else { Security::None } };
     let (stream, _) =
         transport::open_with(&server, Service::Http, &transport::Patience { connect: patience, io: patience, ..Default::default() }, tls)?;
+    Ok(stream)
+}
+
+/// [`connect_with`] for a caller that can stop it: connecting and the handshake together are over
+/// by `until`, and once `abort` is set no other address is tried and the handshake is given up.
+pub(crate) fn connect_until(
+    url: &Url,
+    until: Instant,
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    abort: &std::sync::atomic::AtomicBool,
+) -> Result<transport::Stream<'static>, NetError> {
+    let server = Server { host: url.host.clone(), port: url.port, security: if url.secure { Security::Tls } else { Security::None } };
+    let left = until.saturating_duration_since(Instant::now());
+    let patience = transport::Patience { connect: left, io: left, until: Some(until), ..Default::default() };
+    let (stream, _) = transport::open_reaching(&server, Service::Http, &patience, tls, transport::Reach::Any, Some(abort))?;
     Ok(stream)
 }
 

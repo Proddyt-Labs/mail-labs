@@ -72,8 +72,11 @@ pub fn calendar_request(session: &Session, plan: &CalendarPlan, auth: CalendarAu
 
 /// What the calendar job `plan` does with its account's contacts (#1917): what waits to go up,
 /// and with the wide stretch the folders to bring down. `None` for an account whose contacts
-/// Microsoft doesn't keep, and when there is neither.
+/// Microsoft doesn't keep, when there is neither, and for a look at other days, which only reads.
 fn contacts_ask(session: &Session, plan: &CalendarPlan) -> Option<ContactsAsk> {
+    if plan.around {
+        return None;
+    }
     let account = session.mailbox.account(plan.account).filter(|a| a.keeps_contacts() && !a.is_shared())?.id;
     let upload = mailcraft_engine::cmd::contacts_remote::contact_upload(session, account).ok()?;
     if upload.ops.is_empty() && !plan.directory {

@@ -261,6 +261,34 @@ fn a_file_inside_is_opened_by_what_its_own_name_says() {
     assert!(matches!(pdf, CmdError::Disabled(_)), "{pdf}");
 }
 
+/// #3112, #2167: an attached message is saved as a message's file, `.eml`, whatever its own name
+/// says, so that one a sender named by its subject alone isn't saved as a file of no known kind.
+#[test]
+fn an_attached_message_is_saved_as_a_message_file() {
+    let (mut s, id) = session();
+    let m = s.mailbox.message_mut(id).unwrap();
+    m.attachments[0].name = "Отчет - Проект".into();
+    m.attachments.push(Attachment::new("message.eml", "message/rfc822", forwarded(&plans_pdf())));
+    m.attachments.push(Attachment::new("../../Plans.EML", "message/rfc822", forwarded(&plans_pdf())));
+    m.attachments.push(Attachment::new("  ", "message/rfc822", forwarded(&plans_pdf())));
+    let name = |s: &mut Session, index: usize| s.run("mail.saveAttachment", &json!({"id": id, "index": index})).unwrap()["name"].clone();
+    assert_eq!(name(&mut s, 0), "Отчет - Проект.eml");
+    // One stored before #3112 under `message.eml` goes by its subject, as it is shown.
+    assert_eq!(name(&mut s, 2), "The plans.eml");
+    assert_eq!(name(&mut s, 3), "Plans.eml");
+    assert_eq!(name(&mut s, 4), "message.eml");
+    // Any other file as before.
+    assert_eq!(name(&mut s, 1), "cover.pdf");
+    let all = s.run("mail.saveAllAttachments", &json!({"id": id})).unwrap();
+    assert_eq!(
+        all["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect::<Vec<_>>(),
+        ["Отчет - Проект.eml", "cover.pdf", "The plans.eml", "Plans.eml", "message.eml"]
+    );
+    // With no subject to go by, it keeps `message.eml`.
+    s.mailbox.message_mut(id).unwrap().attachments[2] = Attachment::new("message.eml", "message/rfc822", b"X-Note: none\r\n\r\nNo subject.".to_vec());
+    assert_eq!(name(&mut s, 2), "message.eml");
+}
+
 #[test]
 fn save_all_by_index_saves_the_files_of_the_attached_message() {
     let (mut s, id) = session();
@@ -443,4 +471,144 @@ fn an_attached_message_too_large_to_read_is_refused_never_listed_as_empty() {
     assert!(e.to_string().contains("larger than 64 MB"), "{e}");
     let err = s.run("mail.saveAttachment", &json!({"id": id, "index": 0, "inner": 0})).unwrap_err();
     assert!(err.to_string().contains("larger than 64 MB"), "{err}");
+}
+
+/// #3112: an attached message read as a message file, to be shown in a window of its own; and
+/// one inside it. Anything else, too large, or not here, is refused.
+#[test]
+fn an_attached_message_is_read_as_a_message_file_and_nothing_else_is() {
+    use crate::cmd::mail::attached::message_file;
+    let (mut s, id) = session();
+    let bytes = s.attached_message_bytes(id, 0, None).unwrap();
+    let m = message_file(&bytes).unwrap();
+    assert_eq!((m.subject.as_str(), m.id), ("The plans", 0));
+    // Its files' names as they came; made safe where they are shown or saved.
+    let saved: Vec<String> = m.listed_attachments().map(|(_, a)| crate::cmd::mail::attached::saved_name(a)).collect();
+    assert_eq!(saved, ["plans.pdf", "setup.exe", "notes.txt"]);
+    assert!(bytes.starts_with(b"From: Bo Brandt"));
+    // Not an attached message, no such attachment, no such message.
+    assert!(s.attached_message_bytes(id, 1, None).is_err());
+    assert!(s.attached_message_bytes(id, 9, None).is_err());
+    assert!(s.attached_message_bytes(987_654, 0, None).is_err());
+    // A file inside that isn't a message, or isn't there.
+    let err = s.attached_message_bytes(id, 0, Some(0)).unwrap_err();
+    assert_eq!(err.to_string(), "file 0 of the attached message isn't a message");
+    assert!(s.attached_message_bytes(id, 0, Some(9)).is_err());
+    // A message attached inside it: read as one.
+    let mut outer = b"From: Cy Cole <cy@example.net>\r\nSubject: Fw: Fw: The plans\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"cy\"\r\n\r\n--cy\r\nContent-Type: message/rfc822\r\n\r\n".to_vec();
+    outer.extend_from_slice(&forwarded(&plans_pdf()));
+    outer.extend_from_slice(b"\r\n--cy--\r\n");
+    s.mailbox.message_mut(id).unwrap().attachments[0] = Attachment::new("Fw The plans", "message/rfc822", outer);
+    assert_eq!(message_file(&s.attached_message_bytes(id, 0, Some(0)).unwrap()).unwrap().subject, "The plans");
+    // Too large to read.
+    let big = vec![b'a'; crate::cmd::mail::attached::MAX_ATTACHED_MESSAGE + 1];
+    s.mailbox.message_mut(id).unwrap().attachments[0] = Attachment::new("big.eml", "message/rfc822", big);
+    assert!(s.attached_message_bytes(id, 0, None).unwrap_err().to_string().contains("larger than 64 MB"));
+    let big = &s.mailbox.message(id).unwrap().attachments[0].data;
+    assert!(message_file(big).unwrap_err().to_string().contains("larger than 64 MB"));
+    // Bytes that aren't here.
+    let a = &mut s.mailbox.message_mut(id).unwrap().attachments[0];
+    (a.data, a.kept) = (Default::default(), Some(mailcraft_model::ContentRef { sha256: [7; 32], len: 10 }));
+    assert!(s.attached_message_bytes(id, 0, None).is_err());
+}
+
+/// malard on #3115: attached messages that read alike are numbered in the order the message lists
+/// them, without regard to case, and never to a name another of them already has.
+#[test]
+fn attached_message_names_that_read_alike_are_numbered() {
+    let names = |list: &[&str]| crate::cmd::mail::attached::numbered(&list.iter().map(|n| n.to_string()).collect::<Vec<_>>(), &[]);
+    assert_eq!(names(&["Site visit.eml", "Other.eml"]), ["Site visit.eml", "Other.eml"]);
+    assert_eq!(
+        names(&["Site visit.eml", "Site visit.eml", "site visit.eml", "Site visit (2).eml"]),
+        ["Site visit.eml", "Site visit (3).eml", "site visit (4).eml", "Site visit (2).eml"]
+    );
+    assert_eq!(names(&["notes", "notes", ".eml", ".eml"]), ["notes", "notes (2)", ".eml", ".eml (2)"]);
+    assert_eq!(names(&[]), Vec::<String>::new());
+    // However many, each is told apart, and each is one number on from the last.
+    let many = names(&vec!["Same.eml"; 500]);
+    assert_eq!(many.iter().map(|n| n.to_lowercase()).collect::<std::collections::HashSet<_>>().len(), 500);
+    assert_eq!((many[1].as_str(), many[499].as_str()), ("Same (2).eml", "Same (500).eml"));
+}
+
+/// CodeRabbit on #3115: a number doesn't give an attached message the name of a file beside it
+/// that isn't one, in Save As or in Save All.
+#[test]
+fn an_attached_message_is_never_numbered_to_another_files_name() {
+    let (mut s, id) = session();
+    let file = |name: &str, mime: &str| Attachment::new(name, mime, forwarded(&plans_pdf()));
+    let save = |s: &mut Session| -> Vec<String> {
+        let each: Vec<String> = (0..s.mailbox.message(id).unwrap().attachments.len())
+            .map(|i| s.run("mail.saveAttachment", &json!({"id": id, "index": i})).unwrap()["name"].as_str().unwrap().to_string())
+            .collect();
+        let all = s.run("mail.saveAllAttachments", &json!({"id": id})).unwrap();
+        let all: Vec<String> = all["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(each, all, "saved one by one as saved together");
+        each
+    };
+    s.mailbox.message_mut(id).unwrap().attachments =
+        vec![file("Topic (2).eml", "application/octet-stream"), file("Topic.eml", "message/rfc822"), file("Topic.eml", "message/rfc822")];
+    assert_eq!(save(&mut s), ["Topic (2).eml", "Topic.eml", "Topic (3).eml"]);
+    // The file beside it has the name itself, whatever its letter case and wherever it is listed.
+    s.mailbox.message_mut(id).unwrap().attachments = vec![file("Topic.eml", "message/rfc822"), file("topic.EML", "application/octet-stream")];
+    assert_eq!(save(&mut s), ["Topic (2).eml", "topic.EML"]);
+    // Two files beside it that have the name: Save All numbers the second of them, and the message
+    // comes after both, wherever it is listed.
+    let (plain, message) = ("application/octet-stream", "message/rfc822");
+    for kinds in [[plain, plain, message], [message, plain, plain], [plain, message, plain]] {
+        s.mailbox.message_mut(id).unwrap().attachments = kinds.map(|mime| file("Topic.eml", mime)).into();
+        let at = kinds.iter().position(|kind| *kind == message).unwrap();
+        assert_eq!(s.run("mail.saveAttachment", &json!({"id": id, "index": at})).unwrap()["name"], "Topic (3).eml", "{kinds:?}");
+        let dir = Temp::new("two-beside");
+        let all = s.run("mail.saveAllAttachments", &json!({"id": id, "path": dir.0})).unwrap();
+        let mut all: Vec<&str> = all["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(all.remove(at), "Topic (3).eml", "{kinds:?}");
+        assert_eq!(all, ["Topic.eml", "Topic (2).eml"], "{kinds:?}");
+    }
+}
+
+/// CodeRabbit on #3115: a subject of characters of several bytes each makes a name a folder takes
+/// (255 bytes on most systems), its `.eml` kept, numbered too.
+#[test]
+fn an_attached_messages_name_is_short_enough_for_a_folder() {
+    use crate::cmd::mail::attached::message_save_name;
+    let (mut s, id) = session();
+    let subject = "\u{1f4d0}".repeat(80);
+    assert_eq!(message_save_name(&format!("{subject}.eml")), format!("{}.eml", "\u{1f4d0}".repeat(50)));
+    // Never cut inside a character; a name of plain letters is as it was.
+    assert_eq!(message_save_name(&format!("a{subject}")), format!("a{}.eml", "\u{1f4d0}".repeat(49)));
+    assert_eq!(message_save_name(&"n".repeat(80)), format!("{}.eml", "n".repeat(80)));
+    assert_eq!(message_save_name(""), "message.eml");
+    let file = || Attachment::new(format!("{subject}.eml"), "message/rfc822", forwarded(&plans_pdf()));
+    s.mailbox.message_mut(id).unwrap().attachments = vec![file(), file()];
+    let dir = Temp::new("long-names");
+    let saved = s.run("mail.saveAllAttachments", &json!({"id": id, "path": dir.0})).unwrap();
+    let names: Vec<&str> = saved["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 2, "{saved}");
+    assert!(names[0].ends_with(".eml") && names[1].ends_with(" (2).eml") && names.iter().all(|n| n.len() <= 255), "{saved}");
+}
+
+/// CodeRabbit on #3115: the files inside an attached message are saved under the names a
+/// message-file window saves them under: an attached message among them short enough for a folder,
+/// ending in `.eml`, and numbered where two read alike; one by one as by Save All.
+#[test]
+fn a_message_inside_an_attached_message_is_saved_under_a_name_a_folder_takes() {
+    let (mut s, id) = session();
+    let subject = "\u{1f4d0}".repeat(80);
+    let nested = format!("--cy\r\nContent-Type: message/rfc822\r\n\r\nFrom: Bo <bo@example.org>\r\nSubject: {subject}\r\n\r\nHi.\r\n");
+    let bare = "--cy\r\nContent-Type: message/global; name=\"Topic\"\r\n\r\nFrom: Bo <bo@example.org>\r\n\r\nHi.\r\n";
+    let outer = format!(
+        "From: Cy Cole <cy@example.net>\r\nSubject: Fw\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"cy\"\r\n\r\n{nested}{nested}{bare}--cy--\r\n"
+    );
+    s.mailbox.message_mut(id).unwrap().attachments[0] = Attachment::new("Fw.eml", "message/rfc822", outer.into_bytes());
+    let short = "\u{1f4d0}".repeat(50);
+    let expected = [format!("{short}.eml"), format!("{short} (2).eml"), "Topic.eml".to_string()];
+    let dir = Temp::new("inner-names");
+    let all = s.run("mail.saveAllAttachments", &json!({"id": id, "index": 0, "path": dir.0})).unwrap();
+    assert_eq!(all["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), expected, "{all}");
+    for (inner, name) in expected.iter().enumerate() {
+        assert_eq!(s.run("mail.saveAttachment", &json!({"id": id, "index": 0, "inner": inner})).unwrap()["name"], name.as_str());
+        assert_eq!(&s.attached_files(id, 0).unwrap()[inner].saved, name, "listed by the name it is saved under");
+    }
+    // What the message says is still what `mail.get` lists.
+    assert_eq!(listed(&mut s, id, json!(0))["attachments"][2]["name"], "Topic");
 }

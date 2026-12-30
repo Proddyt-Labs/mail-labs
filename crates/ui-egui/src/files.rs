@@ -112,12 +112,17 @@ fn export_name(app: &MailApp, id: &str, params: &Value) -> Option<String> {
             // Only the file's own name, cleaned: a message can name its attachment anything. A
             // file inside an attached message (#3026) is saved under its own.
             match mailcraft_engine::cmd::mail::attached::inner_param(params).ok()? {
-                Some(inner) => mailcraft_engine::opening::save_name(&s.attached_file(id, index, inner).ok()?.0),
-                None => mailcraft_engine::opening::save_name(&s.mailbox.message(id)?.attachments.get(index)?.name),
+                Some(inner) => s.attached_file_to_save(id, index, inner).ok()?.0,
+                None => s.attachment_save_name(id, index, s.mailbox.message(id)?.attachments.get(index)?),
             }
         }
         // A picture of the message, or the bytes the window holds of one (its name only from its bytes).
         "mail.savePicture" => mailcraft_engine::cmd::mail::save_picture::suggested_name(s, params)?,
+        // A file of a message-file window's message (#3112).
+        "ui.saveWindowAttachment" => {
+            let (_, message, index) = crate::windows::file_attachment(app, params).ok()?;
+            crate::windows::held_save_name(&message, index)?
+        }
         _ => return None,
     })
 }
@@ -137,7 +142,13 @@ pub(crate) fn intercept(app: &mut MailApp, id: &str, params: &Value) -> Option<R
         app.services.file_dialog.as_ref()?;
         return Some(ask(app, FileDialogRequest::Open { purpose: "pst".into() }, AfterPick::Pst));
     }
-    if params.get("path").is_none() && params.get("data").is_none() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "file.import"
+        && let Some(started) = crate::import_mbox::start(app, params)
+    {
+        return Some(started);
+    }
+    if params.get("path").is_none() && params.get("data").is_none() && params.get("staged").is_none() {
         let purpose = match id {
             "file.open" => Some("mailbox"),
             "file.import" => Some("import"),
@@ -164,12 +175,22 @@ pub(crate) fn intercept(app: &mut MailApp, id: &str, params: &Value) -> Option<R
     };
     if id == "mail.saveAllAttachments" && params.get("path").is_none() && has_files(app) {
         if app.services.download.is_some() {
-            return Some(download_all(app, params.clone()));
+            return Some(download_all(app, id, params.clone()));
         }
         app.services.file_dialog.as_ref()?;
         // The files of an attached message: those of the one chosen, whatever happens to the
         // message while the folder is asked for (#3026).
         let params = crate::attachment_open::bind(app, params);
+        return Some(ask(app, FileDialogRequest::Folder, AfterPick::Export { command: id.to_string(), params }));
+    }
+    // The files of a message-file window's message (#3112): into a folder, as Save All's.
+    if id == "ui.saveAllWindowAttachments" && params.get("path").is_none() {
+        if app.services.download.is_some() {
+            return Some(download_all(app, id, params.clone()));
+        }
+        app.services.file_dialog.as_ref()?;
+        // (Of the window it was asked for, whatever becomes of that one meanwhile.)
+        let params = crate::windows::bind_file(app, params)?;
         return Some(ask(app, FileDialogRequest::Folder, AfterPick::Export { command: id.to_string(), params }));
     }
     if params.get("path").is_some() || !app.enabled(id) {
@@ -182,8 +203,13 @@ pub(crate) fn intercept(app: &mut MailApp, id: &str, params: &Value) -> Option<R
     // No way to ask: let the command answer with its bytes (scripts, tests).
     app.services.file_dialog.as_ref()?;
     // An attachment, or a file inside an attached message: the one chosen, whatever happens to the
-    // message while where to save it is asked (#3026).
-    let params = if id == "mail.saveAttachment" { crate::attachment_open::bind(app, params) } else { params.clone() };
+    // message while where to save it is asked (#3026); and one of a message-file window, that
+    // window's (#3112).
+    let params = match id {
+        "mail.saveAttachment" => crate::attachment_open::bind(app, params),
+        "ui.saveWindowAttachment" => crate::windows::bind_file(app, params)?,
+        _ => params.clone(),
+    };
     Some(ask(app, FileDialogRequest::Save { name }, AfterPick::Export { command: id.to_string(), params }))
 }
 
@@ -199,8 +225,8 @@ fn download(app: &mut MailApp, id: &str, params: Value) -> Result<Value, String>
 }
 
 /// Save All Attachments in the browser: each file handed over as a download of its own.
-fn download_all(app: &mut MailApp, params: Value) -> Result<Value, String> {
-    let r = app.execute("mail.saveAllAttachments", params)?;
+fn download_all(app: &mut MailApp, command: &str, params: Value) -> Result<Value, String> {
+    let r = app.execute(command, params)?;
     let Some(save) = &app.services.download else { return Ok(r) };
     let mut n = 0usize;
     for f in r.get("files").and_then(Value::as_array).into_iter().flatten() {
@@ -329,7 +355,7 @@ pub(crate) fn poll(app: &mut MailApp) -> Option<Result<Value, String>> {
                 if close_report {
                     app.set_dialog(None);
                 }
-            } else if let (Ok(v), "mail.saveAllAttachments") = (&r, command.as_str()) {
+            } else if let (Ok(v), "mail.saveAllAttachments" | "ui.saveAllWindowAttachments") = (&r, command.as_str()) {
                 let n = v.get("saved").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let said = tln!(n, "Saved {n} attachment", "Saved {n} attachments");
                 // What was read of a message past the reader's limits is not all of its files (#3139).
@@ -362,6 +388,8 @@ pub(crate) fn file_name(path: &str) -> String {
 /// into it, in plain words.
 pub(crate) fn saved_said(command: &str, v: &Value, name: &str) -> String {
     match command {
+        // (A copy of the mailbox without what couldn't be read of it never passes for a whole one.)
+        "file.saveAs" => copy_not_whole(v).unwrap_or_else(|| crate::i18n::fmt(tl!("Saved {name}"), &[("name", name)])),
         "file.exportFolder" => {
             let n = v.get("messages").and_then(Value::as_u64).unwrap_or(0);
             crate::i18n::fmt(&tln!(n, "Saved {n} message to {name}", "Saved {n} messages to {name}"), &[("name", name)])
@@ -386,6 +414,91 @@ pub(crate) fn saved_said(command: &str, v: &Value, name: &str) -> String {
         }
         _ => crate::i18n::fmt(tl!("Saved {name}"), &[("name", name)]),
     }
+}
+
+/// What a copy of the mailbox (`file.saveAs`, its answer `v`) is without, and what never goes from
+/// it; `None` for a whole one.
+pub(crate) fn copy_not_whole(v: &Value) -> Option<String> {
+    let n = |k: &str| v.get(k).and_then(Value::as_u64).filter(|n| *n > 0);
+    let missing = n("unavailable").map(|n| {
+        tln!(
+            n,
+            "The copy is not complete: {n} file of the mailbox couldn't be read",
+            "The copy is not complete: {n} files of the mailbox couldn't be read"
+        )
+    });
+    let held = n("held").map(|n| {
+        tln!(
+            n,
+            "{n} message still to be sent or uploaded is held back in the copy",
+            "{n} messages still to be sent or uploaded are held back in the copy"
+        )
+    });
+    match (missing, held) {
+        (Some(missing), Some(held)) => Some(format!("{missing}. {held}")),
+        (missing, held) => missing.or(held),
+    }
+}
+
+/// The largest file imported in the browser: read whole, it is in the page's memory (4 GB at the
+/// most) several times over while it comes in.
+pub const MOST_IMPORTED_IN_A_PAGE: u64 = 256 << 20;
+
+/// Why a picked file of `size` bytes isn't read for an import in the browser, if it isn't: decided
+/// before any of it is.
+pub fn unread_import(size: u64) -> Option<crate::Unread> {
+    let mb = (MOST_IMPORTED_IN_A_PAGE >> 20).to_string();
+    let why = tl!("the browser imports files of up to {mb} MB; MailCraft on a computer imports larger ones");
+    (size > MOST_IMPORTED_IN_A_PAGE).then(|| crate::Unread::Failed(crate::i18n::fmt(why, &[("mb", &mb)])))
+}
+
+/// What of an imported file of mail didn't come in, though it isn't here (`file.import`'s answer
+/// `v`), and what to do about it; and how many signatures can't be checked.
+pub(crate) fn left_out(v: &Value) -> Option<String> {
+    let n = |k: &str| v.get(k).and_then(Value::as_u64).filter(|n| *n > 0);
+    let mut said = Vec::new();
+    if let Some(c) = n("notRead") {
+        said.push(tln!(
+            c,
+            "{n} more message in the file didn't come in: it has more than one import takes. Importing it again may bring in more; messages without an ID or a date come in twice.",
+            "{n} more messages in the file didn't come in: it has more than one import takes. Importing it again may bring in more; messages without an ID or a date come in twice."
+        ));
+    }
+    if let Some(c) = n("tooLarge") {
+        said.push(too_large(c));
+    }
+    if let Some(c) = n("noRoom") {
+        said.push(no_room(c));
+    }
+    said.extend(unchecked(v));
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
+/// That `n` messages of a file are larger than one may be.
+pub(crate) fn too_large(n: u64) -> String {
+    crate::i18n::fmt(
+        &tln!(n, "{n} message is left out: it is larger than {mb} MB.", "{n} messages are left out: each is larger than {mb} MB."),
+        &[("mb", &(mailcraft_engine::io::MAX_FILE >> 20).to_string())],
+    )
+}
+
+/// That `n` Encrypted messages of a file have no room here.
+pub(crate) fn no_room(n: u64) -> String {
+    tln!(
+        n,
+        "{n} Encrypted message is left out: this mailbox has no room for it.",
+        "{n} Encrypted messages are left out: this mailbox has no room for them."
+    )
+}
+
+/// How many signed messages an import (its answer `v`) brought in without what a check needs.
+pub(crate) fn unchecked(v: &Value) -> Option<String> {
+    let n = v.get("unchecked").and_then(Value::as_u64).filter(|n| *n > 0)?;
+    Some(tln!(
+        n,
+        "The signature of {n} message can't be checked: this mailbox has no room for what that takes.",
+        "The signatures of {n} messages can't be checked: this mailbox has no room for what that takes."
+    ))
 }
 
 /// The most files attached from one pick: a person picks a handful, a stuck key a great many.
@@ -722,7 +835,7 @@ pub(crate) fn from_system(app: &mut MailApp, what: &str) {
             app.ui.backstage = false;
             // (No frame may have been drawn since a message was sent: its window is no longer one.)
             crate::windows::let_go_of_gone(app);
-            let opened = crate::opened_message::read(&path).and_then(|o| app.windows.add_file(o.message, o.bytes));
+            let opened = crate::opened_message::read(&path).and_then(|o| app.windows.add_file(o.message, o.bytes, 0));
             if let Err(e) = opened {
                 app.status(e);
             }
@@ -1012,6 +1125,8 @@ mod attach_many_tests;
 
 #[cfg(test)]
 mod export_name_tests;
+#[cfg(test)]
+mod save_copy_tests;
 
 #[cfg(test)]
 mod system_tests;

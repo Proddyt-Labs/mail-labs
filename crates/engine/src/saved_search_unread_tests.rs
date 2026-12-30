@@ -91,3 +91,22 @@ fn a_body_kept_on_disk_leaves_the_count_undecided_not_lower() {
     // The body isn't brought back for a count: the message is neither found nor taken for no match.
     assert_eq!(saved_search_unread(&s, &fav), Some(SavedSearchUnread::Undecided));
 }
+
+/// Whether a message has attachments may turn on what its HTML shows in place (#2806), which is
+/// worked out within the session's search budget: past it, the count is undecided, not lower.
+#[test]
+fn a_search_for_attachments_past_its_budget_leaves_the_count_undecided() {
+    let mut s = session();
+    let folder = s.view.folder;
+    let mut m = mailcraft_model::Message { folder, subject: "Hidden logo".into(), ..Default::default() };
+    m.body.html = Some("<p>Hello, saved search</p><p hidden><img src=\"cid:logo@a.example\"></p>".into());
+    let logo = mailcraft_model::Attachment::new("logo.png", "image/png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec());
+    m.attachments = vec![mailcraft_model::Attachment { content_id: "logo@a.example".into(), inline: true, ..logo }];
+    let html = m.body.html.as_ref().unwrap().len() as u64;
+    s.mailbox.add_message(m).unwrap();
+    let fav = saved("has:attachment subject:\"hidden logo\"", "everywhere", folder);
+    s.search_work = html - 1;
+    assert_eq!(saved_search_unread(&s, &fav), Some(SavedSearchUnread::Undecided));
+    s.search_work = html;
+    assert_eq!(saved_search_unread(&s, &fav), Some(SavedSearchUnread::Found(1)));
+}

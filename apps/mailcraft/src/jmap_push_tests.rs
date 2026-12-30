@@ -264,3 +264,86 @@ fn a_watch_stopped_between_two_openings_ends_at_once() {
     let notes = rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(notes, [IdleNote::Arrived, IdleNote::Arrived, IdleNote::Ended(IdleEnd::Stopped)]);
 }
+
+#[test]
+fn a_watch_stopped_while_its_session_is_awaited_ends_before_the_session_gives_up() {
+    // A server that takes the connection and the request and never answers.
+    let (session, taken, server) = scripted(vec![Vec::new()]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watch_request = request(&session, USER, true);
+    std::thread::spawn(move || {
+        let _ = tx.send(watch_all(&watch_request, TOKEN, &flag, Timing::default()));
+    });
+    // (Not before the server has the connection, or it would wait for one for ever.)
+    taken.recv_timeout(Duration::from_secs(15)).unwrap();
+    cancel.store(true, Ordering::Relaxed);
+    // (A session is given 30 seconds; the stop is heard far sooner, whatever the machine.)
+    let notes = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert_eq!(notes.last(), Some(&IdleNote::Ended(IdleEnd::Stopped)));
+    server.join().unwrap();
+}
+
+/// A server that answers one connection after another with `answers`, each a list of what is sent and
+/// the milliseconds before it, and then holds each until its client closes it: the session's address
+/// there, word of each connection as it is taken, and the thread, which ends with the last of them.
+fn scripted(answers: Vec<Vec<(u64, &'static str)>>) -> (String, std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let session = format!("http://127.0.0.1:{}/jmap/session", listener.local_addr().unwrap().port());
+    let (tx, taken) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        for answer in answers {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = tx.send(());
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            for (wait, text) in answer {
+                std::thread::sleep(Duration::from_millis(wait));
+                if stream.write_all(text.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            // (A client that closes with something unread resets the connection: closed all the same.)
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+    });
+    (session, taken, thread)
+}
+
+/// The fetch of the session at `address`, its redirects followed, with `within` for all of it.
+fn fetched(address: &str, within: Duration) -> Result<(), mailcraft_jmap::Error> {
+    let http = Session { cancel: Arc::new(AtomicBool::new(false)), until: Instant::now() + within };
+    let credentials = mailcraft_jmap::Credentials::bearer(TOKEN).unwrap();
+    crate::block_on::block_on(mailcraft_jmap::Connection::connect(http, address, credentials)).map(|_| ())
+}
+
+#[test]
+fn a_session_sent_a_little_at_a_time_has_one_time_for_all_of_it() {
+    // Never silent for as long as the fetch has, and whole only after it.
+    let (session, _taken, _server) = scripted(vec![vec![
+        (0, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        (700, "2"),
+        (700, "\r"),
+        (700, "\n{}\r\n0\r\n\r\n"),
+    ]]);
+    let error = fetched(&session, Duration::from_millis(1500)).unwrap_err();
+    assert!(matches!(error, mailcraft_jmap::Error::Transport(TransportError::TimedOut)), "{error:?}");
+}
+
+#[test]
+fn a_session_and_its_redirects_have_one_time_between_them() {
+    let elsewhere = "HTTP/1.1 307 Elsewhere\r\nLocation: /jmap/session\r\nContent-Length: 0\r\n\r\n";
+    // Each comes well within the time there is; the two together don't.
+    let (session, _taken, _server) = scripted(vec![vec![(700, elsewhere)], vec![(1000, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")]]);
+    let error = fetched(&session, Duration::from_millis(1500)).unwrap_err();
+    assert!(matches!(error, mailcraft_jmap::Error::Transport(TransportError::TimedOut)), "{error:?}");
+}
+
+#[test]
+fn a_session_that_says_it_is_too_long_is_refused_before_its_body() {
+    // One octet over what a session may weigh, and none of them comes.
+    let (session, _taken, server) = scripted(vec![vec![(0, "HTTP/1.1 200 OK\r\nContent-Length: 4194305\r\n\r\n")]]);
+    let error = fetched(&session, Duration::from_secs(5)).unwrap_err();
+    assert!(matches!(error, mailcraft_jmap::Error::Unusable(mailcraft_jmap::Unusable::BodyTooLarge)), "{error:?}");
+    server.join().unwrap();
+}

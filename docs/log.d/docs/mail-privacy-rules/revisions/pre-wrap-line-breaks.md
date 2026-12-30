@@ -1,0 +1,1 @@
+| 2026-12-29 | minor | The presentation whitelist adds `white-space` (#3119): `pre` and `pre-wrap` keep the text's white space and line breaks, `pre-line` its line breaks; no line is drawn wider than the pane |

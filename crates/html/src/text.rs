@@ -3,6 +3,7 @@
 //! Plain text: a text body as display blocks or HTML, and HTML as readable text.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use crate::bidi::{self, Dir};
 use crate::entities::escape;
@@ -85,35 +86,62 @@ fn split_quote(line: &str) -> (u8, &str) {
 /// sum of the lengths of the spans before it. A link is only ever an `http`, `https` or `mailto`
 /// address that [`crate::is_safe_url`] accepts; a `www.` address is written out as `https://`.
 pub fn autolink(text: &str) -> Vec<Span> {
-    let b = text.as_bytes();
     let mut spans = Vec::new();
     let mut plain = 0;
-    let mut i = 0;
-    while let Some(c) = b.get(i) {
-        let hit = match c {
-            b'h' | b'H' | b'w' | b'W' if i == 0 || b.get(i - 1).is_some_and(|p| !p.is_ascii_alphanumeric()) => url_at(text, i),
-            b'@' => email_at(text, i, plain),
-            _ => Hit::None,
-        };
-        match hit {
-            Hit::None => i += 1,
-            Hit::Skip(end) => i = end.max(i + 1),
-            // Only what the safety check accepts is a link, so it is never offered to be opened and then refused.
-            Hit::Link { end, ref url, .. } if !crate::is_safe_url(url) => i = end.max(i + 1),
-            Hit::Link { start, end, url } => {
-                if let Some(before) = text.get(plain..start).filter(|s| !s.is_empty()) {
-                    spans.push(Span::plain(before));
-                }
-                spans.push(Span::linked(text.get(start..end).unwrap_or(""), url));
-                plain = end;
-                i = end.max(i + 1);
-            }
+    for (at, url) in addresses(text) {
+        if let Some(before) = text.get(plain..at.start).filter(|s| !s.is_empty()) {
+            spans.push(Span::plain(before));
         }
+        plain = at.end;
+        spans.push(Span::linked(text.get(at).unwrap_or(""), url));
     }
     if let Some(rest) = text.get(plain..).filter(|s| !s.is_empty()) {
         spans.push(Span::plain(rest));
     }
     spans
+}
+
+/// The addresses [`autolink`] makes into links, in order and apart from each other: where each
+/// stands in `text`, in bytes, and where it leads.
+pub(crate) fn addresses(text: &str) -> Addresses<'_> {
+    Addresses { text, plain: 0, at: 0 }
+}
+
+/// What [`addresses`] gives: one pass over the text.
+pub(crate) struct Addresses<'a> {
+    text: &'a str,
+    /// The end of the address found last: the next one starts no earlier.
+    plain: usize,
+    /// How far the text has been read.
+    at: usize,
+}
+
+impl Iterator for Addresses<'_> {
+    type Item = (Range<usize>, String);
+
+    fn next(&mut self) -> Option<(Range<usize>, String)> {
+        let (text, b) = (self.text, self.text.as_bytes());
+        while let Some(c) = b.get(self.at) {
+            let i = self.at;
+            let hit = match c {
+                b'h' | b'H' | b'w' | b'W' if i == 0 || b.get(i - 1).is_some_and(|p| !p.is_ascii_alphanumeric()) => url_at(text, i),
+                b'@' => email_at(text, i, self.plain),
+                _ => Hit::None,
+            };
+            match hit {
+                Hit::None => self.at += 1,
+                Hit::Skip(end) => self.at = end.max(i + 1),
+                // Only what the safety check accepts is a link, so it is never offered to be opened and then refused.
+                Hit::Link { end, ref url, .. } if !crate::is_safe_url(url) => self.at = end.max(i + 1),
+                Hit::Link { start, end, url } => {
+                    self.plain = end;
+                    self.at = end.max(i + 1);
+                    return Some((start..end, url));
+                }
+            }
+        }
+        None
+    }
 }
 
 enum Hit {
@@ -174,26 +202,95 @@ fn url_at(text: &str, start: usize) -> Hit {
     Hit::Link { start, end: start + url.len(), url: href }
 }
 
+/// Longest name before the `@` of an address (RFC 5321).
+const MAX_LOCAL: usize = 64;
+
+/// Whether `c` may stand in the name before the `@` of an address: RFC 5322's `atext`.
+pub(crate) fn is_atext(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c)
+}
+
+/// Whether `c` beside an address says that the address goes on past what ASCII has of it: a letter
+/// that has a case (a digraph's title case, `\u{1c5}`, is neither upper nor lower), or an accent of
+/// Unicode's five blocks of them (U+034F shows nothing) or one of Cyrillic's. Scripts without case
+/// are often written without a space beside an address.
+pub(crate) fn is_cased(c: char) -> bool {
+    let accent = matches!(c, '\u{300}'..='\u{34e}' | '\u{350}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}');
+    !c.is_ascii() && (accent || c.is_lowercase() || c.is_uppercase() || !c.to_lowercase().eq([c]))
+}
+
+/// Where the name before the `@` at byte `at` starts, no earlier than `floor`; `end` is where the
+/// address ends. `None` when it is no name, or when it can't be told where it starts: from any
+/// other place the address would be somebody else's.
+fn local_start(text: &str, at: usize, floor: usize, end: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let plain = |c: &u8| c.is_ascii_alphanumeric() || b"._%+-".contains(c);
+    // Back over what is in most names, then over all that may be in one.
+    let back = |mut from: usize, takes: &dyn Fn(&u8) -> bool| {
+        while from > floor && at - from <= MAX_LOCAL && b.get(from - 1).is_some_and(takes) {
+            from -= 1;
+        }
+        from
+    };
+    let start = back(at, &plain);
+    let whole = back(start, &|c| *c == b'.' || is_atext(char::from(*c)));
+    if start == at || at - whole > MAX_LOCAL || text.get(..whole)?.chars().next_back().is_some_and(is_cased) {
+        return None;
+    }
+    // Marks with no word before them stand around the address: `'ada@example.org'`.
+    let Some(word) = b.get(whole..start)?.iter().position(u8::is_ascii_alphanumeric) else { return Some(start) };
+    let word = whole + word;
+    // So does a pair of them that opens after an equals sign: `to='ada@example.org'`.
+    let mark = *b.get(start - 1)?;
+    let closes = b.get(end) == Some(&if mark == b'{' { b'}' } else { mark }) && !b.get(end + 1).is_some_and(u8::is_ascii_alphanumeric);
+    if closes && b.get(start - 2) == Some(&b'=') {
+        return Some(start);
+    }
+    // The word goes with the rest (`o'brien`), but not where the mark may as well part the two
+    // (`email=ada`, `sales/ada`), nor where a quote opens or closes in between.
+    let joined = b.get(word..start)?;
+    let quoted = |marks: &[u8]| marks.contains(&b'\'');
+    let closed = b.get(end) == Some(&b'\'') && !b.get(end + 1).is_some_and(u8::is_ascii_alphanumeric);
+    if joined.iter().any(|c| b"*/=?`{|}".contains(c)) || (quoted(joined) && quoted(b.get(whole..word)?) != closed) {
+        return None;
+    }
+    Some(word - b.get(whole..word)?.iter().rev().take_while(|c| plain(c)).count())
+}
+
+/// An address as the rest of a `mailto:` link: what a link reads as something else is escaped
+/// (RFC 6068).
+fn mailto_rest(address: &str) -> String {
+    let mut out = String::with_capacity(address.len());
+    for c in address.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '&' => out.push_str("%26"),
+            '^' => out.push_str("%5E"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// An e-mail address around the `@` at byte `at`, starting no earlier than `floor`.
 fn email_at(text: &str, at: usize, floor: usize) -> Hit {
     let b = text.as_bytes();
-    let mut start = at;
-    while start > floor && at - start < 64 && b.get(start - 1).is_some_and(|c| c.is_ascii_alphanumeric() || b"._%+-".contains(c)) {
-        start -= 1;
-    }
-    // The local part must not run on to the left, and does not begin with a dot.
-    if start > floor && b.get(start - 1).is_some_and(u8::is_ascii_alphanumeric) {
-        return Hit::None;
-    }
-    while start < at && b.get(start) == Some(&b'.') {
-        start += 1;
-    }
     let mut end = at + 1;
     while end - at <= 255 && b.get(end).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(*c, b'-' | b'.')) {
         end += 1;
     }
+    // The domain goes on in letters ASCII doesn't have: what is before them is another's.
+    if text.get(end..).and_then(|rest| rest.chars().next()).is_some_and(is_cased) {
+        return Hit::None;
+    }
     while end > at + 1 && b.get(end - 1).is_some_and(|c| matches!(*c, b'-' | b'.')) {
         end -= 1;
+    }
+    let Some(mut start) = local_start(text, at, floor, end) else { return Hit::None };
+    // It does not begin with a dot.
+    while start < at && b.get(start) == Some(&b'.') {
+        start += 1;
     }
     let (Some(local), Some(domain)) = (text.get(start..at), text.get(at + 1..end)) else { return Hit::None };
     let top = domain.rsplit('.').next().unwrap_or("");
@@ -207,7 +304,7 @@ fn email_at(text: &str, at: usize, floor: usize) -> Hit {
     if !valid {
         return Hit::None;
     }
-    Hit::Link { start, end, url: format!("mailto:{local}@{domain}") }
+    Hit::Link { start, end, url: format!("mailto:{}@{domain}", mailto_rest(local)) }
 }
 
 /// Readable plain text from HTML, for search and replying in plain text (a message list shows
@@ -478,7 +575,11 @@ fn says_where(text: &str, url: &str) -> bool {
             .unwrap_or(s);
         s.trim_end_matches('/')
     }
-    bare(text).eq_ignore_ascii_case(bare(url))
+    let (text, mail) = (bare(text), starts_with_ignore_case(url, "mailto:"));
+    let url = bare(url);
+    // A mail link reads a percent sign and a `#` as something else, so an address that has one is
+    // where the link goes only when the link has it escaped.
+    (text.eq_ignore_ascii_case(url) && !(mail && text.contains(['%', '#']))) || (mail && mailto_rest(text).eq_ignore_ascii_case(url))
 }
 
 /// A plain-text body as an HTML fragment.

@@ -12,7 +12,7 @@ use mailcraft_proto::smtp::Smtp;
 
 use crate::transport::{self, Patience, Service, Stream};
 use crate::{NetError, not_signed_in};
-use mailcraft_i18n::{Arg, said};
+use mailcraft_i18n::{Arg, Text, said};
 
 /// What the client calls itself in EHLO on a connection that isn't encrypted yet, and when the
 /// account's address gives no name to use: an address literal that says nothing about the owner
@@ -42,6 +42,10 @@ impl Envelope {
         if mailcraft_mime_model::encryption_missing(message) {
             return Err(NetError::Config(said!("it was to be Encrypted and wasn't, so it wasn't sent")));
         }
+        // Before the account's own trouble: what is wrong with the message is wrong whoever sends it.
+        if let Some(why) = unsendable(message) {
+            return Err(NetError::Config(why));
+        }
         let from = match account.sender_address(&message.from.email) {
             Some(sender) => sender.email.trim(),
             None => account.email.trim(),
@@ -58,19 +62,9 @@ impl Envelope {
             if email.is_empty() {
                 continue;
             }
-            // Leaving someone out silently would be worse than not sending.
-            if !is_address(email) {
-                return Err(NetError::Config(said!("\"{address}\" isn't an address mail can be sent to", address = shown(email))));
-            }
             if !recipients.iter().any(|r| r.eq_ignore_ascii_case(email)) {
                 recipients.push(email.to_string());
             }
-        }
-        // (A message to Bcc recipients alone has no message but theirs: nobody is left for this one,
-        // and `deliver_all` sends none.)
-        let theirs_alone = !message.blind_copies.is_empty() || !message.blind_sent.is_empty();
-        if recipients.is_empty() && !theirs_alone {
-            return Err(NetError::Config(said!("the message has no recipients")));
         }
         Ok(Envelope { from: from.to_string(), recipients })
     }
@@ -83,6 +77,27 @@ impl Envelope {
         }
         Ok(Envelope { from: self.from.clone(), recipients: vec![to.to_string()] })
     }
+}
+
+/// Why `message` can't go however often it is tried: a recipient, on any line, that isn't an
+/// address MailCraft can give an SMTP server, or nobody to send it to. Only changing the message
+/// puts that right, so a run holds it in the Outbox (#1686).
+pub(crate) fn unsendable(message: &Message) -> Option<Text> {
+    // (A message to Bcc recipients alone has no message but theirs: nobody is left for this one,
+    // and `deliver_all` sends none.)
+    let mut anyone = !message.blind_copies.is_empty() || !message.blind_sent.is_empty();
+    for address in message.recipients() {
+        let email = address.email.trim();
+        if email.is_empty() {
+            continue;
+        }
+        // Leaving someone out silently would be worse than not sending.
+        if !is_address(email) {
+            return Some(said!("\"{address}\" isn't an address mail can be sent to", address = shown(email)));
+        }
+        anyone = true;
+    }
+    (!anyone).then(|| said!("the message has no recipients"))
 }
 
 /// `local@domain` in visible ASCII, safe to put on an SMTP command line.
@@ -285,6 +300,43 @@ pub(crate) fn refused_for_good(smtp: &Smtp<Stream<'_>>, account: &Account, e: &N
         }
         _ => false,
     }
+}
+
+/// Whether `e`, from handing a message to `smtp`, leaves it unknown whether the message went
+/// (AU3-26): it was being written, or was, when the connection went, or the answer to it was none
+/// that makes sense ([`Smtp::may_have_gone`]). Nothing else does: a refusal, a "later" (4xx: too
+/// many messages just now), a connection gone before any of the message was asked for, or a
+/// message found not to be one that can go, and so never offered.
+pub(crate) fn may_have_gone(smtp: &Smtp<Stream<'_>>, e: &NetError) -> bool {
+    !matches!(e, NetError::Config(_)) && smtp.may_have_gone()
+}
+
+/// The connections a run lost while it was sending, one after another.
+///
+/// A server may hang up, or not answer in time, at one message whenever it is offered. The run
+/// connects once more and goes on with the messages after it, or that one would keep them from
+/// ever being tried: every run starts with it. A second one lost straight after is the server's
+/// trouble, not a message's, and the rest waits for the next run.
+#[derive(Default)]
+pub(crate) struct LostInARow(u8);
+
+impl LostInARow {
+    /// The server answered about a message, and the connection is still there.
+    pub(crate) fn answered(&mut self) {
+        self.0 = 0;
+    }
+
+    /// `e`, from handing a message to `smtp`, lost the connection: whether to connect again for
+    /// the `left` messages after it. Not when the message itself may have gone.
+    pub(crate) fn connect_again(&mut self, smtp: &Smtp<Stream<'_>>, e: &NetError, left: usize) -> bool {
+        self.0 = self.0.saturating_add(1);
+        left > 0 && self.0 < 2 && !may_have_gone(smtp, e)
+    }
+}
+
+/// Whether the connection is gone after `e`: it was cut off, or the server said it is closing it.
+pub(crate) fn connection_gone(smtp: &Smtp<Stream<'_>>, e: &NetError) -> bool {
+    e.is_fatal() || (!matches!(e, NetError::Config(_)) && smtp.is_closing())
 }
 
 /// Whether a refusal asks for a sign-in in so many words: a 530, or one with a word of its own

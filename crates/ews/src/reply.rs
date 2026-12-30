@@ -14,6 +14,15 @@ use crate::http::HttpResponse;
 use crate::soap::{MESSAGES, SOAP, TYPES};
 use crate::xml::{self, Node};
 
+/// A partial listing can lose cached entries if treated as complete. Only an explicit
+/// affirmative paging flag confirms that the server has sent the last page.
+pub(crate) fn includes_last(flag: Option<&str>) -> bool {
+    flag.is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
+}
+
 /// The body of a SOAP answer that was not a fault.
 pub struct Reply {
     body: Node,

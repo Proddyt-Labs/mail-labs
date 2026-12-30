@@ -283,6 +283,12 @@ pub(crate) fn waits(app: &MailApp, m: &Message) -> bool {
     mailcraft_engine::cmd::send_later::waits_in_outbox(&app.session, m)
 }
 
+/// Whether `m` is held in an Outbox because it couldn't go as it was, before anything of it went
+/// (#1686): Open Draft and Cancel Send can take it back to be corrected.
+pub(crate) fn recoverable(app: &MailApp, m: &Message) -> bool {
+    mailcraft_engine::cmd::send_later::held_recoverable(&app.session, m)
+}
+
 /// The small arrow beside Send: a menu with Send Later….
 pub(crate) fn arrow(ui: &mut Ui, app: &mut MailApp) {
     let label = tl!("Send options");

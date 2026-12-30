@@ -108,6 +108,31 @@ fn a_search_with_no_budget_reads_only_what_it_has_read_before() {
     assert_eq!(search(&mut s, "invoice ", &ids), (0, MESSAGES, 0));
 }
 
+/// So does a search for attachments, which lays out a body to tell whether it shows its picture in
+/// place (#2806): the ones it left are said to be not searched, and it goes on from there.
+#[test]
+fn a_search_for_attachments_keeps_to_the_budget() {
+    let (mut s, ids) = mailbox("budget-files");
+    for id in &ids {
+        let m = std::sync::Arc::make_mut(s.mailbox.messages.get_mut(id).unwrap());
+        let html = m.body.html.take().unwrap();
+        m.body.html = Some(format!("{html}<p hidden><img src=\"cid:logo@a.example\"></p>"));
+        let logo = mailcraft_model::Attachment::new("logo.png", "image/png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec());
+        m.attachments = vec![mailcraft_model::Attachment { content_id: "logo@a.example".into(), inline: true, ..logo }];
+    }
+    s.search_work = 0;
+    let (_, found, unsearched) = search(&mut s, "has:attachment", &ids);
+    assert_eq!((found, unsearched), (0, MESSAGES));
+    // Room for five bodies' layout, each in four looks.
+    let each = s.mailbox.message(ids[0]).unwrap().body.html.as_deref().unwrap().len() as u64 * LOOKS;
+    s.search_work = 5 * each;
+    let (_, found, unsearched) = search(&mut s, "has:attachment ", &ids);
+    assert!((1..=6).contains(&found) && found + unsearched == MESSAGES, "{found} found, {unsearched} not searched");
+    s.search_work = u64::MAX;
+    let (_, found, unsearched) = search(&mut s, "has:attachment", &ids);
+    assert_eq!((found, unsearched), (MESSAGES, 0));
+}
+
 /// A list built again while a search is open (mail came in) is searched within the budget too.
 #[test]
 fn a_list_built_again_during_a_search_keeps_to_the_budget() {

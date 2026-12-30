@@ -270,15 +270,14 @@ fn a_failed_read_says_so_with_its_folders_here_too() {
 fn a_run_that_read_well_keeps_what_it_said() {
     let (mut app, _, archive) = app();
     app.archive_failed.insert(archive);
-    app.note_sync_problems(archive, &["“2019” couldn't be renamed: a name that is taken".into()], false);
-    app.archive_run_ended(archive, true, true);
+    app.archive_run_ended(archive, true, &["“2019” couldn't be renamed: a name that is taken".into()]);
     assert!(!app.archive_read_failed(archive));
     assert!(app.sync_problems.iter().any(|(a, _, _, lines)| *a == archive && !lines.is_empty()), "what it said stays");
     // One that said nothing clears what earlier runs said.
-    app.archive_run_ended(archive, true, false);
+    app.archive_run_ended(archive, true, &[]);
     assert!(!app.sync_problems.iter().any(|(a, _, _, lines)| *a == archive && !lines.is_empty()));
     // A failed one waits for the owner.
-    app.archive_run_ended(archive, false, false);
+    app.archive_run_ended(archive, false, &[]);
     assert!(app.archive_read_failed(archive));
 }
 
@@ -482,7 +481,7 @@ fn an_account_without_an_archive_offers_to_ask_again() {
     assert!(offers_archive(&app.session.mailbox, owner), "until there is one");
     let name = app.session.mailbox.account(owner).unwrap().name.clone();
     assert!(!name.is_empty());
-    app.note_ews_answer(owner, &serde_json::json!({"noArchive": true}), true);
+    app.note_ews_answer(owner, &serde_json::json!({"noArchive": true}), true, &mut Vec::new());
     assert!(
         app.status_msg.as_ref().is_some_and(|(said, _)| said.contains("no online archive") && said.contains(&name)),
         "the answer is said, and of which mailbox"

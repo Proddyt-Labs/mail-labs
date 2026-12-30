@@ -78,6 +78,11 @@ pub enum Object {
 /// command an agent may be asked about is here (a test holds every one to it).
 pub fn object(id: &str) -> Option<Object> {
     use Object::*;
+    // An event's reminder, dismissed or snoozed on its server (#2860): never an agent's, so never
+    // asked about.
+    if matches!(id, "calendar.dismissReminder" | "calendar.snoozeReminder") {
+        return None;
+    }
     Some(match id {
         // Messages named, selected or focused.
         "mail.delete"
@@ -105,7 +110,7 @@ pub fn object(id: &str) -> Option<Object> {
         // what goes, and is described again on the yes.)
         "file.import" | "calendar.deleteAnsweredRequests" | "mail.removeImportedDuplicates" => Folder,
         "people.delete" | "people.merge" | "people.moveToFolder" | "people.categorize" => Contact,
-        "tasks.delete" | "tasks.edit" | "tasks.complete" | "tasks.categorize" | "tasks.new" | "tasks.fromMessage" => Task,
+        "tasks.delete" | "tasks.edit" | "tasks.recurrence" | "tasks.complete" | "tasks.categorize" | "tasks.new" | "tasks.fromMessage" => Task,
         // A calendar command that writes to people is asked about whatever it is (`classify`).
         "calendar.forward" | "calendar.propose" | "calendar.delete" | "people.meeting" | "ui.joinMeeting" => Event,
         _ if id.starts_with("calendar.") && !CALENDARS.contains(&id) => Event,
@@ -168,6 +173,7 @@ pub fn object(id: &str) -> Option<Object> {
         | "ui.dockBadge"
         | "ui.repliesInWindow"
         | "ui.attachmentPictures"
+        | "ui.removeTrackingCodes"
         | "ui.swipeAction"
         | "ui.updateCheck"
         | "ui.updateInstall"
@@ -183,7 +189,9 @@ pub fn object(id: &str) -> Option<Object> {
         // The custom dictionary (File › Options › Spelling).
         | "ui.dictionary.add"
         | "ui.dictionary.remove"
-        | "ui.dictionary.list" => Options,
+        | "ui.dictionary.list"
+        // The domains counted as the organisation's (File > Options > Mail).
+        | "mail.setOrganisationDomains" => Options,
         _ => return None,
     })
 }
@@ -269,6 +277,8 @@ pub(super) enum Shape {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Held {
     folder: Id,
+    /// Whether an emptying is for good, rather than to Deleted Items (#3363).
+    for_good: bool,
     /// The effect of a folder deletion as shown when the owner was asked.
     delete_effect: Option<super::FolderDeleteEffect>,
     /// The messages that go with it.
@@ -416,7 +426,8 @@ impl Shown {
         }
         if self.object == Object::FolderContent {
             let (Some(shown), Some(now)) = (&self.held, held(s, id, params)) else { return changed() };
-            if shown.folder != now.folder || shown.delete_effect != now.delete_effect {
+            // (A yes to a move to Deleted Items is none to a deletion for good.)
+            if shown.folder != now.folder || shown.delete_effect != now.delete_effect || (now.for_good && !shown.for_good) {
                 return changed();
             }
             if now.messages.is_subset(&shown.messages) && now.folders.is_subset(&shown.folders) {
@@ -489,6 +500,7 @@ fn held(s: &Session, id: &str, params: &Value) -> Option<Held> {
     let delete_effect = (id == "folder.delete").then(|| super::folder_delete_effect(s, folder, &messages));
     Some(Held {
         folder,
+        for_good: id == "folder.empty" && crate::cmd::folder::empties_for_good(s, folder),
         delete_effect,
         messages: messages.into_iter().collect(),
         folders: folders.into_iter().collect(),
@@ -826,6 +838,9 @@ fn routing(out: &mut Digest, account: &mailcraft_model::Account) -> Option<()> {
         written(out, &dav.username)?;
         written(out, &dav.trusted)?;
         written(out, &dav.separate_password)?;
+        // (Whether the change goes there at all.)
+        written(out, &dav.send_calendars)?;
+        written(out, &dav.send_contacts)?;
     }
     Some(())
 }
@@ -871,6 +886,8 @@ fn dav_identity(keys: &RandomState, s: &Session, id: &str, params: &Value) -> u6
                 out.write_u8(0xff);
             }
             out.write_u8(u8::from(dav.separate_password));
+            out.write_u8(u8::from(dav.send_calendars == Some(true)));
+            out.write_u8(u8::from(dav.send_contacts == Some(true)));
         }
     }
     out.finish()

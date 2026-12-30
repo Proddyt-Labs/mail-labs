@@ -9,6 +9,7 @@
 //! A time the owner types into a field is the exception: a field is filled with
 //! `mailcraft_time::time_short`, which `mailcraft_time::parse_time` reads back.
 
+use mailcraft_engine::ListDates;
 use mailcraft_i18n::date::{self, Day};
 use mailcraft_time::{Date, DateTime, Timestamp, Weekday};
 
@@ -147,6 +148,26 @@ pub fn mail_label(s: &mailcraft_engine::Session, account: mailcraft_model::Id, t
     list_label_in(ts, now, s.mail_offset_at(account, ts), s.mail_offset_at(account, now), s.prefs.twelve_hour)
 }
 
+/// The date column of the message list: [`mail_label`], or the whole date always, as File ›
+/// Options says (#2868).
+pub fn list_date(s: &mailcraft_engine::Session, account: mailcraft_model::Id, ts: Timestamp) -> String {
+    match list_date_split(s, account, ts) {
+        (date, Some(time)) => format!("{date} {time}"),
+        (date, None) => date,
+    }
+}
+
+/// [`list_date`] in two parts where a row has a line for each: the whole date and its time, for
+/// the choice Whole date and time; otherwise the date alone.
+pub fn list_date_split(s: &mailcraft_engine::Session, account: mailcraft_model::Id, ts: Timestamp) -> (String, Option<String>) {
+    let at = DateTime::from_timestamp(ts, s.mail_offset_at(account, ts));
+    match s.prefs.list_dates {
+        ListDates::Auto => (mail_label(s, account, ts), None),
+        ListDates::Date => (numeric(at.date), None),
+        ListDates::DateTime => (numeric(at.date), Some(clock(at, s.prefs.twelve_hour))),
+    }
+}
+
 /// The date line of an open message: `Sun 10/11/2026 9:30 AM`.
 pub fn header_label(ts: Timestamp, offset_minutes: i32, twelve_hour: bool) -> String {
     let t = DateTime::from_timestamp(ts, offset_minutes);
@@ -157,6 +178,103 @@ pub fn header_label(ts: Timestamp, offset_minutes: i32, twelve_hour: bool) -> St
 pub fn duration(minutes: i64) -> String {
     date::duration(&dated(), minutes)
 }
+
+/// The day `numeric_hint` and `parse_numeric` learn the order of a numeric date from: its three
+/// numbers differ and have two digits (or four), so each tells which one it is.
+const PROBE: Day = Day { year: 2027, month: 11, day: 23, weekday: 1 };
+
+/// `10/11/2026`, or `11.10.2026`: a day as the short numeric date of the window's language and
+/// region (#2517).
+pub fn numeric(d: Date) -> String {
+    date::numeric(&dated(), day(d))
+}
+
+/// A day as a date field shows it to be edited: [`numeric`], or `YYYY-MM-DD` for a year that has
+/// no four digits there (`0999-12-30`). The numeric date writes such a year short, which
+/// [`parse_numeric`] would not take back once a day of it is changed (#2621 review).
+pub fn editable(d: Date) -> String {
+    if (1000..=9999).contains(&d.year) { numeric(d) } else { d.iso() }
+}
+
+/// How a numeric date is written here, as a hint for a field: `MM/DD/YYYY`, `DD.MM.YYYY`.
+pub fn numeric_hint() -> String {
+    numeric_hint_of(&date::numeric(&dated(), PROBE))
+}
+
+/// The day a field's text says: in the order of the window's numeric date, or as `YYYY-MM-DD`
+/// (which stays understood in every language, so that a habit or a pasted date still works).
+pub fn parse_numeric(text: &str) -> Option<Date> {
+    parse_numeric_with(&date::numeric(&dated(), PROBE), text)
+}
+
+/// A numeric date's `probe` (the numeric text of [`PROBE`]) with its numbers named.
+pub fn numeric_hint_of(probe: &str) -> String {
+    let mut out = String::new();
+    let mut digits = String::new();
+    let flush = |out: &mut String, digits: &mut String| {
+        out.push_str(match digits.as_str() {
+            "" => "",
+            "2027" => "YYYY",
+            "11" | "1" => "MM",
+            _ => "DD",
+        });
+        digits.clear();
+    };
+    for c in probe.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            flush(&mut out, &mut digits);
+            out.push(c);
+        }
+    }
+    flush(&mut out, &mut digits);
+    out
+}
+
+/// The numbers of a numeric date, in the order they are written, as `d`, `m` or `y`.
+fn order_of(probe: &str) -> Option<[char; 3]> {
+    let parts: Vec<char> = digit_runs(probe)
+        .iter()
+        .map(|run| match *run {
+            "2027" => 'y',
+            "11" => 'm',
+            _ => 'd',
+        })
+        .collect();
+    <[char; 3]>::try_from(parts).ok().filter(|o| ['d', 'm', 'y'].iter().all(|c| o.contains(c)))
+}
+
+fn digit_runs(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_ascii_digit()).filter(|run| !run.is_empty()).collect()
+}
+
+/// [`parse_numeric`] for the order `probe` shows.
+pub fn parse_numeric_with(probe: &str, text: &str) -> Option<Date> {
+    if text.len() > 32 {
+        return None;
+    }
+    let runs = digit_runs(text);
+    let [a, b, c] = <[&str; 3]>::try_from(runs).ok()?;
+    let number =
+        |run: &str, digits: std::ops::RangeInclusive<usize>| -> Option<u32> { if !digits.contains(&run.len()) { None } else { run.parse().ok() } };
+    // Four digits first is year, month, day, whatever the order here is.
+    if a.len() == 4 {
+        return Date::new(i32::try_from(number(a, 4..=4)?).ok()?, u8::try_from(number(b, 1..=2)?).ok()?, u8::try_from(number(c, 1..=2)?).ok()?);
+    }
+    let (mut y, mut m, mut d) = (None, None, None);
+    for (letter, run) in order_of(probe)?.into_iter().zip([a, b, c]) {
+        match letter {
+            'y' => y = number(run, 4..=4),
+            'm' => m = number(run, 1..=2),
+            _ => d = number(run, 1..=2),
+        }
+    }
+    Date::new(i32::try_from(y?).ok()?, u8::try_from(m?).ok()?, u8::try_from(d?).ok()?)
+}
+
+#[cfg(test)]
+mod list_dates_tests;
 
 #[cfg(test)]
 mod list_label_tests;

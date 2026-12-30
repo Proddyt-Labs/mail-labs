@@ -126,22 +126,38 @@ impl NoPicture {
     }
 }
 
+/// Whether a request can carry `secret`: a password without control characters (RFC 7617 §2), or a
+/// bearer token of the characters one may have (RFC 6750 §2.1).
+fn can_be_sent(secret: &str, bearer: bool) -> bool {
+    if bearer { secret.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)) } else { !secret.chars().any(char::is_control) }
+}
+
 impl MailApp {
     /// The secret a job of the JMAP account `account` goes with, when one is at hand: the one
-    /// typed this session, or none (empty) when the host holds the credential.
+    /// typed this session, or none (empty) when the host holds the credential. One no request can
+    /// carry is none at hand: it is asked for again, rather than taken for one the server turned
+    /// down (#1556).
     pub(crate) fn jmap_secret(&self, account: Id) -> Option<String> {
-        let held = self.services.jmap_host_credentials.as_ref().zip(self.session.mailbox.account(account)).is_some_and(|(holds, a)| holds(a));
+        let a = self.session.mailbox.account(account);
+        let held = self.services.jmap_host_credentials.as_ref().zip(a).is_some_and(|(holds, a)| holds(a));
         if held {
             return Some(String::new());
         }
-        self.passwords.get(&account).map(|p| p.to_string())
+        let bearer = a.and_then(|a| a.jmap.as_ref()).is_some_and(|server| server.bearer);
+        self.passwords.get(&account).filter(|secret| can_be_sent(secret, bearer)).map(|p| p.to_string())
     }
 
     /// The server of the JMAP account `account` turned its secret down: it is forgotten, the next
     /// Send/Receive asks for it again (the host for its own), and no round by itself goes back until
     /// then. A run's end ([`MailApp::poll_jmap`]) and a watch's ([`crate::idle_watch`], #1522) alike.
-    pub(crate) fn jmap_secret_refused(&mut self, account: Id) {
-        self.passwords.remove(&account);
+    /// The window says so until a sign-in goes through (#1556).
+    /// `used` is the secret that was turned down, when known: one typed since is kept, and none of
+    /// the rest is so then ([`MailApp::forget_password_turned_down`]).
+    pub(crate) fn jmap_secret_refused(&mut self, account: Id, used: Option<&str>) {
+        if !self.forget_password_turned_down(account, used) {
+            return;
+        }
+        self.note_sign_in_needed(account, true);
         self.jmap_refused.insert(account);
         self.remote_pictures.refusal_heard(account);
     }
@@ -168,8 +184,7 @@ impl MailApp {
         }
         let Some(secret) = self.jmap_secret(account) else {
             let dialog = dialogs::Dialog::open("password", self, &json!({"account": account}));
-            self.set_dialog(dialog);
-            return Ok(json!({"pending": "password"}));
+            return self.ask_in(dialog, "password");
         };
         // (Through the command: a run begins afresh, whatever one that never ended had read.)
         let request = self.session.run("sync.jmapRequest", &json!({"account": account, "background": quiet})).map_err(|e| e.to_string())?;
@@ -180,8 +195,12 @@ impl MailApp {
         let cancel = self.services.sync_cancel.begin();
         self.remote_pictures.run_started(account, &secret);
         // What it sends is marked so, on disk, before it leaves (AU3-26).
+        let secret_sent: mailcraft_model::secret::Secret = secret.as_str().into();
         let pieces = self.hand_jmap(account, JmapJob { request, secret: secret.into(), cancel })?;
         self.sync_refused = false;
+        self.sync_signer = self.signer(account);
+        // (Empty when the host holds the credential: nothing of ours to forget.)
+        self.sync_password = Some(secret_sent).filter(|sent| !sent.is_empty());
         // (Something made here while the run is under way calls it off to go up first, as a Microsoft account's does.)
         self.sync_run = Some((account, Some(self.waiting_to_go(account)), false, quiet));
         self.jmap_made = 0;
@@ -235,7 +254,14 @@ impl MailApp {
                 Err(TryRecvError::Disconnected) => {
                     log::warn!("jmap mail: the run stopped without its last piece (its task ended early)");
                     self.session.end_run_unfinished(account);
-                    (self.sync_rx, self.sync_refused) = (None, false);
+                    self.sync_rx = None;
+                    // (A piece that said the sign-in was turned down still counts: as at the end
+                    // of a run, the account is marked and the secret asked for again.)
+                    if std::mem::take(&mut self.sync_refused) && self.runs_sign_in(account) {
+                        let used = self.sync_password.clone();
+                        self.jmap_secret_refused(account, used.as_deref());
+                    }
+                    self.sync_sign_in_over();
                     self.session.sync_status = tl!("Send/Receive stopped unexpectedly").to_string();
                     return;
                 }
@@ -249,18 +275,28 @@ impl MailApp {
                 self.services.sync_cancel.store(true, Ordering::Relaxed);
                 if last {
                     (self.sync_rx, self.sync_run, self.sync_refused) = (None, None, false);
+                    self.sync_sign_in_over();
                     self.session.sync_status.clear();
                     return;
                 }
                 continue;
             }
-            self.sync_refused |= piece.auth_refused;
+            // (A piece of a run for the address or session the account had before, edited while the
+            // run was under way, says nothing of its sign-in now, #1556 review.)
+            let ours = self.runs_sign_in(account);
+            self.sync_refused |= ours && piece.auth_refused;
             // New mail may be waiting to be fetched whole: the background looks again.
             if !piece.pages.is_empty() {
                 self.session.driver.fetch.wake();
             }
+            // The server answered with its mailboxes or its mail: the sign-in went through (#1556).
+            let answered = piece.listing.is_some() || !piece.pages.is_empty();
             match apply_jmap_mail(&mut self.session, piece) {
                 Ok(said) => {
+                    // (Once the piece is this account's, as the engine took it in.)
+                    if answered && ours && !self.sync_refused {
+                        self.note_sign_in_needed(account, false);
+                    }
                     let errors = said["errors"].as_array().map(|all| all.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
                     self.note_sync_problems(account, &errors.unwrap_or_default(), false);
                     // What the server wouldn't do in a run that went well otherwise (a change it
@@ -288,17 +324,27 @@ impl MailApp {
             if let Some((whose, _, true, quiet)) = self.sync_run.take() {
                 self.session.driver.round.queue.push_front((whose, quiet));
             }
+            // (Refused, or whole, only of the sign-in the account still has: one edited since keeps
+            // its secret and its mark.)
+            let ours = self.runs_sign_in(account);
             if std::mem::take(&mut self.sync_refused) {
-                self.jmap_secret_refused(account);
+                if ours {
+                    let used = self.sync_password.clone();
+                    self.jmap_secret_refused(account, used.as_deref());
+                }
             } else {
                 if went_well {
                     self.remote_pictures.run_went_well(account);
                 }
                 if whole {
-                    // And nothing is left of the last run's problems.
+                    // And nothing is left of the last run's problems, nor of a sign-in turned down.
                     self.note_sync_problems(account, &[], true);
+                    if ours {
+                        self.note_sign_in_needed(account, false);
+                    }
                 }
             }
+            self.sync_sign_in_over();
             self.note_pushed(account);
             // What still waits after a run whose changes were all made never went with it (a
             // mark made while it ran on a message whose other mark was going, or what came after

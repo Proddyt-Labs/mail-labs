@@ -10,9 +10,13 @@
 //!
 //! - First what the request brings to the server, so that what is read afterwards already shows it: the
 //!   changes of messages made here ([`JmapMailRequest::changes`]: marks, moves, messages deleted for good)
-//!   with `Email/set`, as `changes` tells; then what waits in the Outbox ([`JmapMailRequest::sends`]) is
-//!   sent, as `send` tells (`Identity/get` and a `Mailbox/get` for the roles, once; then for each message
-//!   an upload and one request of `Email/import` and `EmailSubmission/set`).
+//!   with `Email/set`, as `changes` tells; then, when the request asks ([`JmapMailRequest::identities`]),
+//!   the identities the account sends as (`Identity/get`, a piece of its own: its From list, #2377; with
+//!   a state kept, [`JmapMailRequest::identities_since`], `Identity/changes` first, and the list only
+//!   when something changed); then
+//!   what waits in the Outbox ([`JmapMailRequest::sends`]) is sent, as `send` tells (`Identity/get`, unless
+//!   it was just asked, and a `Mailbox/get` for the roles, once; then for each message an upload and one
+//!   request of `Email/import` and `EmailSubmission/set`).
 //!
 //! Then the reading, each step in one request (and after it, when the request asks, the contacts:
 //! [`contacts`], one piece of their own before the last; then the calendars, read only: [`calendars`],
@@ -323,6 +327,8 @@ struct Outcome {
     /// with the change and the message.)
     changes: Option<String>,
     sends: Option<String>,
+    /// Why the addresses the server sends from could not be read (#2377).
+    identities: Option<String>,
     /// Why the mailboxes could not be listed.
     listing: Option<String>,
     /// A request failed in a way that ended the run (the server was busy, or could not be had).
@@ -351,6 +357,7 @@ impl Outcome {
     fn clean(&self) -> bool {
         self.changes.is_none()
             && self.sends.is_none()
+            && self.identities.is_none()
             && self.listing.is_none()
             && self.halted.is_none()
             && self.windows.0 == 0
@@ -372,6 +379,9 @@ impl Outcome {
         }
         if let Some(why) = &self.sends {
             lines.push(format!("Couldn't send what waits in the Outbox: {why}"));
+        }
+        if let Some(why) = &self.identities {
+            lines.push(format!("Couldn't read the addresses the server sends from: {why}"));
         }
         if let Some(why) = &self.listing {
             lines.push(format!("Couldn't list the mailboxes on the server: {why}"));
@@ -570,7 +580,8 @@ impl<'a, H: HttpExchange> Run<'a, H> {
     /// The whole run: the changes go up and the Outbox is sent, then the mailboxes, then the windows.
     async fn all(&self, out: &mut Outcome, emit: &mut dyn FnMut(JmapMailResult)) -> Result<(), Stop> {
         self.changes(out, emit).await?;
-        self.sends(out, emit).await?;
+        let identities = self.identities(out, emit).await?;
+        self.sends(identities, out, emit).await?;
         let places = self.list(out).await?;
         if self.request.list_folders
             && let Some(places) = &places

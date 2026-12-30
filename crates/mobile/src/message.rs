@@ -77,7 +77,7 @@ impl Core {
         let (env, width) = pane(width, dark);
         self.call(move |s| {
             let m = load(s, id)?;
-            let (blocks, dark_design, from_text) = read(&m, &env);
+            let (mut blocks, dark_design, from_text) = read(&m, &env);
             // A reply or forward of it quotes it as it is read here: at this width and in this
             // theme, its HTML or its text part, as shown (a choice only beside HTML: one read
             // before its body came is not quoted as text once the HTML is there).
@@ -94,6 +94,11 @@ impl Core {
             }
             let parts = mailcraft_model::shown::PartIndex::new(&m.attachments);
             let has_part = |src: &str| parts.find(src).is_some();
+            // The addresses its HTML has as ordinary text are links (#3259), as they are in its
+            // text part.
+            if !from_text {
+                mailcraft_html::link_addresses(&mut blocks);
+            }
             let views = blocks::views(&blocks, &Pictures { has_part: &has_part, width, dark });
             let remote_pictures = mailcraft_html::images(&blocks)
                 .into_iter()

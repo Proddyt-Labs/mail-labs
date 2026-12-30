@@ -30,9 +30,11 @@ mod host;
 pub mod punycode;
 #[cfg(test)]
 mod tests;
+mod tracking;
 
 use encode::Part;
 pub use encode::encode_component;
+pub use tracking::without_tracking_codes;
 
 /// The longest address read; a longer one is no link.
 pub const MAX_LINK: usize = 64 * 1024;

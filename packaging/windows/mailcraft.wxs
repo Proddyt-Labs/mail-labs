@@ -10,7 +10,7 @@
     wix build mailcraft.wxs -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext
       -d Version=1.2.3 -d BinDir=... -d IconPath=... -d LicenseRtf=... -o out.msi
 
-  Per-machine install into Program Files with a Start Menu shortcut. The installer shows the
+  Per-machine install into Program Files with a Start Menu shortcut (not advertised: #1875). The installer shows the
   standard WiX dialogs: welcome + license, progress, and a finish page.
 
   UpgradeCode and the component GUIDs below belong to MailCraft alone. Never copy them from (or
@@ -67,6 +67,22 @@
          removed again with the program. A Group Policy can set the same value instead. -->
     <Property Id="DISABLEAUTOMATICUPDATES" Secure="yes" />
 
+    <!-- An install over an existing one goes into the existing one's folder (#3337), whether the
+         program's own update runs it or somebody runs a newer .msi by hand, without
+         INSTALLFOLDER on the command line. The folder is read from the `App Paths` value every
+         version has written, per machine: HKLM only an administrator can change, so a user can't
+         steer where an elevated install writes (never HKCU, never a value the user can set). The
+         search runs before the old version is removed. An INSTALLFOLDER given on the command line
+         is already set and wins; the default under Program Files stays for a first install and
+         when the registered folder is gone (the search finds nothing then). The value names the
+         program's file: a search of the type `file` with no FileSearch in it gives that file's
+         folder. It looks in the registry of the package's own bitness, where the value is written. -->
+    <Property Id="PREVIOUSINSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\mailcraft.exe" Type="file" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" After="AppSearch" Sequence="both"
+        Condition="PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER AND NOT Installed" />
+
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="MailCraft" />
     </StandardDirectory>
@@ -80,18 +96,33 @@
   <Fragment>
     <ComponentGroup Id="MailcraftFiles" Directory="INSTALLFOLDER">
       <Component Id="MailcraftApp" Guid="6883EF8E-7160-4B89-85C5-0DB6E7264E61">
-        <File Id="MailcraftExe" Source="$(var.BinDir)\mailcraft.exe" KeyPath="yes">
-          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="MailCraft"
-              Description="MailCraft mail and calendar" WorkingDirectory="INSTALLFOLDER" Advertise="yes"
-              Icon="MailcraftIcon.ico" IconIndex="0">
-            <!-- The AppUserModelID Windows knows MailCraft by: it shows the program's desktop
-                 alerts (toasts) only for a program it knows by such a shortcut
-                 (apps/mailcraft/src/alerts.rs). -->
-            <ShortcutProperty Key="System.AppUserModel.ID" Value="MailCraft.MailCraft" />
-          </Shortcut>
-        </File>
+        <File Id="MailcraftExe" Source="$(var.BinDir)\mailcraft.exe" KeyPath="yes" />
 
         <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\mailcraft.exe" Value="[#MailcraftExe]" Type="string" />
+      </Component>
+
+      <!-- The Start menu shortcut (#1875). It is a plain shortcut to mailcraft.exe, not an advertised
+           one: an advertised shortcut points at the product's own folder under
+           C:\Windows\Installer, and a taskbar pin made from it points there too. Every release has
+           a product code of its own and an upgrade removes the old one's folder, so the pin
+           broke at each update. A plain shortcut names the program's path, which an upgrade puts
+           back (into the same folder: #3337). Its icon is the program's own (no Icon here: the
+           icon table's file is also kept under that folder). The AppUserModelID stays: Windows
+           shows MailCraft's desktop alerts (toasts) only for a program it knows by such a
+           shortcut (apps/mailcraft/src/alerts.rs).
+           A shortcut that is not advertised needs a component whose key path is a value under
+           HKCU (ICE43), and no per-machine data beside it (ICE57), so it has a component of its
+           own. The shortcut is in the all-users Start menu: the value only tells Windows
+           Installer the component is there. An upgrade from a version with the advertised one
+           removes it with that version (MajorUpgrade removes the installed product entirely
+           first) and this one is made in its place, under the same name, so there is one entry. -->
+      <Component Id="MailcraftStartMenuShortcut" Guid="4519CE66-DA1F-49C8-840B-0CFDAB9C7B84">
+        <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="MailCraft"
+            Description="MailCraft mail and calendar" Target="[#MailcraftExe]" WorkingDirectory="INSTALLFOLDER"
+            Advertise="no">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="MailCraft.MailCraft" />
+        </Shortcut>
+        <RegistryValue Root="HKCU" Key="Software\MailCraft\Installer" Name="StartMenuShortcut" Value="1" Type="integer" KeyPath="yes" />
       </Component>
 
       <!-- What MailCraft opens. Each file type gets a MailCraft ProgId (name, icon, open command)

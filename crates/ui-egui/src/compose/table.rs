@@ -11,6 +11,7 @@ use egui::{
 };
 use mailcraft_model::rich::{CellAlignment, PastedTable, Style, TableCell};
 
+use crate::raised::Pieces;
 use crate::theme::Tokens;
 
 const PADDING: f32 = 4.0;
@@ -27,8 +28,10 @@ struct Cell {
     background: Option<Color32>,
 }
 
-/// The text of `cell` as it is drawn, not yet wrapped, and its background.
-fn cell_job(cell: &TableCell, tokens: &Tokens, fonts: &mut crate::fonts::Chooser) -> (LayoutJob, Option<Color32>) {
+/// The text of `cell` as it is drawn, not yet wrapped, its superscripts and subscripts, and its
+/// background.
+fn cell_job(cell: &TableCell, tokens: &Tokens, fonts: &mut crate::fonts::Chooser) -> (LayoutJob, Option<Pieces>, Option<Color32>) {
+    let mut rises = Vec::new();
     let mut job = LayoutJob {
         halign: match cell.alignment {
             CellAlignment::Left => egui::Align::Min,
@@ -55,12 +58,24 @@ fn cell_job(cell: &TableCell, tokens: &Tokens, fonts: &mut crate::fonts::Chooser
     for (i, line) in cell.lines.iter().enumerate() {
         if i > 0 {
             job.append("\n", 0.0, format(&Style::default()));
+            rises.push((1, 0));
         }
         for run in line {
             job.append(&run.text, 0.0, format(&run.style));
+            rises.push((run.text.chars().count(), crate::raised::rise(run.style.raised)));
         }
     }
-    (job, background)
+    let raised = crate::raised::split(&mut job, &rises);
+    (job, raised, background)
+}
+
+/// The text of a cell laid out, its superscripts and subscripts where they belong.
+fn lay_cell(fonts: &mut egui::epaint::text::FontsView<'_>, job: LayoutJob, raised: Option<&Pieces>) -> Arc<Galley> {
+    let laid = fonts.layout_job(job);
+    match raised {
+        Some(pieces) => crate::raised::lay_again(fonts, &laid, pieces, None),
+        None => laid,
+    }
 }
 
 /// A frame of typing in the cell `(row, index)` shown at `rect`: a text box over it, looking as
@@ -87,16 +102,18 @@ pub(super) fn edit_cell(
         // The look the new text will have once it is in the table.
         let shown = table.with_cell_text(row, index, typed.as_str());
         let mut fonts = crate::fonts::Chooser::new(ui.ctx());
-        let mut job = shown.as_ref().and_then(|t| t.rows().get(row)?.get(index)).map(|c| cell_job(c, tokens, &mut fonts).0).unwrap_or_default();
+        let cell = shown.as_ref().and_then(|t| t.rows().get(row)?.get(index));
+        let (mut job, mut raised) = cell.map(|c| cell_job(c, tokens, &mut fonts)).map(|(job, raised, _)| (job, raised)).unwrap_or_default();
         fonts.finish(ui.ctx());
         if job.text != typed.as_str() {
             job = LayoutJob::simple(typed.as_str().to_owned(), egui::FontId::proportional(super::BASE_SIZE), tokens.text, wrap);
+            raised = None;
         }
         // Each line keeps the cell's alignment, as it has in the table: the box places the lines
         // as a whole by the same alignment.
         job.halign = align;
         job.wrap.max_width = wrap;
-        ui.fonts_mut(|f| f.layout_job(job))
+        ui.fonts_mut(|f| lay_cell(f, job, raised.as_ref()))
     };
     let inner = rect.shrink(PADDING);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
@@ -164,7 +181,7 @@ impl TableLayout {
                 if end_column <= column || end_row <= row_index {
                     continue;
                 }
-                let (job, background) = cell_job(cell, tokens, &mut fonts);
+                let (job, raised, background) = cell_job(cell, tokens, &mut fonts);
                 // The paragraph mark needs room at the right. Without it, a right-aligned token
                 // is shifted into the clip and its first characters are cut off.
                 let wanted = ctx.fonts_mut(|f| f.layout_job(job.clone()).size().x).min(440.0) + 2.0 * PADDING + mark_room;
@@ -173,7 +190,7 @@ impl TableLayout {
                     *slot = (*slot).max(end_row);
                     *width = width.max(per_column);
                 }
-                cells.push(((row_index, index), end_row, column, end_column, job, background));
+                cells.push(((row_index, index), end_row, column, end_column, job, raised, background));
                 column = end_column;
             }
         }
@@ -191,10 +208,10 @@ impl TableLayout {
         };
         let xs = edges(&widths);
         let mut laid = Vec::new();
-        for ((row, index), end_row, column, end_column, mut job, background) in cells {
+        for ((row, index), end_row, column, end_column, mut job, raised, background) in cells {
             let (Some(&left), Some(&right)) = (xs.get(column), xs.get(end_column)) else { continue };
             job.wrap.max_width = (right - left - 2.0 * PADDING - mark_room).max(1.0);
-            let text = ctx.fonts_mut(|f| f.layout_job(job));
+            let text = ctx.fonts_mut(|f| lay_cell(f, job, raised.as_ref()));
             let Some(spanned) = heights.get_mut(row..end_row) else { continue };
             let missing = (text.size().y + 2.0 * PADDING - spanned.iter().sum::<f32>()).max(0.0);
             if let Some(last) = spanned.last_mut() {

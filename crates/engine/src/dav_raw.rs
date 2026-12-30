@@ -516,6 +516,13 @@ pub(crate) fn read_in(folder: &Folder, href: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Whether the document kept for `href` came without an ETag.
+pub(crate) fn has_untagged(mailbox_file: &Path, account: Id, href: &str) -> bool {
+    settle();
+    let bytes = Folder::of(mailbox_file, account).read(href).unwrap_or_default();
+    bytes.get(..NAME) == Some(name_of("").as_bytes()) && bytes.get(NAME) == Some(&b'\n')
+}
+
 /// Whether a document is kept for `href` as it came with `etag`. One that is there and can't be
 /// looked into just now is.
 pub fn has(mailbox_file: &Path, account: Id, href: &str, etag: &str) -> bool {

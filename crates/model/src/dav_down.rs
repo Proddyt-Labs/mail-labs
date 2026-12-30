@@ -288,8 +288,11 @@ impl std::fmt::Debug for DavDelete {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DavGone {
-    /// Deleted (or it was gone already: 404, 410).
+    /// Deleted.
     Deleted,
+    /// It had nothing there (404, 410): gone already, or a server out of order. Its calendar is
+    /// read whole, which says which.
+    Missing,
     /// It changed there since it was read (412): it stays, and is read again.
     Changed,
     /// It won't delete it (403 and the like): it stays, and is read again.

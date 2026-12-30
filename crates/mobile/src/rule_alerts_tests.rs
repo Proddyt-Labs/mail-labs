@@ -133,7 +133,13 @@ fn notifications(events: &[Event]) -> Vec<NotificationRecord> {
     events
         .iter()
         .filter_map(|e| match e {
-            Event::Notification { notification } => Some(notification.clone()),
+            // (A group's summary says how many; these tests are about which messages are told of.
+            // It is "New mail" alone with the privacy switch, and then it is the notification.)
+            Event::Notification { notification }
+                if notification.message.is_some() || notification.group.as_ref().is_none_or(|g| !g.summary) || notification.title == "New mail" =>
+            {
+                Some(notification.clone())
+            }
             _ => None,
         })
         .collect()
@@ -402,7 +408,7 @@ fn mail_told_of_while_its_rules_wait_is_not_told_of_again_however_much_is_told_o
     assert!(round().is_empty(), "the first download tells of nothing");
     assert_eq!(said(&round()), [("Zoe Park".to_string(), "Statement m1".to_string())]);
     let told = round();
-    assert_eq!(told.len(), 1, "one notification counts them: {:?}", said(&told));
+    assert_eq!(told.len(), 3, "the newest few are told of one by one, the group's summary counts them all: {:?}", said(&told));
     let m1 = id_of(&core, "m1");
     let still = block_on(core.call(|s| Ok(s.mailbox.messages.values().filter(|m| m.rules_waiting.is_some()).count()))).unwrap();
     assert_eq!(still, mailcraft_engine::arrivals::MOST + 1, "every rule still waits");

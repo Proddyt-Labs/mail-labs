@@ -110,7 +110,7 @@ fn window(links: (bool, bool)) -> (MailApp, Id, Id, Shared) {
             };
             GraphMailResult { account, email, pages: vec![page], partial: true, inbox_pass: true, timings, ..Default::default() }
         } else {
-            GraphMailResult { account, email, timings, ..Default::default() }
+            GraphMailResult { account, email, listing: Some(FolderListing::default()), timings, ..Default::default() }
         };
         pieces.send(piece).unwrap();
         drop(pieces);
@@ -413,6 +413,90 @@ fn a_send_receive_asked_for_during_a_check_goes_ahead() {
     host.lock().unwrap().hold = false;
     drive(&mut app, 200);
     assert_eq!((count_hello(&app, owner), count_hello(&app, shared)), (1, 1));
+}
+
+/// A check whose sign-in is turned down marks the account (#1556), as a whole run's would, and
+/// stays quiet; one that only wants a permission given doesn't mark it.
+#[test]
+fn a_check_whose_sign_in_is_turned_down_marks_the_account() {
+    for (consent, marked) in [(false, true), (true, false)] {
+        let (mut app, owner, _, host) = checked_window();
+        host.lock().unwrap().hold = true;
+        at(&mut app, T0 + 60);
+        assert_eq!(app.inbox_check_tick(), Some(owner));
+        let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
+        drop(pieces);
+        answer.send(GraphResult { account: owner, sign_in_refused: true, consent_needed: consent, ..Default::default() }).unwrap();
+        settle(&mut app);
+        assert_eq!(app.session.mailbox.account(owner).unwrap().sign_in_needed, marked, "consent: {consent}");
+        assert!(app.dialog.is_none() && app.signing_in.is_none() && app.sync_panel.is_none(), "still quiet");
+    }
+}
+
+/// A check that brings the Inbox's mail with no refusal on its way takes the mark away, as a whole
+/// run does (#1556 review): its sign-in went through. One that brings nothing (it failed, or was
+/// called off) leaves the mark.
+#[test]
+fn a_check_that_brings_mail_takes_the_mark_away() {
+    let (mut app, owner, _, host) = checked_window();
+    app.note_sign_in_needed(owner, true);
+    host.lock().unwrap().hold = true;
+    at(&mut app, T0 + 60);
+    assert_eq!(app.inbox_check_tick(), Some(owner));
+    let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
+    drop(pieces);
+    answer.send(GraphResult { account: owner, errors: vec!["Couldn't reach Microsoft".into()], ..Default::default() }).unwrap();
+    settle(&mut app);
+    assert!(app.session.mailbox.account(owner).unwrap().sign_in_needed, "nothing came: nothing said of the sign-in");
+    // The next minute's check reads the Inbox: the sign-in went through.
+    host.lock().unwrap().hold = false;
+    assert!(tick(&mut app, T0 + 120).contains(&owner));
+    assert!(!app.session.mailbox.account(owner).unwrap().sign_in_needed);
+}
+
+/// A check started for the address the account had before (edited while it was under way) says
+/// nothing of the sign-in the account has now, turned down or let in (#1556 review).
+#[test]
+fn a_check_for_the_address_before_an_edit_leaves_the_mark_as_it_is() {
+    for marked in [false, true] {
+        let (mut app, owner, _, host) = checked_window();
+        app.note_sign_in_needed(owner, marked);
+        host.lock().unwrap().hold = true;
+        at(&mut app, T0 + 60);
+        assert_eq!(app.inbox_check_tick(), Some(owner));
+        let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
+        app.execute("account.edit", json!({"id": owner, "email": "noor.new@example.org"})).unwrap();
+        if marked {
+            // Let in: its mail came, for the address before.
+            let page = MessagePage { folder: "in".into(), messages: vec![message("m-old")], caught_up: true, ..Default::default() };
+            let _ = pieces.send(GraphMailResult {
+                account: owner,
+                email: OWNER.into(),
+                pages: vec![page],
+                partial: true,
+                inbox_pass: true,
+                ..Default::default()
+            });
+            drop(pieces);
+            answer.send(GraphResult { account: owner, ..Default::default() }).unwrap();
+        } else {
+            drop(pieces);
+            answer.send(GraphResult { account: owner, sign_in_refused: true, ..Default::default() }).unwrap();
+        }
+        settle(&mut app);
+        assert_eq!(app.session.mailbox.account(owner).unwrap().sign_in_needed, marked, "marked before: {marked}");
+    }
+}
+
+/// A shared mailbox's run that brings its mail with the owner's sign-in takes the owner's mark
+/// away (#1556 review): the owner's sign-in went through.
+#[test]
+fn a_shared_mailbox_run_that_brings_mail_takes_the_owner_s_mark_away() {
+    let (mut app, owner, shared, _) = window((true, true));
+    app.note_sign_in_needed(owner, true);
+    app.execute("ui.sync", json!({"account": shared})).unwrap();
+    drive(&mut app, 40);
+    assert!(!app.session.mailbox.account(owner).unwrap().sign_in_needed);
 }
 
 #[test]

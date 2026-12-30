@@ -175,6 +175,40 @@ impl Core {
         self.sync.set_notify_new_mail_only(on);
     }
 
+    /// A group of new-mail notifications the app still shows from before a restart: `state` is
+    /// what its summary carried (`NoticeGroup::state`). It counts again what it stood for and
+    /// loses what was read since (told at once); one the core knows already is left as it is.
+    pub async fn resume_notices(&self, account: u64, state: String) -> Result<(), CoreError> {
+        let sync = self.sync.clone();
+        self.call(move |s| {
+            sync.resume_notices(account, &state);
+            sync.settle_notices(s);
+            Ok(())
+        })
+        .await
+    }
+
+    /// The owner swept one message's notification away: it is not counted in its group any more.
+    pub async fn dismiss_notice(&self, account: u64, message: u64) -> Result<(), CoreError> {
+        let sync = self.sync.clone();
+        self.call(move |s| {
+            sync.dismiss_notice(s, account, message);
+            Ok(())
+        })
+        .await
+    }
+
+    /// The owner swept an account's summary away: what it stood for (`state`, what the app kept of
+    /// it) is not counted in the group again. Mail that came after it still is.
+    pub async fn forget_notices(&self, account: u64, state: String) -> Result<(), CoreError> {
+        let sync = self.sync.clone();
+        self.call(move |s| {
+            sync.forget_notices(s, account, &state);
+            Ok(())
+        })
+        .await
+    }
+
     /// Whether new mail that Gmail put in a category other than Primary raises no notification, nor
     /// a rule's alert for it (#2145): the owner's "Primary mail only" switch in Settings, off by
     /// default. Microsoft's Focused and Other are not kept by the mailbox, so they are not told

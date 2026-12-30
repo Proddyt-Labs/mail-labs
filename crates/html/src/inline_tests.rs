@@ -497,7 +497,7 @@ fn boxes_share_a_line_only_when_nothing_ends_it_between_them() {
     assert_eq!(beside(&format!("<div>{b}{b}</div><div>{b}{b}</div>")), [false, true, false, true]);
     let d = "<div style='display:inline-block;width:100px'>x</div>";
     assert_eq!(beside(&format!("<div>{d}\n{d}</div>")), [false, true]);
-    assert_eq!(beside(&format!("{b}<br>{b}")), []);
+    assert!(beside(&format!("{b}<br>{b}")).is_empty());
     assert_eq!(beside(&format!("{b}<p>text</p>{b}")), [false, false]);
 }
 

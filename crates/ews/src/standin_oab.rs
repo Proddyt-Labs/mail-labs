@@ -95,7 +95,15 @@ impl State {
                     Some((0x3003_001E, Value::Text(dn))),
                     text(0x39FE_001F, &p.email),
                     text(0x3A19_001F, &p.office),
-                    Some((0x800F_101F, Value::Texts(vec![format!("SMTP:{}", p.email), format!("X500:/o=Example/cn={}", p.name)]))),
+                    Some((
+                        0x800F_101F,
+                        Value::Texts(
+                            std::iter::once(format!("SMTP:{}", p.email))
+                                .chain(p.aliases.iter().map(|a| format!("smtp:{a}")))
+                                .chain(std::iter::once(format!("X500:/o=Example/cn={}", p.name)))
+                                .collect(),
+                        ),
+                    )),
                     text(0x3001_001F, &p.name),
                     text(0x3A18_001F, &p.department),
                     text(0x3A16_001F, &p.company),

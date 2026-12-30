@@ -81,7 +81,7 @@ pub(crate) fn write(pages: &[Page], faces: &mut FaceSet, pictures: &Pictures, op
         let mut pictures_used = Vec::new();
         for op in &page.ops {
             match op {
-                Op::Text { x, y, face, size, glyphs, text, color, italic, fake_bold } => {
+                Op::Text { x, y, face, size, glyphs, text, color, italic, fake_bold, .. } => {
                     let (r, g, b) = rgb(*color);
                     let name = format!("F{face}");
                     if !faces_used.contains(face) {

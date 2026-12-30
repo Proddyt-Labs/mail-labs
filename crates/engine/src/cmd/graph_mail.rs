@@ -21,8 +21,8 @@
 use std::collections::{HashMap, HashSet};
 
 use mailcraft_model::sync::{
-    ChangeOutcome, FolderChange, FolderListing, GraphFetchRequest, GraphFetchResult, GraphFolder, GraphLink, GraphMailRequest, GraphMailResult,
-    MAX_DRAFTS, MAX_FOLDER_CHANGES, MAX_MESSAGE_CHANGES, MAX_PLACES, MessageOutcome, SendOutcome, SyncPhase,
+    ChangeOutcome, FolderChange, FolderChangeDone, FolderListing, GraphFetchRequest, GraphFetchResult, GraphFolder, GraphLink, GraphMailRequest,
+    GraphMailResult, MAX_DRAFTS, MAX_FOLDER_CHANGES, MAX_MESSAGE_CHANGES, MAX_PLACES, MessageOutcome, SendOutcome, Shown, SyncPhase,
 };
 use mailcraft_model::{AccountKind, Folder, FolderKind, Id, Mailbox, Queued, ServerFolder, listed_folder_name};
 use serde_json::{Value, json};
@@ -72,11 +72,14 @@ pub fn graph_mail_request(s: &Session, account: Id) -> Result<GraphMailRequest, 
     // with its own ids (#70: the host asks `/users/{address}/…`, never `/me`): its drafts in its
     // own Drafts, what is sent from it through its own address, the copy in its Sent Items.
     let (drafts, sends) = (super::graph_drafts::draft_changes(s, account, MAX_DRAFTS).0, super::graph_send::sends(s, account));
+    let changes = folder_changes(&s.mailbox, account, MAX_FOLDER_CHANGES).0;
+    let makes = changes.iter().any(|c| matches!(c, FolderChange::Create { .. }));
     Ok(GraphMailRequest {
         account,
         email: a.email.clone(),
         shared,
-        changes: folder_changes(&s.mailbox, account, MAX_FOLDER_CHANGES).0,
+        changes,
+        folders: if makes { known_there(&s.mailbox, account) } else { Vec::new() },
         links: links(&s.mailbox, account),
         background: false,
         messages: graph_up::message_changes(s, account, MAX_MESSAGE_CHANGES).0,
@@ -215,6 +218,12 @@ fn links(mb: &Mailbox, account: Id) -> Vec<GraphLink> {
         .collect()
 }
 
+/// The server ids of `account`'s folders here, and of those whose deletion waits.
+fn known_there(mb: &Mailbox, account: Id) -> Vec<String> {
+    let here = mb.folders.iter().filter(|f| f.account == account).filter_map(|f| f.server.as_ref()).map(|s| s.id.clone());
+    here.chain(Going::of(mb, account).ids).collect()
+}
+
 /// How many changes made in `account` its server hasn't heard of yet ([`super::account::unpushed`]
 /// for an account kept in step through Graph).
 pub fn unpushed(s: &Session, account: Id) -> usize {
@@ -233,12 +242,19 @@ fn parent_on_server(mb: &Mailbox, folder: &Folder) -> Option<String> {
     }
 }
 
+/// Whether `folder`, one of its server's, lies elsewhere here than its server last said.
+fn moved_here(mb: &Mailbox, folder: &Folder) -> bool {
+    folder.server.as_ref().is_some_and(|last| parent_on_server(mb, folder).as_deref() != Some(last.parent.as_str()))
+}
+
 /// The folder changes made in `account` that its server hasn't heard of, parents before what lies
-/// in them: at most `limit` spelled out, and how many there are.
+/// in them: at most `limit` spelled out, and how many there are. When there are more, half of them
+/// at most are folders to make, as long as others wait: a deletion may free the name they wait for
+/// (#3382).
 pub(super) fn folder_changes(mb: &Mailbox, account: Id, limit: usize) -> (Vec<FolderChange>, usize) {
     let (mut changes, mut count) = (Vec::new(), 0usize);
     let mut note = |change: &dyn Fn() -> FolderChange| {
-        if changes.len() < limit {
+        if limit > 0 {
             changes.push(change());
         }
         count += 1;
@@ -271,17 +287,35 @@ pub(super) fn folder_changes(mb: &Mailbox, account: Id, limit: usize) -> (Vec<Fo
                     note(&|| FolderChange::Rename { folder: f.id, id: server.id.clone(), name: f.name.clone() });
                 }
                 if let Some(parent) = parent_on_server(mb, f).filter(|parent| f.kind == FolderKind::Custom && *parent != server.parent) {
-                    note(&|| FolderChange::Move { folder: f.id, id: server.id.clone(), parent: parent.clone() });
+                    note(&|| FolderChange::Move { folder: f.id, id: server.id.clone(), name: f.name.clone(), parent: parent.clone() });
                 }
             }
         }
     }
+    let mut here: Option<HashSet<&str>> = None;
+    let mut is_here = |id: &str| {
+        let ids = || mb.folders.iter().filter(|f| f.account == account).filter_map(|f| f.server.as_ref()).map(|s| s.id.as_str()).collect();
+        here.get_or_insert_with(ids).contains(id)
+    };
     for queued in mb.queued.iter().filter(|q| q.account() == account) {
         match queued {
+            // (Never one that is here: the server would delete what the owner sees, #3362.)
+            Queued::DeleteFolder { id, .. } if is_here(id) => {}
             Queued::DeleteFolder { id, shown, .. } => note(&|| FolderChange::Delete { id: id.clone(), shown: shown.clone() }),
             // Changes of messages: sent with the message changes (R3.3.2).
             Queued::CopyMessage { .. } | Queued::DeleteMessage { .. } | Queued::PlaceMessage { .. } => {}
         }
+    }
+    if changes.len() > limit {
+        let makes = |c: &FolderChange| matches!(c, FolderChange::Create { .. });
+        let others = changes.iter().filter(|c| !makes(c)).count();
+        let mut room = limit.saturating_sub(others).max(limit / 2);
+        changes.retain(|c| {
+            let goes = !makes(c) || room > 0;
+            room = room.saturating_sub(usize::from(makes(c)));
+            goes
+        });
+        changes.truncate(limit);
     }
     (changes, count)
 }
@@ -290,7 +324,7 @@ fn request(s: &mut Session, v: &Value) -> CmdResult {
     let account = p::id(v, "account")
         .or_else(|| s.mailbox.accounts.iter().find(|a| a.kind == AccountKind::Microsoft).map(|a| a.id))
         .ok_or_else(|| fail("no account is kept in step through Microsoft Graph"))?;
-    super::graph_send::hold_kept_encrypted(s, account);
+    super::graph_send::hold_what_cannot_go(s, account);
     serde_json::to_value(graph_mail_request_noted(s, account)?).map_err(|e| fail(e.to_string()))
 }
 
@@ -340,6 +374,8 @@ fn take_fetch(s: &mut Session, result: GraphFetchResult) -> CmdResult {
     if s.file_is_current() {
         s.note_saved();
     }
+    // (A draft whose own text is there again takes no other, #3255.)
+    s.words_back(Some(account));
     let mut index = std::mem::take(&mut s.graph_index);
     let taken: Vec<Id> =
         result.fetched.iter().filter_map(|f| graph_down::take_fetched_as(&mut s.mailbox, &mut index, account, &f.id, &f.mime)).collect();
@@ -416,6 +452,8 @@ pub(super) struct Taken {
     /// The server ids of folders whose deletion the server refused as its own (#1069): marked so
     /// once the listing has brought them back.
     pub(super) own: Vec<String>,
+    /// A folder came back that was to go with one whose deletion waits ([`keep_what_came_back`]).
+    pub(super) came_back: bool,
 }
 
 /// Mark the folders of `account` whose server ids are in `own` as the server's own (#1069).
@@ -463,11 +501,7 @@ fn apply_graph_news(s: &mut Session, result: GraphMailResult) -> CmdResult {
     }
     let mut taken = Taken::default();
     let mut errors = result.errors.clone();
-    for done in &result.changes {
-        if let Some(said) = change_done(&mut s.mailbox, account, &done.change, &done.outcome, s.interface_language, &mut taken) {
-            errors.push(said);
-        }
-    }
+    errors.extend(changes_done(&mut s.mailbox, account, &result.changes, s.interface_language, &mut taken));
     // The changes of messages (R3.3): a refusal is said once per kind of change and reason, and
     // the status says it at the end of the run.
     let mut refusals = Refusals::default();
@@ -522,7 +556,7 @@ fn apply_graph_news(s: &mut Session, result: GraphMailResult) -> CmdResult {
         }
     }
     errors.extend(refused.iter().cloned());
-    s.graph_said.extend(refused);
+    s.graph_said.entry(account).or_default().extend(refused);
     if let Some(listing) = &result.listing {
         take_listing(&mut s.mailbox, account, listing, &mut taken);
         mark_own(&mut s.mailbox, account, &taken.own);
@@ -657,7 +691,7 @@ fn apply_graph_news(s: &mut Session, result: GraphMailResult) -> CmdResult {
         (_, false) => {
             let t = s.local_now();
             // What the server refused in this run, said once, ahead of anything else.
-            let refused = std::mem::take(&mut s.graph_said);
+            let refused = s.graph_said.remove(&account).unwrap_or_default();
             let lang = s.interface_language;
             let said = if !refused.is_empty() {
                 refused.join(" ")
@@ -701,8 +735,35 @@ fn shown(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
+/// Take in what became of a run's changes of folders, for a Microsoft and an Exchange server account
+/// alike. Answers what to tell the owner.
+///
+/// A folder whose move was refused goes back into its old parent, which may have been moved into it
+/// here meanwhile, and that move not answered (#3304). The server can't make that one: it has them
+/// the other way round. So that folder goes back too ([`Mailbox::untangle_folders`]), and that is said.
+pub(super) fn changes_done(
+    mb: &mut Mailbox,
+    account: Id,
+    changes: &[FolderChangeDone],
+    lang: mailcraft_i18n::Lang,
+    taken: &mut Taken,
+) -> Vec<String> {
+    let mut said: Vec<String> = changes.iter().filter_map(|done| change_done(mb, account, &done.change, &done.outcome, lang, taken)).collect();
+    if changes.is_empty() {
+        return said;
+    }
+    for id in mb.untangle_folders() {
+        let Some((name, place)) = mb.folder(id).map(|f| (shown(&f.name), f.place)) else { continue };
+        mb.put_back_in_place(id, place);
+        taken.updated += 1;
+        let line = lang.t("Couldn't move the folder \"{name}\" on the server: the folder it was moved into is still inside it there");
+        said.push(mailcraft_i18n::fmt(line, &[("name", &name)]));
+    }
+    said
+}
+
 /// Take in what became of one change. Answers what to tell the owner, when there is something.
-pub(super) fn change_done(
+fn change_done(
     mb: &mut Mailbox,
     account: Id,
     change: &FolderChange,
@@ -739,8 +800,10 @@ pub(super) fn change_done(
             Some(format!("Couldn't delete a folder on the server: {why}"))
         }
         (FolderChange::Create { folder, name, .. }, ChangeOutcome::Done { folder: there }) => {
-            // Made already (an earlier answer that is taken in twice), or one this mailbox has.
-            if !mine(mb, *folder) || mb.folder_by_server(account, &there.id).is_some() {
+            // Made already (an earlier answer that is taken in twice), or one this mailbox has; or
+            // one whose deletion waits, which would take the new one with it (#3382).
+            let going = |q: &Queued| matches!(q, Queued::DeleteFolder { account: a, id, .. } if *a == account && *id == there.id);
+            if !mine(mb, *folder) || mb.folder_by_server(account, &there.id).is_some() || mb.queued.iter().any(going) {
                 return None;
             }
             // Made where it is now: a move made here before it was made waits on nothing (#1960).
@@ -781,6 +844,12 @@ pub(super) fn change_done(
         }
         (FolderChange::Create { name, .. }, ChangeOutcome::Refused { why } | ChangeOutcome::OwnFolder { why }) => {
             Some(format!("Couldn't make the folder \"{}\" on the server: {why}", shown(name)))
+        }
+        (FolderChange::Move { id, name, .. }, ChangeOutcome::Done { folder: there })
+            if *id == there.id && mb.folder_by_server(account, id).is_none() =>
+        {
+            taken.pushed += usize::from(delete_where_it_went(mb, account, there, name));
+            None
         }
         (FolderChange::Rename { folder, .. } | FolderChange::Move { folder, .. }, ChangeOutcome::Done { folder: there }) => {
             let f = mb.folder_mut(*folder).ok().filter(|f| f.account == account)?;
@@ -833,6 +902,14 @@ pub(super) fn change_done(
                     }
                     f.set_parent(back);
                     f.forget_move();
+                    // (Its server has it in a folder that isn't here, deleted for good meanwhile, say:
+                    // it counts as at the top there too, as in a listing (#1108), or it would go up as
+                    // moved there. It is listed again where it lies when that folder comes back.)
+                    if back.is_none()
+                        && let Some(kept) = f.server.as_mut()
+                    {
+                        kept.parent.clear();
+                    }
                     format!("Couldn't move the folder \"{was}\" on the server: {why}")
                 }
             };
@@ -848,10 +925,59 @@ pub(super) fn change_done(
     }
 }
 
+/// The server moved a folder that was deleted for good here while that move was on its way. It was
+/// to go with the folder it lay in there, which no longer holds it ([`Mailbox::delete_folder`]), so
+/// it is deleted where it lies now, unless that goes too. As for the other, only with what the
+/// owner had of it, and said by its own `name`. Whether its deletion is new.
+fn delete_where_it_went(mb: &mut Mailbox, account: Id, there: &GraphFolder, name: &str) -> bool {
+    let mut waiting = mb.queued.iter().rev().filter_map(|q| match q {
+        Queued::DeleteFolder { account: a, id, shown } if *a == account => Some((id, shown)),
+        _ => None,
+    });
+    if waiting.clone().any(|(id, _)| *id == there.id) {
+        return false;
+    }
+    let (folder, parent) = (Shown::key(&there.id), Shown::key(&there.parent));
+    let Some(shown) = waiting.find(|(_, shown)| shown.folders.contains(&folder)).map(|(_, shown)| shown.clone()) else { return false };
+    if shown.folders.contains(&parent) {
+        return false;
+    }
+    mb.queued.push(Queued::DeleteFolder { account, id: there.id.clone(), shown: shown.named(name) });
+    true
+}
+
 /// Drops the deletions queued of `account`'s folders whose server ids are in `own`, the server's
 /// own folders (#756, #779): the server keeps them, and would be asked every run.
 pub(super) fn drop_own_deletes(mb: &mut Mailbox, account: Id, own: &HashSet<String>) {
     mb.queued.retain(|q| !matches!(q, Queued::DeleteFolder { account: a, id, .. } if *a == account && own.contains(id)));
+}
+
+/// What waits to be deleted for good on `account`'s server.
+pub(super) struct Going {
+    /// The folders the server is to be asked to delete, by server id.
+    ids: HashSet<String>,
+    /// Those and the ones that go with them, as [`Shown::key`]s.
+    all: HashSet<u64>,
+}
+
+impl Going {
+    pub(super) fn of(mb: &Mailbox, account: Id) -> Going {
+        let (mut ids, mut all) = (HashSet::new(), HashSet::new());
+        for queued in &mb.queued {
+            let Queued::DeleteFolder { account: whose, id, shown } = queued else { continue };
+            if *whose == account {
+                all.insert(Shown::key(id));
+                all.extend(shown.folders.iter().copied());
+                ids.insert(id.clone());
+            }
+        }
+        Going { ids, all }
+    }
+
+    /// Whether the server's folder `id` goes, or lay in one that does when it was deleted here.
+    pub(super) fn has(&self, id: &str) -> bool {
+        !self.all.is_empty() && self.all.contains(&Shown::key(id))
+    }
 }
 
 /// Take in every folder the server listed, by server id (a JMAP server's too: its mailboxes are
@@ -864,6 +990,7 @@ pub(super) fn take_listing(mb: &mut Mailbox, account: Id, listing: &FolderListin
     let kept = mb.folders.iter().filter(|f| f.account == account).filter_map(|f| f.server.as_ref()).filter(|s| s.well_known).map(|s| s.id.as_str());
     let own: HashSet<String> = listing.folders.iter().filter(|l| l.well_known).map(|l| l.id.as_str()).chain(kept).map(str::to_owned).collect();
     drop_own_deletes(mb, account, &own);
+    let mut going = Going::of(mb, account);
     let mut listed: HashSet<&str> = HashSet::new();
     // The server's folders as this mailbox has them, by server id, as they are found or made.
     let mut here: HashMap<String, Id> =
@@ -875,14 +1002,25 @@ pub(super) fn take_listing(mb: &mut Mailbox, account: Id, listing: &FolderListin
         if there.id.is_empty() || !listed.insert(there.id.as_str()) {
             continue;
         }
+        // One deleted for good here whose deletion waits stays gone, with what the server has in it:
+        // brought back, it would be deleted all the same, with what the owner put in it since
+        // (#3362). One the server keeps is no longer waited for, and comes back.
+        let in_going = going.has(&there.parent) && !here.contains_key(&there.parent);
+        if !here.contains_key(&there.id) && (in_going || going.ids.contains(&there.id)) {
+            going.all.insert(Shown::key(&there.id));
+            continue;
+        }
         let Some(name) = listed_folder_name(&there.name) else { continue };
         let parent_here = if there.parent.is_empty() { None } else { here.get(&there.parent).copied() };
         // A folder in one this account doesn't have (a calendar, contacts or tasks folder; one that
         // couldn't be read; the root when it couldn't be told) is at the top here, and is kept as
         // at the top on the server too: kept with the parent the server said, the difference
         // would go up as a move of the owner's folder to the top of the mailbox (#1108).
+        // (But one the owner moved out of a folder that goes: its move still waits, and would be
+        // forgotten, #3362.)
+        let moved_out = in_going && here.get(&there.id).and_then(|id| mb.folder(*id)).is_some_and(|f| moved_here(mb, f));
         let unplaced;
-        let there = if !there.parent.is_empty() && parent_here.is_none() {
+        let there = if !there.parent.is_empty() && parent_here.is_none() && !moved_out {
             unplaced = GraphFolder { parent: String::new(), ..there.clone() };
             &unplaced
         } else {
@@ -942,6 +1080,30 @@ pub(super) fn take_listing(mb: &mut Mailbox, account: Id, listing: &FolderListin
         mb.remove_folders(&gone);
         taken.removed += super::graph_switch::sweep_unlisted(mb, account);
     }
+    taken.came_back |= keep_what_came_back(mb, account);
+}
+
+/// A folder that is here again, moved out of one whose deletion waits by another program, no longer
+/// goes with that one: the owner sees it, so should it be moved back in, the server keeps both. The
+/// deletion waits on, after the mailbox is opened again too ([`Mailbox::repair`] calls off one that
+/// was to take a folder that is here). Whether there was one.
+fn keep_what_came_back(mb: &mut Mailbox, account: Id) -> bool {
+    if !mb.queued.iter().any(|q| matches!(q, Queued::DeleteFolder { account: a, .. } if *a == account)) {
+        return false;
+    }
+    let here: HashSet<u64> =
+        mb.folders.iter().filter(|f| f.account == account).filter_map(|f| f.server.as_ref()).map(|s| Shown::key(&s.id)).collect();
+    let mut back = false;
+    for queued in &mut mb.queued {
+        if let Queued::DeleteFolder { account: a, shown, .. } = queued
+            && *a == account
+        {
+            let all = shown.folders.len();
+            shown.folders.retain(|key| !here.contains(key));
+            back |= shown.folders.len() != all;
+        }
+    }
+    back
 }
 
 /// The Outbox here is the queue mail is sent from; it follows no folder of the server (AU2-V2).
@@ -1054,13 +1216,11 @@ fn update(mb: &mut Mailbox, id: Id, there: &GraphFolder, name: &str, parent_here
     let Some(f) = mb.folder(id) else { return false };
     let before = f.clone();
     let last = f.server.clone().unwrap_or_default();
-    // What the folder's parent is on the server, as this mailbox has it now.
-    let parent_now = parent_on_server(mb, f);
     // (One of the server's own folders is never renamed or moved here: a change left by an
     // earlier version is undone.)
     let own = there.well_known || last.well_known;
     let renamed_here = f.server.is_some() && !own && f.name != last.name;
-    let moved_here = f.server.is_some() && !own && parent_now.as_deref() != Some(last.parent.as_str());
+    let moved_here = !own && moved_here(mb, f);
     // A place it can be: known here (or the top), and not inside itself (a move made here may
     // not have reached the server yet).
     let can_go = (there.parent.is_empty() || parent_here.is_some()) && !parent_here.is_some_and(|p| mb.subtree(id).contains(&p));

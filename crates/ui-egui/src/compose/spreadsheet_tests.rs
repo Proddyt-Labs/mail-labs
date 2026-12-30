@@ -591,3 +591,28 @@ fn what_is_typed_after_an_undo_that_takes_the_table_away_goes_into_the_message()
     assert!(body.text().paragraphs().iter().flat_map(|p| &p.runs).all(|r| r.table.is_none()), "the paste is undone");
     assert!(body.plain().contains('q'), "what is typed after the undo goes into the message");
 }
+
+/// A subscript stays where it is when its cell is opened to type in.
+#[test]
+fn a_cell_being_typed_in_keeps_its_subscript_lowered() {
+    let fragment = mailcraft_mime_model::rich::from_html_for_compose("<table><tr><td>H<sub>2</sub>O and 5<sup>th</sup></td></tr></table>");
+    let table = fragment.table_at(0).unwrap();
+    let ctx = egui::Context::default();
+    let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let laid = table::TableLayout::new(ui.ctx(), table, &Tokens::light(), 400.0, false);
+        laid.paint(ui.painter(), egui::Pos2::ZERO, &Tokens::light(), None);
+        let rect = laid.cell_rect((0, 0)).unwrap();
+        table::edit_cell(ui, egui::Id::unique("cell"), table, (0, 0), rect, None, &Tokens::light()).unwrap();
+    });
+    frame.textures_delta.clear();
+    let drawn: Vec<Vec<f32>> = frame
+        .shapes
+        .iter()
+        .filter_map(|shape| if let egui::Shape::Text(text) = &shape.shape { Some(&text.galley) } else { None })
+        .filter(|galley| galley.text().starts_with("H2O"))
+        .map(|galley| galley.rows[0].glyphs.iter().map(|g| g.pos.y).collect())
+        .collect();
+    assert_eq!(drawn.len(), 2, "the cell, and the box over it");
+    assert!(drawn[0][1] != drawn[0][0], "lowered in the table");
+    assert_eq!(drawn[0], drawn[1]);
+}

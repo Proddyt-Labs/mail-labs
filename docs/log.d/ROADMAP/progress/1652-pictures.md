@@ -1,0 +1,1 @@
+| 2026-12-24 | #1652 (part): an HTML signature with a picture from a file on this computer (a relative path, `file:`, a drive or share path) is refused when it is saved, with the reason, and leaving the page or closing the window doesn't throw away what was written; a linked signature file's page says the picture is left out |

@@ -45,7 +45,13 @@ fn names(files: &[AttachedFile]) -> Vec<&str> {
 /// (`….pdf…` for a web page named like a PDF).
 #[test]
 fn a_long_name_keeps_its_kind_when_it_is_cut_short() {
-    let file = |name: &str| AttachedFile { inner: 0, name: name.into(), mime: "text/html".into(), size: 1 };
+    let file = |name: &str| AttachedFile {
+        inner: 0,
+        name: name.into(),
+        saved: mailcraft_engine::opening::save_name(name),
+        mime: "text/html".into(),
+        size: 1,
+    };
     let long = shown(&file("Fattura n. 2026-000123 del 15-12-2026 Studio Rossi copia conforme.pdf.html"));
     assert!(long.ends_with("….html"), "{long}");
     assert_eq!(long.chars().count(), MAX_SHOWN);

@@ -50,20 +50,23 @@ fn only_a_unified_group_with_that_very_address_is_found() {
 }
 
 #[test]
-fn a_groups_calendar_is_read_at_the_group_and_can_only_be_read() {
+fn a_groups_calendar_is_read_at_the_group_and_changed_only_when_the_owner_may() {
     let server = StandIn::start().unwrap();
     let id = server.state().add_group(TEAM, "Team", true);
     // Where a person's would be asked, a group's address is refused as a group's.
     assert_eq!(open_calendar_at(&server.url(), TOKEN, TEAM), Opened::Refused(OpenedWhy::IsGroup));
-    let Opened::Read(calendar) = open_group_calendar_at(&server.url(), TOKEN, TEAM, &id) else { panic!("read") };
+    // (The stand-in says `canEdit: true`: only what MailCraft knows decides.)
+    let Opened::Read(calendar) = open_group_calendar_at(&server.url(), TOKEN, TEAM, &id, false) else { panic!("read") };
     assert_eq!(
         (calendar.id, calendar.name.as_str(), calendar.rights, calendar.group_id.as_str()),
         (opened_id(TEAM), "Team", Rights::Read, id.as_str())
     );
+    let Opened::Read(calendar) = open_group_calendar_at(&server.url(), TOKEN, TEAM, &id, true) else { panic!("read") };
+    assert_eq!(calendar.rights, Rights::Edit);
     let missing = "00000000-0000-4000-8000-999999999999";
-    assert_eq!(open_group_calendar_at(&server.url(), TOKEN, TEAM, missing), Opened::Refused(OpenedWhy::NoSuchPerson));
+    assert_eq!(open_group_calendar_at(&server.url(), TOKEN, TEAM, missing, false), Opened::Refused(OpenedWhy::NoSuchPerson));
     server.state().groups_refused = true;
-    assert_eq!(open_group_calendar_at(&server.url(), TOKEN, TEAM, &id), Opened::Refused(OpenedWhy::NoRights));
+    assert_eq!(open_group_calendar_at(&server.url(), TOKEN, TEAM, &id, true), Opened::Refused(OpenedWhy::NoRights));
 }
 
 #[test]
@@ -81,7 +84,7 @@ fn an_id_that_isnt_a_groups_or_a_calendar_that_wasnt_opened_by_address_asks_noth
     let server = StandIn::start().unwrap();
     let id = server.state().add_group(TEAM, "Team", true);
     for hostile in ["../users/ada@example.org", "00000000-0000-4000-8000-00000000000g", "00000000-0000-4000-8000-000000000001/calendar"] {
-        assert_eq!(open_group_calendar_at(&server.url(), TOKEN, TEAM, hostile), Opened::Refused(OpenedWhy::IsGroup), "{hostile}");
+        assert_eq!(open_group_calendar_at(&server.url(), TOKEN, TEAM, hostile, true), Opened::Refused(OpenedWhy::IsGroup), "{hostile}");
         assert!(events_in_at(&server.url(), TOKEN, &group_query(hostile)).is_err(), "{hostile}");
     }
     let mine = EventsQuery { calendar: "AAMkOwnCalendar".into(), ..group_query(&id) };

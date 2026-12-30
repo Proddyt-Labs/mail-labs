@@ -148,11 +148,10 @@ impl<'a> AccountRow<'a> {
             None if account.is_archive() => mailbox.archive_owner(account.id),
             None => Some(account),
         };
-        // (Each is worked out only for an account whose check asks, so that the row of any other
-        // account doesn't go through every calendar and address book.)
+        // (The calendars and the address books are gone through only for an account whose check asks
+        // about them, not for the row of any other account.)
         let has_ticked_calendar = account.is_shared() && mailbox.calendars.iter().any(|c| c.origin.account == account.id && c.visible);
-        let has_address_book =
-            (account.kind == AccountKind::Jmap || account.contacts_in_dav()) && mailbox.contact_folders.iter().any(|f| f.account == account.id);
+        let has_address_book = mailbox.has_address_book(account);
         let has_jmap_calendar = account.kind == AccountKind::Jmap
             && !account.is_shared()
             && mailbox.calendars.iter().any(|c| c.origin.account == account.id && !crate::remote::at_address(&c.origin.id));
@@ -558,6 +557,14 @@ impl Mailbox {
     /// [`Mailbox::account_rows`] leaves out.
     pub fn account_row(&self, id: Id) -> Option<AccountRow<'_>> {
         self.account(id).map(|a| AccountRow::new(self, a))
+    }
+
+    /// Whether the JMAP server or the contacts server (CardDAV) of `account` has listed an address
+    /// book of it; never of an account of another kind. [`AccountRow::can_sync_contacts`] says
+    /// whether an account's contacts can be kept in step; this is for leaving out, without making
+    /// their rows, the accounts of these servers that have none.
+    pub fn has_address_book(&self, account: &Account) -> bool {
+        (account.kind == AccountKind::Jmap || account.contacts_in_dav()) && self.contact_folders.iter().any(|f| f.account == account.id)
     }
 
     /// The shared mailboxes opened through `account`, in the order they were added

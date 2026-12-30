@@ -24,16 +24,18 @@ const MAX_DATA: usize = 64 << 20;
 /// Most numbered names tried for one file before giving up on it.
 const MAX_TRIES: u32 = 1000;
 /// What is said of a message past the reader's limits (#3139), as the window says it.
-pub(super) const CUT: &str = "The message has more parts than MailCraft reads: some files may be missing.";
+pub const CUT: &str = "The message has more parts than MailCraft reads: some files may be missing.";
 
 /// Reads the bytes of the file with a number, as [`Session::read_attachment`] does.
-type Read<'a> = dyn FnMut(usize) -> Result<Arc<Vec<u8>>, CmdError> + 'a;
+pub type Read<'a> = dyn FnMut(usize) -> Result<Arc<Vec<u8>>, CmdError> + 'a;
 
 /// `mail.saveAllAttachments`.
 pub(super) fn save_all(s: &mut Session, v: &Value) -> CmdResult {
     p::only(v, &["id", "index", "path"])?;
     let id = p::id_strict(v, "id")?.or(s.reading()).ok_or_else(|| fail("select a message first"))?;
-    let m = s.mailbox.message(id).ok_or_else(|| failed!("no message with id {id}", id))?;
+    if s.mailbox.message(id).is_none() {
+        return Err(failed!("no message with id {id}", id));
+    }
     if v.get("index").is_some() {
         let index = p::u64(v, "index")
             .and_then(|n| usize::try_from(n).ok())
@@ -53,8 +55,8 @@ pub(super) fn save_all(s: &mut Session, v: &Value) -> CmdResult {
         };
         return save(v, &listed, "inner", cut, &mut read);
     }
-    let listed: Vec<(usize, String)> = m.listed_attachments().map(|(i, a)| (i, crate::opening::save_name(&a.name))).collect();
-    let cut = m.parts_cut;
+    let listed = s.save_names(id);
+    let cut = s.mailbox.message(id).is_some_and(|m| m.parts_cut);
     if listed.is_empty() {
         // None listed of a message cut short is not none (#3139).
         return Err(if cut { fail(CUT) } else { fail("the message has no attachments to save") });
@@ -64,8 +66,9 @@ pub(super) fn save_all(s: &mut Session, v: &Value) -> CmdResult {
 
 /// The files `listed` names, read by `read`, into the folder `path` names or as `data`; each
 /// answered with its number under `key`. `cut`: the message they are in had more parts than the
-/// reader takes (#3139).
-fn save(v: &Value, listed: &[(usize, String)], key: &str, cut: bool, read: &mut Read) -> CmdResult {
+/// reader takes (#3139). Also the window's, for the files of a message it holds in memory (#3112):
+/// the same safe names, numbering and refusal to write over a file.
+pub fn save(v: &Value, listed: &[(usize, String)], key: &str, cut: bool, read: &mut Read) -> CmdResult {
     let mut done = match v.get("path") {
         None | Some(Value::Null) => as_data(listed, key, read),
         Some(Value::String(folder)) if !folder.trim().is_empty() => into_folder(listed, key, folder, cut, read),

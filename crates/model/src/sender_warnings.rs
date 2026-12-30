@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::auth_results::{self, Failed};
+use crate::auth_results::{self, Failed, Receiver};
 use crate::brands;
 use crate::confusables::{as_seen, hides, skeleton};
 use crate::send_warnings::Local;
@@ -191,10 +191,12 @@ pub fn dismissed(warnings: &[Warning], dismissed: &[String]) -> bool {
 /// What the warnings are measured against. Built by [`FactsBuilder`].
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
-    /// The owner's own addresses, in lower case: every account's and shared mailbox's.
+    /// The owner's own addresses, in lower case: every account's and shared mailbox's, with the
+    /// other addresses each takes mail at ([`Account::takes_mail_at`]).
     own: HashSet<String>,
-    /// The domains of the owner's organisation: of those addresses, other than public mail
-    /// providers'. Empty for an owner with only personal accounts.
+    /// The domains of the owner's organisation ([`crate::organisation`]): of those addresses,
+    /// other than public mail providers', and those the owner added. Empty for an owner with only
+    /// personal accounts who added none.
     organisation: HashSet<String>,
     /// People by their name ([`name_key`]): the addresses that are theirs, and whether the name
     /// is the owner's own.
@@ -255,15 +257,30 @@ impl FactsBuilder {
     /// The owner's own accounts and shared mailboxes, each with its aliases (#797): an alias is the
     /// owner's own as much as the account's address, under the owner's name on the account. Its
     /// own display name ("Support") is a role's, not the owner's. A send-as address is not the
-    /// owner's own (#1313): others send from it too.
+    /// owner's own (#1313): others send from it too. Then every address its server says its
+    /// mailbox takes mail at ([`Account::server_addresses`]), as the account's own.
     pub fn accounts<'a>(self, accounts: impl IntoIterator<Item = &'a Account>) -> Self {
         self.accounts_by(accounts.into_iter().flat_map(|a| {
             let own = std::iter::once((a.email.as_str(), a.display_name.as_str(), a.is_shared()));
             own.chain(a.aliases().map(move |s| (s.email.as_str(), a.display_name.as_str(), false)))
+                .chain(a.server_addresses().map(move |address| (address, a.display_name.as_str(), a.is_shared())))
         }))
     }
 
-    /// The same, each as its address, the owner's name on it, and whether it is a shared mailbox.
+    /// The domains the owner added to their organisation ([`crate::Mailbox::organisation_domains`]):
+    /// inside it, but no address of the owner's. Those that are no organisation's (a public mail
+    /// provider's, a suffix anybody may have a name under, what is no domain) are left out.
+    pub fn organisation_domains<'a>(mut self, domains: impl IntoIterator<Item = &'a str>) -> Self {
+        for domain in domains.into_iter().take(crate::organisation::MAX_ORGANISATION_DOMAINS) {
+            if let Ok(domain) = crate::organisation::organisation_domain(domain) {
+                self.facts.organisation.insert(domain);
+            }
+        }
+        self
+    }
+
+    /// Each address the owner takes mail at, the owner's name on it, and whether it is a shared
+    /// mailbox's.
     pub fn accounts_by<'a>(mut self, accounts: impl IntoIterator<Item = (&'a str, &'a str, bool)>) -> Self {
         for (address, name, shared) in accounts {
             let address = address.trim().to_lowercase();
@@ -372,11 +389,16 @@ pub(crate) fn normal_domain(domain: &str) -> Option<String> {
 }
 
 /// The part of `domain` an organisation registers: its last two labels, or three under a suffix
-/// anybody may have a name of their own under (`lumen.co.uk`, `lumen.github.io`).
+/// anybody may have a name of their own under (`lumen.co.uk`, `lumen.github.io`), or four under
+/// one of three labels (`district.k12.ca.us`).
 pub fn registrable(domain: &str) -> &str {
     let from_end = |labels: usize| domain.rmatch_indices('.').nth(labels - 1).and_then(|(dot, _)| domain.get(dot + 1..)).unwrap_or(domain);
     let two = from_end(2);
-    if provider::is_public_suffix(two) { from_end(3) } else { two }
+    if !provider::is_public_suffix(two) {
+        return two;
+    }
+    let three = from_end(3);
+    if provider::is_public_suffix(three) { from_end(4) } else { three }
 }
 
 /// Whether `a` and `b` differ by at most one edit: a character put in, taken out or changed, or
@@ -488,13 +510,13 @@ fn name_parts(seen: &str) -> Vec<(usize, &str)> {
 /// (`postmaster@<tenant>.onmicrosoft.com`) keep their warning: anybody can make a tenant and
 /// name its `postmaster` "Microsoft Outlook" or "PayPal", and what would mark a real bounce (its
 /// content type, `Auto-Submitted`) is written by the sender too.
-fn brand_name(facts: &Facts, m: &Message, account: Option<&Account>, domain: &str) -> Option<Warning> {
+fn brand_name(facts: &Facts, m: &Message, to: Receiver<'_>, domain: &str) -> Option<Warning> {
     let seen = as_seen(&m.from.name, MAX_NAME_CHARS);
     let mine = registrable(domain);
     let address = m.from.email.trim().to_lowercase();
     let bounce = address.rsplit_once('@').is_some_and(|(local, _)| BOUNCE_SENDERS.contains(&local))
         && provider::is_mail_provider(mine)
-        && auth_results::vouched(account, m);
+        && auth_results::vouched(to, m);
     if via_list(&seen) && from_list(m)
         || facts.domains.contains(mine) && !provider::is_mail_provider(mine)
         || facts.addresses.contains(&address)
@@ -902,7 +924,7 @@ pub fn link_mismatches<'a>(links: impl IntoIterator<Item = (&'a str, &'a str)>) 
     out
 }
 
-/// The sender warnings of `m`, in the account `account` and a folder of `kind`, measured against
+/// The sender warnings of `m`, which came to `to`, in a folder of `kind`, measured against
 /// `facts`; with `links` (each link's text and where it goes) when the body was looked at. In
 /// order: warnings, cautions, then the External tag. Nothing for mail in Sent Items, Drafts or
 /// the Outbox. Mail from the owner's own addresses (a shared mailbox's too) is only checked for a
@@ -910,7 +932,7 @@ pub fn link_mismatches<'a>(links: impl IntoIterator<Item = (&'a str, &'a str)>) 
 /// it was not the owner who sent it.
 pub fn check<'a>(
     m: &Message,
-    account: Option<&Account>,
+    to: impl Into<Receiver<'a>>,
     kind: Option<FolderKind>,
     facts: &Facts,
     links: Option<impl IntoIterator<Item = (&'a str, &'a str)>>,
@@ -918,8 +940,9 @@ pub fn check<'a>(
     if matches!(kind, Some(FolderKind::Sent | FolderKind::Drafts | FolderKind::Outbox)) {
         return Vec::new();
     }
+    let to = to.into();
     let mut out = Vec::new();
-    if let Some(failed) = auth_results::failed_check(account, m) {
+    if let Some(failed) = auth_results::failed_check(to, m) {
         out.push(Warning::FailedCheck(failed));
     }
     if facts.is_own(&m.from.email) {
@@ -928,7 +951,7 @@ pub fn check<'a>(
     out.extend(name_hides(facts, m));
     let domain = sender_domain(&m.from.email);
     if let Some(domain) = &domain {
-        out.extend(brand_name(facts, m, account, domain));
+        out.extend(brand_name(facts, m, to, domain));
         if let Some(like) = lookalike(facts, domain) {
             out.push(Warning::LookalikeSender { domain: wire(registrable(domain)), like: wire(&like) });
         }

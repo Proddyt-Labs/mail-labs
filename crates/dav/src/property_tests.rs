@@ -28,7 +28,9 @@ proptest! {
         if let Ok(url) = o.resolve(&format!("https://dav.example.org/{base}"), &href) {
             prop_assert!(url.len() <= 2_048);
             prop_assert!(Origin::parse(&url).is_ok_and(|p| p == o), "{url}");
-            prop_assert!(!url.contains("/../") && !url.contains("/./") && !url.ends_with("/.."));
+            // (Dots in a query are the server's own text, not a way up its folders: RFC 3986 section 3.4.)
+            let path = url.split('?').next().unwrap_or_default();
+            prop_assert!(!path.contains("/../") && !path.contains("/./") && !path.ends_with("/.."));
             let again = o.resolve(&o.base(), &url);
             prop_assert_eq!(again.as_deref(), Ok(url.as_str()), "idempotent");
         }
@@ -45,7 +47,7 @@ proptest! {
 
     #[test]
     fn builders_never_panic_and_never_leave_the_origin(url in junk_text(), a in junk_text(), b in junk_text()) {
-        let e = Endpoint::new(crate::href::TrustedOrigin::from_account_settings("https://dav.example.org").unwrap(), Some(Secret::basic("u", "p").unwrap()));
+        let e = Endpoint::new(crate::href::TrustedOrigin::from_account_settings("https://dav.example.org").unwrap(), Some(Secret::basic("u", "p").unwrap().into()));
         let coll = "https://dav.example.org/cal/c/";
         let stamp = Stamp::parse("20260101T000000Z").unwrap();
         let end = Stamp::parse("20270101T000000Z").unwrap();

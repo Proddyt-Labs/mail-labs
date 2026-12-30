@@ -296,3 +296,17 @@ fn a_signature_picture_graph_calls_no_inline_one_is_shown_in_place_when_the_html
     assert_eq!(listed, ["image003.png"]);
     assert!(m.has_attachments());
 }
+
+#[test]
+fn a_plain_message_with_a_reply_to_has_it_in_its_mime() {
+    // #2835: what the listing says of it and what the download says are the same.
+    let server = StandIn::start().unwrap();
+    let inbox = inbox(&server);
+    let id = server.state().mailbox.add(&inbox, "Contact form", NOW);
+    server.state().mailbox.update(&id, |m| m.reply_to = vec!["visitor@example.net".into()]);
+    let (_, _, mime) = get(&server, &format!("/v1.0/me/messages/{id}/$value"), "");
+    assert!(mime.contains("Reply-To: visitor@example.net\r\n"), "{mime}");
+    let plain = server.state().mailbox.add(&inbox, "Lunch", NOW);
+    let (_, _, mime) = get(&server, &format!("/v1.0/me/messages/{plain}/$value"), "");
+    assert!(!mime.contains("Reply-To"), "{mime}");
+}

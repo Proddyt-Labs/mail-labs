@@ -250,7 +250,7 @@ fn pops(app: &mut MailApp, shown: u64) -> Pops {
     let compose = app.execute("mail.new", json!({})).unwrap()["compose"].as_u64().unwrap();
     app.execute("ui.openWindow", json!({"compose": compose})).unwrap();
     let message = app.session.mailbox.messages.get(&shown).cloned().unwrap();
-    let file = app.windows.add_file(message, std::sync::Arc::new(Vec::new())).unwrap();
+    let file = app.windows.add_file(message, std::sync::Arc::new(Vec::new()), 0).unwrap();
     let appointment = app.execute("ui.openWindow", json!({"new": "appointment"})).unwrap()["window"].as_u64().unwrap();
     Pops {
         message: viewport_of(app.windows.of_message(shown).unwrap()),

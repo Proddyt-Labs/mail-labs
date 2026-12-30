@@ -957,15 +957,28 @@ proptest! {
     /// refused; saved from there it opens as what was saved.
     #[test]
     fn a_damaged_file_never_panics(cut in any::<prop::sample::Index>(), flip in any::<prop::sample::Index>(), mask in 1u8..=255) {
-        let tmp = Temp::new("damaged-prop");
+        // (Saved once, and put back for each case: every save waits for the disk several times.)
+        static SAVED: std::sync::OnceLock<Vec<(PathBuf, Vec<u8>)>> = std::sync::OnceLock::new();
+        let saved = SAVED.get_or_init(|| {
+            let tmp = Temp::new("damaged-prop-saved");
+            let path = tmp.file();
+            let mut mb = full_mailbox(6);
+            save(&path, &mb).unwrap();
+            let ids: Vec<Id> = mb.messages.keys().copied().collect();
+            mb.message_mut(ids[0]).unwrap().read = true;
+            save(&path, &mb).unwrap();
+            mb.tasks.clear();
+            save(&path, &mb).unwrap();
+            files(&tmp.0).into_iter().map(|(file, _)| (file.strip_prefix(&tmp.0).unwrap().to_path_buf(), fs::read(&file).unwrap())).collect()
+        });
+        static CASE: AtomicU64 = AtomicU64::new(0);
+        let tmp = Temp::new(&format!("damaged-prop-{}", CASE.fetch_add(1, Ordering::Relaxed)));
+        for (file, bytes) in saved {
+            let file = tmp.0.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
         let path = tmp.file();
-        let mut mb = full_mailbox(6);
-        save(&path, &mb).unwrap();
-        let ids: Vec<Id> = mb.messages.keys().copied().collect();
-        mb.message_mut(ids[0]).unwrap().read = true;
-        save(&path, &mb).unwrap();
-        mb.tasks.clear();
-        save(&path, &mb).unwrap();
         let mut bytes = fs::read(&path).unwrap();
         let at = flip.index(bytes.len());
         bytes[at] ^= mask;

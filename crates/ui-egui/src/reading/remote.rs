@@ -60,7 +60,8 @@ pub const MAX_MESSAGE_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 /// How many pictures are on their way at a time.
 pub const AT_A_TIME: usize = 4;
-/// How long the host is waited on for one picture, in milliseconds (it gives up sooner by itself).
+/// How long the host is waited on for one picture, in milliseconds (it gives up by itself after 30 s, or
+/// after as long as this for one fetched over `http` with the owner's yes).
 pub const PATIENCE_MS: f64 = 60_000.0;
 /// How long an account's server that says it is busy is asked for no more pictures, in seconds, when it
 /// doesn't say how long; and the longest it is, whatever it says.
@@ -131,6 +132,8 @@ struct FromServer {
     /// The secret it went with, empty for a credential the host holds. `None` when nothing it says is news:
     /// the server wasn't to be asked, or that secret is known to have been turned down already.
     secret: Option<String>,
+    /// Who the account signed in as ([`MailApp::signer`]).
+    signer: Option<String>,
 }
 
 impl Answer {
@@ -320,7 +323,7 @@ fn in_junk(app: &MailApp, m: &Message) -> bool {
 
 /// Whether a remembered sender or domain stands for `m`'s sender, and the server vouches for it.
 fn remembered_and_vouched(app: &MailApp, m: &Message) -> bool {
-    (sender_remembered(&app.ui, &m.from.email) || domain_remembered(&app.ui, &m.from.email)) && vouched(app.session.mailbox.account(m.account), m)
+    (sender_remembered(&app.ui, &m.from.email) || domain_remembered(&app.ui, &m.from.email)) && vouched(app.session.mailbox.receiver(m.account), m)
 }
 
 /// A remembered sender or domain stands for `m`'s sender but nothing vouches for the address.
@@ -328,7 +331,7 @@ fn remembered_unvouched(app: &MailApp, m: &Message) -> bool {
     !in_junk(app, m)
         && !app.ui.download_pictures
         && (sender_remembered(&app.ui, &m.from.email) || domain_remembered(&app.ui, &m.from.email))
-        && !vouched(app.session.mailbox.account(m.account), m)
+        && !vouched(app.session.mailbox.receiver(m.account), m)
 }
 
 /// Whether `address` is one of the contacts' own addresses: that address exactly, letter case
@@ -363,7 +366,7 @@ fn contact_sender(app: &MailApp, m: &Message) -> bool {
 
 /// The switch for the contacts' mail stands for `m`'s sender but nothing vouches for the address.
 fn contact_unvouched(app: &MailApp, m: &Message) -> bool {
-    !in_junk(app, m) && !app.ui.download_pictures && contact_sender(app, m) && !vouched(app.session.mailbox.account(m.account), m)
+    !in_junk(app, m) && !app.ui.download_pictures && contact_sender(app, m) && !vouched(app.session.mailbox.receiver(m.account), m)
 }
 
 /// The account `m` is in now, when its server stores every message encrypted: that server is asked for
@@ -405,7 +408,7 @@ fn ask(app: &MailApp, message: Id, url: String, keep: bool, now: f64) -> Option<
     let asked = hold.is_none().then(|| secret.clone());
     let job = JmapPictureJob { email: account.email.clone(), session, bearer, secret: secret.into(), url, keep, hold };
     let answer = app.services.jmap_pictures.as_ref()?(job);
-    Some(Answer::Server(FromServer { answer, of, secret: asked }))
+    Some(Answer::Server(FromServer { answer, of, secret: asked, signer: app.signer(account.id) }))
 }
 
 /// Whether a server left alone until `until` still is. (One further off than it can have asked for is of a clock that
@@ -416,15 +419,15 @@ fn still_busy(until: f64, now: f64) -> bool {
 
 /// What an account's server said of it when asked for a picture. A credential turned down for the session is so
 /// for everything the account does, as for a run ([`MailApp::jmap_secret_refused`]), unless the owner has
-/// given another since. What it answers to the picture's own request, a sender may have had a hand in: that holds
-/// this account's pictures and nothing else.
+/// given another since, or changed how the account signs in. What it answers to the picture's own request, a
+/// sender may have had a hand in: that holds this account's pictures and nothing else.
 fn heed(app: &mut MailApp, from: FromServer, why: &NoPicture, now: f64) {
     let Some(secret) = from.secret else { return };
     let (opening, account, _) = from.of;
-    let current = opening == app.session.openings() && app.jmap_secret(account).as_ref() == Some(&secret);
+    let current = opening == app.session.openings() && app.jmap_secret(account).as_ref() == Some(&secret) && app.signer(account) == from.signer;
     match why {
         NoPicture::Refused if current && !app.jmap_refused.contains(&account) => {
-            app.jmap_secret_refused(account);
+            app.jmap_secret_refused(account, Some(&secret));
             app.say_turned_down(account);
         }
         NoPicture::Denied if current => {
@@ -459,7 +462,7 @@ pub fn access(app: &MailApp, m: &Message) -> Access {
     let trusted = !in_junk(app, m)
         && (app.ui.download_pictures
             || remembered_and_vouched(app, m)
-            || (contact_sender(app, m) && vouched(app.session.mailbox.account(m.account), m)));
+            || (contact_sender(app, m) && vouched(app.session.mailbox.receiver(m.account), m)));
     if trusted || app.remote_pictures.asked.contains(&mark(m)) { Access::Allowed } else { Access::Blocked }
 }
 
@@ -816,7 +819,7 @@ pub fn line(app: &mut MailApp, ui: &mut Ui, m: &Message, doc: &Doc, access: Acce
             // message, so it is not offered there. Where the server doesn't vouch for the address the option is shown greyed out
             // with the reason, and the domain's is left out (#1347).
             let Some(from) = sender(&m.from.email).filter(|_| opened.is_none() && !in_junk(app, m)) else { return };
-            if !vouched(app.session.mailbox.account(m.account), m) {
+            if !vouched(app.session.mailbox.receiver(m.account), m) {
                 // The bar already says a remembered sender is asked first: nothing more to say.
                 if sender_remembered(&app.ui, &m.from.email) || domain_remembered(&app.ui, &m.from.email) {
                     return;

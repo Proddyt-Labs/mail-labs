@@ -311,6 +311,8 @@ fn edits_and_registrable_parts() {
     assert_eq!(registrable("lumen.co.uk"), "lumen.co.uk");
     assert_eq!(registrable("mail.lumen.co.uk"), "lumen.co.uk");
     assert_eq!(registrable("lumen.github.io"), "lumen.github.io");
+    assert_eq!(registrable("mail.lumen.ca.us"), "lumen.ca.us");
+    assert_eq!(registrable("mail.district.k12.ca.us"), "district.k12.ca.us");
     assert_eq!(registrable("example"), "example");
     // A name over the wire is read back into its letters, whatever its case.
     let wire = mailcraft_link::WebLink::parse("http://harb\u{43e}rworks.example/").map(|l| l.host().to_uppercase()).unwrap_or_default();

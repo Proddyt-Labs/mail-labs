@@ -64,8 +64,8 @@ const KINDS: [&str; 4] = ["IMAP", "Microsoft", "Exchange", "JMAP"];
 
 fn world(which: &str) -> World {
     let mut s = Session::at(mailcraft_model::Mailbox::with_local_account("", ""), NOW, 0);
-    s.switch_dav(None);
-    assert!(s.dav_enabled && !s.dav_writes_on());
+    s.switch_dav(Some("read"));
+    assert!(s.dav_enabled && !s.dav_may_send());
     let incoming = json!({"host": "imap.example.org"});
     let added = s.run("account.add", &json!({"email": "ada@example.org", "name": "Ada", "incoming": incoming})).unwrap();
     let account = added["id"].as_u64().unwrap();
@@ -82,6 +82,7 @@ fn world(which: &str) -> World {
         _ => {}
     }
     s.run("account.davSet", &json!({"id": account, "calendarHomes": ["https://dav.example.org/cal/ada/"]})).unwrap();
+    crate::cmd::dav_account::answer_sending(&mut s, account, Some(true), Some(true)).unwrap();
     s.run("category.set", &json!({"name": "Travel", "color": "#2E8B57"})).unwrap();
     let local = s.run("calendar.new", &json!({"title": "Lunch", "start": "2026-10-20T12:00", "end": "2026-10-20T13:00"})).unwrap()["id"].as_u64();
     let documents = [("m.ics", MEETING), ("o.ics", OWN), ("s.ics", SERIES)];
@@ -180,6 +181,14 @@ fn cases(id: &str, w: &World, which: &str) -> Vec<(Value, Then)> {
         }
         "calendar.showAs" => each(json!({"value": "free"})),
         "calendar.reminder" => each(json!({"minutes": 5})),
+        // A calendar server's reminders stay on this computer (#2860): Microsoft's server isn't
+        // told of them, though the account signs in with Microsoft; a list leaves them out.
+        "calendar.dismissReminder" | "calendar.snoozeReminder" => {
+            let minutes = |v: Value| if id == "calendar.snoozeReminder" { with(&v, json!({"minutes": 10})) } else { v };
+            let alone = [meeting, own, series].map(|event| (minutes(json!({"event": event})), Refused));
+            let list = minutes(json!({"reminders": [{"event": meeting}, {"event": own}, {"event": series}]}));
+            alone.into_iter().chain([(list, did(|s, said| said["noted"] == 0 && s.mailbox.reminder_actions.is_empty()))]).collect()
+        }
         "calendar.private" => each(json!({"value": true})),
         "calendar.categorize" => each(json!({"category": "Home", "value": true})),
         "calendar.importance" => each(json!({"value": "high"})),

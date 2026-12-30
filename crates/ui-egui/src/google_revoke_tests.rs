@@ -269,6 +269,7 @@ fn pending(a: &mut MailApp, account: Id) -> (mpsc::Sender<Result<Tokens, String>
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let snapshot = a.session.mailbox.account(account).cloned();
     a.signing_in = Some(crate::SigningIn {
+        refresh_refused: Default::default(),
         graph: false,
         favorites: false,
         quiet: false,

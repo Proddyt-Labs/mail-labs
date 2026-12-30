@@ -26,6 +26,7 @@ use mailcraft_model::sync::SyncPhase;
 use serde_json::json;
 
 use crate::MailApp;
+use crate::chrome::{held_outbox_counts, held_outbox_label};
 use crate::i18n;
 use crate::theme::{Tokens, regular, semibold};
 
@@ -213,9 +214,11 @@ pub(crate) fn timings_report(app: &MailApp) -> String {
 /// The rows, in the run's order; then any account with problems that isn't in it.
 pub(crate) fn rows(app: &MailApp) -> Vec<Row> {
     let mb = &app.session.mailbox;
+    let held = held_outbox_counts(app);
     let problems = |account: Id| {
         let mut lines = app.account_problem_lines(account);
         lines.extend(contacts_waiting(app, account));
+        lines.extend(held.get(&account).copied().map(held_outbox_label));
         lines
     };
     let progress = &app.session.sync_progress;
@@ -237,7 +240,7 @@ pub(crate) fn rows(app: &MailApp) -> Vec<Row> {
         }
     }
     for a in &mb.accounts {
-        if !rows.iter().any(|r| r.account == a.id) && contacts_waiting(app, a.id).is_some() {
+        if !rows.iter().any(|r| r.account == a.id) && (held.contains_key(&a.id) || contacts_waiting(app, a.id).is_some()) {
             rows.push(Row { account: a.id, name: crate::nav::account_title(a), run: None, problems: problems(a.id), full: full(a.id), paused });
         }
     }
@@ -326,6 +329,10 @@ pub(crate) fn show(app: &mut MailApp, ctx: &egui::Context) {
                     }
                 });
             });
+            // (Lines no run takes away: the owner does, once read.)
+            if app.has_dav_said() && ui.link(RichText::new(tl!("Clear calendar and contact lines")).font(regular(12.0))).clicked() {
+                app.clear_dav_said();
+            }
             ui.add_space(2.0);
             if rows.is_empty() {
                 let none = if app.server_accounts().is_empty() {

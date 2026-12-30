@@ -198,6 +198,11 @@ pub struct RuleOp {
     /// calls the folder it moves mail to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<RemoteRule>,
+    /// The move of a rule the server says it doesn't let be changed (#566): the server may not
+    /// have it. Its answer is the rule's alone, never the account's, and nothing told after it
+    /// goes before it is answered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
     /// For a change with a `body`: the parts of it that are sent, the others being left as the
     /// server has them (none: all of it).
     #[serde(skip_serializing_if = "Vec::is_empty")]

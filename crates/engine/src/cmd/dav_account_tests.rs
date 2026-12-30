@@ -52,17 +52,22 @@ fn the_commands_are_there_and_switched_off_until_the_host_says() {
 }
 
 #[test]
-fn the_desktop_app_reads_by_default_and_writes_only_when_told_to() {
+fn the_desktop_app_lets_each_account_say_unless_it_is_told_to_read_only_or_nothing() {
     let mut s = Session::empty();
-    assert!(!s.dav_writes_on());
-    for (said, reads, writes) in
-        [(None, true, false), (Some(""), true, false), (Some("yes"), true, false), (Some("0"), false, false), (Some("1"), true, true)]
-    {
+    assert!(!s.dav_may_send());
+    for (said, reads, writes) in [
+        (None, true, true),
+        (Some(""), true, true),
+        (Some("yes"), true, false),
+        (Some("read"), true, false),
+        (Some("0"), false, false),
+        (Some("1"), true, true),
+    ] {
         s.switch_dav(said);
-        assert_eq!((s.dav_enabled, s.dav_writes_on()), (reads, writes), "{said:?}");
+        assert_eq!((s.dav_enabled, s.dav_may_send()), (reads, writes), "{said:?}");
     }
     s.dav_enabled = false;
-    assert!(!s.dav_writes_on(), "nothing goes up to a server that isn't read");
+    assert!(!s.dav_may_send(), "nothing goes up to a server that isn't read");
 }
 
 #[test]

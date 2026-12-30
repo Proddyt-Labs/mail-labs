@@ -81,6 +81,7 @@ fn world_with(calendars: &[&str], books: &[&str], limits: Limits) -> World {
         homes["contactHomes"] = json!([format!("{ORIGIN}/dav/card/owner/")]);
     }
     app.execute("account.davSet", homes).unwrap();
+    mailcraft_engine::cmd::dav_account::answer_sending(&mut app.session, account, Some(true), Some(true)).unwrap();
     app.passwords.insert(account, "pw".into());
     let (line, seen) = (Line { server: server.clone(), left: left.clone() }, runs.clone());
     app.services.dav = Some(Box::new(move |job: DavJob| {

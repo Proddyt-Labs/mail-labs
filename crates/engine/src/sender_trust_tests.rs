@@ -96,7 +96,7 @@ const INTAKE: &str = "from mail.bank.example (mail.bank.example [198.51.100.7]) 
 
 fn trusted(s: &Session, id: Id) -> bool {
     let m = s.mailbox.message(id).unwrap();
-    vouched(s.mailbox.account(m.account), m)
+    vouched(s.mailbox.receiver(m.account), m)
 }
 
 fn titled(s: &Session, subject: &str) -> Id {
@@ -128,7 +128,7 @@ fn a_verdict_the_sender_wrote_vouches_for_nothing_and_hides_no_failure() {
     }
     let failed = |subject: &str| {
         let m = s.mailbox.message(titled(s, subject)).unwrap();
-        failed_check(s.mailbox.account(m.account), m).is_some()
+        failed_check(s.mailbox.receiver(m.account), m).is_some()
     };
     assert!(failed("forged from") && failed("forged results"));
     assert!(!failed("control") && !failed("results of another server") && !failed("forged arc"));

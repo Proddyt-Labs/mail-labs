@@ -155,7 +155,7 @@ fn a_change_of_one_of_the_servers_own_is_refused_without_asking_and_the_list_is_
     let history = own[0].clone();
     let changes = vec![
         FolderChange::Rename { folder: 10, id: history.clone(), name: "Chats".into() },
-        FolderChange::Move { folder: 10, id: own[1].clone(), parent: mine.clone() },
+        FolderChange::Move { folder: 10, id: own[1].clone(), name: String::new(), parent: mine.clone() },
         FolderChange::Delete { id: history.clone(), shown: Default::default() },
         FolderChange::Rename { folder: 11, id: mine.clone(), name: "My chats".into() },
     ];
@@ -249,7 +249,7 @@ fn a_folder_is_renamed_with_its_change_key_and_goes_beside_its_namesake() {
     };
     let changes = vec![
         FolderChange::Rename { folder: 7, id: mine.clone(), name: "Suppliers (2)".into() },
-        FolderChange::Move { folder: 7, id: mine.clone(), parent: deleted },
+        FolderChange::Move { folder: 7, id: mine.clone(), name: String::new(), parent: deleted },
     ];
     let result = run(&standin, &EwsMailRequest { changes, ..request() });
     assert_eq!(result.changes.len(), 2);

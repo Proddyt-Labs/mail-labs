@@ -17,6 +17,7 @@ fn resolves_the_forms_of_an_href() {
         ("https://DAV.example.org:443/x/y", "https://dav.example.org/x/y"),
         ("//dav.example.org/x", "https://dav.example.org/x"),
         ("/a/./b//c/../d", "https://dav.example.org/a/b//d"),
+        ("?/..", "https://dav.example.org/cal/owner/work/?/.."),
         ("/a//b/", "https://dav.example.org/a//b/"),
         ("/a%2db/%7euser/%41", "https://dav.example.org/a-b/~user/A"),
         ("/o%40example.org/", "https://dav.example.org/o%40example.org/"),

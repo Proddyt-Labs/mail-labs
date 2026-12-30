@@ -25,6 +25,15 @@ pub(crate) fn key(i: usize) -> SecretKey {
     KEYS[i].get_or_init(|| make_key(&mut rng(1000 + i as u64), CREATED).unwrap()).clone()
 }
 
+/// `work` done on each of `items`, each on a thread of its own, for work that is all signing; the
+/// answers in the items' order. A failed assertion in one fails the test.
+pub(crate) fn side_by_side<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|scope| {
+        let running: Vec<_> = items.into_iter().map(|item| scope.spawn(|| work(item))).collect();
+        running.into_iter().map(|one| one.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    })
+}
+
 /// One packet, OpenPGP format, with a five-octet length.
 pub(crate) fn packet(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut out = vec![0xc0 | tag, 0xff];

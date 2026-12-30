@@ -47,6 +47,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let _ = imap.uid_fetch_sizes("1:*");
     let _ = imap.uid_fetch_message(1);
     let _ = imap.uid_fetch_header(1);
+    let _ = imap.fetch_newest_fields(10, &["Message-ID"], 1_000);
     let _ = imap.uid_store_set("1:3,7", false, &["\\Flagged"]);
     let _ = imap.uid_move("1:3", "Archive");
     let _ = imap.uid_copy("7", "Entw&APw-rfe");

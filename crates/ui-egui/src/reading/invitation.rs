@@ -453,6 +453,7 @@ pub(crate) fn question(app: &mut MailApp, id: &str, params: &Value) -> Option<Op
         cancel: None,
         tick: None,
         focus_action: false,
+        permanent: false,
         calendar: None,
         cut: None,
         listing: None,

@@ -343,6 +343,31 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     resp
 }
 
+/// A button of a question whose yes deletes for good: red, to stress that it can't be undone.
+/// As big as the ordinary button (`min_size`, as `egui::Button` takes it), named as one, and with a
+/// ring in the text's colour round it while it has the keyboard.
+pub fn danger_button(ui: &mut Ui, label: &str, min_size: egui::Vec2) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let before = ui.visuals().widgets.clone();
+    {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = t.danger;
+        w.hovered.weak_bg_fill = t.danger_hover;
+        w.active.weak_bg_fill = t.danger_hover;
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            state.bg_fill = state.weak_bg_fill;
+            state.fg_stroke.color = t.on_danger;
+            state.bg_stroke = Stroke::NONE;
+        }
+    }
+    let resp = ui.add(egui::Button::new(label).min_size(min_size));
+    ui.visuals_mut().widgets = before;
+    if resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect.expand(1.0), 6.0, Stroke::new(2.0, t.text), egui::StrokeKind::Outside);
+    }
+    resp
+}
+
 /// How wide a filled button is with this label.
 pub(crate) fn primary_button_width(ui: &Ui, label: &str) -> f32 {
     text_w(ui, label, 12.5).max(44.0) + 26.0

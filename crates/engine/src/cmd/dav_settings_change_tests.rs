@@ -47,6 +47,7 @@ impl Desk {
         let mut params = json!({"id": self.id});
         params.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
         self.s.run("account.davSet", &params).unwrap();
+        crate::cmd::dav_account::answer_sending(&mut self.s, self.id, Some(true), Some(true)).unwrap();
     }
 
     fn read_one(&mut self, contacts: bool, home: &str) {

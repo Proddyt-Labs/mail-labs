@@ -37,6 +37,9 @@ pub mod gmail;
 pub mod headers;
 mod jmap_server;
 mod junk;
+pub mod keywords;
+#[cfg(test)]
+mod keywords_tests;
 pub mod load_limit;
 mod mailbox;
 mod message;
@@ -46,6 +49,7 @@ mod messages_tests;
 mod note;
 pub mod oauth;
 mod offline;
+pub mod organisation;
 pub mod outlook_colors;
 pub mod pictures;
 pub mod pop;
@@ -53,6 +57,7 @@ pub mod protected;
 pub mod provider;
 pub mod public_keys;
 pub mod remote;
+pub mod remote_reminders;
 pub mod remote_rules;
 pub mod remote_tasks;
 pub mod report;
@@ -93,13 +98,13 @@ pub use calendar::{
     Attendee, Calendar, CalendarOwner, Event, Freq, ListedTwice, MAX_JOIN_LINK, MAX_OPENED_CALENDARS, Occurrence, OnlineMeeting, OnlineProvider,
     OpenedCalendar, Proposal, Recurrence, Response, ResponseOptions, Rights, ShowAs,
 };
-pub use contact::{Contact, ContactKey, KeyKind, Labeled, PostalAddress};
+pub use contact::{Contact, ContactKey, ContactPicture, KeyKind, Labeled, PostalAddress, full_name};
 pub use dav_down::{
     DavAsk, DavAskCollection, DavCalendar, DavChange, DavCreate, DavCreated, DavDelete, DavDeleted, DavDownload, DavGone, DavKnown, DavListing,
     DavProblem, DavPut, DavPutOver, DavRead, DavReadState, DavUpdate, DavUpdated, DavWrite, DavWriteKind, DavWriteResult, DavWritten,
 };
 pub use dav_find::{DavFindFailure, DavFindQuestion, DavFound};
-pub use dav_server::{DavCollectionState, DavServer, origin_of};
+pub use dav_server::{DavCollectionState, DavSaid, DavServer, origin_of};
 pub use device_limits::{DeviceLimits, PHONE_DEFAULTS, PHONE_DOWNLOAD, PHONE_KEEP, PHONE_STORAGE};
 pub use ews_server::{EwsServer, is_exchange_online, is_google_host, is_microsoft_domain, is_microsoft_or_google_host, is_within};
 pub use gmail::{GmailCategory, is_gmail_host};
@@ -114,13 +119,13 @@ pub use mailbox::{
     MAX_FOLDERS, MAX_FOLLOW_UP_AHEAD, MAX_MADE_CATEGORIES, MAX_RULES, MAX_SEARCH_FAVORITES, MAX_SEARCH_QUERY, MAX_SENT_COPIES_UNWANTED, MAX_SHARED,
     MAX_SNOOZE_AHEAD, MAX_SNOOZE_REFUSALS, MOVED_INTO_OUTBOX, MailIdentity, Mailbox, OAuth, OAuthProvider, ONLY_SERVER_FOLDERS, PALETTE, Pending,
     PendingFollowUp, Queued, SENT_COPY_UNWANTED_KEPT, SearchFavorite, Security, Server, ServerFavorites, ServerFolder, Settled, Snooze,
-    categories_read_only_text, category_key, lead_rank, leads, sort_as_listed,
+    categories_read_only_text, category_key, held_for_moving_in, lead_rank, leads, sort_as_listed,
 };
 pub use mailcraft_time as time;
 pub use message::{
-    Answers, Attachment, Body, ContentRef, FlagStatus, Importance, KeptBody, Listed, MAX_HIDDEN_TEXT, MAX_ORIGINAL, MAX_ORIGINALS, MAX_READ_HEADER,
-    MeetingMail, Message, NOT_DOWNLOADED, NOT_DOWNLOADED_NOTE, ORIGINAL_PATIENCE, ORIGINAL_TRIES, Original, PREVIEW_CHARS, RETURNED_LISTINGS,
-    SealedListing, Sensitivity, normalize_subject, size_label, size_label_in, text_hash,
+    Answers, Attachment, Body, ContentRef, FlagStatus, Importance, KeptBody, KeptSignature, Listed, MAX_HIDDEN_TEXT, MAX_ORIGINAL, MAX_ORIGINALS,
+    MAX_READ_HEADER, MeetingMail, Message, NOT_DOWNLOADED, NOT_DOWNLOADED_NOTE, ORIGINAL_PATIENCE, ORIGINAL_TRIES, Original, PREVIEW_CHARS,
+    RETURNED_LISTINGS, SealedListing, Sensitivity, normalize_subject, size_label, size_label_in, text_hash,
 };
 pub use messages::Messages;
 pub use note::{JournalEntry, Note};
@@ -134,10 +139,10 @@ pub use rule::{
     RuleClock, RuleGone, RulePart, RuleParts, RuleWaiting, RuleWork, RulesWaiting, ServerRule, Words, fold_exceptions, said, same_conditions,
     same_word,
 };
-pub use senders::{MAX_SENDER_ADDRESSES, SenderAddress, SenderKind, SenderProblem, clean_sender_addresses};
+pub use senders::{MAX_SENDER_ADDRESSES, SenderAddress, SenderKind, SenderProblem, clean_sender_addresses, sender_state};
 pub use sign_in_wait::{MOST_WAIT, SignInWait, wait_after as sign_in_wait_after};
 pub use signature::Signature;
-pub use task::{LocalTasks, MAX_TASK_GONE, SharedTaskList, SharedTaskLists, Task, TaskFields, TaskGone, TaskPatch};
+pub use task::{LocalTasks, MAX_TASK_GONE, SharedTaskList, SharedTaskLists, Task, TaskFields, TaskGone, TaskPatch, TaskRepeat};
 pub use thread_index::{Joined, ThreadIndex, ThreadKey};
 pub use zimbra_server::ZimbraServer;
 
@@ -247,6 +252,8 @@ mod default_account_tests;
 #[cfg(test)]
 mod folder_order_tests;
 #[cfg(test)]
+mod folder_tree_tests;
+#[cfg(test)]
 mod gmail_labels_tests;
 #[cfg(test)]
 mod gmail_tests;
@@ -294,6 +301,8 @@ mod search_tests;
 mod send_warnings_tests;
 #[cfg(test)]
 mod sender_warnings_tests;
+#[cfg(test)]
+mod shown_hidden_tests;
 #[cfg(test)]
 mod shown_ids_tokenizer_tests;
 #[cfg(test)]

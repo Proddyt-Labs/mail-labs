@@ -12,7 +12,10 @@
 //! ([`mailcraft_model::ServerRule`]). What was changed here since is the difference, and only that
 //! is sent: a rule is never rewritten on the server, so one with parts this version doesn't know
 //! stays as it was made. A rule to go to the server and not there yet is sent whole, after those
-//! there; one the server refuses stays on this computer, and says why.
+//! there; one the server refuses stays on this computer, and says why. One the server says it
+//! doesn't let be changed is moved all the same: its new place goes first, and if the server won't
+//! have it, it and every place of the account's rules not yet sent go back to where the server has
+//! them, and that is said.
 //!
 //! **A lost answer.** A rule whose creation went out and got no answer (the connection dropped,
 //! or MailCraft was closed) may be on the server already: it is marked
@@ -59,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("sync.ruleChanges", "Rule Changes to Send", "Send / Receive", rule_changes_command)
             .pure()
-            .params(r#"{"account": number} — what that Microsoft account's server is to be told of rules made, switched on or off, moved or deleted here: {"account", "email", "ops": [{"kind": "create"|"update"|"delete", "rule": number, "id"?: string, "enabled"?: bool, "sequence"?: number, "body"?: RemoteRule, "parts"?: ["name"|"conditions"|"exceptions"|"actions"] (of a change: the parts of `body` to send)}]}"#),
+            .params(r#"{"account": number} — what that Microsoft account's server is to be told of rules made, switched on or off, moved or deleted here: {"account", "email", "ops": [{"kind": "create"|"update"|"delete", "rule": number, "id"?: string, "enabled"?: bool, "sequence"?: number, "body"?: RemoteRule, "parts"?: ["name"|"conditions"|"exceptions"|"actions"] (of a change: the parts of `body` to send), "locked"?: bool (the move of a rule the server says it doesn't let be changed: it comes first, its refusal is the rule's and not the account's, and stops the rest)}]}"#),
         CommandSpec::new("sync.applyRuleChanges", "Apply Sent Rule Changes", "Send / Receive", apply_rule_changes_command)
             .pure()
             .params(r#"{"result": RulesUploaded} — what a host heard from the server: {"account": number, "email"?: string, "outcomes": [{"kind", "rule": number, "id"?: string, "result": "done"|"gone"|"denied"|"failed"|"refused", "enabled"?: bool, "sequence"?: number, "error"?: string, "body"?: RemoteRule, "parts"?: ["name"|"conditions"|"exceptions"|"actions"] (the op's, given back as they went)}]} — answers {"done", "failed", "messages": [string]}"#),
@@ -131,25 +134,30 @@ fn upload_of(mailbox: &Mailbox, account: Id) -> Result<Vec<RuleOp>, CmdError> {
         ops.push(RuleOp { kind: RuleOpKind::Delete, id: gone.id.clone(), ..Default::default() });
     }
     let mine = || mailbox.rules.iter().filter(move |r| r.account == account);
-    for rule in mine().filter(|r| r.changed_here() && !r.read_only()) {
+    // A rule the server doesn't let be changed, moved here, is told its place first, and alone
+    // (it is never switched here): the server may not have it, and then the places of the others
+    // aren't sent, and go back with it (#566).
+    let (locked, free): (Vec<&Rule>, Vec<&Rule>) = mine().filter(|r| r.changed_here()).partition(|r| r.read_only());
+    for rule in locked.into_iter().chain(free) {
         let Some(server) = rule.server.as_ref() else { continue };
+        let locked = rule.read_only();
         // The parts changed here, and only they (one with parts not known here is never rewritten,
         // only switched and moved): what was changed elsewhere and not read yet stays as it is
-        // there.
-        let mut parts = rule.changed_parts();
+        // there. A rule the server doesn't let be changed is told its place alone.
+        let mut parts = if locked { Vec::new() } else { rule.changed_parts() };
         let (remote, whole) = remote_of(mailbox, account, rule, server.sequence);
         // Actions without a move or copy the server has would take it off there: they wait.
         if !whole {
             parts.retain(|p| *p != RulePart::Actions);
         }
         let body = (!parts.is_empty()).then_some(remote);
-        let enabled = (rule.enabled != server.synced_enabled).then_some(rule.enabled);
+        let enabled = (rule.enabled != server.synced_enabled && !locked).then_some(rule.enabled);
         let sequence = (server.sequence != server.synced_sequence).then_some(server.sequence);
         // (A change that says nothing would be refused at every look, for ever.)
         if body.is_none() && enabled.is_none() && sequence.is_none() {
             continue;
         }
-        ops.push(RuleOp { kind: RuleOpKind::Update, rule: rule.id, id: server.id.clone(), enabled, sequence, body, parts });
+        ops.push(RuleOp { kind: RuleOpKind::Update, rule: rule.id, id: server.id.clone(), enabled, sequence, body, locked, parts });
     }
     // After every rule the server has.
     let last = mine().filter_map(|r| r.server.as_ref()).filter(|s| !s.id.is_empty()).map(|s| s.sequence.max(s.synced_sequence)).max().unwrap_or(0);
@@ -453,6 +461,11 @@ pub fn merge_rules(mailbox: &mut Mailbox, download: &RulesDownload) -> Result<Me
     Ok(merged)
 }
 
+/// Whether `rule` is one the server doesn't let be changed, moved here and not there yet.
+fn moving_locked(rule: &Rule) -> bool {
+    rule.read_only() && rule.server.as_ref().is_some_and(|s| !s.id.is_empty() && s.sequence != s.synced_sequence)
+}
+
 /// Put the rules the server of `account` has in the order they stand there, in the places they
 /// take among the mailbox's rules.
 fn in_server_order(mailbox: &mut Mailbox, account: Id) {
@@ -603,6 +616,17 @@ pub fn apply_rule_outcomes(mailbox: &mut Mailbox, uploaded: &RulesUploaded) -> R
                     merged.say(deleted_elsewhere(&name));
                     merged.removed += 1;
                 }
+            }
+            // A rule the server doesn't let be changed, not moved there: it goes back to its place,
+            // and the places not sent after it go back to the server's too.
+            (RuleOpKind::Update, RuleResult::Refused) if at.and_then(|i| mailbox.rules.get(i)).is_some_and(moving_locked) => {
+                for rule in mailbox.rules.iter_mut().filter(|r| r.account == account) {
+                    if let Some(server) = rule.server.as_mut().filter(|s| !s.id.is_empty()) {
+                        server.sequence = server.synced_sequence;
+                    }
+                }
+                merged.say(format!("The server didn't let the rule \"{name}\" be moved{why}; the rules are back in the order the server has them"));
+                failed += 1;
             }
             // Refused: the rule is as the server has it again, and that is said.
             (RuleOpKind::Update, RuleResult::Refused) => {

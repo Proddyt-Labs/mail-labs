@@ -408,7 +408,7 @@ impl ImportPst {
             );
         });
         ui.label(crate::i18n::fmt(tl!("{done} of {total}"), &[("done", &done.to_string()), ("total", &tln!(total as u64, "{n} item", "{n} items"))]));
-        ui.add(egui::ProgressBar::new((done as f32 / total.max(1) as f32).clamp(0.0, 1.0)));
+        crate::import_tree::progress_bar(ui, done as f32 / total.max(1) as f32);
         let stopping = p.is_cancelled();
         ui.label(
             RichText::new(if stopping {

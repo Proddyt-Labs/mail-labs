@@ -169,3 +169,37 @@ fn a_5k_window_can_be_a_surface_on_a_chip_that_offers_large_textures() {
     let small = Limits { max_texture_dimension_2d: 4_096, ..Limits::default() };
     assert_eq!(fit_limits(&eframe_wanted(), &small).max_texture_dimension_2d, 4_096);
 }
+
+fn flags_after(skip: bool, base: InstanceFlags) -> InstanceFlags {
+    let mut options = NativeOptions::default();
+    let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup else {
+        panic!("default native options must create a wgpu instance");
+    };
+    create.instance_descriptor.flags = base;
+    configure_indirect_validation(&mut options, skip);
+    let WgpuSetup::CreateNew(create) = options.wgpu_options.wgpu_setup else { panic!("still a new instance") };
+    create.instance_descriptor.flags
+}
+
+#[test]
+fn only_an_intel_mac_skips_indirect_validation() {
+    // #1485: Metal's compiler gives up on the validation shaders on an older Intel GPU.
+    assert!(skips_indirect_validation(true, true));
+    assert!(!skips_indirect_validation(true, false)); // Apple silicon
+    assert!(!skips_indirect_validation(false, true)); // Windows, Linux, BSD on x86_64
+    assert!(!skips_indirect_validation(false, false));
+}
+
+#[test]
+fn skipping_clears_only_the_indirect_validation_flag() {
+    let base = InstanceFlags::debugging() | InstanceFlags::VALIDATION_INDIRECT_CALL;
+    let flags = flags_after(true, base);
+    // (With what wgpu's own variables say, where the tests run with any set.)
+    assert_eq!(flags, (base - InstanceFlags::VALIDATION_INDIRECT_CALL).with_env());
+}
+
+#[test]
+fn not_skipping_leaves_the_flags_alone() {
+    let base = InstanceFlags::debugging();
+    assert_eq!(flags_after(false, base), base);
+}

@@ -6,6 +6,8 @@
 //! ([`AskWindow`]), and puts it (the dialog, then the provider's page) itself. One question at a
 //! time, and never over another dialog, a sign-in or the open File menu.
 
+use std::collections::HashSet;
+
 use mailcraft_model::{Id, LocalTasks};
 
 use crate::Session;
@@ -59,6 +61,16 @@ impl Session {
             return None;
         }
         self.driver.rules.to_ask()
+    }
+
+    /// The IMAP account whose owner is to be asked whether its categories go to its mail server: the
+    /// first with one that waits for the answer, but for those `put_off` for now.
+    pub fn categories_question(&self, window: &AskWindow, put_off: &HashSet<Id>) -> Option<Id> {
+        if !window.is_free() {
+            return None;
+        }
+        let waits = |a: &&mailcraft_model::Account| !put_off.contains(&a.id) && crate::cmd::account::categories_wait(&self.mailbox, a);
+        self.mailbox.accounts.iter().find(waits).map(|a| a.id)
     }
 
     /// The shared mailbox whose calendars' permission is to be asked about: one whose calendar the

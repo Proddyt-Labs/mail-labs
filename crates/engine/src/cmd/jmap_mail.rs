@@ -146,6 +146,8 @@ pub fn jmap_mail_request(s: &Session, account: Id, light: bool) -> Result<JmapMa
         bearer: server.bearer,
         window,
         list_folders: !light || !listed || s.graph_listed_short.contains(&account),
+        identities: !light,
+        identities_since: (!light && a.sender_addresses_from_server() && !a.sender_state.is_empty()).then(|| a.sender_state.clone()),
         scope,
         known: jmap_down::known(mb, account, read.as_deref(), usize::try_from(window).unwrap_or(usize::MAX)),
         changes: jmap_up::changes(mb, account, MAX_JMAP_CHANGES).0,
@@ -171,9 +173,6 @@ fn calendars_request(s: &Session, account: Id) -> Option<JmapCalendarsRequest> {
     let due = s.jmap_calendars_read.get(&account).is_none_or(|read| now.saturating_sub(*read) >= CALENDARS_EVERY || *read > now);
     due.then(|| JmapCalendarsRequest { from: now.saturating_sub(WIDE_BEHIND), to: now.saturating_add(WIDE_AHEAD), zone: s.zone().id() })
 }
-
-/// How long a new contact whose answer was lost waits for a read to say whether it was made (seconds).
-const UNCONFIRMED_FOR: i64 = 86_400;
 
 /// The contacts part of a JMAP run of `account` (#1068, #1076): the changes due to go up, and for
 /// each owner of the account's contacts folders where they were read up to. JMAP keeps one state
@@ -203,7 +202,7 @@ fn contacts_request(s: &Session, account: Id) -> Result<JmapContactsRequest, Cmd
 
 fn request(s: &mut Session, v: &Value) -> CmdResult {
     let account = named_account(s, v)?;
-    super::graph_send::hold_kept_encrypted(s, account);
+    super::graph_send::hold_what_cannot_go(s, account);
     // What goes up for a message is the same at every run (`graph_send::date_undated`).
     let now = s.now();
     super::graph_send::date_undated(&mut s.mailbox, account, now);
@@ -360,6 +359,21 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
             s.graph_index = Default::default();
         }
     }
+    // The addresses the server sends from for the account (#2377): its From list.
+    // With the state it was read at, for the next run's `Identity/changes`, held to the same rule
+    // as the server's answer: the parameters count as hostile.
+    let senders_changed = result.identities.as_deref().is_some_and(|listed| {
+        s.mailbox.account_mut(account).is_ok_and(|a| {
+            let state = if a.sender_addresses_from_server() {
+                result.identities_state.as_deref().and_then(mailcraft_model::sender_state).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let state_changed = a.sender_state != state;
+            a.sender_state = state;
+            a.take_server_senders(listed) | state_changed
+        })
+    });
     if let Some(listing) = &result.listing {
         down.removed = jmap_down::keep_what_is_only_here(&mut s.mailbox, account, listing);
         graph_mail::take_listing(&mut s.mailbox, account, listing, &mut taken);
@@ -383,16 +397,7 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
             Err(e) => refused.push(e.to_string()),
         }
     }
-    // A new contact whose answer was lost waits for a whole read of its book to say whether it was
-    // made; a book too big to be read whole (MAX_CONTACTS) never says. After a day it goes up again.
-    // lean: it may then be made twice; a stable uid per contact, looked up first, is the upgrade.
-    let now = s.now();
-    for c in s.mailbox.contact_changes.iter_mut() {
-        if c.account == account && c.kind == ContactChangeKind::Create && c.unconfirmed != 0 && now.saturating_sub(c.unconfirmed) > UNCONFIRMED_FOR {
-            c.unconfirmed = 0;
-            contacts_changed = true;
-        }
-    }
+    contacts_changed |= super::contacts_remote::release_unconfirmed(s, account, None);
     // The address books gone from the server: their folders go, what waited to go up stays here.
     let (dropped, kept) = super::contacts_remote::drop_gone_folders(&mut s.mailbox, account, &result.contact_listed);
     contacts_changed |= dropped;
@@ -422,7 +427,14 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     }
     // The threads of mail listed before they were asked for (#795).
     let threaded = super::thread_ids::take(&mut s.mailbox, account, &result.threads);
-    if taken != Taken::default() || down.took_anything() || !result.pages.is_empty() || threaded || waits_changed || contacts_changed {
+    if taken != Taken::default()
+        || down.took_anything()
+        || !result.pages.is_empty()
+        || threaded
+        || waits_changed
+        || contacts_changed
+        || senders_changed
+    {
         s.mailbox_changed();
     }
     // The view stays on a folder that is there.

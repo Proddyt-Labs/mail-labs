@@ -56,7 +56,7 @@ fn a_refresh_token_the_store_refuses_keeps_send_receive_going_from_memory() {
     // The Inbox pass comes back with a new refresh token, and the store won't keep it.
     let now = mailcraft_time::now();
     let tokens = Tokens { access: "access-new".into(), refresh: "refresh-new".into(), expires_at: now + 3_600, ..Default::default() };
-    a.finish_inbox_pass(id, GraphResult { account: id, tokens: Some(tokens), ..Default::default() });
+    a.finish_inbox_pass(id, GraphResult { account: id, tokens: Some(tokens), ..Default::default() }, false, None);
 
     // Nothing looks remembered that isn't: the store's entry and the copy read from it are gone.
     assert_eq!(store.deleted.lock().unwrap().as_slice(), [key]);

@@ -235,3 +235,35 @@ fn a_server_that_had_no_time_to_answer_is_not_asked_in_the_open() {
     assert_eq!(sent.recv_timeout(Duration::from_secs(5)), Ok(false));
     assert!(sent.recv_timeout(Duration::from_millis(300)).is_err());
 }
+
+/// The same when it was the looking up of its name that took the time.
+#[test]
+fn a_server_whose_name_took_the_time_is_not_asked_in_the_open() {
+    use std::io::Write;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let (tx, sent) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut silent = Vec::new();
+        while let Ok((mut tcp, _)) = listener.accept() {
+            let mut start = [0u8; 2048];
+            let n = tcp.read(&mut start).unwrap_or(0);
+            let handshake = !start[..n].starts_with(b"GET ");
+            let _ = tx.send(handshake);
+            if handshake {
+                silent.push(tcp);
+            } else {
+                let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nGIF");
+            }
+        }
+    });
+    let slow = |_: &str, _: u16, _: Duration, _: &Cancel| {
+        std::thread::sleep(Duration::from_millis(1_400));
+        vec![at]
+    };
+    let reach = Reach { lookup: &slow, stand_ins: &[at], dial: None };
+    let limits = Limits { patience: Duration::from_secs(2), fair: Duration::from_secs(1), ..quick(Limits::or_plain()) };
+    assert_eq!(fetch_with("http://pictures.example/a.gif", &reach, &limits), Err(PictureError::TimedOut));
+    assert_eq!(sent.recv_timeout(Duration::from_secs(5)), Ok(true));
+    assert!(sent.recv_timeout(Duration::from_millis(300)).is_err());
+}

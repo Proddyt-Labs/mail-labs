@@ -93,7 +93,7 @@ fn the_approval_help_names_the_own_provider_only_when_the_wizard_signs_in_with_o
     for what in [Help::Open, Help::Copy, Help::Administrator, Help::Again] {
         assert_eq!(help_in_wizard(&mut h, what), Err("No sign-in with Microsoft is under way".into()));
     }
-    click(&mut h, "Sign in with your identity provider (OAuth 2.0) instead");
+    click(&mut h, "Sign in with OAuth 2.0 instead");
     for what in [Help::Open, Help::Copy, Help::Administrator, Help::Again] {
         assert_eq!(
             help_in_wizard(&mut h, what),
@@ -109,7 +109,7 @@ fn a_new_account_signs_in_with_its_own_identity_provider_found_from_its_issuer()
     let requests = signing_in(&mut a);
     let asked = discovering(&mut a, &[]);
     let mut h = at_password(a);
-    click(&mut h, "Sign in with your identity provider (OAuth 2.0) instead");
+    click(&mut h, "Sign in with OAuth 2.0 instead");
     assert!(wizard(&h).unwrap().oauth.as_ref().is_some_and(|o| o.provider == OAuthProvider::Custom));
     assert!(says(&h, "Your own identity provider"));
     // The issuer, then Discover: only the issuer goes out.
@@ -152,7 +152,7 @@ fn addresses_outside_the_providers_domain_are_agreed_to_first() {
     let requests = signing_in(&mut a);
     discovering(&mut a, &["tokens.example.net"]);
     let mut h = at_password(a);
-    click(&mut h, "Sign in with your identity provider (OAuth 2.0) instead");
+    click(&mut h, "Sign in with OAuth 2.0 instead");
     wizard_mut(&mut h).oauth.as_mut().unwrap().issuer = ISSUER.into();
     wizard_mut(&mut h).client_id = "mailcraft".into();
     h.run_steps(2);
@@ -174,7 +174,7 @@ fn a_providers_own_issuer_is_neither_asked_nor_offered() {
     signing_in(&mut a);
     let asked = discovering(&mut a, &[]);
     let mut h = at_password(a);
-    click(&mut h, "Sign in with your identity provider (OAuth 2.0) instead");
+    click(&mut h, "Sign in with OAuth 2.0 instead");
     wizard_mut(&mut h).oauth.as_mut().unwrap().issuer = "https://accounts.google.com".into();
     h.run_steps(2);
     assert!(says(&h, "issuer) address is Google's"));
@@ -196,7 +196,7 @@ fn found_addresses_that_are_a_providers_own_are_refused_without_being_agreed_to(
     let requests = signing_in(&mut a);
     discovering(&mut a, &["oauth2.googleapis.com"]);
     let mut h = at_password(a);
-    click(&mut h, "Sign in with your identity provider (OAuth 2.0) instead");
+    click(&mut h, "Sign in with OAuth 2.0 instead");
     wizard_mut(&mut h).oauth.as_mut().unwrap().issuer = ISSUER.into();
     wizard_mut(&mut h).client_id = "mailcraft".into();
     h.run_steps(2);
@@ -214,7 +214,7 @@ fn settings_that_cant_be_used_are_said_and_nothing_is_signed_in() {
     let mut a = app(false);
     let requests = signing_in(&mut a);
     let mut h = at_password(a);
-    click(&mut h, "Sign in with your identity provider (OAuth 2.0) instead");
+    click(&mut h, "Sign in with OAuth 2.0 instead");
     // No client id; no addresses; an address that isn't https; a port that isn't one.
     click(&mut h, "Connect");
     assert!(!wizard(&h).unwrap().error.is_empty());
@@ -405,7 +405,7 @@ fn only_an_outside_address_still_as_found_needs_the_agreement() {
     let requests = signing_in(&mut a);
     discovering(&mut a, &["tokens.example.net"]);
     let mut h = at_password(a);
-    click(&mut h, "Sign in with your identity provider (OAuth 2.0) instead");
+    click(&mut h, "Sign in with OAuth 2.0 instead");
     wizard_mut(&mut h).oauth.as_mut().unwrap().issuer = ISSUER.into();
     wizard_mut(&mut h).client_id = "mailcraft".into();
     h.run_steps(2);
@@ -431,7 +431,7 @@ fn another_issuer_takes_away_what_discover_found() {
     let _requests = signing_in(&mut a);
     discovering(&mut a, &[]);
     let mut h = at_password(a);
-    click(&mut h, "Sign in with your identity provider (OAuth 2.0) instead");
+    click(&mut h, "Sign in with OAuth 2.0 instead");
     wizard_mut(&mut h).oauth.as_mut().unwrap().issuer = ISSUER.into();
     wizard_mut(&mut h).client_id = "mailcraft".into();
     h.run_steps(2);
@@ -452,7 +452,7 @@ fn own_sign_in_ending(how: &str) -> Harness<'static, MailApp> {
     sign_ins(&mut a, Some(Err(how.into())));
     discovering(&mut a, &[]);
     let mut h = at_password(a);
-    click(&mut h, "Sign in with your identity provider (OAuth 2.0) instead");
+    click(&mut h, "Sign in with OAuth 2.0 instead");
     wizard_mut(&mut h).oauth.as_mut().unwrap().issuer = ISSUER.into();
     h.run_steps(2);
     click(&mut h, "Discover");
@@ -495,7 +495,7 @@ fn an_own_provider_is_said_in_sentences_of_its_own() {
     sign_ins(&mut a, None);
     discovering(&mut a, &[]);
     let mut h = at_password(a);
-    click(&mut h, "Sign in with your identity provider (OAuth 2.0) instead");
+    click(&mut h, "Sign in with OAuth 2.0 instead");
     wizard_mut(&mut h).oauth.as_mut().unwrap().issuer = ISSUER.into();
     h.run_steps(2);
     click(&mut h, "Discover");

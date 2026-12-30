@@ -239,7 +239,7 @@ pub(crate) fn asked(app: &mut MailApp, id: &str) -> Result<Value, String> {
     if !enabled(app) {
         return Err(tl!("The mailbox's encryption can't be changed here: it isn't kept in a file of this computer").to_string());
     }
-    if app.session.importing_pst() {
+    if app.session.importing() {
         return Err(tl!("Wait for the import to finish first").to_string());
     }
     let Some(path) = app.session.path.clone() else { return Err(String::new()) };
@@ -906,6 +906,14 @@ pub(crate) fn section(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
             "These folders of the mailbox were moved aside. If mail is missing its text or attachments, close MailCraft and give the folder its old name again, without “.aside-” and what follows it. Delete them yourself once nothing is missing:"
         ));
         listed(ui, &known.aside);
+        // (Its content folders alone: the other form's fit another mailbox file.)
+        let name = if known.encrypted { ".sealed.aside-" } else { ".blobs.aside-" };
+        if known.aside.iter().any(|folder| folder.contains(name)) {
+            let which = tl!(
+                "Its text and attachments are in a folder with “{name}” in its name. If there are several, try one at a time, the highest number at the end first. If there is a folder with the old name already, rename that one first, and give both their names back if the mail is still missing."
+            );
+            ui.label(crate::i18n::fmt(which, &[("name", name)]));
+        }
     }
     ui.horizontal_wrapped(|ui| {
         if known.encrypted {

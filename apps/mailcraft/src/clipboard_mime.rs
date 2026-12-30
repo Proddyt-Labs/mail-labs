@@ -13,6 +13,9 @@ use mailcraft_ui_egui::MAX_PICTURE_SIDE;
 /// HTML, in the order asked for.
 pub const HTML_MIMES: [&str; 2] = ["text/html;charset=utf-8", "text/html"];
 
+/// Text, by the names the window's own Wayland clipboard reads it under.
+pub const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
+
 /// A picture, as PNG (what screenshot tools and "Copy Image" put there).
 pub const IMAGE_MIMES: [&str; 1] = ["image/png"];
 

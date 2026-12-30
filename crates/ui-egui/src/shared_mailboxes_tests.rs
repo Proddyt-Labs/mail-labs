@@ -589,6 +589,7 @@ fn add_shared_mailbox_waits_for_a_sign_in_being_renewed() {
     let cancel = Arc::new(AtomicBool::new(false));
     let snapshot = app.session.mailbox.account(owner).cloned();
     app.signing_in = Some(crate::SigningIn {
+        refresh_refused: Default::default(),
         graph: false,
         favorites: false,
         quiet: true,

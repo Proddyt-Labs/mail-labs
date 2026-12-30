@@ -34,6 +34,45 @@ fn whole(pieces: &[ZimbraMailResult]) -> ZimbraMailResult {
 }
 
 #[test]
+fn each_piece_binds_the_login_and_a_successful_finish_repeats_the_complete_listing() {
+    for username in [String::new(), USER.into(), format!(" {USER} ")] {
+        let server = StandIn::new();
+        let mut request = request("");
+        request.username = username;
+        let pieces = run(&server, &request, PASSWORD);
+        assert!(pieces.iter().all(|piece| piece.username == USER));
+        let last = pieces.last().unwrap();
+        assert!(last.whole);
+        assert!(last.listing.as_ref().is_some_and(|listing| listing.complete && !listing.folders.is_empty()));
+    }
+}
+
+#[test]
+fn special_folder_kinds_come_from_one_id_mapping_not_display_names() {
+    for (id, expected) in [
+        ("2", FolderKind::Inbox),
+        ("3", FolderKind::Deleted),
+        ("4", FolderKind::Junk),
+        ("5", FolderKind::Sent),
+        ("6", FolderKind::Drafts),
+        ("256", FolderKind::Custom),
+        ("1000", FolderKind::Custom),
+    ] {
+        assert_eq!(crate::folders::kind_of(id), expected);
+        for name in ["Inbox", "Gesendet", "Eigener Ordner"] {
+            let body = serde_json::json!({"Body":{"GetFolderResponse":{"folder":{"id":"1","folder":[{"id":id,"name":name,"view":"message"}]}}}});
+            let response = crate::http::HttpResponse::new(200, body.to_string().into_bytes());
+            let listing = crate::folders::answer(&response).unwrap();
+            assert!(listing.complete);
+            assert_eq!(listing.folders.len(), 1);
+            let folder = listing.folders.first().unwrap();
+            assert_eq!((folder.id.as_str(), folder.name.as_str(), folder.kind), (id, name, expected));
+            assert_eq!(folder.well_known, id.parse::<u64>().unwrap() < 256);
+        }
+    }
+}
+
+#[test]
 fn a_first_read_lists_the_folders_of_mail_and_reads_each_from_its_start() {
     let server = StandIn::new();
     let projects = server.add_folder(2, "Projects");
@@ -226,28 +265,6 @@ fn an_id_the_search_quietly_leaves_out_is_asked_for_by_name() {
 }
 
 #[test]
-fn folders_made_between_delta_pages_are_each_listed_and_kept() {
-    let server = StandIn::new();
-    let token = whole(&run(&server, &request(""), PASSWORD)).token;
-    // Two folders made in webmail while the delta is being read: the first lands on this round's
-    // page, the second on the next.
-    let first_folder = server.add_folder_later(2, "Mid-run one");
-    let second_folder = server.add_folder_later(2, "Mid-run two");
-    let in_first = server.deliver(first_folder, "Into one", "u");
-    // Enough changes for a second round (the delta page is 500).
-    for n in 0..510 {
-        server.deliver(2, &format!("Filler {n}"), "");
-    }
-    let in_second = server.deliver(second_folder, "Into two", "");
-    let all = whole(&run(&server, &request(&token), PASSWORD));
-    assert_eq!(all.errors, Vec::<String>::new());
-    assert!(all.whole && !all.token.is_empty());
-    let ids: Vec<&str> = all.pages.iter().flat_map(|p| p.messages.iter().map(|m| m.server.id.as_str())).collect();
-    assert!(ids.contains(&in_first.to_string().as_str()) && ids.contains(&in_second.to_string().as_str()));
-    assert!(!all.pages.iter().any(|p| p.removed.contains(&in_first.to_string()) || p.removed.contains(&in_second.to_string())));
-}
-
-#[test]
 fn a_delta_item_in_another_mailboxs_folder_is_passed_over_not_wedged_on() {
     let server = StandIn::new();
     let shared = server.deliver(2, "Shared mount's", "");
@@ -271,7 +288,29 @@ fn a_delta_item_in_another_mailboxs_folder_is_passed_over_not_wedged_on() {
     let all = whole(&collect(&Edited { server, edit: Box::new(foreign) }, &token));
     assert_eq!(all.errors, Vec::<String>::new());
     assert!(all.whole && !all.token.is_empty());
-    assert!(all.pages.iter().any(|p| p.removed.contains(&shared)));
+    assert!(all.pages.iter().any(|p| p.removed.contains(&shared.to_string())));
+}
+
+#[test]
+fn folders_made_between_delta_pages_are_each_listed_and_kept() {
+    let server = StandIn::new();
+    let token = whole(&run(&server, &request(""), PASSWORD)).token;
+    // Two folders made in webmail while the delta is being read: the first lands on this round's
+    // page, the second on the next.
+    let first_folder = server.add_folder_later(2, "Mid-run one");
+    let second_folder = server.add_folder_later(2, "Mid-run two");
+    let in_first = server.deliver(first_folder, "Into one", "u");
+    // Enough changes for a second round (the delta page is 500).
+    for n in 0..510 {
+        server.deliver(2, &format!("Filler {n}"), "");
+    }
+    let in_second = server.deliver(second_folder, "Into two", "");
+    let all = whole(&run(&server, &request(&token), PASSWORD));
+    assert_eq!(all.errors, Vec::<String>::new());
+    assert!(all.whole && !all.token.is_empty());
+    let ids: Vec<&str> = all.pages.iter().flat_map(|p| p.messages.iter().map(|m| m.server.id.as_str())).collect();
+    assert!(ids.contains(&in_first.to_string().as_str()) && ids.contains(&in_second.to_string().as_str()));
+    assert!(!all.pages.iter().any(|p| p.removed.contains(&in_first.to_string()) || p.removed.contains(&in_second.to_string())));
 }
 
 #[test]
@@ -491,6 +530,29 @@ fn a_folder_left_half_read_starts_over_without_a_token() {
     assert!(folder[0].afresh && folder[0].last);
     assert_eq!(folder[0].messages.iter().map(|m| m.server.id.as_str()).collect::<Vec<_>>(), [newer.to_string().as_str(), older.to_string().as_str()]);
     assert_eq!(all.resume, Some(Vec::new()));
+}
+
+#[test]
+fn a_half_read_folder_with_no_cursor_is_read_from_its_start_though_nothing_changed() {
+    let server = StandIn::new();
+    let older = server.deliver(2, "Older", "");
+    let newer = server.deliver(2, "Newer", "");
+    let token = whole(&run(&server, &request(""), PASSWORD)).token;
+    // Nothing changes on the server; the folder is asked for with no place to go on from (what
+    // the engine asks when the place it had kept is none).
+    let mut req = request(&token);
+    req.resume = vec![mailcraft_model::sync::ZimbraResume { folder: "2".into(), ..Default::default() }];
+    let all = whole(&run(&server, &req, PASSWORD));
+    assert_eq!(all.errors, Vec::<String>::new());
+    assert!(all.whole && !all.token.is_empty());
+    assert_eq!(all.resume, Some(Vec::new()));
+    let folder = all.pages.iter().filter(|p| p.folder == "2").collect::<Vec<_>>();
+    assert!(folder.first().is_some_and(|page| page.afresh) && folder.last().is_some_and(|page| page.last));
+    let mut read: Vec<String> = folder.iter().flat_map(|p| p.messages.iter().map(|m| m.server.id.clone())).collect();
+    read.sort();
+    let mut held = vec![older.to_string(), newer.to_string()];
+    held.sort();
+    assert_eq!(read, held);
 }
 
 #[test]

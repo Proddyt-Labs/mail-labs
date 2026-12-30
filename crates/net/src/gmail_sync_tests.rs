@@ -72,6 +72,62 @@ fn gmail_labels_are_nested_under_missing_parents() {
     assert_eq!((shops.parent.as_str(), shops.name.as_str(), shops.holds_only), ("Home", "Shops", false));
 }
 
+/// #3250: a grouping folder made to stand in for a view (`hold`, `holds_only`) must not, on a
+/// later run, be read as a folder that follows the view and pull its every message down again.
+/// Two runs: the first lists All Mail as a holder; the second, built from the first's stored
+/// folders, must leave it a holder and still not read it. Removing the `holds_only` filter at
+/// `sync.rs` (where `tied` is built) makes run two read All Mail, and this fails.
+#[test]
+fn a_view_held_only_by_its_grouping_folder_is_not_pulled_down_on_the_next_run() {
+    let mut world = gmail_world();
+    // All Mail (a `\All` view, already in the world with its own message) now has a label under it.
+    world.mailboxes.push(mailbox("[Gmail]/All Mail/2023", "\\HasNoChildren", 82, vec![message(1, "", "Label")]));
+    let imap = Fake::imap(world);
+
+    // Build the next run's folders as the engine would: one per listed folder (its remote, kind and
+    // holds_only), with the UID state of any that was read.
+    let next_folders = |first: &SyncResult| -> Vec<FolderState> {
+        first
+            .listed
+            .iter()
+            .zip(200..)
+            .map(|(row, id)| {
+                let read = first.folders.iter().find(|d| d.remote == row.remote);
+                FolderState {
+                    id,
+                    remote: row.remote.clone(),
+                    kind: row.kind,
+                    holds_only: row.holds_only,
+                    uid_validity: read.map_or(0, |d| d.uid_validity),
+                    uid_seen: read.map_or(0, |d| d.uid_seen),
+                    uid_from: read.map_or(0, |d| d.uid_from),
+                    known_uids: read.map(|d| uids(&d.new)).unwrap_or_default(),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    };
+
+    // Run one: hold() makes a holder for All Mail; the view is not read; the label is.
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    assert!(first.errors.is_empty(), "run 1: {:?}", first.errors);
+    let holder = first.listed.iter().find(|f| f.remote == "[Gmail]/All Mail").unwrap_or_else(|| panic!("All Mail was not held"));
+    assert!(holder.holds_only, "run 1: All Mail is a holder");
+    assert!(!first.folders.iter().any(|f| f.remote == "[Gmail]/All Mail"), "run 1: the view is not read");
+    let label = first.folders.iter().find(|f| f.remote == "[Gmail]/All Mail/2023").unwrap_or_else(|| panic!("the label was not synced"));
+    assert_eq!(uids(&label.new), [1], "run 1: the label's own mail");
+
+    // Run two: its folders carry the holder, with holds_only kept.
+    let folders = next_folders(&first);
+    assert!(folders.iter().any(|f| f.remote == "[Gmail]/All Mail" && f.holds_only), "the holder is carried into run 2");
+    let second = whole(&request(account(Some(&imap), None), folders), Limits::in_pieces(), gmail());
+    assert!(second.errors.is_empty(), "run 2: {:?}", second.errors);
+    assert!(!second.folders.iter().any(|f| f.remote == "[Gmail]/All Mail"), "run 2: the view is still not read, so nothing comes down twice");
+    let holder = second.listed.iter().find(|f| f.remote == "[Gmail]/All Mail").unwrap_or_else(|| panic!("run 2: All Mail stopped being a holder"));
+    assert!(holder.holds_only, "run 2: All Mail is still a holder");
+    assert!(second.listed.iter().any(|f| f.remote == "[Gmail]/All Mail/2023"), "run 2: the label is still there");
+}
+
 #[test]
 fn an_inbox_on_gmail_comes_with_its_categories() {
     let imap = Fake::imap(gmail_world());
@@ -222,6 +278,129 @@ fn a_large_inbox_is_searched_in_sets_the_answer_fits() {
     assert_eq!(inbox.gmail.len(), 12_001);
     assert_eq!(inbox.new.first().map(|m| (m.uid, m.gmail_category)), Some((12_001, Some(GmailCategory::Forums))));
     assert!(inbox.gmail.contains(&sorted(3, GmailCategory::Social)));
+}
+
+/// The sets of messages the searches went over, in order (each takes the same four).
+fn sets(imap: &FakeImap) -> Vec<String> {
+    searches(imap).iter().filter(|s| s.ends_with("social\"")).map(|s| s.split(' ').nth(3).unwrap_or("").to_string()).collect()
+}
+
+/// #3404: four searches for each 5,000 messages of the Inbox took minutes at every Send/Receive.
+#[test]
+fn a_large_inbox_has_its_older_mail_sorted_only_when_that_is_due() {
+    let mut world = gmail_world();
+    inbox(&mut world).messages = (1..=12_001).map(|uid| message(uid, "\\Seen", "Many")).collect();
+    world.gmail_categories = vec![("INBOX".into(), 3, "social".into()), ("INBOX".into(), 11_000, "social".into())];
+    let imap = Fake::imap(world);
+    let run = |folders: Vec<FolderState>| {
+        imap.world().log.clear();
+        let request = SyncRequest { max_per_folder: 1, ..request(account(Some(&imap), None), folders) };
+        let result = whole(&request, Limits::in_pieces(), gmail());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result
+    };
+    let first = run(local_folders());
+    assert_eq!(delta(&first, "INBOX").gmail_sorted, Some(true), "all were read");
+    let folders = applied(&local_folders(), &first);
+
+    // Nothing new: the newest 5,000 are looked at again, and nothing is said of the rest.
+    for (_, _, category) in &mut imap.world().gmail_categories {
+        *category = "updates".into();
+    }
+    let second = run(folders.clone());
+    assert_eq!(sets(&imap), ["7002:12001"]);
+    let news = delta(&second, "INBOX");
+    assert_eq!((news.gmail_sorted, news.gmail.len()), (None, 5_000));
+    assert!(news.gmail.contains(&sorted(11_000, GmailCategory::Updates)));
+
+    // New mail has its own searches first, as ever.
+    inbox(&mut imap.world()).messages.push(message(12_002, "", "New"));
+    let third = run(folders.clone());
+    assert_eq!(sets(&imap), ["12002", "7003:12001"]);
+    assert_eq!(delta(&third, "INBOX").new.first().map(|m| (m.uid, m.gmail_category)), Some((12_002, Some(GmailCategory::Primary))));
+    assert_eq!(delta(&third, "INBOX").gmail_sorted, None);
+
+    // Due again: all of them, the change to an old one with them.
+    let mut due = applied(&folders, &third);
+    due.iter_mut().find(|f| f.remote == "INBOX").unwrap().gmail_sorted = false;
+    let fourth = run(due.clone());
+    assert_eq!(sets(&imap), ["1:5000", "5001:10000", "10001:12002"]);
+    assert!(delta(&fourth, "INBOX").gmail.contains(&sorted(3, GmailCategory::Updates)));
+    assert_eq!(delta(&fourth, "INBOX").gmail_sorted, Some(true));
+
+    // Numbered anew, what was read of the old numbers says nothing of these.
+    inbox(&mut imap.world()).uid_validity += 1;
+    let anew = run(applied(&due, &fourth));
+    assert_eq!(sets(&imap), ["12002", "1:5000", "5001:10000", "10001:12001"]);
+    assert_eq!(delta(&anew, "INBOX").gmail_sorted, Some(true));
+}
+
+#[test]
+fn a_small_inbox_is_sorted_whole_every_time() {
+    let imap = Fake::imap(gmail_world());
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    assert_eq!(delta(&first, "INBOX").gmail_sorted, Some(true));
+    let folders = applied(&local_folders(), &first);
+    imap.world().log.clear();
+    let again = whole(&request(account(Some(&imap), None), folders), Limits::in_pieces(), gmail());
+    assert_eq!(sets(&imap), ["1:6"]);
+    // (Not said again while it holds: nothing changed that is worth writing down.)
+    assert_eq!((delta(&again, "INBOX").gmail.len(), delta(&again, "INBOX").gmail_sorted), (3, None));
+}
+
+#[test]
+fn mail_that_came_without_its_category_has_all_read_next_time() {
+    let imap = Fake::imap(gmail_world());
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    let folders = applied(&local_folders(), &first);
+    // The searches are refused with nothing new: what is known stands.
+    imap.world().gmail = false;
+    let quiet = whole(&request(account(Some(&imap), None), folders.clone()), Limits::in_pieces(), gmail());
+    assert_eq!(delta(&quiet, "INBOX").gmail_sorted, None);
+    // And with new mail, which comes unsorted.
+    inbox(&mut imap.world()).messages.push(message(7, "", "New"));
+    let refused = whole(&request(account(Some(&imap), None), folders), Limits::in_pieces(), gmail());
+    let news = delta(&refused, "INBOX");
+    assert_eq!((uids(&news.new), news.new[0].gmail_category, news.gmail_sorted), (vec![7], None, Some(false)));
+}
+
+/// Mail that comes unsorted says so with every piece: nothing after it may arrive.
+#[test]
+fn every_piece_of_unsorted_mail_has_all_read_next_time() {
+    let mut world = gmail_world();
+    world.gmail = false;
+    inbox(&mut world).messages = (1..=30).map(|uid| message(uid, "", "Many")).collect();
+    let imap = Fake::imap(world);
+    let mut said = Vec::new();
+    sync_as(&request(account(Some(&imap), None), local_folders()), batches_of(10), gmail(), &AtomicBool::new(false), &mut |piece| {
+        said.extend(piece.folders.into_iter().filter(|f| f.remote == "INBOX" && !f.new.is_empty()).map(|f| f.gmail_sorted));
+    });
+    assert!(said.len() > 2, "{said:?}");
+    assert!(said.iter().all(|all| *all == Some(false)), "{said:?}");
+}
+
+/// A run that ends before it has gone through all of them leaves them due.
+#[test]
+fn a_reading_of_all_that_is_cut_short_is_due_again() {
+    let mut world = gmail_world();
+    inbox(&mut world).messages = (1..=12_001).map(|uid| message(uid, "\\Seen", "Many")).collect();
+    let imap = Fake::imap(world);
+    let asked = |folders: Vec<FolderState>| SyncRequest { max_per_folder: 1, ..request(account(Some(&imap), None), folders) };
+    let first = whole(&asked(local_folders()), Limits::in_pieces(), gmail());
+    let mut due = applied(&local_folders(), &first);
+    due.iter_mut().find(|f| f.remote == "INBOX").unwrap().gmail_sorted = false;
+    inbox(&mut imap.world()).messages.push(message(12_002, "", "New"));
+    // Called off as the new mail is handed over, before the late searches.
+    let cancel = AtomicBool::new(false);
+    let mut cut = SyncResult::default();
+    sync_as(&asked(due), Limits::in_pieces(), gmail(), &cancel, &mut |piece| {
+        if piece.folders.iter().any(|f| f.new.iter().any(|m| m.uid == 12_002)) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        cut.absorb(piece);
+    });
+    assert_eq!(uids(&delta(&cut, "INBOX").new), [12_002]);
+    assert_eq!(delta(&cut, "INBOX").gmail_sorted, None);
 }
 
 #[test]
@@ -465,6 +644,8 @@ fn a_stop_partway_through_halving_keeps_what_went_and_the_rest_waits() {
         assert!(result.gmail_refused.is_empty() && result.gmail_unsent == 0, "{status}");
         assert_eq!(api.requests().len(), 4, "{status}");
         assert_eq!(result.errors.len(), 1, "{status}: {:?}", result.errors);
+        // Gmail turning the token down is the sign-in's refusal, said so; the others are not (#1556).
+        assert_eq!(result.auth_refused, Some(status == 401), "{status}");
         let said = &result.errors[0];
         assert!(said.contains("2 messages") && !said.contains(crate::gmail::standin::TOKEN), "{status}: {said}");
         assert_eq!(api.state().categories(GMAIL_IDS + 3), ["CATEGORY_PERSONAL"], "{status}");

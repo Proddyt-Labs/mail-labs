@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("account.senderAddresses", "Sender Addresses", "File › Account Settings", list)
             .pure()
-            .params(r#"{"id": number} — the account's own address and its other sender addresses: {"email", "displayName", "addresses": [{"email", "displayName"?, "signature"?, "kind": "alias" | "sendAs"}], "takes": bool (whether it sends from them: an IMAP account; not a Microsoft, Exchange or JMAP account, nor a shared mailbox)}"#),
+            .params(r#"{"id": number} — the account's own address and its other sender addresses: {"email", "displayName", "addresses": [{"email", "displayName"?, "signature"?, "kind": "alias" | "sendAs"}], "takes": bool (whether it sends from them: an IMAP account; not a Microsoft, Exchange or JMAP account, nor a shared mailbox), "fromServer": bool (whether they are the identities its server lists, read on Send/Receive, each an alias: a JMAP account)}"#),
         CommandSpec::new("account.setSenderAddresses", "Set Sender Addresses", "File › Account Settings", set).params(
             r#"{"id": number, "addresses": [{"email": string, "displayName"?: string (default: the account's), "signature"?: string (a signature's name, for its new messages, replies and forwards; default: the account's), "kind"?: "alias" | "sendAs" (default: "alias")}]} — the other addresses an IMAP account sends from over the same sign-in, in place of those it had; at most 50, each an address once, never the account's own. An alias is another address of the owner's own mailbox and counts as the owner's own (left out of a Reply All, as the account's own address is); a send-as address belongs to others (a distribution list, a group, another person's mailbox) and is only offered in From. A new message is from the account's own address unless From says otherwise; a reply or forward is from the alias the original was sent to (its To, then Cc, then its X-Original-To and Delivered-To headers), and from the account's own address when it was sent to a send-as address. Answers as account.senderAddresses"#,
         ),
@@ -37,6 +37,7 @@ fn shown(a: &Account) -> Value {
         "displayName": a.display_name,
         "addresses": a.sender_addresses,
         "takes": a.takes_sender_addresses(),
+        "fromServer": a.sender_addresses_from_server(),
     })
 }
 
@@ -75,12 +76,14 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
         return Err(failed!("an account has {max} sender addresses at most", max = MAX_SENDER_ADDRESSES));
     }
     let typed = given.iter().map(entry).collect::<Result<Vec<_>, _>>()?;
-    // Only an account that sends from them; any may be left with none.
-    if !typed.is_empty() && !a.takes_sender_addresses() {
+    // Only an account that sends from them; any may be left with none, but for one whose list its
+    // server keeps (#2377).
+    if (!typed.is_empty() && !a.takes_sender_addresses()) || a.sender_addresses_from_server() {
         return Err(match a.kind {
             AccountKind::Microsoft | AccountKind::Exchange => {
                 failed!("a Microsoft or Exchange account sends from other addresses only as its server allows, which MailCraft doesn't ask for yet")
             }
+            AccountKind::Jmap => failed!("a JMAP account sends from the addresses its server lists, which come with Send/Receive"),
             _ => failed!("only an IMAP account sends from other addresses"),
         });
     }

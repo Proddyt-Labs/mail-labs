@@ -1,0 +1,1 @@
+| 2026-12-27 | minor | #2353: CASA-3.1.1 says what `Group.ReadWrite.All` (writing to the calendars of groups the owner opened and belongs to) and `User.Read` (checking that membership) are used for, that they are asked for only for a group's calendar and never on a sign-in's page, and that without them the calendar stays read-only, its changes waiting on this computer |

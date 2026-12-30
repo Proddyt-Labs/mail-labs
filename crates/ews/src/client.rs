@@ -70,23 +70,34 @@ impl Client {
 
     /// Sends `operation` and judges the answer to the point of its response messages.
     pub async fn call<E: HttpExchange>(&self, exchange: &E, operation: &Element) -> Result<Reply, Error> {
-        self.negotiated(exchange, operation, false).await
+        self.negotiated(exchange, operation, false, None).await
+    }
+
+    /// [`Client::call`] for an answer that carries a message whole: it may weigh `room`, at most
+    /// what any answer may ([`crate::http::MAX_RESPONSE_LIMIT`]).
+    pub async fn call_whole<E: HttpExchange>(&self, exchange: &E, operation: &Element, room: usize) -> Result<Reply, Error> {
+        self.negotiated(exchange, operation, false, Some(room)).await
     }
 
     /// [`Client::call`] for an operation that makes or sends something (`CreateItem`, `SendItem`,
     /// a move): the request is marked so that the program never sends it twice
     /// ([`HttpRequest::once`]), and an answer lost after it went out is [`TransportError::Lost`].
     pub async fn call_once<E: HttpExchange>(&self, exchange: &E, operation: &Element) -> Result<Reply, Error> {
-        self.negotiated(exchange, operation, true).await
+        self.negotiated(exchange, operation, true, None).await
     }
 
     /// Sends `operation` in the version asked for now, and once more in [`Version::FALLBACK`] when
     /// the server says it doesn't know that version. (Making it again is safe even for a request
     /// that is never sent twice: a server judges the version in the header before it reads the
     /// operation, so nothing of it was done.)
-    async fn negotiated<E: HttpExchange>(&self, exchange: &E, operation: &Element, once: bool) -> Result<Reply, Error> {
+    /// `whole`: the answer carries a message whole, and may weigh so much.
+    async fn negotiated<E: HttpExchange>(&self, exchange: &E, operation: &Element, once: bool, whole: Option<usize>) -> Result<Reply, Error> {
         let asked = self.version();
-        let request = |version| self.request_in(version, operation).map(|r| if once { r.once() } else { r });
+        let request = |version| {
+            let request = self.request_in(version, operation)?;
+            let request = if let Some(room) = whole { request.with_larger_response_limit(room) } else { request };
+            Ok::<_, Error>(if once { request.once() } else { request })
+        };
         // A batch of changes is answered item by item: a busy item beside items that were done is
         // its own ([`Reply::busy_with_nothing_done`]).
         let batch = matches!(operation.name(), "m:MoveItem" | "m:CopyItem" | "m:DeleteItem");
@@ -104,10 +115,12 @@ impl Client {
 
     async fn send<E: HttpExchange>(&self, exchange: &E, request: HttpRequest, batch: bool) -> Result<Reply, Error> {
         let response = exchange.exchange(&request).await?;
-        // A bare 429 or 503 to a request that is never sent twice is no word of the service: it
-        // may have been done. Only a SOAP `ErrorServerBusy`, which comes before anything is done,
-        // is waited out and asked again.
-        if !request.is_repeatable() && matches!(response.status(), 429 | 503) && !matches!(Reply::parse(response.body()), Err(Error::Busy { .. })) {
+        // A bare 503 to a request that is never sent twice is no word of the service: it may have
+        // been done (something in front of the server gave up on it). A SOAP `ErrorServerBusy`
+        // comes before anything is done, and so does a 429, which says that there were too many
+        // requests and this one was turned away (RFC 6585 section 4): both are waited out and
+        // asked again.
+        if !request.is_repeatable() && response.status() == 503 && !matches!(Reply::parse(response.body()), Err(Error::Busy { .. })) {
             return Err(Error::Status(response.status()));
         }
         let reply = Reply::judge(&response, request.max_response_bytes())?;

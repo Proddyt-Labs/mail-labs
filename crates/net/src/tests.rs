@@ -153,6 +153,8 @@ fn applied(before: &[FolderState], result: &SyncResult) -> Vec<FolderState> {
         if let Some(gaps) = &delta.uid_gaps {
             folder.uid_gaps.clone_from(gaps);
         }
+        // (For an hour, which no test here takes.)
+        folder.gmail_sorted = delta.gmail_sorted.unwrap_or(folder.gmail_sorted) && !anew;
         folder.known_uids.retain(|uid| !anew && !delta.removed.contains(uid));
         // (A message that came down to be matched with one already here has its UID now too.)
         folder.known_uids.extend(delta.new.iter().map(|m| m.uid));
@@ -760,19 +762,21 @@ fn a_server_that_takes_no_tokens_is_not_shown_one() {
     let imap = Fake::imap(ImapWorld { user: "ada@example.org".into(), ..imap_world() });
     let smtp = Fake::smtp(SmtpWorld { user: "ada@example.org".into(), ..smtp_world() });
     let error = test_account(&oauth_account(Some(&imap), None), TOKEN).unwrap_err();
-    assert_eq!(error, NetError::Proto(ProtoError::Auth("[CANNOT] no such way to sign in".into())));
+    // (The server's words come with how it said them, for the log, so the English is what is compared.)
+    assert!(matches!(&error, NetError::Proto(ProtoError::Auth(_))), "{error:?}");
+    assert_eq!(error.to_string(), "sign-in failed: [CANNOT] no such way to sign in");
     // Not even one that would take anything with the command.
     imap.world().sasl_ir = true;
     assert!(matches!(test_account(&oauth_account(Some(&imap), None), TOKEN), Err(NetError::Proto(ProtoError::Auth(_)))));
     assert_eq!(imap.world().log, ["A0001 AUTHENTICATE XOAUTH2", "A0001 AUTHENTICATE XOAUTH2"]);
 
     let error = send(&oauth_account(None, Some(&smtp)), TOKEN, &hello()).unwrap_err();
-    assert_eq!(error, NetError::Proto(ProtoError::Auth(mailcraft_i18n::said!("the server offers no way to sign in with an access token"))));
+    assert_eq!(error, NetError::Proto(ProtoError::Unsent(mailcraft_i18n::said!("the server offers no way to sign in with an access token"))));
     // Nor is the mail sent unsigned, or with the token as if it were a password.
     assert_eq!(smtp.world().log, ["EHLO [127.0.0.1]"]);
     // A server that asks for no sign-in at all is no place for an account that needs one.
     let open = Fake::smtp(SmtpWorld { auth: false, ..smtp_world() });
-    assert!(matches!(send(&oauth_account(None, Some(&open)), TOKEN, &hello()), Err(NetError::Proto(ProtoError::Auth(_)))));
+    assert!(matches!(send(&oauth_account(None, Some(&open)), TOKEN, &hello()), Err(NetError::Proto(ProtoError::Unsent(_)))));
     assert!(open.world().delivered.is_empty());
 }
 
@@ -889,11 +893,13 @@ fn the_outbox_is_sent_in_one_session() {
         result.errors,
         [
             "Couldn't send 'Refused one': the server said: nobody@example.org: 550 5.1.1 no such user. It is held in the Outbox.",
-            "Couldn't send \"To nobody\": the message has no recipients"
+            "Couldn't send 'To nobody': the message has no recipients. It is held in the Outbox."
         ]
     );
     // A recipient refused for good (550) refuses the message for good: it is held (#2347).
     assert_eq!(result.refused, [(502, "the server said: nobody@example.org: 550 5.1.1 no such user".to_string())]);
+    // One with nobody to go to is held before anything goes, carried apart from a 5xx (#1686).
+    assert_eq!(result.refused_unsent, [(503, "the message has no recipients".to_string())]);
     assert!(result.folders.is_empty());
     assert_eq!(result.summary(), result.errors[0]);
 
@@ -945,6 +951,58 @@ fn a_message_refused_for_good_is_held_and_one_refused_for_now_is_not() {
     // Taken: sent.
     smtp.world().after_data.clear();
     assert_eq!(sync(&request).sent, [9, 10]);
+}
+
+/// #1686: a recipient that isn't an address, on any line, holds the message with why before
+/// anything of it goes, and the rest still go. A Bcc recipient's message of their own never goes
+/// to the others first.
+#[test]
+fn a_recipient_that_is_no_address_holds_the_message_before_anything_goes() {
+    let smtp = Fake::smtp(smtp_world());
+    let mut request = request(account(None, Some(&smtp)), local_folders());
+    let bad = |id, to: &str, bcc: &str| Message {
+        id,
+        to: vec![Address::new("", to)],
+        bcc: vec![Address::new("", bcc)],
+        subject: "Me".into(),
+        ..Default::default()
+    };
+    // Its Bcc recipients get a message of their own, the first of whom is fine.
+    let mut blind = bad(12, "bob@example.org", "carol@example.org");
+    blind.bcc.push(Address::new("", "bob"));
+    blind.blind_copies = ["carol@example.org", "bob"]
+        .iter()
+        .map(|a| mailcraft_model::encrypting::BlindCopy { address: (*a).into(), original: Default::default() })
+        .collect();
+    request.outbox = vec![bad(10, "bob@example.org", "me@exämple.org"), bad(11, "bob", ""), blind, hello()];
+    let result = sync(&request);
+    assert_eq!(result.sent, [9]);
+    let why = |a: &str| format!("\"{a}\" isn't an address mail can be sent to");
+    // Held before anything went: carried on refused_unsent, apart from a 5xx (#1686).
+    assert!(result.refused.is_empty(), "{result:?}");
+    assert_eq!(result.refused_unsent, [(10, why("me@exämple.org")), (11, why("bob")), (12, why("bob"))]);
+    assert!(result.blind_sent.is_empty() && result.unsure.is_empty(), "{result:?}");
+    assert_eq!(result.errors[1], format!("Couldn't send 'Me': {}. It is held in the Outbox.", why("bob")));
+    assert_eq!(smtp.world().delivered.len(), 1);
+}
+
+/// #1686: an account without an address to send from is the account's to put right: nothing is
+/// held, and the message goes once it has one.
+#[test]
+fn an_account_without_a_usable_address_holds_nothing() {
+    let smtp = Fake::smtp(smtp_world());
+    let mut asked = request(Account { email: "ada".into(), ..account(None, Some(&smtp)) }, local_folders());
+    asked.outbox = vec![hello()];
+    let result = sync(&asked);
+    assert!(result.refused.is_empty() && result.sent.is_empty(), "{result:?}");
+    assert!(result.errors[0].contains("send from"), "{:?}", result.errors);
+    // A recipient that is no address is the message's own trouble, whatever the account's is.
+    let bad = Message { id: 10, to: vec![Address::new("", "bob")], ..Default::default() };
+    let both = sync(&SyncRequest { outbox: vec![bad], ..asked.clone() });
+    assert!(both.refused.is_empty(), "{both:?}");
+    assert_eq!(both.refused_unsent, [(10, "\"bob\" isn't an address mail can be sent to".to_string())]);
+    asked.account.email = "ada@example.org".into();
+    assert_eq!(sync(&asked).sent, [9]);
 }
 
 /// #2347: a refusal that is the account's to put right, not the message's, holds nothing: a relay
@@ -2432,7 +2490,7 @@ fn a_copy_of_what_was_sent_is_kept_on_the_server() {
         Message { id: 503, message_id: "later@example.org".into(), to: to(&["bob@example.org"]), subject: "Later".into(), ..Default::default() };
     let outbox = vec![lunch, Message { id: 502, subject: "To nobody".into(), ..Default::default() }, undated];
     let result = sync(&SyncRequest { outbox, ..request(account(Some(&imap), Some(&smtp)), folders.clone()) });
-    assert_eq!(result.errors, ["Couldn't send \"To nobody\": the message has no recipients"]);
+    assert_eq!(result.errors, ["Couldn't send 'To nobody': the message has no recipients. It is held in the Outbox."]);
     // What went out is filed, marked as read; what didn't, isn't.
     assert_eq!((result.sent.as_slice(), result.filed.as_slice()), (&[501, 503][..], &[501, 503][..]));
     assert_eq!(on_server(&imap, "Sent Items"), [(3, "\\Seen".into()), (4, "\\Seen".into()), (5, "\\Seen".into())]);

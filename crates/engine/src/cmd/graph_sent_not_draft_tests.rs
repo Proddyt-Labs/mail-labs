@@ -668,3 +668,23 @@ fn a_draft_sent_as_its_own_bytes_is_never_kept_here_as_the_sent_copy() {
     assert_eq!(mb.messages_in(sent).count(), 0);
     assert!(mb.message(id).is_none());
 }
+
+/// A draft the owner made plain text goes up as HTML when it holds a picture or a line. Changed
+/// here and elsewhere, the server's copy is a plain-text draft too; one that was sent is no draft.
+#[test]
+fn the_servers_copy_of_a_plain_draft_changed_twice_is_plain_too() {
+    for (plain, draft) in [(true, true), (false, true), (true, false)] {
+        let (mut mb, account) = mailbox();
+        let mut index = ServerIndex::default();
+        take_page(&mut mb, &mut index, account, &page("FD", "AAkD1", Some(true)), &mut Down::default());
+        let here = only_in(&mb, account, "FD").id;
+        let m = mb.message_mut(here).unwrap();
+        m.draft_plain = plain;
+        m.server_draft = Some(mailcraft_model::sync::ServerDraft { pending: true, ..Default::default() });
+        let mut there = page("FS", "AAkD1", Some(draft));
+        there.messages[0].server.change_key = "CK2".into();
+        take_page(&mut mb, &mut index, account, &there, &mut Down::default());
+        assert_eq!(only_in(&mb, account, "FS").draft_plain, plain && draft);
+        assert_eq!(mb.message(here).unwrap().draft_plain, plain);
+    }
+}

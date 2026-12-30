@@ -198,6 +198,7 @@ const VIEW: &[Row] = &[
     Cmd("view.today"),
     Cmd("view.goToDate"),
     Sep,
+    Cmd("view.newWindow"),
     Cmd("view.reminders"),
     Cmd("view.reset"),
 ];

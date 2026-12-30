@@ -220,23 +220,24 @@ fn the_client_challenge_is_random() {
 #[test]
 fn a_tls_connection_is_held_trusted_by_fingerprint_and_names_its_certificates_hash() {
     let (config, der) = self_signed(&["localhost"], year() - 1, year() + 1);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (port, listeners) = crate::fake::listen_as_localhost();
     let accepted = Arc::new(AtomicUsize::new(0));
-    let count = accepted.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            count.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let Ok(connection) = rustls::ServerConnection::new(config.clone()) else { continue };
-            let mut tls = rustls::StreamOwned::new(connection, stream);
-            while read_request(&mut tls).is_some() {
-                if tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").is_err() || tls.flush().is_err() {
-                    break;
+    for listener in listeners {
+        let (config, count) = (config.clone(), accepted.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let Ok(connection) = rustls::ServerConnection::new(config.clone()) else { continue };
+                let mut tls = rustls::StreamOwned::new(connection, stream);
+                while read_request(&mut tls).is_some() {
+                    if tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").is_err() || tls.flush().is_err() {
+                        break;
+                    }
                 }
             }
-        }
-    });
+        });
+    }
     let url = format!("https://localhost:{port}/EWS/Exchange.asmx");
     // Untrusted and unnamed: refused before a byte goes, as for `send`.
     assert!(matches!(Connection::open(&url, ""), Err(NetError::Certificate(_))));

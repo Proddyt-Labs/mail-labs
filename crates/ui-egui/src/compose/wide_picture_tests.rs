@@ -492,3 +492,21 @@ fn many_pictures_among_words_laid_out_all_at_once_are_drawn_inside_and_over_noth
     // (The pictures left were marked all at once in most of them.)
     assert!(at_once >= 50, "{at_once}");
 }
+
+/// A horizontal line (#3108) is as wide as the body, on a row of its own, and the caret stands at
+/// either end of it, in an HTML message and in one turned to plain text.
+#[test]
+fn a_horizontal_line_is_as_wide_as_the_body() {
+    let ctx = ctx();
+    for runs in [vec![Run::rule()], vec![Run::plain("above "), Run::rule(), Run::plain(" below")]] {
+        let p = laid(&ctx, &para(runs), &[], 300.0);
+        let [(local, rect)] = p.rules[..] else { panic!("one line") };
+        assert!(rect.min.x.abs() < 1.0 && (rect.width() - 300.0).abs() < 1.0, "{rect:?}");
+        assert_eq!(p.object_at(local), Some(rect));
+        assert!(p.height() >= rect.max.y - 1.0);
+        if p.chars > 1 {
+            assert!(rect.min.y >= char_at(&p, 0).max.y - 1.0, "under the text before it");
+            assert!(char_at(&p, local + 2).min.y >= rect.max.y - 1.0, "and above the text after it");
+        }
+    }
+}

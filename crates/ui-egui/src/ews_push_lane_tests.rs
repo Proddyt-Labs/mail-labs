@@ -19,10 +19,10 @@ use crate::{MailApp, Services};
 const URL: &str = "https://exchange.example.org/EWS/Exchange.asmx";
 
 /// Which runs the host was handed (account, whether it only goes up), and the end each answers through.
-type Jobs = Arc<Mutex<Vec<(u64, bool)>>>;
-type Pipes = Arc<Mutex<HashMap<u64, mpsc::Sender<EwsMailResult>>>>;
+pub(crate) type Jobs = Arc<Mutex<Vec<(u64, bool)>>>;
+pub(crate) type Pipes = Arc<Mutex<HashMap<u64, mpsc::Sender<EwsMailResult>>>>;
 
-fn app() -> (MailApp, Jobs, Pipes) {
+pub(crate) fn app() -> (MailApp, Jobs, Pipes) {
     let mut a = MailApp::new(Session::empty(), Services::default());
     a.autosave = false;
     let (jobs, pipes): (Jobs, Pipes) = Default::default();
@@ -36,12 +36,12 @@ fn app() -> (MailApp, Jobs, Pipes) {
     (a, jobs, pipes)
 }
 
-fn piece(account: u64, email: &str) -> EwsMailResult {
+pub(crate) fn piece(account: u64, email: &str) -> EwsMailResult {
     EwsMailResult { account, email: email.into(), url: URL.into(), partial: true, ..Default::default() }
 }
 
 /// An Exchange server account whose folders and one message in its Inbox are the server's.
-fn account(a: &mut MailApp, email: &str, message: &str) -> u64 {
+pub(crate) fn account(a: &mut MailApp, email: &str, message: &str) -> u64 {
     let added = a.execute("account.add", json!({"email": email, "kind": "exchange", "ews": {"url": URL}})).unwrap();
     let id = added["id"].as_u64().unwrap();
     let folder = |id: &str, name: &str, kind| GraphFolder { id: id.into(), name: name.into(), kind, ..Default::default() };
@@ -228,7 +228,7 @@ fn the_accounts_of_a_round_are_read_together_three_at_most() {
 }
 
 /// Two accounts of a round, the second read beside the first.
-fn two_together() -> (MailApp, Jobs, Pipes, u64, u64) {
+pub(crate) fn two_together() -> (MailApp, Jobs, Pipes, u64, u64) {
     let (mut a, jobs, pipes) = app();
     let first = account(&mut a, "ada@example.org", "M1");
     let second = account(&mut a, "bo@example.org", "M2");
@@ -261,6 +261,55 @@ fn a_run_beside_the_first_whose_password_is_turned_down_forgets_it() {
     a.poll_sync();
     assert!(!a.passwords.contains_key(&second), "the next Send/Receive asks for it again");
     assert!(a.passwords.contains_key(&first), "the other account is not touched");
+}
+
+/// Whether an account has to be signed in again (#1556) is said by a run beside the first as by
+/// the first: turned down, its account is marked and its password goes, even when the run then
+/// stops without its last piece; let in, the mark goes. A piece for the address the account had
+/// before (it was edited meanwhile) says neither.
+#[test]
+fn a_run_beside_the_first_says_whether_its_account_has_to_be_signed_in_again() {
+    let needed = |a: &MailApp, id: u64| a.session.mailbox.account(id).unwrap().sign_in_needed;
+    // Turned down, and its thread ends before the last piece.
+    let (mut a, _, pipes, first, second) = two_together();
+    pipes.lock().unwrap()[&second].send(EwsMailResult { auth_refused: true, ..piece(second, "bo@example.org") }).unwrap();
+    pipes.lock().unwrap().remove(&second);
+    a.poll_sync();
+    assert!(a.ews_extra.is_empty());
+    assert!(needed(&a, second) && !needed(&a, first), "that account alone");
+    assert!(!a.passwords.contains_key(&second), "the next Send/Receive asks for it again");
+    // For the address it had before: no mark, and none taken away. Its own answer takes it away.
+    let (mut a, _, pipes, _, second) = two_together();
+    let before = |piece: EwsMailResult| EwsMailResult { email: "before@example.org".into(), ..piece };
+    pipes.lock().unwrap()[&second].send(before(EwsMailResult { auth_refused: true, ..piece(second, "bo@example.org") })).unwrap();
+    a.poll_sync();
+    assert!(!needed(&a, second));
+    a.note_sign_in_needed(second, true);
+    let answer = || EwsMailResult { folders: Some(EwsFolderDeltas::default()), ..piece(second, "bo@example.org") };
+    pipes.lock().unwrap()[&second].send(before(answer())).unwrap();
+    a.poll_sync();
+    assert!(needed(&a, second));
+    pipes.lock().unwrap()[&second].send(answer()).unwrap();
+    a.poll_sync();
+    assert!(!needed(&a, second));
+    // Nor by a run that began with another trusted certificate.
+    a.note_sign_in_needed(second, true);
+    a.session.mailbox.account_mut(second).unwrap().ews.as_mut().unwrap().trusted = "ab".repeat(32);
+    pipes.lock().unwrap()[&second].send(answer()).unwrap();
+    a.poll_sync();
+    assert!(needed(&a, second));
+}
+
+/// A new password given while the run beside the first went with the one before: the refusal is the
+/// old one's, so the account isn't marked nor held back (#1556 review).
+#[test]
+fn a_run_beside_the_first_turned_down_for_the_password_before_marks_nothing() {
+    let (mut a, _, pipes, _, second) = two_together();
+    a.adopt_password(second, "a newer password".into());
+    pipes.lock().unwrap()[&second].send(EwsMailResult { partial: false, auth_refused: true, ..piece(second, "bo@example.org") }).unwrap();
+    a.poll_sync();
+    assert_eq!(a.passwords.get(&second).map(|p| p.as_str()), Some("a newer password"));
+    assert!(!a.session.mailbox.account(second).unwrap().sign_in_needed && a.can_sync_quietly(second));
 }
 
 /// A run whose thread ends early is over: nothing more comes, and it isn't started again at once.
@@ -497,6 +546,57 @@ fn a_run_beside_the_first_keeps_the_calendar_read_away() {
     a.session.driver.round.queue.clear();
     assert!(a.ews_calendar_tick_at(crate::now_ms()));
     assert_eq!(*asked.lock().unwrap(), [third, third], "the second's days were read just now");
+}
+
+/// A run beside the first ends turned down as the first run does (#1556 review): for the sign-in
+/// the account had before it changed (another address), nothing is forgotten and no mark is set; for
+/// the same sign-in, a password typed while it ran hasn't been tried: it is kept, and no mark is set
+/// for the one before. At its end and when it stops without its last piece alike.
+#[test]
+fn a_run_beside_the_first_turned_down_forgets_only_the_sign_in_it_went_with() {
+    let needed = |a: &MailApp, id: u64| a.session.mailbox.account(id).unwrap().sign_in_needed;
+    for (edited, early) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (mut a, _, pipes, _, second) = two_together();
+        pipes.lock().unwrap()[&second].send(EwsMailResult { auth_refused: true, ..piece(second, "bo@example.org") }).unwrap();
+        a.poll_sync();
+        if edited {
+            // (Account Settings keeps an Exchange account's address once its mail is here; the
+            // sign-in it is known by changes all the same, as an edit before that would.)
+            a.session.mailbox.account_mut(second).unwrap().email = "bo.new@example.org".into();
+        }
+        a.passwords.insert(second, "new-password".into());
+        if early {
+            pipes.lock().unwrap().remove(&second);
+        } else {
+            pipes.lock().unwrap()[&second].send(EwsMailResult { partial: false, ..piece(second, "bo@example.org") }).unwrap();
+        }
+        a.poll_sync();
+        assert!(a.ews_extra.is_empty(), "edited: {edited}, early: {early}");
+        assert_eq!(a.passwords.get(&second).map(|p| p.as_str()), Some("new-password"), "edited: {edited}, early: {early}");
+        assert!(!needed(&a, second), "edited: {edited}, early: {early}");
+    }
+}
+
+/// Nothing typed meanwhile: the password the run beside the first went with is forgotten and its
+/// account marked, at its end and when it stops without its last piece (#2555 review).
+#[test]
+fn a_run_beside_the_first_turned_down_with_nothing_typed_forgets_its_password() {
+    for early in [false, true] {
+        let (mut a, _, pipes, first, second) = two_together();
+        assert!(a.passwords.contains_key(&second), "early: {early}");
+        pipes.lock().unwrap()[&second].send(EwsMailResult { auth_refused: true, ..piece(second, "bo@example.org") }).unwrap();
+        a.poll_sync();
+        if early {
+            pipes.lock().unwrap().remove(&second);
+        } else {
+            pipes.lock().unwrap()[&second].send(EwsMailResult { partial: false, ..piece(second, "bo@example.org") }).unwrap();
+        }
+        a.poll_sync();
+        assert!(a.ews_extra.is_empty(), "early: {early}");
+        assert!(!a.passwords.contains_key(&second), "early: {early}");
+        assert!(a.session.mailbox.account(second).unwrap().sign_in_needed, "early: {early}");
+        assert!(a.passwords.contains_key(&first), "early: {early}");
+    }
 }
 
 /// News from the server that came while a run that only went up was called off (to take a change

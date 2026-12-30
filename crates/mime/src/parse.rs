@@ -399,9 +399,15 @@ impl Walk {
             Some(t) => t.to_string(),
             None => media::media_type_for(file_name.as_deref().unwrap_or("")).to_string(),
         };
-        let name = file_name.unwrap_or_else(|| media::default_name(&mime));
-        let inline = disposition.value == "inline" || (!content_id.is_empty() && parent == Parent::Related);
         let data = Arc::new(decode(body, &encoding));
+        // An attached message with no name of its own goes by its subject (#3112), as Outlook
+        // shows one: several `message.eml` say nothing of what they are.
+        let name = match file_name {
+            Some(name) => name,
+            None if media::is_message_type(&mime) => message_file_name(&data).unwrap_or_else(|| media::default_name(&mime)),
+            None => media::default_name(&mime),
+        };
+        let inline = disposition.value == "inline" || (!content_id.is_empty() && parent == Parent::Related);
         // A TNEF stream (`winmail.dat`): the files Outlook wrapped in it come first, then the
         // stream itself, which keeps what of it isn't read here.
         // (Never a signature's part, whatever it is called: files taken out of it would be shown as
@@ -570,6 +576,26 @@ pub(crate) fn split_multipart_closed<'a>(body: &'a [u8], boundary: &str, max: us
         parts.push(body.get(from..).unwrap_or_default());
     }
     (parts, false)
+}
+
+/// Most characters of a subject kept in the name of an attached message, as a message's file is
+/// named when it is saved.
+const MAX_SUBJECT_NAME: usize = 80;
+/// Most bytes of an attached message looked through for its header.
+const MAX_SUBJECT_HEAD: usize = 256 * 1024;
+
+/// The name of an attached message (`bytes`, a whole message) as a file: its subject, decoded,
+/// without control characters and at most [`MAX_SUBJECT_NAME`] characters, then `.eml` (#3112).
+/// `None` when nothing of the subject is left. The name is the sender's text like any other: it
+/// is made safe where it is shown and written.
+pub fn message_file_name(bytes: &[u8]) -> Option<String> {
+    let head = bytes.get(..bytes.len().min(MAX_SUBJECT_HEAD)).unwrap_or_default();
+    let (headers, _) = header::split(head, false);
+    let subject = decode_words(headers.get("subject")?);
+    let kept: String = subject.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let kept: String = kept.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_SUBJECT_NAME).collect();
+    let kept = kept.trim();
+    (!kept.is_empty()).then(|| format!("{kept}.eml"))
 }
 
 #[cfg(test)]

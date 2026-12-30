@@ -534,6 +534,7 @@ fn an_agents_change_to_a_task_in_a_shared_list_asks_for_send() {
     let (mut s, _, mine, ours) = shared_lists();
     for (id, params) in [
         ("tasks.edit", json!({"title": "Renamed"})),
+        ("tasks.recurrence", json!({"recurrence": null})),
         ("tasks.complete", json!({})),
         ("tasks.categorize", json!({"category": "Red category"})),
         ("tasks.delete", json!({})),

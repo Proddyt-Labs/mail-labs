@@ -381,6 +381,9 @@ fn back_on_imap(mb: &mut Mailbox, id: Id) -> bool {
             return false;
         }
     };
+    if uid != 0 {
+        mb.categories_due(folder);
+    }
     let Ok(m) = mb.message_mut(id) else { return true };
     m.lies_in(folder, owner, uid, synced);
     m.returned = if uid != 0 { RETURNED_LISTINGS } else { 0 };

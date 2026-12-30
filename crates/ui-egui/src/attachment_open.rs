@@ -11,6 +11,7 @@
 //! ([`Services::open_file`](crate::Services::open_file)). The browser has no such thing: there the
 //! file is downloaded instead. Agents can't ask for any of it (`agent::access`).
 
+use mailcraft_engine::cmd::mail::attached::{is_attached_message, is_message_type};
 use mailcraft_engine::opening::{self, Verdict};
 use mailcraft_model::{Attachment, Id};
 use serde_json::{Value, json};
@@ -41,6 +42,9 @@ fn target(app: &MailApp, p: &Value) -> Result<(Id, usize, Option<usize>, String)
     match mailcraft_engine::cmd::mail::attached::inner_param(p).map_err(|e| e.to_string())? {
         // Judged, named and opened as the file it is, not as the message around it.
         Some(inner) => app.session.attached_file(id, index, inner).map(|(name, _)| (id, index, Some(inner), name)).map_err(|e| e.to_string()),
+        // (An attached message is a message's file whatever its own name says, #3112: Open With…
+        // hands it over under the name it is saved by.)
+        None if is_attached_message(a) => Ok((id, index, None, app.session.attachment_save_name(id, index, a))),
         None => Ok((id, index, None, a.name.clone())),
     }
 }
@@ -85,13 +89,55 @@ pub(crate) fn still_asked(app: &MailApp, params: &mut Value) -> Result<(), Strin
 /// What the owner is asked before an Office file with macros, a web page, Markdown, or a key,
 /// certificate or signature is opened; `None`
 /// for everything else (it opens, or it is refused, without a question).
-pub(crate) fn question(app: &MailApp, p: &Value) -> Option<crate::dialogs::Question> {
-    let (_, _, _, name) = target(app, p).ok()?;
+pub(crate) fn question(app: &MailApp, id: &str, p: &Value) -> Option<crate::dialogs::Question> {
+    let (message, index, inner, name) = target(app, p).ok()?;
+    // An attached message opens in MailCraft's own window, whatever its name says (#3112).
+    if id != OPEN_WITH && is_message(app, message, index, inner) {
+        return None;
+    }
     let (title, text, action) = warning(&name)?;
     Some(crate::dialogs::Question::new(&title, text, &action, json!({"confirmed": true, ASKED: chosen(app, p)?})))
 }
 
-fn warning(name: &str) -> Option<(String, String, String)> {
+/// Whether attachment `index` of `message` (or file `inner` inside it) is an attached message,
+/// which opens in a window of MailCraft's own (#3112), with another program only when the owner
+/// picks one with Open With…: shown read-only, from memory, as a message file the system opened is (#515).
+fn is_message(app: &MailApp, message: Id, index: usize, inner: Option<usize>) -> bool {
+    let Some(a) = app.session.mailbox.message(message).and_then(|m| m.attachments.get(index)) else { return false };
+    if !is_attached_message(a) {
+        return false;
+    }
+    match inner {
+        None => true,
+        Some(inner) => {
+            app.session.attached_files(message, index).is_ok_and(|files| files.iter().any(|f| f.inner == inner && is_message_type(&f.mime)))
+        }
+    }
+}
+
+/// Open attachment `index` of `message` (or file `inner` inside it), an attached message, in a
+/// window of MailCraft's own. Answers that window's number.
+fn open_in_window(app: &mut MailApp, message: Id, index: usize, inner: Option<usize>) -> Result<Value, String> {
+    let bytes = app.session.attached_message_bytes(message, index, inner).map_err(|e| e.to_string())?;
+    // One down from the mailbox, or two for a message attached inside the attached message.
+    show_in_window(app, bytes, if inner.is_some() { 2 } else { 1 })
+}
+
+/// An attached message (`bytes`), read as a message file, in a window of its own: read-only, from
+/// memory, filed nowhere (#3112), `depth` attached messages down. Read only when there is room for
+/// its window. Answers that window's number.
+pub(crate) fn show_in_window(app: &mut MailApp, bytes: std::sync::Arc<Vec<u8>>, depth: usize) -> Result<Value, String> {
+    // (No frame may have been drawn since a message was sent: its window is no longer one.)
+    crate::windows::let_go_of_gone(app);
+    app.windows.room_for_file(bytes.len(), depth)?;
+    let m = mailcraft_engine::cmd::mail::attached::message_file(&bytes).map_err(|e| e.to_string())?;
+    let subject = m.subject.clone();
+    let window = app.windows.add_file(std::sync::Arc::new(m), bytes, depth)?;
+    app.status(crate::i18n::fmt(tl!("Opening {name}"), &[("name", &subject)]));
+    Ok(json!({"window": window, "opened": true}))
+}
+
+pub(crate) fn warning(name: &str) -> Option<(String, String, String)> {
     let shown = opening::file_name(name);
     let why = match opening::verdict(name) {
         Verdict::Macros => tl!("Files like this can carry macros, which run as programs do. Open it only if you know who sent it and expect it."),
@@ -163,6 +209,10 @@ fn open(app: &mut MailApp, p: &Value, with: bool) -> Result<Value, String> {
     still_asked(app, &mut p)?;
     let p = &p;
     let (message, index, inner, name) = target(app, p)?;
+    // (Open With… is the owner's own choice of another program.)
+    if !with && is_message(app, message, index, inner) {
+        return open_in_window(app, message, index, inner);
+    }
     let file = checked_file(&name, p, false)?;
     // (Before the file is read: a system with no window to pick a program in opens nothing.)
     check_with(app, with)?;
@@ -234,6 +284,14 @@ pub(crate) fn picture_question(app: &MailApp, p: &Value) -> Option<crate::dialog
         tl!("Open"),
         json!({"confirmed": true}),
     ))
+}
+
+/// A file held in memory (one of a message-file window's, #3112), opened as an attachment of the
+/// mailbox is: refused for a program, asked about first where its kind asks (`confirmed`), and
+/// handed to the program that opens it under its safe name.
+pub(crate) fn open_held(app: &mut MailApp, name: &str, p: &Value, bytes: &[u8]) -> Result<Value, String> {
+    let file = checked_file(name, p, false)?;
+    handoff(app, file, bytes, false, false)
 }
 
 fn open_draft(app: &mut MailApp, p: &Value) -> Result<Value, String> {

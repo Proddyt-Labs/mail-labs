@@ -68,7 +68,8 @@ fn frame_then(ctx: &egui::Context, app: &mut MailApp, after: impl FnOnce(&mut Ma
 
 /// One frame in which the main window, not the window that opened it, draws the dialog (as it does
 /// when that window is inside the main one, or gone), with `events` in the main window.
-fn main_window_draws(ctx: &egui::Context, app: &mut MailApp, events: Vec<egui::Event>) {
+/// What it asks of the system for itself.
+fn main_window_draws(ctx: &egui::Context, app: &mut MailApp, events: Vec<egui::Event>) -> Vec<egui::ViewportCommand> {
     let mut input = egui::RawInput { events, ..Default::default() };
     let info = egui::ViewportInfo { native_pixels_per_point: Some(1.0), focused: Some(true), ..Default::default() };
     input.viewports.insert(egui::ViewportId::ROOT, info);
@@ -77,6 +78,7 @@ fn main_window_draws(ctx: &egui::Context, app: &mut MailApp, events: Vec<egui::E
         crate::dialogs::show(app, ui.ctx());
     });
     out.textures_delta.clear();
+    out.viewport_output.remove(&egui::ViewportId::ROOT).map(|root| root.commands).unwrap_or_default()
 }
 
 fn escape() -> Vec<egui::Event> {
@@ -131,7 +133,7 @@ fn a_main_window_dialog_replaces_the_pop_outs() {
     frame(&ctx, &mut app);
     assert_eq!(app.dialog.as_ref().map(crate::dialogs::Dialog::name), Some("categories"));
     assert!(!app.windows.dialog_shown, "All Categories was drawn over the pop-out");
-    assert_eq!(super::dialog_compose(&app), None);
+    assert_eq!(super::dialog_owner(&app), None);
 }
 
 #[test]
@@ -141,7 +143,7 @@ fn a_dialog_the_main_window_opens_in_the_frame_the_pop_outs_closes_is_the_main_w
     // One frame: Escape in the pop-out answers Insert Link, then the main window, after the
     // windows, opens Folder Properties.
     queue.borrow_mut().push(escape());
-    let mut closed = (false, Some(0));
+    let mut closed = (false, Some(super::DialogOwner::Compose(0)));
     frame_then(&ctx, &mut app, |app| {
         closed = (app.dialog.is_none(), app.windows.dialog_for);
         app.run("folder.properties", json!({})).unwrap();
@@ -150,7 +152,7 @@ fn a_dialog_the_main_window_opens_in_the_frame_the_pop_outs_closes_is_the_main_w
     // Answering it let go of its owner there and then, before anything else could open.
     assert_eq!(closed.1, None, "Insert Link's owner outlived it");
     assert_eq!(app.dialog.as_ref().map(crate::dialogs::Dialog::name), Some("folderProperties"));
-    assert_eq!((app.windows.dialog_for, super::dialog_compose(&app)), (None, None), "Folder Properties took Insert Link's owner");
+    assert_eq!((app.windows.dialog_for, super::dialog_owner(&app)), (None, None), "Folder Properties took Insert Link's owner");
     // The next frame draws it in the main window, not over the pop-out.
     app.windows.dialog_shown = false;
     frame(&ctx, &mut app);
@@ -161,12 +163,91 @@ fn a_dialog_the_main_window_opens_in_the_frame_the_pop_outs_closes_is_the_main_w
 #[test]
 fn a_dialog_the_main_window_answers_lets_go_of_the_window_that_opened_it() {
     let (ctx, mut app, compose, _queue) = link_over_a_pop_out();
-    assert_eq!(app.windows.dialog_for, Some(compose));
+    assert_eq!(app.windows.dialog_for, Some(super::DialogOwner::Compose(compose)));
     // Escape in the main window, once it is drawn there: Insert Link is answered, and its owner
     // goes with it there and then, not at the start of the next frame.
     main_window_draws(&ctx, &mut app, Vec::new());
-    assert_eq!(app.windows.dialog_for, Some(compose));
+    assert_eq!(app.windows.dialog_for, Some(super::DialogOwner::Compose(compose)));
     main_window_draws(&ctx, &mut app, escape());
     assert!(app.dialog.is_none(), "Escape didn't answer Insert Link in the main window");
     assert_eq!(app.windows.dialog_for, None, "Insert Link's owner outlived it");
+}
+
+/// `module` in a window of the system.
+fn in_its_own_window(module: &str) -> (egui::Context, MailApp, u64, Queue) {
+    let (ctx, queue) = backend();
+    let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
+    app.autosave = false;
+    app.session.driver.set_auto_sync(false);
+    let window = app.execute("view.newWindow", json!({"module": module})).unwrap()["window"].as_u64().unwrap();
+    for _ in 0..3 {
+        frame(&ctx, &mut app);
+    }
+    (ctx, app, window, queue)
+}
+
+fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+    vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]
+}
+
+/// A dialog refused there is said there, and the main window, which has the one that is open,
+/// comes back when it is minimized: a request for the focus alone leaves it so.
+#[test]
+fn a_refusal_is_said_in_the_window_that_was_clicked() {
+    let (ctx, mut app, window, queue) = in_its_own_window("people");
+    app.execute("ui.dialog", json!({"name": "rules"})).unwrap();
+    frame(&ctx, &mut app);
+    assert!(app.hit.rect_in(window, "statusMessage", 0).is_none());
+    let at = app.hit.rect_in(window, "ribbon", crate::ribbon::hit_id("people.new")).expect("New Contact in its ribbon").center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    queue.borrow_mut().extend([vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]]);
+    for _ in 0..3 {
+        frame(&ctx, &mut app);
+    }
+    assert_eq!(app.dialog.as_ref().map(crate::dialogs::Dialog::name), Some("rules"));
+    assert!(app.hit.rect_in(window, "statusMessage", 0).is_some(), "it isn't said there");
+    let asked = main_window_draws(&ctx, &mut app, Vec::new());
+    let at = |wanted: egui::ViewportCommand| asked.iter().position(|c| *c == wanted).unwrap_or_else(|| panic!("no {wanted:?} in {asked:?}"));
+    assert!(at(egui::ViewportCommand::Minimized(false)) < at(egui::ViewportCommand::Focus));
+}
+
+/// File covers the main window alone: the keys of a window beside it are its own, and Escape there
+/// leaves File open.
+#[test]
+fn file_in_the_main_window_leaves_the_keys_of_the_others() {
+    let (ctx, mut app, window, queue) = in_its_own_window("calendar");
+    app.ui.backstage = true;
+    queue.borrow_mut().push(escape());
+    frame(&ctx, &mut app);
+    assert!(app.ui.backstage, "Escape in the calendar's window closed File");
+    queue.borrow_mut().push(key(egui::Key::G, egui::Modifiers::COMMAND));
+    frame(&ctx, &mut app);
+    assert_eq!(app.dialog.as_ref().map(crate::dialogs::Dialog::name), Some("goToDate"));
+    assert_eq!(super::dialog_owner(&app), Some(super::DialogOwner::Module(window)));
+    // Another module is the main window's, in front of File.
+    app.execute("ui.closeDialog", json!({})).unwrap();
+    queue.borrow_mut().push(key(egui::Key::Num1, egui::Modifiers::COMMAND));
+    frame(&ctx, &mut app);
+    assert!(!app.ui.backstage, "Mail came up behind File");
+}
+
+#[test]
+fn a_calendars_own_window_asks_and_goes_there_by_itself() {
+    let (ctx, mut app, window, queue) = in_its_own_window("calendar");
+    // Ctrl+G there: Go to Date comes up over that window (#287).
+    queue.borrow_mut().push(key(egui::Key::G, egui::Modifiers::COMMAND));
+    for _ in 0..2 {
+        app.windows.dialog_shown = false;
+        frame(&ctx, &mut app);
+    }
+    assert!(app.windows.dialog_shown, "Go to Date wasn't drawn over the calendar's window");
+    assert_eq!(super::dialog_owner(&app), Some(super::DialogOwner::Module(window)));
+    let Some(crate::dialogs::Dialog::GoToDate { text, .. }) = &mut app.dialog else { panic!("another dialog") };
+    *text = "2027-03-05".into();
+    let main = app.session.view.date;
+    queue.borrow_mut().push(key(egui::Key::Enter, egui::Modifiers::NONE));
+    frame(&ctx, &mut app);
+    assert!(app.dialog.is_none());
+    let super::What::Module(shown) = &app.windows.open[0].what else { panic!("another window") };
+    assert_eq!((shown.view.date.iso(), app.session.view.date), ("2027-03-05".to_string(), main));
 }

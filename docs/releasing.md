@@ -320,7 +320,9 @@ made for it alone, checked against the signed list's SHA-256 as it is opened, ne
 itself. So a release's packages must keep their names
 (`mailcraft-<version>-<os>-<arch>.<ext>`), the `.dmg` must hold the app at its top, and the `.msi`
 must keep its `UpgradeCode` and `AllowDowngrades` (going back installs the older `.msi` over the
-newer). An organisation installs the `.msi` with `DISABLEAUTOMATICUPDATES=1` to turn updating by
+newer), and it must install over an existing install into that install's folder (read from the
+per-machine `App Paths` value, which only an administrator can change; an `INSTALLFOLDER` on the
+command line wins), so that an update never moves a copy installed in a custom folder. An organisation installs the `.msi` with `DISABLEAUTOMATICUPDATES=1` to turn updating by
 itself off for every user of the computer.
 
 **On macOS a copy doesn't install updates by itself for now** (#497): it says a new version is
@@ -668,6 +670,7 @@ macOS, `mailto:` links are handed to the program (`CFBundleURLTypes`, #514), not
 a release build. On Linux a
 sign-in remembered in the Secret Service across a restart is still to be seen on GNOME and KDE,
 and in the Flatpak (which is granted `org.freedesktop.secrets` for it).
+The Flatpak is also granted `org.kde.StatusNotifierWatcher` (and nothing wider) so Close to system tray can register its icon, which there owns no bus name of its own (#1443); to be tried on a desktop with a tray.
 
 ## Revision history
 

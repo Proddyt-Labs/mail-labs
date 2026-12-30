@@ -42,7 +42,7 @@ use crate::{CalendarCheckRequest, CalendarCheckResult, GraphResult, MailApp, now
 // after a job that came to nothing, the stretch asked for and what is remembered between looks are
 // the engine's ([`mailcraft_engine::sync_driver::calendar`]); this keeps the jobs on the host.
 pub(crate) use mailcraft_engine::sync_driver::consent_wait;
-use mailcraft_engine::sync_driver::{AroundRefused, CalendarCame, CalendarFacts, CalendarPlan, CalendarTaken, Start};
+use mailcraft_engine::sync_driver::{AroundRefused, CalendarCame, CalendarFacts, CalendarPlan, CalendarTaken, Pacing, Start, calendar_every_ms};
 
 /// The calendar's jobs on the host, in the window: the handles only. What is remembered of
 /// keeping the calendar current is in the session ([`mailcraft_engine::Session::driver`]).
@@ -58,6 +58,9 @@ pub(crate) struct CalendarSync {
     /// mailbox and its owner; otherwise the same account twice), as they were when the job
     /// started: an answer that comes after either changed is not taken (#2328).
     job_signer: Option<(mailcraft_model::Account, mailcraft_model::Account)>,
+    /// The stretches of each account's calendar that calendars in windows of their own asked for,
+    /// and when (milliseconds): two on the same days ask once.
+    asked: std::collections::HashMap<(Id, (mailcraft_time::Timestamp, mailcraft_time::Timestamp)), f64>,
 }
 
 impl CalendarSync {
@@ -68,6 +71,7 @@ impl CalendarSync {
         self.check_rx = None;
         self.check_signer = None;
         self.job_signer = None;
+        self.asked.clear();
     }
 }
 
@@ -172,6 +176,37 @@ impl MailApp {
         }
     }
 
+    /// The days a calendar in a window of its own shows (#287), with its view in the session's
+    /// place: asked for when they come into view, and as often as those of a calendar in front
+    /// after that. [`calendar_tick`](Self::calendar_tick) asks for the main window's. Whether a job
+    /// was started.
+    pub(crate) fn calendar_window_tick_at(&mut self, now: f64) -> bool {
+        if self.services.graph.is_none() || !self.session.driver.auto_sync() || self.offline() {
+            return false;
+        }
+        let window = self.session.calendar_window();
+        let every = calendar_every_ms(false, true);
+        self.calendar.asked.retain(|_, at| now - *at < every);
+        for account in self.session.calendar_accounts() {
+            if self.calendar.asked.contains_key(&(account, window))
+                || !self.session.driver.calendar.book.patient(&Pacing::CALENDAR, account, now)
+                || self.session.shared_calendars_blocked(account)
+            {
+                continue;
+            }
+            let signer = self.session.mailbox.owner_of(account).map_or(account, |owner| owner.id);
+            if self.job_busy().blocks(Start::CalendarAround, signer) {
+                continue;
+            }
+            let Ok(plan) = self.session.calendar_stretch(account, window, false) else { continue };
+            if self.calendar_job(&plan, now) {
+                self.calendar.asked.insert((account, window), now);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Hand the host the calendar job `plan` says: its changes when it carries any, then the days
     /// asked for. `false` when there is no sign-in to do it with (the owner isn't asked for one:
     /// Send/Receive does that).
@@ -191,7 +226,8 @@ impl MailApp {
             return false;
         }
         // The Favorites as Outlook has them ride along when they are due ([`crate::favorites_sync`]).
-        let by_hand = self.session.driver.calendar.by_hand.remove(&account);
+        // A job for some days only never reads them: it leaves the wish to the next full one.
+        let by_hand = !plan.around && self.session.driver.calendar.by_hand.remove(&account);
         let favorites = !shared && !plan.around && self.favorites_ask(account, now, by_hand);
         // (A token that is known not to be good for them is not handed on when one that is can
         // be had; without a way of getting another, the one there is has to do.)
@@ -956,7 +992,18 @@ pub(crate) mod testing {
             }
             if let Some(changes) = &request.changes {
                 let outcomes = changes.ops.iter().map(|op| self.change(op)).collect();
-                out.uploaded = Some(EventsUploaded { account: changes.account, email: changes.email.clone(), outcomes, ..Default::default() });
+                // (A reminder dismissed or snoozed is taken, #2860.)
+                let reminders = changes
+                    .reminders
+                    .iter()
+                    .map(|action| mailcraft_model::remote_reminders::ReminderOutcome {
+                        action: action.clone(),
+                        result: mailcraft_model::remote::EventResult::Done,
+                        ..Default::default()
+                    })
+                    .collect();
+                out.uploaded =
+                    Some(EventsUploaded { account: changes.account, email: changes.email.clone(), outcomes, reminders, ..Default::default() });
             }
             // After the changes: what comes down is what there is now.
             let stretch = if request.directory { Some((0, i64::MAX / 4)) } else { request.calendar };

@@ -162,13 +162,9 @@ impl RichBody {
     }
 
     /// The style the next typed character takes: what was chosen for it, or the style of the
-    /// character before the caret (a link doesn't grow by typing at its end).
+    /// character before the caret ([`RichText::typing_style_at`]).
     pub fn typing_style(&self) -> Style {
-        self.pending.clone().unwrap_or_else(|| {
-            let mut style = self.text.style_at(self.selection.start());
-            style.link = None;
-            style
-        })
+        self.pending.clone().unwrap_or_else(|| self.text.typing_style_at(self.selection.start()))
     }
 
     /// The look Format Painter copied and has yet to put down.

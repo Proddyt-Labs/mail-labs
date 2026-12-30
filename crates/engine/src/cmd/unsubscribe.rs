@@ -151,7 +151,7 @@ pub(crate) fn offered(s: &mut Session, id: Id) -> Result<Way, CmdError> {
     if s.mailbox.in_junk(m.folder) {
         return Err(fail("This message is in Junk E-mail: delete it rather than unsubscribing."));
     }
-    if !auth_results::vouched(account, &m) {
+    if !auth_results::vouched(s.mailbox.receiver(m.account), &m) {
         return Err(fail("Your mail server doesn't vouch that this message came from its sender, so its unsubscribe link isn't used."));
     }
     // With its links looked at, as the reading pane's banner is (#508).

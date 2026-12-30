@@ -153,7 +153,7 @@ fn a_page_already_given_is_not_opened_again_by_itself() {
     app.sync_signed_in(owner, Ok(mailcraft_model::sync::Tokens { access: "a".into(), refresh: "r".into(), ..Default::default() }), None);
     assert!(app.shared_page_given.contains(&owner));
     let result = crate::GraphResult { account: shared, consent_needed: true, ..Default::default() };
-    app.finish_shared_mail(shared, false, result);
+    app.finish_shared_mail(shared, false, result, false, None);
     assert!(app.signing_in.is_none() && app.dialog.is_none(), "nothing opened by itself");
     assert!(app.status_msg.as_ref().is_none_or(|(said, _)| !said.contains("opened in your browser")));
     assert!(app.ask_sync_again(owner), "Ask again still works");

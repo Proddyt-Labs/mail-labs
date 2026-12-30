@@ -12,10 +12,10 @@ use crate::Services;
 /// Wednesday 2026-10-14 16:00 UTC.
 const NOW: i64 = 1_791_993_600;
 
-type Window = egui_kittest::Harness<'static, MailApp>;
+pub(super) type Window = egui_kittest::Harness<'static, MailApp>;
 
 /// The sample mailbox with 60 more messages in the Inbox, so that the list scrolls.
-fn app(overlay: bool) -> MailApp {
+pub(super) fn app(overlay: bool) -> MailApp {
     let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
     app.autosave = false;
     app.session.driver.set_auto_sync(false);
@@ -37,7 +37,7 @@ fn app(overlay: bool) -> MailApp {
     app
 }
 
-fn window(app: MailApp) -> Window {
+pub(super) fn window(app: MailApp) -> Window {
     let mut harness = egui_kittest::Harness::builder()
         .with_accessibility_check(false)
         .allow_missing_glyphs()
@@ -58,7 +58,7 @@ fn window(app: MailApp) -> Window {
 }
 
 /// The rows that were drawn, top to bottom, each with where it is.
-fn drawn(harness: &mut Window) -> Vec<(Row, Rect)> {
+pub(super) fn drawn(harness: &mut Window) -> Vec<(Row, Rect)> {
     let rows = harness.state_mut().session.rows();
     rows.iter().filter_map(|row| harness.state().hit.rect("message", row.id).map(|rect| (row.clone(), rect))).collect()
 }
@@ -124,7 +124,7 @@ fn quick_actions_make_room_only_for_a_floating_scrollbar() {
 
 /// A Microsoft account's Inbox searched everywhere: a message found here and two on the server,
 /// flagged there, in a window with a floating scroll bar or a lane.
-fn with_server_results(overlay: bool) -> Window {
+pub(super) fn with_server_results(overlay: bool) -> Window {
     use mailcraft_model::sync::{FolderListing, GraphFolder, GraphMailResult, GraphMessage, GraphSearchResult, ServerMessage};
     const OWNER: &str = "owner@example.org";
     let mut app = app(overlay);

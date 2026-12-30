@@ -129,14 +129,15 @@ fn move_one(mailbox: &mut Mailbox, id: Id, to: Id) -> Result<Option<Id>, CmdErro
     if server.is_none() && !creating {
         // No server has it: it only changes folder (a new one there is noted to be made).
         let c = mailbox.contact_mut(id)?;
-        (c.folder, c.origin, c.moved_from) = (to, Origin { account, ..Default::default() }, 0);
+        (c.folder, c.origin, c.moved_from, c.unlisted) = (to, Origin { account, ..Default::default() }, 0, 0);
         // (Which of the old server's addresses each was says nothing of the new one's.)
         c.addresses.iter_mut().for_each(|a| *a = a.text());
         note_contact(mailbox, id, None)?;
         return Ok(Some(id));
     }
     // A new contact in the target; this one goes from its server, once that one is made.
-    let mut moved = Contact { id: 0, folder: to, origin: Origin { account, ..Default::default() }, moved_from: if to == 0 { 0 } else { id }, ..c };
+    let mut moved =
+        Contact { id: 0, folder: to, origin: Origin { account, ..Default::default() }, moved_from: if to == 0 { 0 } else { id }, unlisted: 0, ..c };
     moved.addresses.iter_mut().for_each(|a| *a = a.text());
     let new = mailbox.add_contact(moved);
     mailbox.remove_contact(id)?;

@@ -356,7 +356,7 @@ pub(super) fn settle(mb: &mut Mailbox, account: Id, lang: mailcraft_i18n::Lang) 
             f.remote.clear();
             (f.uid_validity, f.uid_seen, f.uid_from, f.uid_gaps, f.imap_status) = (0, 0, 0, Vec::new(), None);
             (f.failing, f.whole, f.server, f.unlisted, f.unlisted_runs) = (Default::default(), None, None, false, 0);
-            f.awaiting_listing = false;
+            (f.awaiting_listing, f.gmail_sorted_at) = (false, 0);
         }
         for id in staying_mail {
             if let Ok(m) = mb.message_mut(id) {
@@ -497,7 +497,7 @@ fn content(m: &Message) -> Option<Vec<Part<'_>>> {
 }
 
 /// What a message keeps on this computer alone, that its server isn't told of (an IMAP server
-/// keeps no categories, follow-up, due date, completed flag, importance set here, pin or
+/// may keep no categories, and keeps no follow-up, due date, completed flag, importance set here, pin or
 /// warnings dismissed): what goes to its copy.
 #[derive(Clone, Debug, PartialEq)]
 struct Local {

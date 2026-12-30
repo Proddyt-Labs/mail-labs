@@ -150,6 +150,10 @@ fn imap_secret(app: &MailApp, account: Id, by: SignInFor) -> Option<String> {
     app.mail_password(account, by).map(|p| p.to_string())
 }
 
+/// Who a look-up of an account signs in as ([`MailApp::signer`]) and with which secret: only while
+/// both are the account's does a refusal say something of it (#1556). Never logged.
+pub(crate) type SignedInWith = (Option<String>, String);
+
 fn way(app: &MailApp, account: Id, by: SignInFor) -> Option<Way> {
     match app.session.mailbox.account(account)?.kind {
         // (Not with a sign-in its server turned down: the next Send/Receive the owner asks for first.)
@@ -180,11 +184,24 @@ fn fetched(app: &MailApp, kind: AccountKind) -> bool {
 /// waits for them, [`mailcraft_engine::Session::fetch_now_answered`]). A rule's desktop alert for
 /// one of them comes once the download is over.
 fn take_in(app: &mut MailApp, result: GraphFetchResult) -> Result<Value, mailcraft_engine::CmdError> {
+    let account = result.account;
     let said = take_in_fetch(&mut app.session, result);
     if let Ok(said) = &said {
         crate::alerts::downloaded(app, said);
+        too_large(app, account, said);
     }
     said
+}
+
+/// Messages of `account` found too large to download (#3129): said in the status bar and among the
+/// account's Send/Receive problems, once, as the engine names each once.
+fn too_large(app: &mut MailApp, account: Id, said: &Value) {
+    let lines: Vec<String> =
+        said.get("tooLarge").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    if let Some(first) = lines.first() {
+        app.status(first.clone());
+        app.keep_sync_problems(account, &lines);
+    }
 }
 
 impl MailApp {
@@ -394,6 +411,7 @@ impl MailApp {
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => GraphFetchResult { offline: true, ..Default::default() },
         };
+        let account = result.account;
         let messages = self.fetching.now.take().map(|(messages, ..)| messages).unwrap_or_default();
         self.fetch_sign_in_refused(&result, SignInFor::Owner);
         // What came is taken in, and what the command that waits does next is the engine's to say.
@@ -404,6 +422,7 @@ impl MailApp {
         // A rule's desktop alert for one of them comes once the download is over.
         if let Some(said) = &answered.taken {
             crate::alerts::downloaded(self, said);
+            too_large(self, account, said);
         }
         match answered.next {
             NowNext::Nothing => {}
@@ -518,6 +537,16 @@ impl MailApp {
         // (After a no that doesn't call it wrong the password is kept, and shown again later.)
         self.session.note_download(account, by, result);
         if !result.auth_refused {
+            // Something came down: the server took the sign-in, which is the account's still (#1556).
+            // (One that came to nothing, or was called off, may never have got that far.)
+            let current = if password {
+                self.session.still_so(account, by, false) && with.is_some_and(|with| self.passwords.get(&account).is_none_or(|now| **now == *with))
+            } else {
+                with.zip(self.tokens.get(&account)).is_some_and(|(with, tokens)| *with == *tokens.access)
+            };
+            if current && !result.fetched.is_empty() && !self.outgoing_password_wanting(account) {
+                self.note_sign_in_needed(account, false);
+            }
             return;
         }
         if !password {
@@ -538,6 +567,9 @@ impl MailApp {
             self.forget_wrong_password(account, false, &with);
         }
         if !self.passwords.contains_key(&account) {
+            // Said until a sign-in goes through, as when a run is turned down (#1556): with the
+            // password gone, no round by itself comes to say it.
+            self.note_sign_in_needed(account, true);
             self.jmap_refused.insert(account);
         }
     }
@@ -571,6 +603,9 @@ fn asked<R>(messages: &[Id], request: impl Fn(Option<Id>) -> Option<R>, ids: fn(
 
 #[cfg(test)]
 mod ews_round_tests;
+
+#[cfg(test)]
+mod ews_too_large_tests;
 
 #[cfg(test)]
 mod forward_several_tests;

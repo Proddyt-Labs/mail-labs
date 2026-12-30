@@ -6,6 +6,7 @@
 //! with rPGP for these tests.
 
 use mailcraft_model::digital_signature::{SignatureFormat, Verdict, Why};
+use mailcraft_model::public_keys::PublicKey;
 use mailcraft_model::{Contact, ContactKey, KeyKind, Labeled, Mailbox, Message};
 use serde_json::json;
 
@@ -272,6 +273,83 @@ fn a_revocation_reaches_the_same_key_kept_for_another_address() {
     let here = s.mailbox.public_keys.of(ALICE)[0].data.clone();
     assert_ne!(here, copy.data, "the revocation was taken in");
     assert_eq!(s.mailbox.public_keys.of("alice@other.example")[0].data, here);
+}
+
+/// #3328: a copy without the revocation, found and not kept yet when a check away from the
+/// window's thread brings the revocation, doesn't take it back.
+#[test]
+fn a_revocation_from_a_check_of_its_own_thread_outlasts_an_older_copy_found_meanwhile() {
+    let (mut s, ids) = session_with(&[WITH_REVOKED, WITH_KEY]);
+    s.run("keys.import", &json!({"data": mailcraft_charset::base64::STANDARD.encode(ALICE_ASC)})).unwrap();
+    s.set_key_verified(ALICE, ALICE_FPR, true).unwrap();
+    s.signature_at_once = 0;
+    let job = s.begin_signature_check(ids[0]).unwrap();
+    let token = job.token;
+    assert_eq!(said(&mut s, ids[1]).0, Verdict::Verified);
+    s.finish_signature_check(ids[0], token, Some(job.check()));
+    let is_revoked = |s: &Session| mailcraft_openpgp::PublicKey::parse(&s.mailbox.public_keys.of(ALICE)[0].data).unwrap()[0].revoked();
+    assert!(is_revoked(&s));
+    settle(&mut s);
+    assert!(is_revoked(&s));
+    assert!(s.mailbox.public_keys.of(ALICE)[0].verified);
+    assert_eq!(said(&mut s, ids[1]), (Verdict::Unchecked, Some(Why::KeyRevoked)));
+}
+
+/// #3328: a check whose result no longer counts (another key came for the sender, or the message
+/// went) still leaves the revocation it found on the key kept, and brings back none removed.
+#[test]
+fn a_revocation_outlasts_a_check_that_no_longer_counts() {
+    let is_revoked = |s: &Session| {
+        let keys = s.mailbox.public_keys.of(ALICE).iter().filter(|k| k.format == SignatureFormat::OpenPgp);
+        keys.map(|k| mailcraft_openpgp::PublicKey::parse(&k.data).unwrap()[0].revoked()).collect::<Vec<_>>()
+    };
+    let begun = || {
+        let (mut s, ids) = session_with(&[WITH_REVOKED, WITH_KEY]);
+        s.run("keys.import", &json!({"data": mailcraft_charset::base64::STANDARD.encode(ALICE_ASC)})).unwrap();
+        s.set_key_verified(ALICE, ALICE_FPR, true).unwrap();
+        s.signature_at_once = 0;
+        let job = s.begin_signature_check(ids[0]).unwrap();
+        (s, ids, job.token, job.check())
+    };
+    // Another key of the sender's: the message waits for a check again, the key is revoked.
+    let (mut s, ids, token, checked) = begun();
+    let other = PublicKey { fingerprint: "AB".repeat(32), format: SignatureFormat::Smime, ..s.mailbox.public_keys.of(ALICE)[0].clone() };
+    assert!(s.mailbox.public_keys.add(ALICE, other));
+    s.finish_signature_check(ids[0], token, Some(checked));
+    assert!(s.digital_signature_waits(ids[0]));
+    assert_eq!(is_revoked(&s), [true]);
+    assert!(s.mailbox.public_keys.of(ALICE).iter().any(|k| k.format == SignatureFormat::OpenPgp && k.verified));
+    assert_eq!(said(&mut s, ids[1]), (Verdict::Unchecked, Some(Why::KeyRevoked)));
+    // The message is gone.
+    let (mut s, ids, token, checked) = begun();
+    s.mailbox.messages.remove(&ids[0]);
+    s.finish_signature_check(ids[0], token, Some(checked));
+    assert_eq!(is_revoked(&s), [true]);
+    // Something else is trusted, or shown, since.
+    type Change = fn(&mut Session, mailcraft_model::Id);
+    let changes: [Change; 3] =
+        [|s, _| s.set_trust_anchors(Vec::<Vec<u8>>::new()), |s, _| s.set_gnupg_valid(Vec::new()), |s, id| s.forget_signatures(&[id])];
+    for change in changes {
+        let (mut s, ids, token, checked) = begun();
+        change(&mut s, ids[0]);
+        s.finish_signature_check(ids[0], token, Some(checked));
+        assert!(s.digital_signature_waits(ids[0]));
+        assert_eq!(is_revoked(&s), [true]);
+    }
+    // The key is no longer kept for the sender, only for another address.
+    let (mut s, ids, token, checked) = begun();
+    let kept = s.mailbox.public_keys.of(ALICE)[0].clone();
+    let fingerprint = kept.fingerprint.clone();
+    s.mailbox.public_keys.add("alias@example.org", kept);
+    assert!(s.mailbox.public_keys.remove(ALICE, &fingerprint));
+    s.finish_signature_check(ids[0], token, Some(checked));
+    assert!(s.mailbox.public_keys.of(ALICE).is_empty());
+    assert!(mailcraft_openpgp::PublicKey::parse(&s.mailbox.public_keys.of("alias@example.org")[0].data).unwrap()[0].revoked());
+    // Nor for anybody.
+    let (mut s, ids, token, checked) = begun();
+    assert!(s.mailbox.public_keys.remove(ALICE, &fingerprint));
+    s.finish_signature_check(ids[0], token, Some(checked));
+    assert!(s.mailbox.public_keys.of(ALICE).is_empty());
 }
 
 /// #2222 (CodeRabbit on #1116): two copies of one key whose merge is too large to keep never lose

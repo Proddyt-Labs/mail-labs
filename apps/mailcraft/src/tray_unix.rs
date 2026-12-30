@@ -43,7 +43,10 @@ impl Backend {
         // Connecting to a desktop that is slow or absent must never hold the window up.
         if let Err(e) = std::thread::Builder::new().name("system-tray".into()).spawn(move || {
             let result = start_item(signals.clone(), |item| {
-                item.spawn()
+                // (A Flatpak's sandbox refuses the item a bus name of its own: the desktop then
+                // reaches it by its connection, #1443.)
+                item.disable_dbus_name(crate::file_launcher::in_flatpak())
+                    .spawn()
                     .map(|handle| ShutdownOnDrop {
                         handle,
                         shutdown: |h| {

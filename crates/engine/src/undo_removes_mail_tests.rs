@@ -242,6 +242,17 @@ fn accounts_changed_since(s: &mut Session) {
     }
 }
 
+/// The owner's answer about categories, given since a step, is nothing its undo takes back, so
+/// the agent's undo of it asks nothing about accounts.
+#[test]
+fn an_answer_about_categories_since_a_step_is_no_change_of_the_accounts() {
+    let mut s = sample();
+    let (m, _) = message_and_other_folder(&s);
+    s.run("mail.flag", &json!({"ids": [m]})).unwrap();
+    s.mailbox.accounts[0].keep_categories = Some(mailcraft_model::keywords::KeepCategories { server: "ada@imap.example.org".into(), keep: true });
+    assert_eq!(check(&s, "edit.undo", &json!({}), &[]), Verdict::Run);
+}
+
 /// A draft of the sample's and a message that isn't one, in one account, and a folder of it
 /// that holds neither.
 fn draft_message_and_folder(s: &Session) -> (Id, Id, Id) {

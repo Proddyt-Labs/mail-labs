@@ -41,6 +41,8 @@ mod table;
 use crate::MailApp;
 use crate::clicks::{Anchor, Unit};
 use crate::fonts::{Chooser, Pick};
+use crate::raised::Marks;
+use crate::reading::gif;
 use crate::spelling;
 use crate::theme::{Tokens, regular, semibold};
 
@@ -282,6 +284,9 @@ struct TableBox {
     grid: table::TableLayout,
 }
 
+/// How tall the room of a horizontal line is; the line is drawn in the middle of it.
+const RULE_HEIGHT: f32 = 13.0;
+
 /// One paragraph, laid out.
 struct Para {
     /// What it was laid out from.
@@ -289,6 +294,8 @@ struct Para {
     /// Its number in a numbered list (0 otherwise).
     number: u32,
     galley: Arc<Galley>,
+    /// The highlights and underlines that go on through its superscripts and subscripts.
+    raised: Marks,
     /// How far its text stands in, at the zoom it was laid out at.
     indent: f32,
     /// How wide the room its rows stand in is (epaint wraps them at that width rounded to a whole
@@ -302,6 +309,8 @@ struct Para {
     spelling: Option<spelling::Checked>,
     spelling_retry_at: f64,
     tables: Vec<TableBox>,
+    /// The horizontal lines, each with its place in the paragraph.
+    rules: Vec<(usize, Rect)>,
     /// How far right of its indent it is drawn: beside a signature's picture (#2068), else 0.
     left: f32,
     /// It holds a signature's picture alone, drawn left of the rest of the signature (#2068): it
@@ -350,9 +359,12 @@ impl Para {
         self.pictures.iter().find(|b| b.local == local)
     }
 
-    /// The rectangle reserved for a picture or table at a place in the paragraph.
+    /// The rectangle reserved for a picture, a table or a horizontal line at a place in the paragraph.
     fn object_at(&self, local: usize) -> Option<Rect> {
-        self.picture_at(local).map(|b| b.rect).or_else(|| self.tables.iter().find(|b| b.local == local).map(|b| b.rect))
+        self.picture_at(local)
+            .map(|b| b.rect)
+            .or_else(|| self.tables.iter().find(|b| b.local == local).map(|b| b.rect))
+            .or_else(|| self.rules.iter().find(|(at, _)| *at == local).map(|(_, rect)| *rect))
     }
 
     /// The style of the character at `local` (the one after that offset).
@@ -516,6 +528,8 @@ impl Layout {
                 };
                 sized.push((r, local, None, grid.size + strips, true));
                 tables.insert(r, grid);
+            } else if run.rule {
+                sized.push((r, local, None, vec2(room, RULE_HEIGHT), true));
             }
             local += run.text.chars().count();
             last = run.text.chars().last().or(last);
@@ -536,6 +550,8 @@ impl Layout {
         // gaps, the one before its character (which egui drops at the start of a row) and the
         // one after it, and is drawn in whichever its row has: one marked that needn't be only
         // leaves a blank as wide as itself, and nothing is ever drawn over it.
+        // The superscripts and subscripts of the job last laid out.
+        let mut pieces;
         let mut wrapped: Vec<bool> = sized.iter().map(|(_, local, ..)| *local == 0).collect();
         let starts_row = |glyph: Rect, size: Vec2| glyph.min.x < size.x - 0.5;
         let mut galley;
@@ -543,6 +559,8 @@ impl Layout {
         loop {
             let mut job = LayoutJob::default();
             job.wrap.max_width = room;
+            // How many characters are raised how far.
+            let mut rises: Vec<(usize, i8)> = Vec::with_capacity(p.runs.len());
             let (mut k, mut carry) = (0, 0.0);
             for (r, run) in p.runs.iter().enumerate() {
                 match sized.get(k).filter(|(at, ..)| *at == r) {
@@ -551,6 +569,7 @@ impl Layout {
                         let mark = if *glued { BREAKS_BEFORE } else { OBJECT };
                         job.append(&mark.to_string(), carry + before, TextFormat { line_height: Some(size.y), ..object.clone() });
                         carry = if wrapped.get(k).copied().unwrap_or(false) { size.x } else { 0.0 };
+                        rises.push((1, 0));
                         k += 1;
                     }
                     None => {
@@ -558,6 +577,7 @@ impl Layout {
                         // caret's positions stay the text's.
                         let laid = layout_text(&run.text);
                         job.append(&laid, carry, zoomed(text_format(&run.style, plain, t, fonts), zoom));
+                        rises.push((laid.chars().count(), if plain { 0 } else { crate::raised::rise(run.style.raised) }));
                         carry = 0.0;
                     }
                 }
@@ -565,6 +585,7 @@ impl Layout {
             if job.sections.is_empty() {
                 job.append("", 0.0, zoomed(text_format(&Style::default(), plain, t, fonts), zoom));
             }
+            pieces = crate::raised::split(&mut job, &rises);
             galley = ctx.fonts_mut(|f| f.layout_job(job));
             passes += 1;
             self.layouts += 1;
@@ -583,6 +604,11 @@ impl Layout {
                 None => break,
             }
         }
+        let mut raised = Marks::default();
+        if let Some(pieces) = pieces {
+            // (No row changes its height or its place: what was found out above holds.)
+            galley = ctx.fonts_mut(|f| crate::raised::lay_again(f, &galley, &pieces, Some(&mut raised)));
+        }
         self.laid += 1;
         // Each picture is drawn where its gap is: in the gap before its character, or right of
         // its character when it starts its row (whether or not it was marked, so a picture is
@@ -590,6 +616,8 @@ impl Layout {
         // table then moves with its row when the paragraph is aligned.
         let mut pictures: Vec<(usize, PictureBox)> = Vec::new();
         let mut grids: Vec<(usize, TableBox)> = Vec::new();
+        // (As wide as the body, so there is no row to move it with.)
+        let mut rules: Vec<(usize, Rect)> = Vec::new();
         for (run, local, id, size, _) in sized {
             let cursor = CCursor { index: local.into(), prefer_next_row: true };
             let glyph = galley.pos_from_cursor(cursor);
@@ -603,6 +631,8 @@ impl Layout {
                     // (The table itself, at the top left of the room kept for it.)
                     let rect = Rect::from_min_size(rect.min, grid.size);
                     grids.push((row, TableBox { local, rect, grid }));
+                } else {
+                    rules.push((local, rect));
                 }
             }
         }
@@ -613,6 +643,7 @@ impl Layout {
                 pictures.iter().map(|(row, b)| (*row, b.rect.max.x)).chain(grids.iter().map(|(row, g)| (*row, g.rect.max.x + GROW_GAP + GROW_STRIP))).collect();
             let shifts = align_rows(&mut galley, p.align, room, ctx.pixels_per_point(), &reach);
             let shift = |row: usize| vec2(shifts.get(row).copied().unwrap_or(0.0), 0.0);
+            raised.shift(&shifts);
             for (row, b) in &mut pictures {
                 b.rect = b.rect.translate(shift(*row));
             }
@@ -625,12 +656,14 @@ impl Layout {
             source: p.clone(),
             number,
             galley,
+            raised,
             indent,
             room,
             start: 0,
             top: 0.0,
             pictures: pictures.into_iter().map(|(_, b)| b).collect(),
             tables: grids.into_iter().map(|(_, g)| g).collect(),
+            rules,
             spelling: None,
             spelling_retry_at: 0.0,
             left: 0.0,
@@ -717,6 +750,9 @@ impl Layout {
         }
         if let Some(b) = p.tables.iter().find(|b| b.rect.contains(local.to_pos2())) {
             return p.start + b.local + usize::from(local.x > b.rect.center().x);
+        }
+        if let Some((at, rect)) = p.rules.iter().find(|(_, rect)| rect.contains(local.to_pos2())) {
+            return p.start + at + usize::from(local.x > rect.center().x);
         }
         p.start + p.galley.cursor_from_pos(local).index.0.min(p.chars)
     }
@@ -1195,6 +1231,9 @@ pub(super) fn sized_from(r: Rect, i: usize, width: f32, align: Align) -> Rect {
 #[derive(Clone, Default)]
 struct State {
     spelling_menu: Option<spelling::Suggestions>,
+    /// The link under the last right click, when it is one of the original that opens without its
+    /// tracking codes: its menu offers the address as written.
+    original_link: Option<String>,
     spelling_typed_until: f64,
     /// Where the caret goes up and down from (the column it was in before it went up or down).
     column: Option<f32>,
@@ -1315,7 +1354,7 @@ fn beside(app: &MailApp, which: Which, plain: bool, all: &[Paragraph]) -> Option
     // spaces before it (they would push it into the text beside it; they go out in the text).
     let alone = p.runs.first().is_some_and(|r| r.picture.is_some())
         && p.runs.iter().filter(|r| r.picture.is_some()).count() == 1
-        && p.runs.iter().all(|r| r.picture.is_some() || (r.table.is_none() && !r.text.contains(LINE_BREAK) && r.text.trim().is_empty()));
+        && p.runs.iter().all(|r| r.picture.is_some() || (!r.is_object() && !r.text.contains(LINE_BREAK) && r.text.trim().is_empty()));
     // And at the left margin, where it goes out (the first cell of the table): a centred,
     // right-aligned or indented picture paragraph is drawn as it stands.
     let at_margin = p.align == Align::Left && indent_of(p) == 0.0;
@@ -1591,12 +1630,17 @@ pub(crate) fn show_doc(app: &mut MailApp, ui: &mut Ui, which: Which, min_height:
             if held {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
+            // A link of the original opens without its tracking codes; the owner's as written.
+            let clean = (which == Which::Message).then(|| crate::links::from_original(app, &url)).flatten();
             if held && !shift && resp.clicked() {
-                ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
+                ctx.open_url(egui::OpenUrl::new_tab(clean.clone().unwrap_or_else(|| url.clone())));
             }
             let key = if ctx.os() == egui::os::OperatingSystem::Mac { "\u{2318}" } else { "Ctrl" };
             let how = crate::i18n::fmt(tl!("{key}+click to open the link"), &[("key", key)]);
-            resp.clone().on_hover_text(format!("{url}\n{how}"));
+            resp.clone().on_hover_text(match clean {
+                Some(clean) => format!("{clean}\n{}\n{how}", crate::links::removed()),
+                None => format!("{url}\n{how}"),
+            });
         }
     }
     // A right click: the caret goes where it is, unless that is on the selection; then the text's
@@ -1604,6 +1648,11 @@ pub(crate) fn show_doc(app: &mut MailApp, ui: &mut Ui, which: Which, min_height:
     if editable {
         let secondary = resp.secondary_clicked();
         if secondary {
+            st.original_link = ui
+                .input(|input| input.pointer.interact_pos())
+                .and_then(|pointer| layout.link_at(pointer - origin))
+                .filter(|url| which == Which::Message && crate::links::from_original(app, url).is_some())
+                .map(|url| url.to_string());
             st.spelling_menu = (|| {
                 let locale = spelling_locale.as_deref()?;
                 let pointer = ui.input(|input| input.pointer.interact_pos())?;
@@ -1635,7 +1684,9 @@ pub(crate) fn show_doc(app: &mut MailApp, ui: &mut Ui, which: Which, min_height:
         let mut chosen = None;
         let (selected, plain) = now(app, which).map_or((false, false), |(sel, plain)| (!sel.is_empty(), plain));
         crate::text_menu::body(&resp, selected, takes, plain, |ui| {
-            st.spelling_menu.as_ref().is_some_and(|suggestions| suggestions.show(ui, &mut chosen))
+            let spelling = st.spelling_menu.as_ref().is_some_and(|suggestions| suggestions.show(ui, &mut chosen));
+            let link = st.original_link.as_deref().is_some_and(|url| crate::links::original_items(ui, url));
+            spelling || link
         });
         if let Some(choice) = chosen
             && let Some(suggestions) = st.spelling_menu.take()
@@ -1855,7 +1906,9 @@ pub(crate) fn show_doc(app: &mut MailApp, ui: &mut Ui, which: Which, min_height:
         if !sel.is_empty() && sel.start() <= p.end() && sel.end() >= p.start {
             paint_selection(painter, p, at, sel, fill);
         }
+        p.raised.paint_under(painter, at);
         painter.galley(at, p.galley.clone(), t.text);
+        p.raised.paint_over(painter, at);
         if app.ui.show_formatting_marks {
             paint_marks(painter, p, at, t.blue);
         }
@@ -1887,6 +1940,15 @@ pub(crate) fn show_doc(app: &mut MailApp, ui: &mut Ui, which: Which, min_height:
                 }
             }
         }
+        for (local, rect) in &p.rules {
+            let rect = rect.translate(at.to_vec2());
+            let index = p.start + local;
+            if sel.start() <= index && sel.end() > index {
+                let tint = if focused { t.text_selection } else { t.text_selection.gamma_multiply(0.55) };
+                painter.rect_filled(rect, 0.0, tint);
+            }
+            painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border_strong));
+        }
         for table in &p.tables {
             let rect = table.rect.translate(at.to_vec2());
             table.grid.paint(painter, rect.min, &t, app.ui.show_formatting_marks.then_some(t.blue));
@@ -1903,12 +1965,42 @@ pub(crate) fn show_doc(app: &mut MailApp, ui: &mut Ui, which: Which, min_height:
         }
         for b in &p.pictures {
             let r = b.rect.translate(at.to_vec2());
+            // (One of a long paragraph that is out of view isn't asked for: a GIF there would play on.)
+            if !r.intersects(clip) {
+                continue;
+            }
             let picture = shown.iter().find(|x| x.id == b.id);
             let cache = crate::reading::images::Pictures::of(&ctx);
             let texture = picture.and_then(|x| cache.lock().ok().map(|mut c| c.texture(&ctx, &x.data, r.size())));
             match texture {
                 Some(crate::reading::images::Picture::Ready(tex)) => {
                     painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+                    // A GIF that moves has a circle saying so; a click there plays it, and one on it
+                    // while it plays stops it (#3227). The message keeps the GIF as it is either way.
+                    if let Some(x) = picture
+                        && let Some(playing) = cache.lock().ok().and_then(|c| c.plays(&x.data))
+                    {
+                        let on = resp.hover_pos().is_some_and(|p| gif::takes(r, playing, p));
+                        if !playing {
+                            gif::paint_circle(painter, r, on);
+                        }
+                        if on && editable && st.resizing.is_none() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            // The tip it has in a message read, shown in the same way: not under a
+                            // drag, nor over a menu, which opens right where the pointer is.
+                            if !resp.dragged() && !egui::Popup::is_any_open(&ctx) {
+                                let tip = egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), id.with("gif tip"), egui::PopupAnchor::Pointer);
+                                tip.gap(12.0).show(|ui| ui.label(gif::tip(playing)));
+                            }
+                            if resp.clicked()
+                                && !resp.double_clicked()
+                                && !resp.triple_clicked()
+                                && let Ok(mut c) = cache.lock()
+                            {
+                                c.play_or_stop(&ctx, &x.data);
+                            }
+                        }
+                    }
                 }
                 Some(crate::reading::images::Picture::Pending) => {
                     painter.rect_filled(r, 2.0, t.panel);
@@ -2249,6 +2341,7 @@ fn marked_space(c: char) -> bool {
 /// written into the text. A picture or a table is drawn past the placeholder character, so the
 /// mark at the end of that row stands to the right of it.
 fn paint_marks(painter: &egui::Painter, p: &Para, at: egui::Pos2, ink: egui::Color32) {
+    // (Not the horizontal lines: after one, which is as wide as the body, a mark would not be seen.)
     let mut objects = Vec::with_capacity(p.pictures.len() + p.tables.len());
     objects.extend(p.pictures.iter().map(|b| b.rect));
     objects.extend(p.tables.iter().map(|b| b.rect));

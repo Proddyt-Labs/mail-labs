@@ -11,10 +11,11 @@
 //!   a spoofer too, may send mail from it, and a reply to mail sent to it is from the account's
 //!   own address.
 //!
-//! Only an account kept in step by IMAP and sending through SMTP has them
-//! ([`Account::takes_sender_addresses`]): a Microsoft account sends as another address only with
-//! a permission its server gives, which this does not ask for, and a JMAP account sends nothing
-//! yet. Another account's list is kept in its file as it is and never used.
+//! An account kept in step by IMAP and sending through SMTP has them as the owner types them
+//! ([`Account::takes_sender_addresses`]), and a JMAP account as its server lists them, its
+//! identities (RFC 8621 §6, [`Account::sender_addresses_from_server`], #2377), each an alias. A Microsoft account
+//! sends as another address only with a permission its server gives, which this does not ask
+//! for. Another account's list is kept in its file as it is and never used.
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -23,6 +24,16 @@ use crate::{Account, AccountKind, Address, Message, clean_name, mailbox_address}
 
 /// Most sender addresses one account keeps besides its own.
 pub const MAX_SENDER_ADDRESSES: usize = 50;
+
+/// The longest state of a JMAP server's identities that is kept.
+const MAX_SENDER_STATE: usize = 256;
+
+/// The state of a JMAP server's identities as it is kept (#2377): a string of a few printable
+/// characters, else none. Held to the same rule wherever it comes from, the server's answer or a
+/// command's parameters, which count as hostile.
+pub fn sender_state(state: &str) -> Option<String> {
+    (!state.is_empty() && state.len() <= MAX_SENDER_STATE && state.chars().all(|c| c.is_ascii_graphic())).then(|| state.to_string())
+}
 
 /// Headers that say which of the owner's addresses a message was delivered to, read after its
 /// To and Cc lines: the address it was sent to before the server took it to the mailbox, and the
@@ -114,12 +125,12 @@ pub fn clean_sender_addresses(main: &str, list: &[SenderAddress]) -> Result<Vec<
 }
 
 impl Account {
-    /// Keep the sender addresses an IMAP account read from its file to what can be kept: the
+    /// Keep the sender addresses an IMAP or JMAP account read from its file to what can be kept: the
     /// entries that are addresses, once each, names and signature names on one line, at most
     /// [`MAX_SENDER_ADDRESSES`] (a file is anybody's to write). Another account's list is cut to that
     /// many and otherwise kept as it is, never used.
     pub fn clamp_sender_addresses(&mut self) {
-        if !self.takes_sender_addresses() {
+        if !self.takes_sender_addresses() && !self.sender_addresses_from_server() {
             self.sender_addresses.truncate(MAX_SENDER_ADDRESSES);
             return;
         }
@@ -143,14 +154,55 @@ impl Account {
         self.kind == AccountKind::Imap && !self.is_shared()
     }
 
+    /// Whether the account's other sender addresses are the server's: a JMAP account sends as the
+    /// identities its server lists (RFC 8621 §6, #2377), and they are not typed in here.
+    pub fn sender_addresses_from_server(&self) -> bool {
+        self.kind == AccountKind::Jmap && !self.is_shared()
+    }
+
+    /// Take the identities a JMAP server listed as the account's other sender addresses: those that
+    /// are addresses, not its own nor one for a whole domain (`*@domain`), each once, at most
+    /// [`MAX_SENDER_ADDRESSES`], each an alias: the server's identities count as the owner's own,
+    /// as IMAP aliases do. Whether it changed.
+    pub fn take_server_senders(&mut self, listed: &[SenderAddress]) -> bool {
+        if !self.sender_addresses_from_server() {
+            return false;
+        }
+        let main = self.email.trim().to_string();
+        let mut kept: Vec<SenderAddress> = Vec::new();
+        for entry in listed {
+            if kept.len() >= MAX_SENDER_ADDRESSES {
+                break;
+            }
+            let Some(email) = mailbox_address(&entry.email) else { continue };
+            if email.starts_with("*@") || email.eq_ignore_ascii_case(&main) || kept.iter().any(|k| k.email.eq_ignore_ascii_case(&email)) {
+                continue;
+            }
+            let signature =
+                self.sender_addresses.iter().find(|s| s.email.eq_ignore_ascii_case(&email)).map(|s| s.signature.clone()).unwrap_or_default();
+            let display_name = clean_name(&entry.display_name).unwrap_or_default();
+            kept.push(SenderAddress { email, display_name, signature, kind: SenderKind::Alias });
+        }
+        if kept == self.sender_addresses {
+            return false;
+        }
+        self.sender_addresses = kept;
+        true
+    }
+
     /// Its other sender addresses that are used: none for an account that doesn't take them, and
     /// of a list read from a file only those that are still addresses, at most
-    /// [`MAX_SENDER_ADDRESSES`] (a file is anybody's to write).
+    /// [`MAX_SENDER_ADDRESSES`] (a file is anybody's to write); for a JMAP account, never one for a
+    /// whole domain (`*@domain`), as [`Account::take_server_senders`] leaves out.
     pub fn sender_addresses(&self) -> impl Iterator<Item = &SenderAddress> {
         let main = self.email.trim();
         self.sender_addresses
             .iter()
-            .filter(move |s| self.takes_sender_addresses() && mailbox_address(&s.email).is_some() && !s.email.eq_ignore_ascii_case(main))
+            .filter(move |s| {
+                (self.takes_sender_addresses() || self.sender_addresses_from_server())
+                    && mailbox_address(&s.email).is_some_and(|email| !(self.sender_addresses_from_server() && email.starts_with("*@")))
+                    && !s.email.eq_ignore_ascii_case(main)
+            })
             .take(MAX_SENDER_ADDRESSES)
     }
 

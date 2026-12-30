@@ -519,6 +519,27 @@ pub struct Recurrence {
     /// Ends on this day (inclusive).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<Date>,
+    /// Monthly and yearly, by the start's day: a month that lacks the day (the 31st, February
+    /// 29th) has no occurrence, as in an iCalendar rule. Otherwise it has one on its last day, as
+    /// in a series made here or on an Exchange server.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_short_months: bool,
+    /// Weekly: the day the weeks are counted from, which decides the days of a series that is on
+    /// several days of every other week.
+    #[serde(skip_serializing_if = "is_monday")]
+    pub week_start: Weekday,
+    /// The start is an occurrence, the first, also when the rule doesn't name its day (a series
+    /// from Tuesday, every Monday), as in iCalendar.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub start_counts: bool,
+    /// The series has more days than these: a calendar document's rule of which only a part can be
+    /// kept (the 1st, of the 1st and the 15th). Never written to a server in place of its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partly: bool,
+}
+
+fn is_monday(day: &Weekday) -> bool {
+    *day == Weekday::Mon
 }
 
 /// The `nth` (1–5, or negative for the last) `weekday` of a month; `None` when the month has no
@@ -540,8 +561,106 @@ impl Recurrence {
         Recurrence { freq, interval: 1, ..Default::default() }
     }
 
+    /// Whether the series goes by its start's own day: it names no weekday, or only the one it
+    /// starts on (`start`), or is on every day.
+    pub fn goes_by(&self, start: Date) -> bool {
+        self.by_day.is_empty() || self.by_day == [start.weekday()] || self.on_every_weekday()
+    }
+
+    /// Whether the series is on whatever weekday comes: a daily one that names none, or one that
+    /// names all seven.
+    pub fn on_every_weekday(&self) -> bool {
+        match self.freq {
+            Freq::Daily if self.by_day.is_empty() => true,
+            Freq::Daily | Freq::Weekly => self.step() == 1 && self.distinct_days() == 7,
+            Freq::Monthly | Freq::Yearly => false,
+        }
+    }
+
+    /// The day a series ends on once it starts on `to` by the rule `now` instead of on `from` by
+    /// this one: its last occurrence stays the last. `None` when it has no such end, or goes by
+    /// other weekdays now.
+    pub fn until_moved(&self, from: Date, now: &Recurrence, to: Date) -> Option<Date> {
+        let until = self.until?;
+        let moved = until.add_days(from.days_until(to));
+        let goes = self.goes_by(from) && now.goes_by(to);
+        if !goes && self.by_day != now.by_day {
+            return None;
+        }
+        if goes && matches!(self.freq, Freq::Daily | Freq::Weekly) {
+            return Some(moved);
+        }
+        // (A month can lack the day, and named weekdays are not evenly apart: the same number of
+        // occurrences.)
+        // (An end no occurrence comes after, the year 9999, moves by the days.)
+        let last = self.days(from).position(|day| day > until).and_then(|many| many.checked_sub(1));
+        Some(last.and_then(|n| now.days(to).nth(n)).unwrap_or(moved))
+    }
+
+    /// Every day a series that starts on `start` falls on, in order, whatever ends it. (A month that
+    /// lacks its day has one all the same, its last: moved to another day, a series is counted by months.)
+    pub fn days(&self, start: Date) -> impl Iterator<Item = Date> + '_ {
+        let mut previous: Option<Date> = None;
+        let rule = Recurrence { skip_short_months: false, ..self.clone() };
+        let periods = (0..MAX_STEPS).map(move |p| rule.period(start, p));
+        // (The calendar ends at year 9999: stop rather than repeat the clamped last day.)
+        let ahead = periods.take_while(move |period| {
+            let on = period.first().zip(previous).is_none_or(|(first, prev)| *first > prev);
+            previous = period.last().copied().or(previous);
+            on
+        });
+        ahead.flatten().filter(move |day| *day >= start)
+    }
+
     fn step(&self) -> i64 {
         i64::from(self.interval.clamp(1, 1000))
+    }
+
+    /// Whether the rule itself names the day the series starts on.
+    pub fn names(&self, start: Date) -> bool {
+        self.period(start, 0).contains(&start)
+    }
+
+    /// Whether a series from `start` meets months that lack its day.
+    pub fn meets_short_months(&self, start: Date) -> bool {
+        match self.freq {
+            Freq::Monthly => self.nth.unwrap_or(0) == 0 && start.day > 28,
+            Freq::Yearly => self.nth.unwrap_or(0) == 0 && (start.month, start.day) == (2, 29),
+            Freq::Daily | Freq::Weekly => false,
+        }
+    }
+
+    /// Whether a series from `start` has the same days with its weeks counted from `other`: so
+    /// when it is on every week, and when its days all lie on the same side of `other`.
+    pub fn same_weeks(&self, start: Option<Date>, other: Weekday) -> bool {
+        if self.freq != Freq::Weekly || self.step() == 1 {
+            return true;
+        }
+        let place = |day: Weekday| (i64::from(day.index()) - i64::from(self.week_start.index())).rem_euclid(7);
+        let mut after = self.by_day.iter().copied().chain(start.map(Date::weekday)).map(|day| place(day) >= place(other));
+        after.next().is_none_or(|first| after.all(|day| day == first))
+    }
+
+    /// The rule of a series from `first` once every day of it is `days` later: where it is another
+    /// day already, or still the day before.
+    pub fn moved(&self, first: Date, days: i64) -> Recurrence {
+        let later = |day: &Weekday| Weekday::from_index((i64::from(day.index()) + days).rem_euclid(7));
+        let mut by_day: Vec<Weekday> = self.by_day.iter().map(later).collect();
+        by_day.sort();
+        let until = self.until.map(|until| until.add_days(days));
+        let mut out = Recurrence { by_day, until, week_start: later(&self.week_start), ..self.clone() };
+        // (Weeks from Monday where they have the same days.)
+        if out.same_weeks(Some(first.add_days(days)), Weekday::Mon) {
+            out.week_start = Weekday::Mon;
+        }
+        out
+    }
+
+    /// Whether a server that keeps a series as Outlook does (a short month has it on its last day,
+    /// and the start is an occurrence only when the rule names it) has the same days for it, and
+    /// they are all of its days.
+    pub fn as_outlook_counts(&self, start: Date) -> bool {
+        !self.partly && !(self.skip_short_months && self.meets_short_months(start)) && !(self.start_counts && !self.names(start))
     }
 
     /// The candidate dates of period `p` (0 is the period `start` is in), in order.
@@ -553,11 +672,12 @@ impl Recurrence {
                 if self.by_day.is_empty() || self.by_day.contains(&d.weekday()) { vec![d] } else { Vec::new() }
             }
             Freq::Weekly => {
-                let week = start.start_of_week(Weekday::Mon).add_days(n.saturating_mul(7));
-                let mut days: Vec<Weekday> = if self.by_day.is_empty() { vec![start.weekday()] } else { self.by_day.clone() };
-                days.sort();
+                let week = start.start_of_week(self.week_start).add_days(n.saturating_mul(7));
+                let place = |day: &Weekday| (i64::from(day.index()) - i64::from(self.week_start.index())).rem_euclid(7);
+                let mut days: Vec<i64> = if self.by_day.is_empty() { vec![place(&start.weekday())] } else { self.by_day.iter().map(place).collect() };
+                days.sort_unstable();
                 days.dedup();
-                days.into_iter().map(|d| week.add_days(i64::from(d.index()))).collect()
+                days.into_iter().map(|day| week.add_days(day)).collect()
             }
             Freq::Monthly | Freq::Yearly => {
                 let months = if self.freq == Freq::Yearly { n.saturating_mul(12) } else { n };
@@ -571,6 +691,7 @@ impl Recurrence {
                         out.sort();
                         out
                     }
+                    _ if self.skip_short_months && start.day > first.end_of_month().day => Vec::new(),
                     // A day the month lacks (the 31st, February 29th) falls on its last day.
                     _ => vec![Date { day: start.day.min(first.end_of_month().day), ..first }],
                 }
@@ -585,6 +706,7 @@ impl Recurrence {
             Freq::Daily => None,
             Freq::Weekly => Some(self.distinct_days()),
             Freq::Monthly | Freq::Yearly => match self.nth {
+                None | Some(0) if self.skip_short_months => None,
                 None | Some(0) => Some(1),
                 // The first to fourth, and the last, weekday of a month is always there.
                 Some(nth) if (1..=4).contains(&nth) || nth < 0 => Some(self.distinct_days()),
@@ -612,28 +734,44 @@ impl Recurrence {
         let behind = match self.freq {
             Freq::Daily => start.days_until(from) / self.step(),
             Freq::Weekly => start.days_until(from) / (7 * self.step()),
-            Freq::Monthly => (i64::from(from.year - start.year) * 12 + i64::from(from.month) - i64::from(start.month)) / self.step(),
-            Freq::Yearly => i64::from(from.year - start.year) / self.step(),
+            Freq::Monthly => ((i64::from(from.year) - i64::from(start.year)) * 12 + i64::from(from.month) - i64::from(start.month)) / self.step(),
+            Freq::Yearly => (i64::from(from.year) - i64::from(start.year)) / self.step(),
         };
         let skip = (behind - 1).max(0);
-        let mut produced = 0u32;
+        // The start that the rule doesn't name comes before all its days.
+        let apart = self.start_counts && self.count != Some(0) && !self.names(start);
+        let mut produced = u32::from(apart);
         let first_period = match (self.count, self.per_period()) {
             (None, _) => skip,
             // A count: every period after the first gives the same number of days, so the
             // periods skipped are counted, not walked (the first has days before the start).
             (Some(count), Some(each)) if skip > 1 => {
                 let first = self.period(start, 0).into_iter().filter(|day| *day >= start).count() as u64;
-                let before = first.saturating_add(each.saturating_mul(skip as u64 - 1));
+                let before = first.saturating_add(each.saturating_mul(skip as u64 - 1)).saturating_add(u64::from(apart));
                 if before >= u64::from(count) {
                     return out;
                 }
                 produced = u32::try_from(before).unwrap_or(u32::MAX);
                 skip
             }
+            // (Any day, but only on some days of the week: every seven periods give as many.)
+            (Some(count), None) if self.freq == Freq::Daily => {
+                let weeks = (skip / 7).max(0);
+                let each = (0..7).map(|p| self.period(start, p).len()).sum::<usize>() as u64;
+                let before = each.saturating_mul(weeks as u64).saturating_add(u64::from(apart));
+                if before >= u64::from(count) && weeks > 0 {
+                    return out;
+                }
+                produced = u32::try_from(before).unwrap_or(u32::MAX);
+                weeks * 7
+            }
             (Some(_), _) => 0,
         };
         // Many excluded days are looked up in a set.
         let excluded: HashSet<Date> = exdates.iter().copied().collect();
+        if apart && start >= from && !excluded.contains(&start) {
+            out.push(start);
+        }
         let mut previous: Option<Date> = None;
         for p in first_period..first_period.saturating_add(MAX_STEPS) {
             let period = self.period(start, p);
@@ -767,6 +905,10 @@ pub struct Event {
     /// Days of a recurring series that don't happen.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exceptions: Vec<Date>,
+    /// It came from a calendar document as a series whose rule can't be kept: this is its first day
+    /// alone. (One that is here on some of its days has a rule that says so: [`Recurrence::partly`].)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub first_only: bool,
     /// Remind this many minutes before the start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reminder_minutes: Option<u32>,

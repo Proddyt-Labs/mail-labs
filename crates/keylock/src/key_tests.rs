@@ -9,7 +9,7 @@ use pgp::types::{Duration, KeyDetails, KeyVersion, Timestamp};
 
 use crate::key::{Shape, build};
 use crate::packets::tag;
-use crate::tests::{CREATED, key, rng, split};
+use crate::tests::{CREATED, key, rng, side_by_side, split};
 use crate::{Fingerprint, KeyRefusal, Profile, check_public_key, check_secret_key, make_key};
 
 fn public_bytes(key: &SignedSecretKey) -> Vec<u8> {
@@ -377,22 +377,30 @@ fn a_signature_that_says_anything_else_is_refused() {
         SubpacketData::KeyFlags(KeyFlags::default()),
         SubpacketData::Experimental(100, vec![0].into()),
     ];
-    let mut keys = vec![];
+    // (Each key is made on a thread of its own: two signatures apiece are most of this test.)
+    let mut shapes: Vec<(String, u64, Shape)> = vec![];
+    let mut add = |what: String, seed: u64, change: &dyn Fn(&mut Shape)| {
+        let mut shape = Shape::p1();
+        change(&mut shape);
+        shapes.push((what, seed, shape));
+    };
     for (i, extra) in extras.into_iter().enumerate() {
         let i = i as u64;
-        keys.push((format!("direct {extra:?}"), shaped(400 + i, |s| s.direct_extra = vec![extra.clone()])));
-        keys.push((format!("binding {extra:?}"), shaped(420 + i, |s| s.binding_extra = vec![extra.clone()])));
+        add(format!("direct {extra:?}"), 400 + i, &|s| s.direct_extra = vec![extra.clone()]);
+        add(format!("binding {extra:?}"), 420 + i, &|s| s.binding_extra = vec![extra.clone()]);
     }
     for typ in [SignatureType::Key, SignatureType::SubkeyBinding] {
-        keys.push((format!("undated {typ:?}"), shaped(440, |s| s.undated = Some(typ))));
+        add(format!("undated {typ:?}"), 440, &|s| s.undated = Some(typ));
     }
     for at in [1, CREATED + 1, u32::MAX] {
-        keys.push((format!("subkey made at {at}"), shaped(441, |s| s.subkey_created = Some(at))));
+        add(format!("subkey made at {at}"), 441, &|s| s.subkey_created = Some(at));
     }
-    for (what, key) in keys {
+    assert_eq!(shapes.len(), 17);
+    side_by_side(shapes, |(what, seed, shape)| {
+        let key = build(&mut rng(seed), CREATED, &shape).unwrap();
         assert_eq!(check_public_key(&public_bytes(&key), None, &mut rng(62)).unwrap_err(), KeyRefusal::SignatureContent, "{what}");
         assert_eq!(check_secret_key(&key.to_bytes().unwrap(), None, &mut rng(62)).unwrap_err(), KeyRefusal::SignatureContent, "{what}");
-    }
+    });
 }
 
 /// Nobody can change a key's bytes and keep it valid: not by repeating a signature, nor by writing

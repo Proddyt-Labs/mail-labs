@@ -22,6 +22,7 @@ fn app(separate: bool) -> (MailApp, Id) {
     a.session.dav_enabled = true;
     let id = a.execute("account.add", json!({"email": "ada@example.org", "incoming": {"host": "imap.example.org"}})).unwrap()["id"].as_u64().unwrap();
     a.execute("account.davSet", json!({"id": id, "calendarHomes": [format!("{HOME}/cal/ada/")], "separatePassword": separate})).unwrap();
+    mailcraft_engine::cmd::dav_account::answer_sending(&mut a.session, id, Some(true), Some(true)).unwrap();
     (a, id)
 }
 
@@ -110,6 +111,94 @@ fn a_job_is_started_with_the_homes_passwords_and_its_answer_is_taken_in_once() {
     assert!(a.dav_passwords.is_empty());
 }
 
+/// What a server didn't take is said event by event, with where the owner's version is, and stays among
+/// the Send/Receive problems: a later word in the status bar, or a run of the mail without trouble,
+/// takes none of it away.
+#[test]
+fn what_a_server_did_not_take_is_said_and_stays_said() {
+    let (mut a, id) = app(false);
+    a.session.switch_dav(None);
+    // (Documents are kept beside a mailbox's file: an event is changed in its own.)
+    let dir = std::env::temp_dir().join(format!("mailcraft-dav-said-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    a.session.path = Some(dir.join("box.mailcraft"));
+    a.passwords.insert(id, "mail".into());
+    let collection = format!("{HOME}/cal/ada/work/");
+    let refused = Arc::new(Mutex::new(false));
+    let refuse = refused.clone();
+    a.services.dav = Some(Box::new(move |job: DavJob| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let event = |title: &str, day: u32| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{title}\r\nDTSTART:202612{day:02}T100000Z\r\nDTEND:202612{day:02}T110000Z\r\nSUMMARY:{title}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let one = |title: &str, day: u32| DavChange {
+            href: format!("{collection}{title}.ics"),
+            etag: "\"1\"".into(),
+            raw: Some(event(title, day)),
+            gone: false,
+        };
+        let first = !*refuse.lock().unwrap();
+        let updated = job
+            .ask
+            .updates
+            .iter()
+            .map(|u| mailcraft_model::DavUpdated { href: u.href.clone(), outcome: mailcraft_model::DavPutOver::Refused })
+            .collect();
+        let deleted = job
+            .ask
+            .deletes
+            .iter()
+            .map(|d| mailcraft_model::DavDeleted { href: d.href.clone(), outcome: mailcraft_model::DavGone::Refused })
+            .collect();
+        let download = DavDownload {
+            account: job.ask.account,
+            email: job.ask.email.clone(),
+            server: job.ask.server.clone(),
+            generation: job.ask.generation,
+            listing: first.then(|| DavListing {
+                calendars: vec![DavCalendar { href: collection.clone(), name: "Work".into(), ..Default::default() }],
+                complete: true,
+                capped: false,
+            }),
+            collections: vec![DavRead {
+                href: collection.clone(),
+                state: DavReadState::Read,
+                complete: true,
+                changes: if first { vec![one("Planning", 1), one("Review", 2)] } else { Vec::new() },
+                ..Default::default()
+            }],
+            updated,
+            deleted,
+            ..Default::default()
+        };
+        send.send(DavDone { download }).unwrap();
+        receive
+    }));
+    a.dav_tick();
+    a.dav_tick();
+    let named = |a: &MailApp, title: &str| a.session.mailbox.events.values().find(|e| e.title == title).map(|e| e.id).unwrap();
+    let (planning, review) = (named(&a, "Planning"), named(&a, "Review"));
+    a.execute("calendar.edit", json!({"id": planning, "title": "Planning, mine"})).unwrap();
+    a.execute("calendar.delete", json!({"id": review})).unwrap();
+    *refused.lock().unwrap() = true;
+    for _ in 0..4 {
+        a.dav.next = 0.0;
+        a.dav.trouble.clear();
+        a.dav_tick();
+    }
+    a.status_msg = None;
+    a.note_sync_problems(id, &[], true);
+    let lines = a.sync_problem_lines().join("\n");
+    assert!(lines.contains("kept its own \"Planning\"") && lines.contains("on this computer"), "{lines}");
+    assert!(lines.contains("kept \"Review\"") && lines.contains("shown again"), "{lines}");
+    assert!(a.session.mailbox.events.values().any(|e| e.title == "Planning, mine" && e.origin.id.is_empty()));
+    a.forget_dav_said();
+    assert!(!a.has_sync_problems());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// While the mail server turns the mail password away, no calendar or contacts job shows it either
 /// (#2804); a password of these servers' own goes on.
 #[test]
@@ -146,7 +235,7 @@ fn a_job_with_the_mail_password_waits_while_the_mail_server_turns_it_away() {
 #[test]
 fn an_untouched_install_asks_no_server_for_anything() {
     let mut session = Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0);
-    session.switch_dav(None);
+    session.switch_dav(Some("read"));
     assert!(session.dav_enabled);
     let store = Arc::new(crate::dav_secret_read_tests::Store::default());
     let read = || store.asked.load(std::sync::atomic::Ordering::SeqCst);

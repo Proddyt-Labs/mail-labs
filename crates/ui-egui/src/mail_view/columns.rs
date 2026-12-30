@@ -149,7 +149,7 @@ fn sort_mark_x(cell: Rect, written: f32) -> Option<f32> {
 }
 
 /// Metadata only: no body or attachment is loaded to paint a column, but for the seal, whose check
-/// reads the bytes a signed message came as, one row a frame ([`crate::reading::signature_seal`]).
+/// reads the bytes a signed message came as, one row a frame, a large one's on a thread ([`crate::reading::signature_seal`]).
 /// `background` is what the row's layers make under its text ([`crate::theme::RowLayers::under`]).
 pub(super) fn paint(
     app: &mut MailApp,
@@ -197,7 +197,7 @@ pub(super) fn paint(
                 subject_at = own.then(|| start..start.saturating_add(subject.len()));
                 text
             }
-            Column::Date => crate::dates::mail_label(&app.session, m.account, mailcraft_engine::list::when(m)),
+            Column::Date => crate::dates::list_date(&app.session, m.account, mailcraft_engine::list::when(m)),
             // As the row says it (#273): the server's size for what isn't here, nothing when not known.
             Column::Size => m.list_size().map(|bytes| mailcraft_model::size_label_in(crate::i18n::current(), bytes.max(1024))).unwrap_or_default(),
             // Each category's colour, then the names.
@@ -246,7 +246,7 @@ pub(super) fn paint(
         // mailbox's.
         if column == Column::From
             && !server
-            && let Some(seal) = crate::reading::signature_seal(app, m)
+            && let Some(seal) = crate::reading::signature_seal(app, ui.ctx(), m)
         {
             let at = Rect::from_center_size(pos2(left + 6.0, cell.center().y), vec2(12.0, 12.0));
             icons::paint(&p, at, seal, t.icon, t.accent);

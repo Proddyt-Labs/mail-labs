@@ -219,7 +219,7 @@ fn nothing_is_read_where_the_owner_said_no_or_would_be_asked() {
             app.passwords.remove(&account);
         }),
         ("a password turned down", |app, account| {
-            app.ews_password_refused(account);
+            app.ews_password_refused(account, None);
         }),
         ("a certificate question waiting", |app, account| {
             app.ews_certificate.insert(account, "ab".repeat(32));

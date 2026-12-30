@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What an agent is told of a message's SPF, DKIM and DMARC checks (#1472): only from the
-//! topmost `Authentication-Results`, only when the account's own server wrote it, and only as short
+//! `Authentication-Results` the account's own server wrote (#3252), and only as short
 //! plain words. Invented hosts and addresses.
 
 use crate::auth_results::{Summary, summary};
@@ -61,15 +61,24 @@ fn folded_lines_comments_and_case_do_not_matter() {
 }
 
 #[test]
-fn only_the_topmost_header_is_read_and_a_forged_lower_one_is_ignored() {
+fn only_the_servers_own_headers_are_read_and_a_forged_lower_one_is_ignored() {
     let ours = "mx.example.org; spf=fail; dkim=none; dmarc=fail";
     let forged = "mx.example.org; spf=pass; dkim=pass header.d=sender.example; dmarc=pass";
-    assert_eq!(of(&[ours, forged]), Some(words("fail", "none", "fail")));
+    // (What a sender wrote came with the message: it lies below the hop at which the server took it in.)
+    let with_forged = |own: &str| {
+        let mut m = message(&[own]);
+        m.headers.push(("Authentication-Results".into(), forged.into()));
+        summary(Some(&imap()), &m)
+    };
+    assert_eq!(with_forged(ours), Some(words("fail", "none", "fail")));
     // A forged one on top, in another server's name, is not the account's server's.
     let other = "mx.evil.example; spf=pass; dkim=pass header.d=sender.example; dmarc=pass";
     assert_eq!(of(&[other, ours]), None);
-    // The topmost saying nothing of the three is not made up from one below.
-    assert_eq!(of(&["mx.example.org; auth=pass", forged]), None);
+    // The server's saying nothing of the three is not made up from one below.
+    assert_eq!(with_forged("mx.example.org; auth=pass"), None);
+    // Two the server wrote above its hop are both its word (#3252), the topmost first.
+    let second = "mx.example.org; spf=pass; dmarc=fail";
+    assert_eq!(of(&["mx.example.org; spf=softfail; dkim=none", second]), Some(words("softfail", "none", "fail")));
 }
 
 #[test]

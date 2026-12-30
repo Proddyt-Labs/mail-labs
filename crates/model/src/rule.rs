@@ -122,13 +122,15 @@ pub struct Matching<'a> {
     /// The zone whose clock the days of [`Condition::ReceivedBetween`] are by.
     pub zone: Zone,
     /// What the reading pane shows of the body, worked out once for every rule that reads it
-    /// ([`Mailbox::rules_text`](crate::Mailbox::rules_text)); `None`: worked out when read.
+    /// ([`Mailbox::rules_read`](crate::Mailbox::rules_read)); `None`: worked out when read.
     pub shown: Option<&'a str>,
+    /// Whether the message has attachments, worked out so too; `None`: when read.
+    pub files: Option<bool>,
 }
 
 impl Default for Matching<'_> {
     fn default() -> Self {
-        Matching { addresses_only: false, me: "", zone: Zone::fixed(0).unwrap_or_else(Zone::system), shown: None }
+        Matching { addresses_only: false, me: "", zone: Zone::fixed(0).unwrap_or_else(Zone::system), shown: None, files: None }
     }
 }
 
@@ -197,7 +199,9 @@ impl RuleParts {
                 Condition::MeetingRequest => parts.calendars = true,
                 // A picture the body shows is no attachment, and is one by its bytes: read unless
                 // another file is listed whatever they are ([`Message::listed_attachments`]).
-                Condition::HasAttachment => parts.pictures |= m.attachments.iter().all(|a| a.inline && parts.may_show(a)),
+                Condition::HasAttachment => {
+                    parts.pictures |= m.attachments.iter().all(|a| a.inline && parts.shows(a));
+                }
                 Condition::FromContains(_)
                 | Condition::ToContains(_)
                 | Condition::SubjectContains(_)
@@ -243,8 +247,14 @@ impl RuleParts {
         self.pictures && self.may_show(a) && (a.inline || crate::shown::declares_picture(a))
     }
 
-    /// Whether the body may show `a` in place, if it is a picture.
+    /// Whether the body may show `a` in place, if it is a picture: what its words turn on.
     fn may_show(&self, a: &Attachment) -> bool {
+        !a.content_id.is_empty() && self.shown.as_ref().is_none_or(|ids| ids.may_show(&a.content_id))
+    }
+
+    /// Whether `a`, if it is a picture, is left out of the attachment list. (One only a look not
+    /// read may draw is listed, whatever its bytes: [`crate::shown::ShownIds::shows`].)
+    fn shows(&self, a: &Attachment) -> bool {
         !a.content_id.is_empty() && self.shown.as_ref().is_none_or(|ids| ids.shows(&a.content_id))
     }
 }
@@ -322,7 +332,7 @@ impl Condition {
             Condition::ToContains(w) => any(w, &|t| to.iter().chain(cc).any(|a| person(a, t))),
             Condition::SubjectContains(w) => any(w, &|t| contains_ci(subject, t)),
             Condition::BodyContains(w) => any_in(w, &[&own_text(m, how), hidden_text]),
-            Condition::HasAttachment => m.has_attachments(),
+            Condition::HasAttachment => how.files.unwrap_or_else(|| m.has_attachments()),
             Condition::Importance(i) => m.importance == *i,
             Condition::From(people) => people.iter().any(|p| is(from, p)),
             Condition::SentTo(people) => people.iter().any(|p| to.iter().chain(cc).any(|a| is(a, p))),
@@ -429,6 +439,12 @@ impl Condition {
     /// costs as much as the sender makes it.
     pub fn reads_text(&self) -> bool {
         matches!(self, Condition::BodyContains(_) | Condition::SubjectOrBodyContains(_))
+    }
+
+    /// Whether it reads which files the message lists ([`Message::has_attachments`]), which may
+    /// take laying out its HTML.
+    pub fn reads_files(&self) -> bool {
+        matches!(self, Condition::HasAttachment)
     }
 
     /// Whether it reads the address of the account whose mail it is ([`Matching::me`]).

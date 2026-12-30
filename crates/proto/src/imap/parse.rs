@@ -195,6 +195,17 @@ pub(crate) enum Status {
 }
 
 impl Status {
+    /// The status word, for a log: ours, never the server's.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Status::Ok => "OK",
+            Status::No => "NO",
+            Status::Bad => "BAD",
+            Status::Bye => "BYE",
+            Status::Preauth => "PREAUTH",
+        }
+    }
+
     pub(crate) fn parse(word: &str) -> Option<Status> {
         match word.to_ascii_uppercase().as_str() {
             "OK" => Some(Status::Ok),

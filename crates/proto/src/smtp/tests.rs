@@ -137,7 +137,7 @@ fn sign_in_needs_a_method_and_sendable_text() {
     let mut smtp = Smtp::resume(&mut s);
     smtp.hello("localhost").unwrap();
     assert!(matches!(smtp.auth("ada", "hunter2"), Err(ProtoError::SignInBusy(_))));
-    assert!(matches!(smtp.auth("ada", "hun\0ter2"), Err(ProtoError::Auth(_))));
+    assert!(matches!(smtp.auth("ada", "hun\0ter2"), Err(ProtoError::Unsent(_))));
     // Neither attempt put anything on the wire.
     assert_eq!(s.sent(), "EHLO localhost\r\n");
 }
@@ -247,7 +247,7 @@ fn a_token_needs_a_server_that_takes_one_and_sendable_text() {
     let mut s = Script::new("250-x\r\n250 AUTH PLAIN LOGIN\r\n");
     let mut smtp = Smtp::resume(&mut s);
     smtp.hello("localhost").unwrap();
-    assert_eq!(smtp.auth_xoauth2("ada", "tok.en-123"), Err(ProtoError::Auth(said!("the server offers no way to sign in with an access token"))));
+    assert_eq!(smtp.auth_xoauth2("ada", "tok.en-123"), Err(ProtoError::Unsent(said!("the server offers no way to sign in with an access token"))));
     assert_eq!(s.sent(), "EHLO localhost\r\n");
 
     let mut s = Script::new("250-x\r\n250 AUTH XOAUTH2\r\n235 ok\r\n");
@@ -256,7 +256,7 @@ fn a_token_needs_a_server_that_takes_one_and_sendable_text() {
     for (user, token) in
         [("ada", ""), ("ada", "tok\r\nQUIT"), ("ada", "tok\x01"), ("ada\x01auth=Bearer x", "tok"), ("a\0da", "tok"), ("ada\n", "tok")]
     {
-        assert!(matches!(smtp.auth_xoauth2(user, token), Err(ProtoError::Auth(_))), "{user:?} {token:?}");
+        assert!(matches!(smtp.auth_xoauth2(user, token), Err(ProtoError::Unsent(_))), "{user:?} {token:?}");
     }
     assert_eq!(s.sent(), "EHLO localhost\r\n");
 }

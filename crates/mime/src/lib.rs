@@ -38,6 +38,8 @@ mod hidden_text_tests;
 #[cfg(test)]
 mod iso_2022_jp_tests;
 #[cfg(test)]
+mod mbox_tests;
+#[cfg(test)]
 mod private_headers_tests;
 #[cfg(test)]
 mod protected_tests;
@@ -131,11 +133,18 @@ pub fn carries_place(header: &[u8], marker: &str) -> bool {
 pub fn carries_field(header: &[u8], name: &str, value: &str) -> bool {
     !value.is_empty() && header::split(header, true).0.0.iter().any(|f| f.name.eq_ignore_ascii_case(name) && f.value.trim() == value)
 }
+
+/// The value of the first field `name` (any case) in the header block `header`, as it is written
+/// there, spaces around it aside. `None` when it has none, or an empty one.
+pub fn field_value(header: &[u8], name: &str) -> Option<String> {
+    let fields = header::split(header, true).0.0;
+    fields.iter().find(|f| f.name.eq_ignore_ascii_case(name)).map(|f| f.value.trim().to_string()).filter(|value| !value.is_empty())
+}
 pub use encrypting::{NOT_ENCRYPTED, entity_to_encrypt, is_encrypted, multipart_encrypted, smime_enveloped};
-pub use mbox::{MboxMessages, count_mbox, mbox_messages, parse_mbox, write_mbox};
-pub use media::media_type_for;
+pub use mbox::{MboxItem, MboxMessages, MboxReader, count_mbox, mbox_messages, parse_mbox, write_mbox};
+pub use media::{is_message_type, media_type_for};
 pub use message::{Address, Attachment, Body, FlagStatus, Importance, Message, Timestamp};
-pub use parse::{MAX_CATEGORIES, MAX_READ_HEADER, MAX_RECIPIENTS, parse};
+pub use parse::{MAX_CATEGORIES, MAX_READ_HEADER, MAX_RECIPIENTS, message_file_name, parse};
 pub use protected::{MAX_ARMOUR_SCAN, MAX_ORIGINAL, Protection, crlf, has_binary, is_protected, parse_fetched, protection};
 pub use signed::{Sender, SignedKind, SignedParts, SignedText, sender, signed_parts, signed_text};
 pub use signing::{LayoutError, NOT_SIGNED, SignatureKind, multipart_signed, signed_kind};

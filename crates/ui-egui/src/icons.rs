@@ -47,6 +47,10 @@ impl<'a> Pen<'a> {
         let o = pos2((corner.x * ppp).round(), (corner.y * ppp).round());
         Some(Pen { p, ppp, o, k, w: k.round().max(1.0), c, a })
     }
+    /// The same pen with a stroke twice as thick, for a mark that has to stand out.
+    fn heavy(&self) -> Self {
+        Pen { p: self.p, ppp: self.ppp, o: self.o, k: self.k, w: (2.0 * self.k).ceil().max(2.0), c: self.c, a: self.a }
+    }
     /// One grid unit in points.
     fn s(&self) -> f32 {
         self.k / self.ppp
@@ -457,6 +461,16 @@ impl Pen<'_> {
     }
 }
 
+/// The drawing on a message row's flag button: what the message has, so that one that isn't flagged
+/// never looks as if it were.
+pub(crate) fn row_flag(flag: mailcraft_model::FlagStatus) -> &'static str {
+    match flag {
+        mailcraft_model::FlagStatus::Flagged => "flag",
+        mailcraft_model::FlagStatus::Complete => "complete",
+        mailcraft_model::FlagStatus::None => "flagOff",
+    }
+}
+
 /// Paint icon `name` into `r`, drawn on a 20-unit grid in one stroke.
 ///
 /// `c` is the ink. `accent` marks the one part that is the action or the state that changed (a
@@ -584,7 +598,10 @@ pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, accent: Color32) {
             pen.fill_shape((8.0, 7.0), &[(4.5, 3.5), (16.0, 3.5), (12.5, 7.5), (16.0, 11.5), (4.5, 11.5)], red);
             pen.line(&[(4.5, 2.5), (4.5, 17.5)]);
         }
-        "clearFlag" => {
+        // (On a button for a message that isn't flagged, too: an outline in the ink alone, so that
+        // the red and the filled shape both say one is. Not fainter, or it is lost on the shade of
+        // a button under the pointer.)
+        "flagOff" | "clearFlag" => {
             pen.closed(&[(4.5, 3.5), (16.0, 3.5), (12.5, 7.5), (16.0, 11.5), (4.5, 11.5)], c);
             pen.line(&[(4.5, 2.5), (4.5, 17.5)]);
         }
@@ -697,7 +714,7 @@ pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, accent: Color32) {
         // A Digital signature (#30): a seal, a ring on two ribbon tails, with what its check
         // found inside: a tick (verified), a question (signer not verified), a cross (changed
         // after signing) or a bar (can't be checked).
-        "sealVerified" | "sealNotVerified" | "sealChanged" | "sealUnchecked" => {
+        "sealVerified" | "sealNotVerified" | "sealChanged" | "sealUnchecked" | "sealChecking" => {
             let (ring, mark) = match name {
                 "sealVerified" => (c, green),
                 "sealNotVerified" => (c, yellow),
@@ -720,6 +737,8 @@ pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, accent: Color32) {
                     pen.line_c(&[(7.75, 5.75), (12.25, 10.25)], mark);
                     pen.line_c(&[(12.25, 5.75), (7.75, 10.25)], mark);
                 }
+                // (No mark: nothing is known yet.)
+                "sealChecking" => {}
                 _ => pen.line_c(&[(7.5, 8.0), (12.5, 8.0)], mark),
             }
         }
@@ -765,6 +784,12 @@ pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, accent: Color32) {
             let k = if name == "decline" { red } else { c };
             pen.line_c(&[(5.0, 5.0), (15.0, 15.0)], k);
             pen.line_c(&[(15.0, 5.0), (5.0, 15.0)], k);
+        }
+        // The standby sign for Exit (#3375): a ring open at the top, with the line through the
+        // opening. Drawn here, not taken from any mail program.
+        "exit" | "quit" => {
+            pen.arc(10.0, 10.5, 7.0, 312.0, 588.0, c);
+            pen.line(&[(10.0, 2.5), (10.0, 10.5)]);
         }
         "tentative" => pen.question(10.0, 10.0, 1.2, c),
         // Modules and navigation
@@ -989,6 +1014,15 @@ pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, accent: Color32) {
             pen.frect(3.5, 6.5, 16.5, 10.0, a);
             pen.frect(3.5, 13.5, 16.5, 16.5, a);
         }
+        // Compact Rows (#2313): a row with its time at the end of the sender's line, and the two
+        // lines under it as wide as the row.
+        "compactRows" => {
+            pen.rect(2.5, 2.5, 17.5, 17.5, c);
+            pen.line(&[(5.0, 6.5), (10.0, 6.5)]);
+            pen.line_c(&[(12.0, 6.5), (15.0, 6.5)], a);
+            pen.line(&[(5.0, 10.0), (15.0, 10.0)]);
+            pen.line(&[(5.0, 13.5), (15.0, 13.5)]);
+        }
         // Highlight Unread Messages (#2817): a list of three rows, the middle one with a bar down
         // its left edge.
         "highlightUnread" => {
@@ -1047,6 +1081,12 @@ pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, accent: Color32) {
             pen.line(&[(10.0, 16.0), (10.0, 4.5)]);
             pen.line(&[(5.5, 9.0), (10.0, 4.5), (14.5, 9.0)]);
         }
+        // A handle to drag a row by (#3041): two short lines.
+        "grip" => {
+            let pen = pen.heavy();
+            pen.line(&[(5.5, 7.5), (14.5, 7.5)]);
+            pen.line(&[(5.5, 12.5), (14.5, 12.5)]);
+        }
         "moveDown" => {
             pen.line(&[(10.0, 4.0), (10.0, 15.5)]);
             pen.line(&[(5.5, 11.0), (10.0, 15.5), (14.5, 11.0)]);
@@ -1057,6 +1097,8 @@ pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, accent: Color32) {
             pen.line(&[(12.5, 8.0), (12.5, 12.5), (8.0, 12.5)]);
         }
         "plus" | "add" => pen.plus(10.0, 10.0, 6.0, c),
+        // The contact form's plus, which adds a row (#3041).
+        "plusBold" => pen.heavy().plus(10.0, 10.0, 6.0, c),
         "minus" => pen.line(&[(4.0, 10.0), (16.0, 10.0)]),
         // Settings: three sliders, each set somewhere else.
         "options" | "settings" => {
@@ -1383,6 +1425,7 @@ pub const NAMES: &[&str] = &[
     "cut",
     "flag",
     "toggleFlag",
+    "flagOff",
     "followUp",
     "clearFlag",
     "complete",
@@ -1427,6 +1470,8 @@ pub const NAMES: &[&str] = &[
     "close",
     "decline",
     "cancel",
+    "exit",
+    "quit",
     "tentative",
     "calendar",
     "appointment",
@@ -1466,6 +1511,7 @@ pub const NAMES: &[&str] = &[
     "sealNotVerified",
     "sealChanged",
     "sealUnchecked",
+    "sealChecking",
     "digitalSign",
     "recurrence",
     "repeat",
@@ -1493,6 +1539,7 @@ pub const NAMES: &[&str] = &[
     "density",
     "shadeRows",
     "highlightUnread",
+    "compactRows",
     "zoom",
     "recentSearches",
     "reset",
@@ -1502,10 +1549,12 @@ pub const NAMES: &[&str] = &[
     "dropdown",
     "expanded",
     "collapsed",
+    "grip",
     "moveUp",
     "moveDown",
     "launcher",
     "plus",
+    "plusBold",
     "add",
     "minus",
     "options",

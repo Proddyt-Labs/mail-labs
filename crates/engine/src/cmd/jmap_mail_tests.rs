@@ -5,7 +5,7 @@
 //! `apps/mailcraft-cli/tests/jmap_mail.rs`.)
 
 use mailcraft_model::sync::{FolderListing, GraphFetched, GraphFolder, GraphMessage, JmapKnown, MessagePage, ServerMessage};
-use mailcraft_model::{Address, FlagStatus, Importance, Message};
+use mailcraft_model::{Address, FlagStatus, Importance, Message, SenderAddress};
 use serde_json::json;
 
 use super::*;
@@ -889,4 +889,76 @@ fn run_rules_now_doesnt_copy_jmap_mail_not_downloaded_yet() {
         s.mailbox.messages_in(folder).filter(|m| m.server.is_none()).map(|m| (m.unfetched, m.body.text.contains("All of it."))).collect::<Vec<_>>()
     };
     assert_eq!((copies(projects), copies(elsewhere)), (vec![(false, true)], vec![(false, true)]), "only the downloaded one is copied");
+}
+
+#[test]
+fn the_identities_a_run_brings_are_the_accounts_from_list_and_a_signature_chosen_for_one_stays() {
+    let (mut s, account) = session();
+    assert!(jmap_mail_request(&s, account, false).unwrap().identities, "a run of every mailbox asks for them");
+    assert!(!jmap_mail_request(&s, account, true).unwrap().identities, "a light run does not");
+    let address = |email: &str, name: &str| SenderAddress { email: email.into(), display_name: name.into(), ..Default::default() };
+    let listed = vec![address(ME, "Ada"), address("ada@work.example", "Ada at work"), address("*@example.org", ""), address("no address", "")];
+    apply_jmap_mail(&mut s, JmapMailResult { identities: Some(listed.clone()), ..piece(account) }).unwrap();
+    let senders = |s: &Session| s.mailbox.account(account).unwrap().sender_addresses().map(|x| x.email.clone()).collect::<Vec<_>>();
+    // Its own address is the account's already; one for a whole domain and one that is none are no From.
+    assert_eq!(senders(&s), ["ada@work.example"]);
+    assert_eq!(s.mailbox.account(account).unwrap().from_address("ada@work.example"), Address::new("Ada at work", "ada@work.example"));
+
+    // A signature chosen for one stays with it; one the server no longer lists goes.
+    s.mailbox.account_mut(account).unwrap().sender_addresses[0].signature = "Work".into();
+    let more = vec![address("ada@work.example", "Ada at work"), address("ada@home.example", "")];
+    apply_jmap_mail(&mut s, JmapMailResult { identities: Some(more), ..piece(account) }).unwrap();
+    assert_eq!(senders(&s), ["ada@work.example", "ada@home.example"]);
+    assert_eq!(s.mailbox.account(account).unwrap().sender_addresses[0].signature, "Work");
+    apply_jmap_mail(&mut s, JmapMailResult { identities: Some(vec![address("ada@home.example", "")]), ..piece(account) }).unwrap();
+    assert_eq!(senders(&s), ["ada@home.example"]);
+
+    // A piece without the list leaves it as it is; they are not typed in here.
+    apply_jmap_mail(&mut s, JmapMailResult { whole: true, partial: false, ..piece(account) }).unwrap();
+    assert_eq!(senders(&s), ["ada@home.example"]);
+    let typed = s.run("account.setSenderAddresses", &json!({"id": account, "addresses": [{"email": "eve@example.net"}]}));
+    assert!(typed.is_err());
+}
+
+#[test]
+fn the_state_the_identities_were_read_at_is_kept_and_asked_from_next_time() {
+    let (mut s, account) = session();
+    let since = |s: &Session, light: bool| jmap_mail_request(s, account, light).unwrap().identities_since;
+    assert_eq!(since(&s, false), None, "no state yet: the whole list is read");
+    let listed = vec![SenderAddress { email: "ada@work.example".into(), ..Default::default() }];
+    let with =
+        |state: Option<&str>| JmapMailResult { identities: Some(listed.clone()), identities_state: state.map(str::to_string), ..piece(account) };
+    apply_jmap_mail(&mut s, with(Some("i1"))).unwrap();
+    assert_eq!(since(&s, false).as_deref(), Some("i1"));
+    assert_eq!(since(&s, true), None, "a light run asks nothing of them");
+    // A run that brought no list (nothing changed, or it could not be read) keeps the state.
+    apply_jmap_mail(&mut s, JmapMailResult { whole: true, partial: false, ..piece(account) }).unwrap();
+    assert_eq!(since(&s, false).as_deref(), Some("i1"));
+    // A new state alone is a change to keep, though the list is the same.
+    apply_jmap_mail(&mut s, with(Some("i2"))).unwrap();
+    assert_eq!(s.mailbox.account(account).unwrap().sender_state, "i2");
+    // A list that came without one: the next run reads the whole list again.
+    apply_jmap_mail(&mut s, with(None)).unwrap();
+    assert_eq!(since(&s, false), None);
+
+    // The parameters count as hostile: a state that is none by the server's rule is not kept.
+    for bad in ["s".repeat(257), "with space".into(), "line\nbreak".into(), "\u{e9}t\u{e9}".into()] {
+        apply_jmap_mail(&mut s, with(Some("i5"))).unwrap();
+        apply_jmap_mail(&mut s, with(Some(&bad))).unwrap();
+        assert_eq!(since(&s, false), None, "{bad:?}");
+        assert_eq!(s.mailbox.account(account).unwrap().sender_state, "", "{bad:?}");
+    }
+    apply_jmap_mail(&mut s, with(Some(&"s".repeat(256)))).unwrap();
+    assert_eq!(since(&s, false).map(|state| state.len()), Some(256));
+
+    // An edit that keeps the address and the session keeps the state; another address or session
+    // drops it, and the whole list is read again.
+    apply_jmap_mail(&mut s, with(Some("i3"))).unwrap();
+    s.run("account.edit", &json!({"id": account, "name": "Ada"})).unwrap();
+    assert_eq!(since(&s, false).as_deref(), Some("i3"));
+    s.run("account.edit", &json!({"id": account, "jmap": {"session": "https://other.example/.well-known/jmap", "bearer": true}})).unwrap();
+    assert_eq!(since(&s, false), None, "another session");
+    apply_jmap_mail(&mut s, with(Some("i4"))).unwrap();
+    s.run("account.edit", &json!({"id": account, "email": "ada@work.example"})).unwrap();
+    assert_eq!(since(&s, false), None, "another address");
 }

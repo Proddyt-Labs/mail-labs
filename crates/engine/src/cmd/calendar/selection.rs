@@ -888,7 +888,11 @@ pub(super) fn delete_selected(s: &mut Session, v: &Value) -> CmdResult {
             Some(day) => {
                 s.mailbox.event_mut(before.id)?.exceptions.push(day);
                 // Its server is to have that day gone too; a series not there yet arrives without it.
-                if super::kept_by(s, before).is_some() && !before.origin.id.is_empty() {
+                // (A calendar server's series skips it: the series is changed there, as it was
+                // before the batch, so each of its days goes up in the one change.)
+                if super::kept_by(s, before).is_some() && remote::dav_addable(&s.mailbox, before.calendar) {
+                    super::changed(s, before)?;
+                } else if super::kept_by(s, before).is_some() && !before.origin.id.is_empty() {
                     let response = if answering { Response::Declined } else { Response::None };
                     remote::note_occurrence_gone(s, before, day, response, send, &note)?;
                 }

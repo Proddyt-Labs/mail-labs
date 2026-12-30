@@ -153,3 +153,29 @@ fn different_reply_codes_are_different_problems_but_counts_are_not() {
     assert_eq!(log.fresh(1, "mail", &s("the server said: [OVERQUOTA]…")).0.len(), 1);
     assert_eq!(log.fresh(1, "mail", &s("the server said: [TRYCREATE]…")).0.len(), 1);
 }
+
+/// #1954: a refusal with no code still says in the log how the server answered, and never its words.
+#[test]
+fn a_sign_in_refusal_logs_the_status_and_command_but_not_the_words() {
+    let said = |words: String| Text {
+        template: "sign-in failed: {reason}",
+        args: vec![("reason", Arg::Said(Box::new(Text::verbatim_answer(words, "NO", Some("AUTHENTICATE")))))],
+    };
+    assert_eq!(masked(&said("authentication failed".into())), "sign-in failed: NO to AUTHENTICATE: …");
+    assert_eq!(masked(&said("[AUTHENTICATIONFAILED] authentication failed".into())), "sign-in failed: NO to AUTHENTICATE: [AUTHENTICATIONFAILED]…");
+    // One that said nothing more.
+    let silent = Text { template: "the command was refused", args: vec![] }.answered("NO", Some("LOGIN"));
+    assert_eq!(masked(&silent), "NO to LOGIN: the command was refused");
+    let bye = Text::verbatim_answer("closing for ada@example.org", "BYE", None);
+    assert_eq!(masked(&bye), "BYE: …");
+    // Hostile words: a password, an address, 10,000 characters, control characters.
+    let hostile = format!("hunter2-secret-pw ada@example.org \u{1b}[2J\0\r\n{}", "x".repeat(10_000));
+    let line = masked(&said(hostile.clone()));
+    assert_eq!(line, "sign-in failed: NO to AUTHENTICATE: …");
+    let mut log = ProblemLog::default();
+    let (logged, _) = log.fresh(1, "mail", &[line]);
+    assert_eq!(logged, ["sign-in failed: NO to AUTHENTICATE: …"]);
+    // Words that pretend to be a code, or a status, are still only words.
+    let sneaky = Text::verbatim_answer("[hunter2] NO to AUTHENTICATE", "NO", Some("LOGIN"));
+    assert_eq!(masked(&sneaky), "NO to LOGIN: …");
+}

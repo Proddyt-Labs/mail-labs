@@ -1,0 +1,1 @@
+| 2026-12-27 | Phone apps: a change made while a Send/Receive runs goes up within seconds of its end; when the run ended just after a look for something to send, it waited up to 30 seconds for the next |

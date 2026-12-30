@@ -1099,8 +1099,8 @@ fn no_password_is_asked_for_and_none_is_sent() {
 }
 
 #[test]
-fn a_challenge_that_isnt_basic_gets_no_password() {
-    let x = challenge("Digest realm=\"x\", nonce=\"y\"");
+fn a_challenge_that_is_neither_basic_nor_digest_gets_no_password() {
+    let x = challenge("Negotiate");
     let held = Held::new(Some(PASSWORD));
     let out = run(&collection_ask(), &held.lookup(), &x, NOW, &Limits::default());
     assert_eq!(out.problem, DavProblem::UnsupportedSignIn);
@@ -1853,7 +1853,7 @@ fn a_deleted_event_goes_only_while_the_server_has_it_as_it_was_read() {
     let outcome = |name: &str| out.deleted.iter().find(|d| d.href.ends_with(name)).map(|d| d.outcome);
     assert_eq!(outcome("a.ics"), Some(mailcraft_model::DavGone::Deleted));
     assert_eq!(outcome("b.ics"), Some(mailcraft_model::DavGone::Changed));
-    assert_eq!(outcome("c.ics"), Some(mailcraft_model::DavGone::Deleted));
+    assert_eq!(outcome("c.ics"), Some(mailcraft_model::DavGone::Missing));
     assert!(s.body_of("work", "a.ics").is_none());
     assert!(s.body_of("work", "b.ics").is_some(), "what changed there stays");
 }
@@ -2471,5 +2471,75 @@ fn a_value_the_vcard_reader_reads_in_another_set_keeps_what_is_not_utf8() {
     ] {
         let came = String::from_utf8_lossy(bytes).into_owned();
         assert_eq!(kept_card(bytes), [came.clone(), came]);
+    }
+}
+
+/// Baïkal signs in with Digest alone (#3373).
+#[test]
+fn a_calendar_on_a_server_with_digest_alone_is_read() {
+    for uses in [100, 2, 1] {
+        let s = server();
+        s.put_directly("work", "a.ics", &event("a", "20261201T100000Z")).unwrap();
+        s.set_quirks(Quirks { digest: Some(uses), ..Quirks::default() });
+        let out = read(&s, &ask(&s, true, Vec::new()));
+        assert_eq!(out.problem, DavProblem::None, "{uses}");
+        assert!(out.collections.iter().any(|c| c.complete && !c.changes.is_empty()), "{uses}");
+        assert_eq!(out.signed_in, [ORIGIN]);
+        // And again, with a client nonce of its own.
+        assert_eq!(read(&s, &ask(&s, true, Vec::new())).problem, DavProblem::None, "{uses}");
+    }
+}
+
+#[test]
+fn a_digest_password_that_is_refused_is_sent_once_and_a_nonce_replaced_once() {
+    const FIRST: &str = "Digest realm=\"x\", qop=\"auth\", nonce=\"a\"";
+    let held = Held::new(Some("wrong"));
+    let x = challenge(FIRST);
+    let out = run(&collection_ask(), &held.lookup(), &x, NOW, &Limits::default());
+    assert_eq!((out.problem, x.seen.borrow().len()), (DavProblem::WrongPassword, 2));
+    assert_eq!(out.refused, [ORIGIN]);
+    // One that finds every nonce too old has nothing against the password.
+    // (Nor when what it gives instead can't be used.)
+    for (more, sent) in [("", 3), ("\u{fffd}", 2)] {
+        let nonces = std::cell::Cell::new(0);
+        let x = Scripted::new(move |_| {
+            let nonce = if nonces.get() == 0 { "0".to_string() } else { format!("{}{more}", nonces.get()) };
+            nonces.set(nonces.get() + 1);
+            HttpResponse::new(401, Vec::new())
+                .with_field("www-authenticate", &format!("{}, stale=true", FIRST.replace("\"a\"", &format!("\"{nonce}\""))))
+        });
+        let out = run(&collection_ask(), &held.lookup(), &x, NOW, &Limits::default());
+        assert_eq!((out.problem, x.seen.borrow().len()), (DavProblem::ServerErrors, sent));
+        assert!(out.refused.is_empty());
+    }
+}
+
+/// A nonce good for one request, and calendars that have moved: each step of the way may need a new one.
+#[test]
+fn a_nonce_is_replaced_again_after_a_redirect() {
+    let (nonce, read) = (std::cell::Cell::new(0), std::rc::Rc::new(RefCell::new(Vec::new())));
+    let took = read.clone();
+    let x = Scripted::new(move |request| {
+        let sent = request.field("authorization").unwrap_or("");
+        if !sent.contains(&format!("nonce=\"{}\"", nonce.get())) {
+            let now = format!("Digest realm=\"x\", qop=\"auth\", nonce=\"{}\", stale={}", nonce.get(), !sent.is_empty());
+            return HttpResponse::new(401, Vec::new()).with_field("www-authenticate", &now);
+        }
+        nonce.set(nonce.get() + 1);
+        match request.url().strip_prefix(&format!("{ORIGIN}/cal/")) {
+            Some(name) => HttpResponse::new(301, Vec::new()).with_field("location", &format!("/new/{name}")),
+            None => {
+                took.borrow_mut().push(request.url().to_string());
+                multistatus("")
+            }
+        }
+    });
+    let mut ask = collection_ask();
+    ask.collections.push(DavAskCollection { href: format!("{ORIGIN}/cal/home/"), ..Default::default() });
+    let held = Held::new(Some("pw"));
+    let out = run(&ask, &held.lookup(), &x, NOW, &Limits::default());
+    assert!(out.refused.is_empty());
+    for name in ["work", "home"] {
+        assert!(read.borrow().contains(&format!("{ORIGIN}/new/{name}/")), "{name}: {:?}", x.seen.borrow());
     }
 }

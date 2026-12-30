@@ -11,12 +11,13 @@
 //! are the sender's: each is shown as the file is saved, never as written (a right-to-left
 //! override can make `fdp.exe` read as `exe.pdf`), its kind kept when it is cut short.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::Ui;
 use mailcraft_engine::CmdError;
 use mailcraft_engine::cmd::mail::attached::{AttachedFile, AttachedFiles, is_attached_message};
-use mailcraft_model::{ContentRef, Id};
+use mailcraft_model::{ContentRef, Id, Message};
 use serde_json::json;
 
 use crate::MailApp;
@@ -25,11 +26,11 @@ use crate::MailApp;
 const MAX_SHOWN: usize = 60;
 
 /// The tallest the list of files grows before it scrolls, in points.
-const MENU_HEIGHT: f32 = 320.0;
+pub(crate) const MENU_HEIGHT: f32 = 320.0;
 
 /// Which bytes an attachment has: those kept outside memory, by their hash, or the buffer that
 /// holds them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Bytes {
     Kept(ContentRef),
     Held { at: usize, len: usize },
@@ -43,6 +44,55 @@ pub(crate) type Read = (u64, Id, usize, Bytes);
 /// be read). One that was read stands while its bytes do; one that couldn't be is tried again
 /// once the mailbox changes (its bytes may have come since).
 pub(crate) type Listing = Option<(Read, u64, Result<AttachedFiles, CmdError>)>;
+
+/// What attached messages that came with no name of their own before #3112 (`message.eml`) are
+/// shown as, read once for their bytes: their subject, or `None` when they have none. `Err` when
+/// they couldn't be read, with the mailbox version that was at: they are read again once the
+/// mailbox changes, as [`Listing`] is (their bytes may have come since).
+pub(crate) type Names = std::collections::HashMap<Read, Result<Option<String>, u64>>;
+
+/// The names the attached messages among `files` of `m` are shown by, by their index: each as it
+/// is saved, and two that read alike numbered beside the message's other files, as they are saved
+/// (#3112).
+pub(crate) fn message_names(app: &mut MailApp, m: &Message, files: &[(usize, &mailcraft_model::Attachment)]) -> HashMap<usize, String> {
+    let own: Vec<(usize, String)> = files
+        .iter()
+        .filter(|(_, a)| is_attached_message(a))
+        .map(|(i, a)| (*i, mailcraft_engine::cmd::mail::attached::message_save_name(&shown_name(app, m.id, *i, a))))
+        .collect();
+    let names: Vec<String> = own.iter().map(|(_, name)| name.clone()).collect();
+    let others: Vec<String> =
+        m.listed_attachments().filter(|(_, a)| !is_attached_message(a)).map(|(_, a)| mailcraft_engine::opening::save_name(&a.name)).collect();
+    own.into_iter().map(|(i, _)| i).zip(mailcraft_engine::cmd::mail::attached::numbered(&names, &others)).collect()
+}
+
+/// Most attached messages' names kept read at once, past which those of messages other than the one
+/// asked about go. As many as every window and the reading pane can show together, at the most parts
+/// the reader takes of a message (1000): with room for fewer, names in view would push one another
+/// out, and each be read again in every frame.
+pub(crate) const MAX_NAMES: usize = (crate::windows::MAX_WINDOWS + 1) * 1000;
+
+/// The name attachment `a` (number `index` of message `id`) is shown under. An attached message
+/// still named `message.eml` goes by its subject, as one is named since #3112: read from its
+/// bytes once for those bytes, and not written back. Any other as it is named.
+pub(crate) fn shown_name(app: &mut MailApp, id: Id, index: usize, a: &mailcraft_model::Attachment) -> String {
+    if a.name != "message.eml" || !is_attached_message(a) {
+        return a.name.clone();
+    }
+    let Some(key) = read_from(app, id, index) else { return a.name.clone() };
+    let rev = app.session.rev();
+    match app.attached_names.get(&key) {
+        Some(Ok(known)) => return known.clone().unwrap_or_else(|| a.name.clone()),
+        Some(Err(at)) if *at == rev => return a.name.clone(),
+        _ => {}
+    }
+    if app.attached_names.len() >= MAX_NAMES {
+        app.attached_names.retain(|(_, message, _, _), _| *message == id);
+    }
+    let read = app.session.attached_message_name(id, index).map_err(|_| rev);
+    app.attached_names.insert(key, read.clone());
+    read.ok().flatten().unwrap_or_else(|| a.name.clone())
+}
 
 /// Whether attachment `index` of message `id` is an attached message.
 pub(crate) fn is_attached(app: &MailApp, id: Id, index: usize) -> bool {
@@ -80,7 +130,7 @@ pub(crate) fn listing(app: &mut MailApp, id: Id, index: usize) -> Result<Attache
 /// The name a file inside is shown by: the one it is saved under, cut short in the middle so
 /// that its kind still shows.
 pub(crate) fn shown(f: &AttachedFile) -> String {
-    let name = mailcraft_engine::opening::save_name(&f.name);
+    let name = f.saved.clone();
     if name.chars().count() <= MAX_SHOWN {
         return name;
     }
@@ -112,8 +162,12 @@ pub(crate) fn menu(ui: &mut Ui, app: &mut MailApp, id: Id, index: usize) {
                         }
                         crate::widgets::mi(ui, app, "Save As…", "mail.saveAttachment", params);
                     });
+                    // One the keyboard comes to is brought into sight (benandez on #3078).
+                    if entry.response.gained_focus() {
+                        entry.response.scroll_to_me(None);
+                    }
                     // The whole name it is saved under.
-                    entry.response.on_hover_text(mailcraft_engine::opening::save_name(&f.name));
+                    entry.response.on_hover_text(f.saved.as_str());
                 }
             });
             // Files past what the reader takes of a message aren't in the list (#3139).

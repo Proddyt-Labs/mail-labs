@@ -211,7 +211,7 @@ fn an_opaque_signed_message_is_read_as_what_it_holds() {
     assert!(m.attachments[1].data.starts_with(b"%PDF-1.4"));
     assert_eq!(s.digital_signature(id).unwrap().verdict, Verdict::Verified);
     assert_eq!(s.digital_signature_part(id), Some(0));
-    let quoted = s.loaded_for_reply(id).unwrap();
+    let quoted = s.loaded_for_reply(id, true).unwrap();
     assert!(quoted.body.text.contains("The signed minutes are attached."));
     let agent = s.run("mail.get", &json!({"id": id})).unwrap();
     assert!(agent["body"].as_str().unwrap().contains("The signed minutes are attached."));

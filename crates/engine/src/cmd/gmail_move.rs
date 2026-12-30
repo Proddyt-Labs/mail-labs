@@ -6,8 +6,10 @@
 //! next Send/Receive, offline too: a message whose category here isn't the one Gmail last said
 //! ([`Message::gmail_move_waiting`]) is put in the account's request (`SyncRequest::gmail_moves`),
 //! and Gmail's answer that it took the move makes the two agree. What was changed here wins until
-//! Gmail has it; a change made only in Gmail is taken in at the next run. Only for a Gmail account
-//! that signs in with Google, and only while moves are switched on ([`crate::gmail::moves_offered`]).
+//! Gmail has it; a change made only in Gmail is taken in at the next run that reads the message's
+//! category: every run for the newest mail, one an hour for all of it (#3404). Only for a Gmail
+//! account that signs in with Google, and only while moves are switched on
+//! ([`crate::gmail::moves_offered`]).
 
 use std::collections::{BTreeSet, HashSet};
 

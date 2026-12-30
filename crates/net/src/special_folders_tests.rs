@@ -167,6 +167,7 @@ fn the_jobs_mailbox_stays_with_an_ordinary_folder_whose_mail_it_holds() {
         to_folder: MINE,
         create: vec!["Spam".into()],
         marker: "m4rk-3r".into(),
+        ..Default::default()
     };
     let request = SyncRequest { places: vec![place], ..pushing(&imap, &folders, vec![into(&folders, 2, JUNK, "Junk Email")]) };
     let result = sync(&request);

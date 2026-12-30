@@ -176,6 +176,45 @@ pub(super) fn len(dir: &Path, n: u32) -> u64 {
     name(n).and_then(|name| fs::symlink_metadata(dir.join(name)).ok()).filter(|m| m.file_type().is_file()).map_or(0, |m| m.len())
 }
 
+/// How many places of blocks are tried by [`one_reads`].
+const READ_TRIES: usize = 64;
+
+/// Whether a block of a pack of `dir` reads and is what it is named: the content folder is there and
+/// its files come back, though it may hold no content file of its own (#3255). A place is known
+/// without its length: a block ends where the pack does, or where the next one begins. The last
+/// places are tried first, and some may be of a pack of that name that went with an older folder.
+pub(super) fn one_reads(dir: &Path) -> bool {
+    let packs = on_disk(dir);
+    if packs.is_empty() {
+        return false;
+    }
+    let Ok(vault) = seal::of_dir(dir) else { return false };
+    let extra = stored_len(vault.as_deref(), 0);
+    let mut places: Vec<(Loc, Digest)> = lock(known()).get(dir).into_iter().flat_map(|k| k.at.iter().map(|(hash, loc)| (*loc, *hash))).collect();
+    places.sort_unstable_by_key(|(loc, _)| std::cmp::Reverse((loc.pack, loc.at)));
+    for (n, path) in packs {
+        let Ok(Some(mut file)) = open_pack(&path) else { continue };
+        let end = file.1;
+        // (Where the place looked at before this one begins, further on in the pack.)
+        let (mut next, mut last) = (end, end);
+        for (loc, hash) in places.iter().filter(|(loc, _)| loc.pack == n && loc.at < end).take(READ_TRIES) {
+            if loc.at != last {
+                (next, last) = (last, loc.at);
+            }
+            for stop in [end, next] {
+                let Some(len) = stop.checked_sub(loc.at).and_then(|stored| stored.checked_sub(extra)).filter(|len| *len > 0) else { continue };
+                if matches!(read_from(&mut file, *loc, &Ref { hash: *hash, len }, vault.as_deref()), Ok(Some(_))) {
+                    return true;
+                }
+                if next == end {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The block `r` of `dir`, from the pack it is known to be in.
 pub(super) fn read(dir: &Path, r: &Ref) -> Option<Vec<u8>> {
     read_at(dir, find(dir, &r.hash)?, r)

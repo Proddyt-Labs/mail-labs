@@ -25,6 +25,7 @@ fn app(separate: bool, second: &str) -> (MailApp, Id) {
         json!({"id": id, "calendarHomes": [format!("{CAL}/cal/ada/"), format!("{second}/more/ada/")], "separatePassword": separate}),
     )
     .unwrap();
+    mailcraft_engine::cmd::dav_account::answer_sending(&mut a.session, id, Some(true), Some(true)).unwrap();
     (a, id)
 }
 

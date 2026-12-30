@@ -428,7 +428,7 @@ fn the_pages_fit_in_both_looks() {
             left_alone: true,
             left: vec!["/home/you/.config/mailcraft/mailbox.mailcraft.blobs".into()],
             in_the_clear: vec!["/home/you/.config/mailcraft/mailbox.mailcraft.format1".into()],
-            aside: vec!["/home/you/.config/mailcraft/mailbox.mailcraft.blobs.aside-1766480000".into()],
+            aside: vec!["/home/you/.config/mailcraft/mailbox.mailcraft.sealed.aside-1766480000".into()],
             until: None,
         };
         w.state_mut().mailbox_encryption.known = Some((file.clone(), w.state().session.openings(), known));
@@ -615,6 +615,13 @@ fn what_a_change_left_is_the_owners_to_see_to() {
     press(&mut w, "Close");
     let listed = said(&w);
     assert!(listed.contains("mailbox.mailcraft.sealed.aside-") && listed.contains("give the folder its old name again"));
+    // Which of several, once there is one that fits the mailbox as it is kept now.
+    let which = "in a folder with “.blobs.aside-” in its name";
+    assert!(!listed.contains(which));
+    std::fs::create_dir_all(file.with_file_name("mailbox.mailcraft.blobs.aside-1766480000")).unwrap();
+    w.state_mut().mailbox_encryption = State::default();
+    w.run_steps(4);
+    assert!(said(&w).contains(which));
 }
 
 /// While the files beside the mailbox are seen to, the window stays open and opens no other.

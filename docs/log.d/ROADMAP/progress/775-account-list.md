@@ -1,0 +1,1 @@
+| 2026-12-22 | #775: `cargo xtask account-list`, part of `cargo xtask ci`, fails on a new read of `mailbox.accounts` outside `crates/model` and says what to ask in `crates/model/src/accounts.rs` instead; the older ones are listed in `xtask/account-list-readers.txt`, to be brought down. |

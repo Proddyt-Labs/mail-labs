@@ -92,7 +92,7 @@ fn names(ui: &mut UiState) {
     ui.picture_domains = vec!["shop.example".into()];
     ui.recent = vec!["/home/ada/mail/old.mailcraft".into()];
     ui.remembered_keys = vec!["password:ada@example.org".into()];
-    ui.confirmed_mailboxes = vec![ConfirmedMailbox { path: "/home/ada/mail/old.mailcraft".into(), fingerprint: "f".into() }];
+    ui.confirmed_mailboxes = vec![ConfirmedMailbox { path: "/home/ada/mail/old.mailcraft".into(), fingerprint: "f".into(), ..Default::default() }];
     ui.custom_dictionary = vec!["Lovelace".into()];
     ui.task_account_address = "ada@example.org".into();
 }
@@ -196,6 +196,7 @@ fn a_store_left_locked_is_not_asked_at_every_start() {
     assert!(start(&shut, &text, true).0, "its sign-ins are read from there all the same");
     let (asked, sealed, text) = start(&store, &text, false);
     assert!(asked && sealed && !text.contains("news@shop.example"));
+    assert!(!serde_json::from_str::<UiState>(&text).unwrap().settings_key_declined, "that it was left locked is over");
     // What is sealed can't be read without it.
     assert!(start(&shut, &text, false).0);
 }

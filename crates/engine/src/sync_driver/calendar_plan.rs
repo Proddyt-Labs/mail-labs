@@ -214,6 +214,12 @@ impl Session {
     /// it, and it never starts while another job is at work (`busy`) or while something waits to
     /// go up.
     pub fn calendar_around(&self, account: Id, day: mailcraft_time::Date, busy: bool) -> Result<CalendarPlan, AroundRefused> {
+        self.calendar_stretch(account, self.days_as_instants(day.add_days(-1), day.add_days(2)), busy)
+    }
+
+    /// As [`Session::calendar_around`], for the stretch `window`: the days a calendar in a window
+    /// of its own shows (#287).
+    pub fn calendar_stretch(&self, account: Id, window: (Timestamp, Timestamp), busy: bool) -> Result<CalendarPlan, AroundRefused> {
         // (A renamed category that waits for the server's own events isn't such a change: nothing
         // of it is in the days looked at, #851.)
         if busy || self.calendar_changes(account).is_some_and(|changes| !changes.ops.is_empty()) {
@@ -222,15 +228,7 @@ impl Session {
         if self.driver.calendar.consent_needed.contains(&account) {
             return Err(AroundRefused::Consent);
         }
-        Ok(CalendarPlan {
-            account,
-            push: false,
-            changes: None,
-            directory: false,
-            settings: false,
-            window: self.days_as_instants(day.add_days(-1), day.add_days(2)),
-            around: true,
-        })
+        Ok(CalendarPlan { account, push: false, changes: None, directory: false, settings: false, window, around: true })
     }
 
     /// The host handed a job for `plan` to its server at `now`.

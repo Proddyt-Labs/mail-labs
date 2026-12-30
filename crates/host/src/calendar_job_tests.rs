@@ -53,6 +53,19 @@ fn a_plan_makes_a_request_for_the_calendar_alone() {
     assert!(calendar_request(&s, &gone, auth()).is_none());
 }
 
+/// A look at other days sends nothing up, a contact's change that waits either: that goes with the
+/// account's next full job (#287).
+#[test]
+fn a_look_at_other_days_takes_no_contacts_along() {
+    let (mut s, a) = session();
+    let full = plan(&mut s, a);
+    let around = s.calendar_stretch(a, full.window, false).unwrap();
+    s.run("people.new", &json!({"first": "Nadia", "email": "nadia@example.org", "account": a})).unwrap();
+    assert!(!mailcraft_engine::cmd::contacts_remote::contact_upload(&s, a).unwrap().ops.is_empty(), "a change waits");
+    assert!(calendar_request(&s, &full, auth()).unwrap().contacts.is_some_and(|c| !c.upload.ops.is_empty()));
+    assert!(calendar_request(&s, &around, auth()).unwrap().contacts.is_none());
+}
+
 #[test]
 fn a_job_started_is_told_to_the_engine_and_its_answer_taken_in() {
     let (mut s, a) = session();

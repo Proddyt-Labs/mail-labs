@@ -250,10 +250,10 @@ fn a_change_made_here_survives_a_download_until_the_server_has_it() {
 }
 
 #[test]
-fn moving_one_accounts_rule_leaves_anothers_in_its_order() {
+fn an_accounts_rule_moves_among_its_own_and_those_for_every_account_run_before_them() {
     let (mut s, account, local, _) = session();
-    // A rule for every account, then one of this computer's account, then one of the Microsoft
-    // account's kept here: the Microsoft account's list is Every, Mine; the other's Every, Theirs.
+    // A rule for every account, then one of this computer's account, then two of the Microsoft
+    // account's kept here.
     s.mailbox.rules.push(Rule {
         id: 900,
         name: "Every".into(),
@@ -264,43 +264,100 @@ fn moving_one_accounts_rule_leaves_anothers_in_its_order() {
     });
     add(&mut s, local, "Theirs", json!([{"type": "hasAttachment"}]), json!([{"type": "flag"}]));
     let mine = add(&mut s, account, "Mine", json!([{"type": "hasAttachment"}]), json!([{"type": "flag"}]));
+    let later = add(&mut s, account, "Later", json!([{"type": "hasAttachment"}]), json!([{"type": "flag"}]));
     let names = |s: &Session, a: Id| s.mailbox.rules_in_order(a).iter().map(|i| s.mailbox.rules[*i].name.clone()).collect::<Vec<_>>();
-    assert_eq!(
-        (names(&s, account), names(&s, local)),
-        (["Every", "Mine"].map(String::from).to_vec(), ["Every", "Theirs"].map(String::from).to_vec())
-    );
-    assert_eq!(run(&mut s, "rules.move", json!({"id": mine, "direction": "up"}))["moved"], true);
-    assert_eq!(names(&s, account), ["Mine", "Every"]);
+    assert_eq!((names(&s, account), names(&s, local)), (strings(&["Every", "Mine", "Later"]), strings(&["Every", "Theirs"])));
+    // The rule for every account is listed apart (All accounts): the account's first rule is first
+    // of its list, and doesn't go past it.
+    assert_eq!(run(&mut s, "rules.move", json!({"id": mine, "direction": "up"}))["moved"], false);
+    assert_eq!(run(&mut s, "rules.move", json!({"id": later, "direction": "up"}))["moved"], true);
+    assert_eq!(names(&s, account), ["Every", "Later", "Mine"]);
     assert_eq!(names(&s, local), ["Every", "Theirs"], "the other account's rules run as they did");
-    assert_eq!(run(&mut s, "rules.move", json!({"id": mine, "direction": "down"}))["moved"], true);
-    assert_eq!(
-        (names(&s, account), names(&s, local)),
-        (["Every", "Mine"].map(String::from).to_vec(), ["Every", "Theirs"].map(String::from).to_vec())
-    );
+    assert_eq!(run(&mut s, "rules.move", json!({"id": later, "direction": "down"}))["moved"], true);
+    assert_eq!((names(&s, account), names(&s, local)), (strings(&["Every", "Mine", "Later"]), strings(&["Every", "Theirs"])));
 }
 
 #[test]
-fn moving_a_rule_for_every_account_leaves_anothers_in_its_order() {
+fn a_rule_for_every_account_moves_among_those_alone_and_runs_before_an_accounts_own() {
     let (mut s, account, local, _) = session();
-    s.mailbox.rules.push(Rule {
-        id: 900,
-        name: "Every".into(),
+    let every = |id: Id, name: &str| Rule {
+        id,
+        name: name.into(),
         enabled: true,
         conditions: vec![Condition::HasAttachment],
         actions: vec![Action::Flag],
         ..Default::default()
-    });
+    };
+    s.mailbox.rules.push(every(900, "Every"));
     add(&mut s, local, "Theirs", json!([{"type": "hasAttachment"}]), json!([{"type": "flag"}]));
     add(&mut s, account, "Mine", json!([{"type": "hasAttachment"}]), json!([{"type": "flag"}]));
+    // One for every account that stands after the accounts' own: it still runs before them.
+    s.mailbox.rules.push(every(901, "Second"));
     let names = |s: &Session, a: Id| s.mailbox.rules_in_order(a).iter().map(|i| s.mailbox.rules[*i].name.clone()).collect::<Vec<_>>();
     let both = |s: &Session| (names(s, account), names(s, local));
-    let list = |a: [&str; 2]| a.map(String::from).to_vec();
-    // Moved down in the Microsoft account's list, below its own rule: the other's stays.
-    assert_eq!(run(&mut s, "rules.move", json!({"id": 900, "account": account, "direction": "down"}))["moved"], true);
-    assert_eq!(both(&s), (list(["Mine", "Every"]), list(["Every", "Theirs"])));
-    // And up again.
-    assert_eq!(run(&mut s, "rules.move", json!({"id": 900, "account": account, "direction": "up"}))["moved"], true);
-    assert_eq!(both(&s), (list(["Every", "Mine"]), list(["Every", "Theirs"])));
+    assert_eq!(both(&s), (strings(&["Every", "Second", "Mine"]), strings(&["Every", "Second", "Theirs"])));
+    // Up past the other rule for every account, whichever account's list it is moved from (the
+    // `account` an older script names is let be).
+    assert_eq!(run(&mut s, "rules.move", json!({"id": 901, "account": account, "direction": "up"}))["moved"], true);
+    assert_eq!(both(&s), (strings(&["Second", "Every", "Mine"]), strings(&["Second", "Every", "Theirs"])));
+    assert_eq!(run(&mut s, "rules.move", json!({"id": 901, "direction": "up"}))["moved"], false);
+    // Down: the last of them, it goes no further, the accounts' own rules being in lists of
+    // their own.
+    assert_eq!(run(&mut s, "rules.move", json!({"id": 900, "direction": "down"}))["moved"], false);
+    assert_eq!(run(&mut s, "rules.move", json!({"id": 901, "direction": "down"}))["moved"], true);
+    assert_eq!(both(&s), (strings(&["Every", "Second", "Mine"]), strings(&["Every", "Second", "Theirs"])));
+}
+
+/// Run Rules Now with the rules for every account alone, as the Rules window's All accounts
+/// lists them, runs those over the account's mail and leaves its own rules alone, which that list
+/// doesn't show (#786); without it, both run. A rule named too is refused, as is a flag as text.
+#[test]
+fn run_rules_now_for_every_account_leaves_an_accounts_own_rules_alone() {
+    let (mut s, account, _, _) = session();
+    let inbox = s.mailbox.folder_of_kind(account, FolderKind::Inbox).unwrap();
+    let m = s.mailbox.add_message(Message { folder: inbox, account, subject: "Weekly".into(), ..Default::default() }).unwrap();
+    s.mailbox.rules.push(Rule {
+        id: 900,
+        name: "Every".into(),
+        enabled: true,
+        conditions: vec![Condition::SubjectContains(vec!["Weekly".into()])],
+        actions: vec![Action::Flag],
+        ..Default::default()
+    });
+    add(&mut s, account, "Mine", json!([{"type": "subjectContains", "value": "Weekly"}]), json!([{"type": "markRead"}]));
+    let every = json!({"folder": inbox, "everyAccount": true});
+    assert_eq!(run(&mut s, "rules.run", every)["matched"], 1);
+    let flagged = |s: &Session| s.mailbox.message(m).unwrap().flag == mailcraft_model::FlagStatus::Flagged;
+    assert!(flagged(&s), "the rule for every account ran");
+    assert!(!s.mailbox.message(m).unwrap().read, "the account's own rule ran under All accounts");
+    s.mailbox.message_mut(m).unwrap().flag = mailcraft_model::FlagStatus::None;
+    assert_eq!(run(&mut s, "rules.run", json!({"folder": inbox}))["matched"], 1);
+    assert!(flagged(&s) && s.mailbox.message(m).unwrap().read, "both run over the account's mail");
+    for wrong in [json!({"folder": inbox, "id": 900, "everyAccount": true}), json!({"folder": inbox, "everyAccount": "yes"})] {
+        assert!(s.run("rules.run", &wrong).is_err(), "{wrong}");
+    }
+}
+
+/// An agent's Run Rules Now with the rules for every account alone is asked about as that: the
+/// question says so, and an account's own rule that would move its mail onto another server,
+/// which doesn't run, doesn't make it a send (#786).
+#[test]
+fn an_agents_run_of_the_rules_for_every_account_is_asked_as_those_alone() {
+    use crate::agent::{Access, Class, classify, describe};
+    let (mut s, account, _, _) = session();
+    let inbox = s.mailbox.folder_of_kind(account, FolderKind::Inbox).unwrap();
+    let other = run(&mut s, "account.add", json!({"email": "noor@example.org", "kind": "microsoft"}))["id"].as_u64().unwrap();
+    let theirs = s.mailbox.add_folder(other, None, "Kept").unwrap();
+    let file = json!({"name": "File", "account": account, "server": false, "conditions": [{"type": "subjectContains", "value": "Weekly"}],
+        "actions": [{"type": "moveTo", "value": theirs}]});
+    run(&mut s, "rules.add", file);
+    let all = json!({"folder": inbox});
+    assert!(matches!(classify(&s, "rules.run", &all), Access::Owner(Class::Send)), "{:?}", classify(&s, "rules.run", &all));
+    let every = json!({"folder": inbox, "everyAccount": true});
+    assert!(!matches!(classify(&s, "rules.run", &every), Access::Owner(Class::Send)), "{:?}", classify(&s, "rules.run", &every));
+    let said = describe(&s, "rules.run", &every);
+    assert!(said.starts_with("run the rules for every account on "), "{said}");
+    assert!(!said.contains("noor@example.org"), "{said}");
 }
 
 #[test]
@@ -658,6 +715,167 @@ fn numbering_rules_afresh_goes_round_one_the_server_wont_let_be_moved() {
     assert_eq!(places, [("B", 1), ("A", 2), ("Locked", 3)]);
 }
 
+/// The rules of `account` in their order here, each with its place.
+fn places(s: &Session, account: Id) -> Vec<(String, i32)> {
+    let order = s.mailbox.rules_in_order(account);
+    order.iter().map(|i| &s.mailbox.rules[*i]).map(|r| (r.name.clone(), r.server.as_ref().map_or(0, |s| s.sequence))).collect()
+}
+
+/// Move Up or Move Down on the rule called `name`.
+fn step(s: &mut Session, name: &str, direction: &str) -> Value {
+    let id = s.mailbox.rules.iter().find(|r| r.name == name).unwrap().id;
+    run(s, "rules.move", json!({"id": id, "direction": direction}))
+}
+
+#[test]
+fn a_rule_the_server_locks_moves_and_goes_back_if_the_server_wont_have_it() {
+    let pairs = |list: &[(&str, i32)]| list.iter().map(|(n, p)| (n.to_string(), *p)).collect::<Vec<_>>();
+    let start = || {
+        let (mut s, account, _, _) = session();
+        let rules =
+            vec![remote("i", "Invoices", 1), RemoteRule { read_only: true, ..remote("p", "Company policy", 2) }, remote("n", "Newsletters", 3)];
+        merge_rules(&mut s.mailbox, &download(account, rules)).unwrap();
+        (s, account)
+    };
+    // Down on the locked rule, or Up on the one under it: the two change places, as any two do.
+    for (name, direction) in [("Company policy", "down"), ("Newsletters", "up")] {
+        let (mut s, account) = start();
+        assert_eq!(step(&mut s, name, direction)["moved"], true);
+        assert_eq!(places(&s, account), pairs(&[("Invoices", 1), ("Newsletters", 2), ("Company policy", 3)]), "{name}");
+        // The locked rule's place goes first, said to be one the server may not have; the other's after.
+        let ops = rule_upload(&s.mailbox, account).unwrap().ops;
+        let told: Vec<(&str, Option<i32>, Option<bool>, bool)> = ops.iter().map(|op| (op.id.as_str(), op.sequence, op.enabled, op.locked)).collect();
+        assert_eq!(told, [("p", Some(3), None, true), ("n", Some(2), None, false)], "{name}");
+    }
+
+    // The server has it: both stand where they were put, and stay there when it is read again.
+    let (mut s, account) = start();
+    step(&mut s, "Company policy", "down");
+    all_taken(&mut s, account);
+    assert!(rule_upload(&s.mailbox, account).unwrap().ops.is_empty());
+    let back = vec![remote("i", "Invoices", 1), remote("n", "Newsletters", 2), RemoteRule { read_only: true, ..remote("p", "Company policy", 3) }];
+    merge_rules(&mut s.mailbox, &download(account, back)).unwrap();
+    assert_eq!(places(&s, account), pairs(&[("Invoices", 1), ("Newsletters", 2), ("Company policy", 3)]));
+
+    // It doesn't: the host stops there, and the rule goes back to where the server has it, the one
+    // it changed places with too (its place wasn't sent); it is said, and nothing is sent again.
+    let (mut s, account) = start();
+    step(&mut s, "Company policy", "down");
+    let refused = RuleOutcome {
+        kind: RuleOpKind::Update,
+        rule: rule_id(&s, "Company policy"),
+        id: "p".into(),
+        result: RuleResult::Refused,
+        sequence: Some(3),
+        status: 403,
+        error: "the server doesn't let this rule be moved".into(),
+        ..Default::default()
+    };
+    let merged = apply_rule_changes(&mut s, &answered(account, vec![refused])).unwrap();
+    assert_eq!(merged.messages.len(), 1);
+    assert!(merged.messages[0].contains("didn't let the rule \"Company policy\" be moved"), "{:?}", merged.messages);
+    assert_eq!(places(&s, account), pairs(&[("Invoices", 1), ("Company policy", 2), ("Newsletters", 3)]));
+    assert!(rule_upload(&s.mailbox, account).unwrap().ops.is_empty());
+    // It is still never switched on or off here.
+    let id = rule_id(&s, "Company policy");
+    assert!(s.run("rules.enable", &json!({"id": id, "value": false})).is_err());
+
+    // A refusal said of it when it wasn't moved (no host sends one) puts nobody else's place back.
+    let (mut s, account, _, _) = session();
+    let rules = vec![remote("i", "Invoices", 1), remote("n", "Newsletters", 2), RemoteRule { read_only: true, ..remote("p", "Company policy", 3) }];
+    merge_rules(&mut s.mailbox, &download(account, rules)).unwrap();
+    step(&mut s, "Newsletters", "up");
+    let odd = RuleOutcome {
+        kind: RuleOpKind::Update,
+        rule: rule_id(&s, "Company policy"),
+        id: "p".into(),
+        result: RuleResult::Refused,
+        ..Default::default()
+    };
+    let merged = apply_rule_changes(&mut s, &answered(account, vec![odd])).unwrap();
+    assert!(merged.messages.iter().all(|m| !m.contains("be moved")), "{:?}", merged.messages);
+    assert_eq!(places(&s, account), pairs(&[("Newsletters", 1), ("Invoices", 2), ("Company policy", 3)]));
+}
+
+/// A change to another rule, waiting behind a locked rule's move that the server refuses, isn't
+/// lost with the move: it goes at the next Send/Receive, the only change still to go.
+#[test]
+fn a_change_behind_a_refused_locked_move_goes_next_time() {
+    let (mut s, account, _, _) = session();
+    let rules = vec![remote("i", "Invoices", 1), RemoteRule { read_only: true, ..remote("p", "Company policy", 2) }, remote("n", "Newsletters", 3)];
+    merge_rules(&mut s.mailbox, &download(account, rules)).unwrap();
+    step(&mut s, "Company policy", "down");
+    let invoices = rule_id(&s, "Invoices");
+    run(&mut s, "rules.edit", json!({"id": invoices, "name": "Bills"}));
+    // The locked rule's place goes first; the host stops at its refusal, before the rest.
+    let ops = rule_upload(&s.mailbox, account).unwrap().ops;
+    assert_eq!(ops.first().map(|op| (op.id.as_str(), op.locked)), Some(("p", true)));
+    let refused = RuleOutcome {
+        kind: RuleOpKind::Update,
+        rule: rule_id(&s, "Company policy"),
+        id: "p".into(),
+        result: RuleResult::Refused,
+        sequence: Some(3),
+        status: 403,
+        error: "the server doesn't let this rule be moved".into(),
+        ..Default::default()
+    };
+    apply_rule_changes(&mut s, &answered(account, vec![refused])).unwrap();
+    let ops = rule_upload(&s.mailbox, account).unwrap().ops;
+    let told: Vec<(&str, Option<i32>, Option<&str>)> =
+        ops.iter().map(|op| (op.id.as_str(), op.sequence, op.body.as_ref().map(|b| b.name.as_str()))).collect();
+    assert_eq!(told, [("i", None, Some("Bills"))]);
+}
+
+fn rule_id(s: &Session, name: &str) -> Id {
+    s.mailbox.rules.iter().find(|r| r.name == name).unwrap().id
+}
+
+/// An agent moving a rule past a server rule that deletes mail, one the server locks too, is
+/// asked as when it moves that rule: either way the deleting rule changes its place (#786). The
+/// question names it and says it deletes mail, which is why it is asked as a deletion.
+#[test]
+fn moving_a_rule_past_a_server_rule_that_deletes_asks_as_moving_that_one() {
+    use crate::agent::{Access, Class, classify, describe};
+    let (mut s, account, _, _) = session();
+    let policy = RemoteRule { read_only: true, actions: vec![Action::Delete], ..remote("p", "Company policy", 2) };
+    merge_rules(&mut s.mailbox, &download(account, vec![remote("n", "Newsletters", 1), policy])).unwrap();
+    let (n, p) = (rule_id(&s, "Newsletters"), rule_id(&s, "Company policy"));
+    let class = |id: Id, direction: &str| classify(&s, "rules.move", &json!({"id": id, "direction": direction}));
+    assert_eq!(class(p, "up"), Access::Owner(Class::Delete));
+    assert_eq!(class(n, "down"), Access::Owner(Class::Delete));
+    // At the top, Newsletters passes nothing.
+    assert_ne!(class(n, "up"), Access::Owner(Class::Delete));
+    let said = |id: Id, direction: &str| describe(&s, "rules.move", &json!({"id": id, "direction": direction}));
+    let passing = said(n, "down");
+    assert!(passing.contains("; the rule \u{201c}Company policy\u{201d}, which deletes mail on its server, changes places with it"), "{passing}");
+    assert!(said(p, "up").contains("; it deletes mail on its server"), "{}", said(p, "up"));
+    assert!(!said(n, "up").contains("deletes mail"), "{}", said(n, "up"));
+    // Last, Company policy goes no further down: asked about as the rule that deletes mail, with
+    // nothing said of a new place.
+    assert_eq!(class(p, "down"), Access::Owner(Class::Delete));
+    assert!(said(p, "down").contains("; it deletes mail on its server") && !said(p, "down").contains("place"), "{}", said(p, "down"));
+}
+
+/// A server rule with parts MailCraft can't show is asked about as if it deleted mail: moving it,
+/// or a rule past it, is asked as a deletion, and the question says it has such parts, not that it
+/// deletes (#786).
+#[test]
+fn moving_past_a_server_rule_mailcraft_cant_show_whole_says_so() {
+    use crate::agent::{Access, Class, classify, describe};
+    let (mut s, account, _, _) = session();
+    let forward = RemoteRule { unknown: vec!["forwardTo".into()], ..remote("f", "Forward to Bo", 2) };
+    merge_rules(&mut s.mailbox, &download(account, vec![remote("i", "Invoices", 1), forward])).unwrap();
+    let (invoices, forward) = (rule_id(&s, "Invoices"), rule_id(&s, "Forward to Bo"));
+    let params = |id: Id, direction: &str| json!({"id": id, "direction": direction});
+    assert_eq!(classify(&s, "rules.move", &params(invoices, "down")), Access::Owner(Class::Delete));
+    let passing = describe(&s, "rules.move", &params(invoices, "down"));
+    let hidden = "; the rule \u{201c}Forward to Bo\u{201d}, which runs on its server with parts MailCraft can't show, changes places with it";
+    assert!(passing.contains(hidden) && !passing.contains("deletes mail"), "{passing}");
+    let moved = describe(&s, "rules.move", &params(forward, "up"));
+    assert!(moved.contains("; it runs on its server with parts MailCraft can't show") && !moved.contains("deletes mail"), "{moved}");
+}
+
 #[test]
 fn two_rules_with_one_number_keep_the_lists_order_round_a_locked_one() {
     let (mut s, account, _, _) = session();
@@ -716,10 +934,12 @@ fn an_agent_asks_the_owner_before_a_rule_that_deletes_mail_goes_to_a_server() {
     assert_eq!(classify(&s, "rules.enable", &json!({"id": here, "value": true})), Access::Owner(Class::Delete));
     assert_eq!(classify(&s, "rules.enable", &json!({"id": here})), Access::Owner(Class::Delete));
     assert_eq!(classify(&s, "rules.enable", &json!({"id": here, "value": false})), Access::Owner(Class::Settings));
-    // Moving one that deletes, among the others there, is asked as well; one that doesn't isn't.
+    // Moving one that deletes, among the others there, is asked as well, and so is moving one past
+    // it (#786); one that passes none that does isn't.
     assert_eq!(classify(&s, "rules.move", &json!({"id": here, "direction": "up"})), Access::Owner(Class::Delete));
     let quiet = run(&mut s, "rules.add", params(account, json!({"actions": [{"type": "markRead"}]})))["id"].as_u64().unwrap();
-    assert_eq!(classify(&s, "rules.move", &json!({"id": quiet, "direction": "up"})), Access::Owner(Class::Settings));
+    assert_eq!(classify(&s, "rules.move", &json!({"id": quiet, "direction": "up"})), Access::Owner(Class::Delete));
+    assert_eq!(classify(&s, "rules.move", &json!({"id": quiet, "direction": "down"})), Access::Owner(Class::Settings));
     // Asked of a rule already there, keeping it there is nothing new.
     assert_eq!(classify(&s, "rules.keepOnServer", &json!({"id": here})), Access::Owner(Class::Settings));
     // Moving mail into Deleted Items is deleting it, however it is asked for.
@@ -1011,6 +1231,18 @@ fn a_rule_never_sent_isnt_taken_for_one_made_elsewhere_that_looks_the_same() {
     assert!(s.mailbox.rule_gone.is_empty());
 }
 
+/// A rule for every account's mail, as one from before rules had accounts is read from its file:
+/// `rules.add` makes none (#566).
+fn every_account_rule(s: &mut Session, name: &str) -> Id {
+    every_account_rule_doing(s, name, vec![Action::MarkRead])
+}
+
+fn every_account_rule_doing(s: &mut Session, name: &str, actions: Vec<Action>) -> Id {
+    let id = s.mailbox.alloc_id();
+    s.mailbox.rules.push(Rule { id, name: name.into(), enabled: true, conditions: vec![Condition::HasAttachment], actions, ..Default::default() });
+    id
+}
+
 #[test]
 fn removing_an_account_takes_its_rules_with_it() {
     let (mut s, account, local, news) = session();
@@ -1018,9 +1250,7 @@ fn removing_an_account_takes_its_rules_with_it() {
     add(&mut s, account, "Mine", json!([{"type": "subjectContains", "value": "digest"}]), json!([{"type": "delete"}]));
     news_rule(&mut s, account, news);
     add(&mut s, local, "Local", json!([{"type": "hasAttachment"}]), json!([{"type": "markRead"}]));
-    // A rule for every account's mail, as a mailbox from before rules had accounts holds.
-    let everyone = add(&mut s, local, "Everyone", json!([{"type": "hasAttachment"}]), json!([{"type": "markRead"}]));
-    s.mailbox.rules.iter_mut().find(|r| r.id == everyone).unwrap().account = 0;
+    every_account_rule(&mut s, "Everyone");
     run(&mut s, "account.remove", json!({"id": account}));
     let left: Vec<(&str, Id)> = s.mailbox.rules.iter().map(|r| (r.name.as_str(), r.account)).collect();
     assert_eq!(left, [("Local", local), ("Everyone", 0)]);
@@ -1057,7 +1287,6 @@ fn a_value_of_the_wrong_kind_is_refused_and_changes_nothing() {
         asked.push(("rules.add", new(json!({"account": account, "server": j}))));
         asked.push(("rules.add", new(json!({"account": account, "stop": j}))));
         asked.push(("rules.keepOnServer", json!({"id": 900, "account": j})));
-        asked.push(("rules.move", json!({"id": 900, "direction": "down", "account": j})));
         asked.push(("rules.fromMessage", json!({"folder": news, "id": m, "server": j})));
         asked.push(("rules.run", json!({"id": j})));
         asked.push(("rules.list", json!({"account": j})));
@@ -1213,8 +1442,8 @@ fn the_owner_says_whether_a_new_rule_is_kept_on_the_server_and_is_told_why_it_ca
     let mut left_out = flag.clone();
     left_out.as_object_mut().unwrap().remove("server");
     assert_eq!(run(&mut s, "rules.add", left_out)["keep"], "here");
-    // So is a move out of the account (to one on this computer alone), and a server for a rule of an account whose server keeps
-    // none.
+    // So is a move out of the account (to one on this computer alone), and a server for a rule of
+    // an account whose server keeps none.
     let inbox_here = s.mailbox.folder_of_kind(local, FolderKind::Inbox).unwrap();
     let out = json!({"name": "Out", "account": account, "server": true, "conditions": digest, "actions": [{"type": "moveTo", "value": inbox_here}]});
     assert!(s.run("rules.add", &out).unwrap_err().to_string().contains("on this computer"));
@@ -1468,9 +1697,109 @@ fn a_rule_filing_within_its_own_account_isnt_said_to_go_onto_another_server() {
     let asked = crate::agent::describe(&s, "rules.add", &rule);
     assert!(asked.contains("move it to ") && asked.contains("copy it to ") && !asked.contains("onto the server"), "{asked}");
     // A rule for the other account's mail does put it there.
-    rule["account"] = json!(other);
-    let asked = crate::agent::describe(&s, "rules.add", &rule);
+    let mut theirs = rule.clone();
+    theirs["account"] = json!(other);
+    let asked = crate::agent::describe(&s, "rules.add", &theirs);
     assert!(asked.contains("move it onto the server of ") && asked.contains("copy it onto the server of "), "{asked}");
+    // Named no account, the rule is the one in view's, as the Rules window's is (#566): the
+    // question says so, and the rule made is.
+    rule.as_object_mut().unwrap().remove("account");
+    let asked = crate::agent::describe(&s, "rules.add", &rule);
+    assert!(asked.contains("move it to ") && !asked.contains("onto the server"), "{asked}");
+    assert!(asked.contains(&format!("for the mail of \u{201c}{EMAIL}\u{201d}")), "{asked}");
+    let made = run(&mut s, "rules.add", rule)["id"].as_u64().unwrap();
+    assert_eq!(s.mailbox.rules.iter().find(|r| r.id == made).map(|r| r.account), Some(account));
+    // One for every account's mail, from before rules had accounts, does put the other's there:
+    // switched on or run over the other's Inbox, it is asked as a send, and says so.
+    use crate::agent::{Access, Class, classify};
+    let old = every_account_rule_doing(&mut s, "Old", vec![Action::MoveTo(archive)]);
+    s.mailbox.rules.iter_mut().find(|r| r.id == old).unwrap().enabled = false;
+    let on = json!({"id": old, "value": true});
+    assert_eq!(classify(&s, "rules.enable", &on), Access::Owner(Class::Send));
+    run(&mut s, "rules.enable", on);
+    let other = s.mailbox.accounts.iter().find(|a| a.email == "other@example.org").unwrap().id;
+    let theirs = json!({"folder": s.mailbox.folder_of_kind(other, FolderKind::Inbox).unwrap()});
+    assert_eq!(classify(&s, "rules.run", &theirs), Access::Owner(Class::Send));
+    let asked = crate::agent::describe(&s, "rules.run", &theirs);
+    assert!(asked.contains("onto the server of "), "{asked}");
+}
+
+#[test]
+fn a_rule_made_without_naming_an_account_is_for_the_one_in_view() {
+    // As the Rules window makes it: a rule belongs to one account (#566), and an agent or a script
+    // that names none gets the account in view, which its question names.
+    let (mut s, account, local, _) = session();
+    let rule = json!({"name": "Read", "conditions": [{"type": "toMe"}], "actions": [{"type": "markRead"}]});
+    // Kept where a rule of that account is: on a Microsoft account's server when it can do all of
+    // it, as when the account is named.
+    for (shown, mine, kept) in [(local, "me@example.org", "here"), (account, EMAIL, "server")] {
+        s.view.folder = s.mailbox.folder_of_kind(shown, FolderKind::Inbox).unwrap();
+        let asked = crate::agent::describe(&s, "rules.add", &rule);
+        assert!(asked.contains(mine), "{asked}");
+        let made = run(&mut s, "rules.add", rule.clone());
+        assert_eq!(made["keep"], kept);
+        let made = made["id"].as_u64().unwrap();
+        assert_eq!(s.mailbox.rules.iter().find(|r| r.id == made).map(|r| r.account), Some(shown));
+    }
+    // Asked for the server, it is refused where the account in view keeps none.
+    let mut on_server = rule.clone();
+    on_server["server"] = json!(true);
+    s.view.folder = s.mailbox.folder_of_kind(local, FolderKind::Inbox).unwrap();
+    assert!(s.run("rules.add", &on_server).is_err());
+    // A shared mailbox's folder in view: its owner's (not the first account's), as a rule is never
+    // a shared mailbox's.
+    let boss = run(&mut s, "account.add", json!({"email": "boss@example.org", "kind": "microsoft"}))["id"].as_u64().unwrap();
+    let shared = s.mailbox.add_shared_mailbox(boss, "team@example.org").unwrap();
+    s.view.folder = s.mailbox.folder_of_kind(shared, FolderKind::Inbox).unwrap();
+    let made = run(&mut s, "rules.add", rule.clone())["id"].as_u64().unwrap();
+    assert_eq!(s.mailbox.rules.iter().find(|r| r.id == made).map(|r| r.account), Some(boss));
+    // Nothing in view: refused, asking whose mail it is for. Never every account's mail.
+    s.view.folder = 0;
+    assert!(s.run("rules.add", &rule).is_err());
+    assert!(s.run("rules.add", &json!({"name": "R", "account": 0, "conditions": [{"type": "toMe"}], "actions": [{"type": "markRead"}]})).is_err());
+}
+
+/// An online archive (#1818) has no rules of its own: its owner's are its rules. A rule made with
+/// one of its folders in view is its owner's, as for a shared mailbox, and so is one that names
+/// the archive (#2276).
+#[test]
+fn a_rule_made_with_an_online_archive_in_view_is_its_owners() {
+    let (mut s, ..) = session();
+    let ews = json!({"url": "https://mail.corp.example/EWS/Exchange.asmx"});
+    let owner = run(&mut s, "account.add", json!({"email": "ada@corp.example", "kind": "exchange", "ews": ews}))["id"].as_u64().unwrap();
+    let archive = s.mailbox.add_archive(owner).unwrap();
+    s.view.folder = s.mailbox.add_folder(archive, None, "2019").unwrap();
+    let rule = json!({"name": "Read", "conditions": [{"type": "toMe"}], "actions": [{"type": "markRead"}]});
+    let made = run(&mut s, "rules.add", rule.clone())["id"].as_u64().unwrap();
+    assert_eq!(s.mailbox.rules.iter().find(|r| r.id == made).map(|r| r.account), Some(owner));
+    let mut named = rule.clone();
+    named["account"] = json!(archive);
+    let made = run(&mut s, "rules.add", named.clone())["id"].as_u64().unwrap();
+    assert_eq!(s.mailbox.rules.iter().find(|r| r.id == made).map(|r| r.account), Some(owner));
+    // An archive whose owner is gone (a file may say so) is no account's: refused, in view or
+    // named, never its own.
+    s.mailbox.account_mut(archive).unwrap().archive_of = Some(owner + 1000);
+    assert!(s.run("rules.add", &rule).is_err());
+    assert!(s.run("rules.add", &named).is_err());
+    assert!(s.mailbox.rules.iter().all(|r| r.account != archive));
+}
+
+#[test]
+fn a_rule_made_before_the_first_account_goes_with_it() {
+    // A first start has only a placeholder, which the first account added takes the place of:
+    // a rule made for it is that account's then, filing into its folder of the same kind.
+    let mut s = Session::empty();
+    let placeholder = s.mailbox.placeholder().unwrap();
+    let archive = s.mailbox.folder_of_kind(placeholder, FolderKind::Archive).unwrap();
+    let rule = json!({"name": "Keep", "conditions": [{"type": "toMe"}], "actions": [{"type": "markRead"}, {"type": "moveTo", "value": archive}]});
+    let made = run(&mut s, "rules.add", rule)["id"].as_u64().unwrap();
+    let a = run(&mut s, "account.add", json!({"email": "first@example.org"}))["id"].as_u64().unwrap();
+    let r = s.mailbox.rules.iter().find(|r| r.id == made).unwrap();
+    let theirs = s.mailbox.folder_of_kind(a, FolderKind::Archive).unwrap();
+    assert_eq!((r.account, &r.actions), (a, &vec![Action::MarkRead, Action::MoveTo(theirs)]));
+    // The next account takes nothing of the first's.
+    run(&mut s, "account.add", json!({"email": "second@example.org"}));
+    assert_eq!(s.mailbox.rules.iter().find(|r| r.id == made).map(|r| r.account), Some(a));
 }
 
 /// A rule that copies or moves this computer's mail onto the Microsoft account's server is a
@@ -1529,8 +1858,8 @@ fn an_agent_asks_the_owner_before_changing_the_rules_beside_one_that_puts_mail_o
 }
 
 /// A new rule is always for one account's mail (#566): `rules.add` without `account` makes it for
-/// the account of the folder in view, as `rules.move` reads it, and is refused when that folder
-/// is no account's. A script or an agent can't make a rule for every account any more.
+/// the account of the folder in view, as the Rules window opens on it, and is refused when that
+/// folder is no account's. A script or an agent can't make a rule for every account any more.
 #[test]
 fn a_rule_made_without_an_account_is_for_the_account_in_view() {
     let (mut s, account, local, news) = session();
@@ -2880,6 +3209,10 @@ fn a_category_in_the_servers_capitals_finds_the_rule_again() {
         "taken for another rule and sent again: {:?}",
         s.mailbox.rules.iter().map(|r| (&r.name, &r.actions, r.on_server())).collect::<Vec<_>>()
     );
+}
+
+fn strings(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| n.to_string()).collect()
 }
 
 /// A change to the Safe or Blocked Senders asked as a send for a rule beside it that puts mail

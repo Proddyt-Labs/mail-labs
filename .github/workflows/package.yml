@@ -293,6 +293,52 @@ jobs:
           if (-not $cli) { throw 'no mailcraft-cli.exe in the portable zip' }
           & $cli --version
           if ($LASTEXITCODE -ne 0) { throw "mailcraft-cli --version failed ($LASTEXITCODE)" }
+      # The Start menu shortcut is a plain one to the installed program, with the AppUserModelID the
+      # desktop alerts need, after an install and after an update from the released 0.19.0 (whose
+      # shortcut was advertised: a taskbar pin made from that broke at each update, #1875). Only
+      # one entry, and none left behind by an uninstall.
+      - name: The Start menu shortcut points at the program, also after an update (#1875)
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $new = (Get-Item dist/release/*.msi).FullName
+          $old = Join-Path $env:RUNNER_TEMP 'mailcraft-0.19.0-windows-x64.msi'
+          Invoke-WebRequest -Uri 'https://github.com/UCSLabs/mailcraft/releases/download/v0.19.0/mailcraft-0.19.0-windows-x64.msi' -OutFile $old
+          $got = (Get-FileHash -Algorithm SHA256 $old).Hash
+          if ($got -ne 'b5ab2464c50dd017a749a3b4fc7a379d6d87c54adf6e558c68b61a3fd76a2af7') { throw "0.19.0 does not match its pinned sha256 (got $got)" }
+          $log = Join-Path $env:RUNNER_TEMP 'shortcut.log'
+          function Invoke-Msi([string[]]$what) {
+            $p = Start-Process msiexec.exe -ArgumentList ($what + @('/qn', '/norestart', '/l*v', "`"$log`"")) -Wait -PassThru
+            if ($p.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "msiexec $what failed ($($p.ExitCode))" }
+          }
+          $menu = [Environment]::GetFolderPath('CommonPrograms')
+          $exe = Join-Path $env:ProgramFiles 'MailCraft\mailcraft.exe'
+          function Assert-Shortcut([string]$when) {
+            $lnk = Join-Path $menu 'MailCraft.lnk'
+            if (-not (Test-Path $lnk)) { throw "$when`: no MailCraft shortcut in the Start menu" }
+            $n = @(Get-ChildItem $menu -Recurse -Filter '*MailCraft*.lnk').Count
+            if ($n -ne 1) { throw "$when`: $n MailCraft shortcuts in the Start menu" }
+            $target = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath
+            if ($target -ne $exe) { throw "$when`: the shortcut points at '$target', not $exe" }
+            $item = (New-Object -ComObject Shell.Application).NameSpace($menu).ParseName('MailCraft.lnk')
+            $id = $item.ExtendedProperty('System.AppUserModel.ID')
+            if ($id -ne 'MailCraft.MailCraft') { throw "$when`: its AppUserModelID is '$id'" }
+            Write-Host "$when`: $lnk -> $target ($id)"
+          }
+          function Remove-MailCraft {
+            $entries = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -eq 'MailCraft' })
+            if ($entries.Count -ne 1) { throw "$($entries.Count) installed-programs entries named MailCraft" }
+            Invoke-Msi @('/x', $entries[0].PSChildName)
+            if (Test-Path (Join-Path $menu 'MailCraft.lnk')) { throw 'uninstall left the Start menu shortcut behind' }
+          }
+          Invoke-Msi @('/i', "`"$new`"")
+          Assert-Shortcut 'installed'
+          Remove-MailCraft
+          Invoke-Msi @('/i', "`"$old`"")
+          if (-not (Test-Path (Join-Path $menu 'MailCraft.lnk'))) { throw '0.19.0 made no shortcut: the update below would prove nothing' }
+          Invoke-Msi @('/i', "`"$new`"")
+          Assert-Shortcut 'updated from 0.19.0'
+          Remove-MailCraft
       - name: Install, check and uninstall the MSI
         if: matrix.arch == 'x64'
         shell: pwsh
@@ -310,6 +356,50 @@ jobs:
           $p = Start-Process msiexec.exe -ArgumentList @('/x', $entry.PSChildName, '/qn', '/norestart') -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "uninstall failed ($($p.ExitCode))" }
           if (Test-Path (Join-Path $dir 'mailcraft.exe')) { throw 'uninstall left mailcraft.exe behind' }
+      # The same .msi twice is a repair, not an update: the install that is replaced is a released one.
+      - name: An update keeps the folder of the install it replaces (#3337)
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $new = (Get-Item dist/release/*.msi).FullName
+          $old = Join-Path $env:RUNNER_TEMP 'mailcraft-0.19.0-windows-x64.msi'
+          Invoke-WebRequest -Uri 'https://github.com/UCSLabs/mailcraft/releases/download/v0.19.0/mailcraft-0.19.0-windows-x64.msi' -OutFile $old
+          $got = (Get-FileHash -Algorithm SHA256 $old).Hash
+          if ($got -ne 'b5ab2464c50dd017a749a3b4fc7a379d6d87c54adf6e558c68b61a3fd76a2af7') { throw "0.19.0 does not match its pinned sha256 (got $got)" }
+          $log = Join-Path $env:RUNNER_TEMP 'folder.log'
+          function Invoke-Msi([string[]]$what) {
+            $p = Start-Process msiexec.exe -ArgumentList ($what + @('/qn', '/norestart', '/l*v', "`"$log`"")) -Wait -PassThru
+            if ($p.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "msiexec $what failed ($($p.ExitCode))" }
+          }
+          function Assert-OnlyIn([string]$dir, [string[]]$others) {
+            if (-not (Test-Path (Join-Path $dir 'mailcraft.exe'))) { throw "mailcraft.exe is not in $dir" }
+            foreach ($o in $others) { if (Test-Path (Join-Path $o 'mailcraft.exe')) { throw "mailcraft.exe is in $o" } }
+          }
+          function Remove-MailCraft {
+            $entries = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -eq 'MailCraft' })
+            if ($entries.Count -ne 1) { throw "$($entries.Count) installed-programs entries named MailCraft" }
+            Invoke-Msi @('/x', $entries[0].PSChildName)
+          }
+          # (With a space and a letter outside ASCII.)
+          $custom = Join-Path $env:RUNNER_TEMP "Mail Craft $([char]0xFC)"
+          $other = Join-Path $env:RUNNER_TEMP 'MailCraft other'
+          $default = Join-Path $env:ProgramFiles 'MailCraft'
+          # No folder given, as the program's own update and a newer .msi run by hand do.
+          Invoke-Msi @('/i', "`"$old`"", "INSTALLFOLDER=`"$custom`"")
+          Assert-OnlyIn $custom @($default)
+          Invoke-Msi @('/i', "`"$new`"")
+          Assert-OnlyIn $custom @($default)
+          Remove-MailCraft
+          # A folder given on the command line wins.
+          Invoke-Msi @('/i', "`"$old`"", "INSTALLFOLDER=`"$custom`"")
+          Invoke-Msi @('/i', "`"$new`"", "INSTALLFOLDER=`"$other`"")
+          Assert-OnlyIn $other @($custom, $default)
+          Remove-MailCraft
+          # One in the usual folder stays there.
+          Invoke-Msi @('/i', "`"$old`"")
+          Invoke-Msi @('/i', "`"$new`"")
+          Assert-OnlyIn $default @($custom, $other)
+          Remove-MailCraft
 
   # Compiles the two macOS programs for both architectures. No signing secret, no environment.
   macos-build:

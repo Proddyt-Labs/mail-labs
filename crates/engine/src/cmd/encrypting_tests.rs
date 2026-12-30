@@ -1812,6 +1812,23 @@ fn a_marker_is_kept_only_for_a_message_the_run_encrypts_signing_first() {
     assert!(s.mailbox.clear_markers.is_empty());
 }
 
+/// #3277: a message that can be read again goes with the run that finds it so, recorded as to be
+/// Encrypted under its account's setting like any other that goes.
+#[test]
+fn a_message_that_can_be_read_again_is_recorded_as_encrypted_in_the_same_run() {
+    let (mut s, a) = imap();
+    import(&mut s, SMIME_OWNER);
+    import(&mut s, SMIME_MAYA);
+    s.mailbox.account_mut(a).unwrap().encryption.when_possible = true;
+    let outbox = s.mailbox.folder_of_kind(a, FolderKind::Outbox).unwrap();
+    let to = vec![mailcraft_model::Address::new("Maya", "maya@lumen.example")];
+    let held = crate::cmd::graph_send::UNREADABLE_HELD.to_string();
+    let id = s.mailbox.add_message(Message { folder: outbox, account: a, to, held, date: NOW, ..Default::default() }).unwrap();
+    assert_eq!(crate::cmd::graph_send::hold_what_cannot_go(&mut s, a), None);
+    let m = s.mailbox.message(id).unwrap();
+    assert_eq!((m.held.as_str(), m.encrypt), ("", Some(true)));
+}
+
 /// #2425: under "Encrypt when every recipient has a key", what a Microsoft account's saved draft is
 /// sent as decides what Sent Items keeps here. A recipient without a key: it goes clear as the
 /// server's draft, and is kept as the sent message (never a [Draft] that looks unsent, #1160).

@@ -146,6 +146,10 @@ fn plain(code: &ResponseCode) -> String {
         "ErrorInvalidRecipients" | "ErrorMessageDispositionRequired" | "ErrorRecipientNotFound" => {
             "a recipient's address isn't one the server accepts".to_owned()
         }
+        "ErrorExceededMessageLimitShowTierUpgrade" => "the server takes no more messages from this account for now".to_owned(),
+        "ErrorExceededMaxRecipientLimit" | "ErrorExceededMaxRecipientLimitBlock" | "ErrorExceededMaxRecipientLimitShowTierUpgrade" => {
+            "it is for more recipients than the server takes".to_owned()
+        }
         _ => {
             log::warn!("ews sending: the server turned a send away with {}", code.logged());
             Error::Server(code.clone()).to_string()
@@ -168,6 +172,7 @@ impl<E: HttpExchange> Run<'_, E> {
         }
         let mut piece = EwsMailResult { partial: true, ..base(request) };
         let outcome = self.push_into(request, &mut piece, emit).await;
+        piece.reread_folders = self.reread_folders;
         log::info!(
             "ews up: {} folder changes, {} message changes, {} drafts, {} messages sent of those asked",
             piece.changes.len(),
@@ -252,10 +257,24 @@ impl<E: HttpExchange> Run<'_, E> {
             }
             ended?;
         }
+        let mut limited = false;
         for send in request.sends.iter().take(MAX_SENDS) {
+            // (Over a limit that passes, the rest would only meet it as well: they wait with it for
+            // a later run. Each is told of, so that none is left marked as being sent.)
+            if limited {
+                piece.sent.push(SendDone { message: send.message, ..SendDone::default() });
+                continue;
+            }
             hand_over(request, piece, emit);
             let (done, ended) = self.send(send).await;
             let left = done.draft_left.clone();
+            if let Err(Asked::Code(code)) = &ended {
+                log::info!("ews sending: the server takes no more messages for now ({}); what waits goes with a later run", code.logged());
+                piece.errors.push(LIMITED.to_owned());
+                piece.sent.push(done);
+                limited = true;
+                continue;
+            }
             if done.draft.is_some() || done.outcome != SendOutcome::Waits || !done.blind_sent.is_empty() {
                 piece.sent.push(done);
             }
@@ -883,7 +902,8 @@ impl<E: HttpExchange> Run<'_, E> {
     // ---- sending ----
 
     /// One message sent (a saved draft is brought up to date and sent as the draft; one never saved
-    /// goes as its MIME). Never twice: a lost answer is held.
+    /// goes as its MIME). Never twice: a lost answer is held. It ends with a code only over a limit
+    /// that passes ([`PASSES`]): the message waits, and others would meet the same.
     pub(crate) async fn send(&mut self, send: &SendUp) -> (SendDone, Result<(), Asked>) {
         let mut done = SendDone {
             message: send.message,
@@ -931,6 +951,7 @@ impl<E: HttpExchange> Run<'_, E> {
                         done.outcome = SendOutcome::Sent;
                     }
                 }
+                Err(Asked::Code(code)) if PASSES.contains(&code.to_string().as_str()) => return Err(Asked::Code(code)),
                 Err(error) => return self.sent(error, done, plain_or_lost),
             }
         }
@@ -960,9 +981,20 @@ impl<E: HttpExchange> Run<'_, E> {
     }
 }
 
+/// The codes that say a send was turned away over a limit that passes by itself, before anything was
+/// done with it: more requests at once than the account may make, or more messages in a time than
+/// it may send ([MS-OXWSCDATA] section 2.2.5.24: "more concurrent requests ... than are allowed",
+/// "cannot immediately send more", "number of submitted messages exceeded the limit"). The message
+/// waits for a later run, never held. (Too many recipients is no such limit: that message would be
+/// turned away each time.)
+const PASSES: [&str; 3] = ["ErrorExceededConnectionCount", "ErrorSubmissionQuotaExceeded", "ErrorExceededMessageLimit"];
+
+/// What the run says when a send met one of [`PASSES`].
+const LIMITED: &str = "The server takes no more messages from this account for now; what waits in the Outbox goes by itself later";
+
 /// The codes that say a send was turned away before anything was done with it. Any other (an
 /// internal error, a timeout, a code not known here) may follow the server having sent it.
-const NOT_SENT: [&str; 10] = [
+const NOT_SENT: [&str; 14] = [
     "ErrorSendAsDenied",
     "ErrorAccessDenied",
     "ErrorQuotaExceeded",
@@ -973,6 +1005,11 @@ const NOT_SENT: [&str; 10] = [
     "ErrorItemNotFound",
     "ErrorSchemaValidation",
     "ErrorInvalidRequest",
+    // Over a limit of how many messages the kind of account may send, or how many recipients.
+    "ErrorExceededMessageLimitShowTierUpgrade",
+    "ErrorExceededMaxRecipientLimit",
+    "ErrorExceededMaxRecipientLimitBlock",
+    "ErrorExceededMaxRecipientLimitShowTierUpgrade",
 ];
 
 fn plain_or_lost(error: &Asked) -> SendOutcome {

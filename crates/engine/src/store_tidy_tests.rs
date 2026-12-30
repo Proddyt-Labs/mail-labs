@@ -73,7 +73,9 @@ fn a_file_put_in_an_encrypted_mailboxs_place_costs_it_nothing() {
         unlock_with(&path, &sealed).unwrap();
         open_for_window(&path, &OpenProgress::default()).unwrap();
         assert_is(&path, &mb);
-        assert_eq!(convert::remove_left(&path).unwrap_err(), convert::UNFIT);
+        let there = beside(&path, PLAIN).exists();
+        assert_eq!(convert::remove_left(&path), if there { Err(convert::UNFIT.into()) } else { Ok(Vec::new()) }, "{step} {newer}");
+        assert_eq!(beside(&path, PLAIN).exists(), there);
         convert::set_aside(&path).unwrap();
         assert!(convert::left_behind(&path).is_empty());
         assert_is(&path, &mb);
@@ -840,4 +842,184 @@ fn a_report_that_names_a_mailbox_renamed_since_is_told() {
     assert_eq!(done.left, told);
     assert!(renamed.exists() && theirs.exists() && made_up.exists());
     assert_eq!(convert::in_the_clear(&path), told);
+}
+
+/// As when the file is read anew, with the program still running: what its owner said since the start
+/// counts on.
+fn read_anew(path: &Path) {
+    *lock(&shared(path).state) = State::default();
+    clear_cache();
+}
+
+/// The owner's yes to a file in the clear was to that one: with encryption turned on in the same run, the
+/// file that comes back is asked about, before or after what was remembered was written.
+#[test]
+fn a_yes_to_a_file_in_the_clear_ends_when_encryption_is_turned_on() {
+    for at_once in [false, true] {
+        let t = Temp::new(&format!("tidy-yes-turned-on-{at_once}"));
+        let path = t.file();
+        // (All of it is in its file: the folder is empty, and goes by hand.)
+        save(&path, &Mailbox::with_local_account("Nobody", "nobody@example.org")).unwrap();
+        let plain = fs::read(&path).unwrap();
+        turn_on(&Sealed::new(), &path).unwrap();
+        fs::write(&path, &plain).unwrap();
+        read_anew(&path);
+        assert!(convert::in_sealed_place(&path));
+        convert::accept_plain(&path);
+        open_for_window(&path, &OpenProgress::default()).unwrap();
+        fs::remove_dir(beside(&path, seal::FOLDER)).unwrap();
+        if at_once {
+            let (to, plain) = (path.clone(), plain.clone());
+            convert::WHILE_REMOVING.set(Some((0, Box::new(move || fs::write(to, plain).unwrap()))));
+        }
+        assert_eq!(turn_on(&Sealed::new(), &path).unwrap().replaced, at_once);
+        fs::write(&path, &plain).unwrap();
+        assert!(convert::in_sealed_place(&path), "{at_once}");
+        assert_eq!(open(&path).unwrap_err(), convert::PLAIN_HERE, "{at_once}");
+    }
+}
+
+/// The same when it is the encrypted mailbox that comes back, and is opened, in the same run.
+#[test]
+fn a_yes_to_a_file_in_the_clear_ends_in_the_same_run() {
+    let t = Temp::new("tidy-yes-same-run");
+    let path = t.file();
+    save(&path, &secret_mailbox(2)).unwrap();
+    let plain = fs::read(&path).unwrap();
+    let sealed = Sealed::new();
+    sealed.encrypt(&path);
+    let encrypted = fs::read(&path).unwrap();
+    let put = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        read_anew(&path);
+    };
+    put(&plain);
+    convert::accept_plain(&path);
+    put(&encrypted);
+    open_for_window(&path, &OpenProgress::default()).unwrap();
+    put(&plain);
+    assert!(convert::in_sealed_place(&path));
+}
+
+/// A marker that didn't fit once, with nothing beside the mailbox any more, says nothing that anybody
+/// needs: it goes with the next opening. One that another computer wrote is that one's.
+#[test]
+fn a_marker_that_does_not_fit_goes_once_nothing_is_beside_the_mailbox() {
+    for (on, ours) in [(true, true), (false, true), (true, false)] {
+        let t = Temp::new(&format!("tidy-void-{on}-{ours}"));
+        let path = t.file();
+        save(&path, &secret_mailbox(4)).unwrap();
+        let sealed = Sealed::new();
+        if !on {
+            sealed.encrypt(&path);
+        }
+        let (old, to) = (fs::read(&path).unwrap(), path.clone());
+        convert::WHILE_REMOVING.set(Some((0, Box::new(move || fs::write(to, old).unwrap()))));
+        assert!(if on { turn_on(&sealed, &path) } else { turn_off(&path) }.unwrap().replaced);
+        if !ours {
+            // (As a copy of it is: another file, of another number.)
+            let text = fs::read_to_string(marker(&path)).unwrap();
+            let text: String = text.lines().map(|l| if l.starts_with("here ") { "here 0-0\n".into() } else { format!("{l}\n") }).collect();
+            fs::write(marker(&path), text).unwrap();
+        }
+        sealed.restart(&path);
+        if on {
+            convert::accept_plain(&path)
+        } else {
+            unlock_with(&path, &sealed).unwrap()
+        }
+        open_for_window(&path, &OpenProgress::default()).unwrap();
+        assert!(convert::left_alone(&path), "the other form's folder is there");
+        // Its owner removes that by hand.
+        fs::remove_dir_all(beside(&path, if on { seal::FOLDER } else { PLAIN })).unwrap();
+        open_for_window(&path, &OpenProgress::default()).unwrap();
+        assert_eq!((convert::unfinished(&path), convert::left_alone(&path)), (!ours, !ours), "{on}");
+        assert_eq!(convert::earlier_ids(&path), if on { vec![] } else { vec![sealed.id] });
+        if ours {
+            if on { turn_on(&Sealed::new(), &path) } else { turn_off(&path) }.unwrap();
+        }
+    }
+}
+
+/// The file is replaced once the last piece of content is gone: the documents stay as well.
+#[test]
+fn the_old_file_put_back_after_its_content_went_keeps_the_documents() {
+    let t = Temp::new("tidy-put-back-documents");
+    let path = t.file();
+    save(&path, &secret_mailbox(4)).unwrap();
+    let mut docs = crate::dav_raw::Store::open(&path, 7);
+    assert!(docs.keep("/cal/one.ics", "\"1\"", SECRETS[6], 0, &HashMap::new));
+    drop(docs);
+    crate::dav_raw::settle();
+    let content = files(&beside(&path, PLAIN)).into_iter().filter(|(f, _)| f.parent() != Some(&beside(&path, PLAIN))).count();
+    let (old, to) = (fs::read(&path).unwrap(), path.clone());
+    convert::WHILE_REMOVING.set(Some((u32::try_from(content).unwrap(), Box::new(move || fs::write(to, old).unwrap()))));
+    assert!(turn_on(&Sealed::new(), &path).unwrap().replaced);
+    assert!(convert::WHILE_REMOVING.take().is_none());
+    assert!(!files(&beside(&path, PLAIN_DAV)).is_empty());
+}
+
+/// Nothing is left to be removed, and the file is replaced at the very end: it is noticed.
+#[test]
+fn a_file_put_back_after_the_last_removal_is_told() {
+    let t = Temp::new("tidy-put-back-last");
+    let path = t.file();
+    let mut mb = Mailbox::with_local_account("Nobody", "nobody@example.org");
+    let folder = mb.folders[0].id;
+    let mut m = Message { folder, subject: "One".into(), ..Default::default() };
+    m.body.html = Some(format!("<p>{}</p>", "all there is ".repeat(4_000)));
+    mb.add_message(m).unwrap();
+    save(&path, &mb).unwrap();
+    let sealed = Sealed::new();
+    sealed.encrypt(&path);
+    let folder = beside(&path, seal::FOLDER);
+    let content = files(&folder).len();
+    assert!(content > 0 && pack::on_disk(&folder).is_empty());
+    let (old, to) = (fs::read(&path).unwrap(), path.clone());
+    convert::WHILE_REMOVING.set(Some((u32::try_from(content).unwrap(), Box::new(move || fs::write(to, old).unwrap()))));
+    let done = turn_off(&path).unwrap();
+    assert!(convert::WHILE_REMOVING.take().is_none());
+    assert!(done.replaced && convert::unfinished(&path));
+}
+
+/// A conversion fails, and while what it wrote is taken away again another computer's mailbox of that form
+/// arrives: what is still there stays.
+#[test]
+fn a_file_that_arrives_while_a_failed_conversion_is_undone_keeps_what_is_left() {
+    for on in [true, false] {
+        let t = Temp::new(&format!("tidy-undone-{on}"));
+        let path = t.file();
+        let mb = secret_mailbox(6);
+        save(&path, &mb).unwrap();
+        let sealed = Sealed::new();
+        let plain = fs::read(&path).unwrap();
+        sealed.encrypt(&path);
+        let encrypted = fs::read(&path).unwrap();
+        if on {
+            turn_off(&path).unwrap();
+        }
+        let html = Ref::of(mb.messages.values().next().unwrap().body.html.as_ref().unwrap().as_bytes());
+        fs::remove_file(blob_path(&blob_dir(&path), &html.hash).unwrap().1).unwrap();
+        clear_cache();
+        let (to, theirs) = (path.clone(), if on { encrypted } else { plain });
+        convert::WHILE_REMOVING.set(Some((1, Box::new(move || fs::write(to, theirs).unwrap()))));
+        assert!(if on { turn_on(&sealed, &path) } else { turn_off(&path) }.is_err());
+        assert!(convert::WHILE_REMOVING.take().is_none());
+        assert!(files(&beside(&path, if on { seal::FOLDER } else { PLAIN })).len() > 3, "{on}");
+        assert!(convert::unfinished(&path), "{on}");
+    }
+}
+
+/// What the note can't say, the marker does: the files don't fit, and are only moved aside.
+#[test]
+fn files_that_do_not_fit_are_said_not_to_without_the_note() {
+    let t = Temp::new("tidy-void-no-note");
+    let path = t.file();
+    save(&path, &secret_mailbox(4)).unwrap();
+    // (A folder is in the note's place.)
+    fs::create_dir_all(beside(&path, convert::NOTE).join("x")).unwrap();
+    let (old, to) = (fs::read(&path).unwrap(), path.clone());
+    convert::WHILE_REMOVING.set(Some((0, Box::new(move || fs::write(to, old).unwrap()))));
+    assert!(turn_on(&Sealed::new(), &path).unwrap().replaced);
+    assert!(convert::left_alone(&path));
 }

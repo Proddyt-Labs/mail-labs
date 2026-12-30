@@ -679,3 +679,40 @@ fn a_rule_reads_of_a_sealed_message_only_what_its_server_listed() {
         assert!(!c.matches_in(&unlisted, &how) && c.unread_in(&unlisted) && c.unread_in(&sealed(part)), "{c:?}");
     }
 }
+
+/// #566: a rule for every account, from before rules had accounts, runs before an account's own
+/// rules on this computer, as it did when the rules were one list. An old rule files the boss's
+/// mail and stops the rules after it; a newer rule of the account deletes "Weekly": the boss's
+/// "Weekly" is filed, not deleted.
+#[test]
+fn an_old_rule_for_every_account_runs_before_an_accounts_own() {
+    let mut mb = Mailbox::with_local_account("Ada", "ada@example.org");
+    let account = mb.accounts[0].id;
+    let inbox = mb.folder_of_kind(account, FolderKind::Inbox).unwrap();
+    let filed = mb.add_folder(account, None, "Boss").unwrap();
+    let boss = Rule {
+        id: mb.alloc_id(),
+        name: "From the boss".into(),
+        enabled: true,
+        conditions: vec![Condition::FromContains(vec!["boss@example.org".into()])],
+        actions: vec![Action::MoveTo(filed)],
+        stop: true,
+        ..Default::default()
+    };
+    let weekly = Rule {
+        id: mb.alloc_id(),
+        name: "Weekly".into(),
+        enabled: true,
+        account,
+        conditions: vec![Condition::SubjectContains(vec!["Weekly".into()])],
+        actions: vec![Action::Delete],
+        ..Default::default()
+    };
+    mb.rules = vec![boss, weekly];
+    let m = mb
+        .add_message(Message { folder: inbox, from: Address::new("The Boss", "boss@example.org"), subject: "Weekly".into(), ..Default::default() })
+        .unwrap();
+    let clock = RuleClock { now: 0, zone: time::Zone::fixed(0).unwrap(), due_hour: 17 };
+    assert_eq!(mb.apply_rules(m, &clock), ["From the boss"]);
+    assert_eq!(mb.message(m).unwrap().folder, filed);
+}

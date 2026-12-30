@@ -35,6 +35,23 @@ pub(super) fn check(t: &RichText) {
     assert!(t.len() <= MAX_CHARS && t.paragraphs().len() <= MAX_PARAGRAPHS);
 }
 
+/// Text that doesn't fit whole is refused, with nothing put in: never cut without a word.
+#[test]
+fn text_put_in_is_never_cut() {
+    for (text, fits) in [
+        (format!("{}TAIL", "line\n".repeat(MAX_PARAGRAPHS)), false),
+        (format!("{}TAIL", "line\n".repeat(MAX_PARAGRAPHS - 1)), true),
+        (format!("{}TAIL", "x".repeat(MAX_CHARS)), false),
+        (format!("{}\n", "x".repeat(MAX_CHARS)), false),
+        ("x".repeat(MAX_CHARS), true),
+    ] {
+        let mut t = RichText::new();
+        let end = t.insert(0, &text, &Style::default());
+        assert_eq!(end.is_ok(), fits, "{} characters, {} lines", text.len(), text.lines().count());
+        assert_eq!(t.text(), if fits { text } else { String::new() });
+    }
+}
+
 #[test]
 fn plain_text_is_one_paragraph_per_line() {
     let t = RichText::from_plain("Hello\r\nworld\rand\nmore\u{0}\u{7}\tend");
@@ -1249,4 +1266,83 @@ fn a_manual_line_break_ends_a_plain_typing_step() {
     assert_eq!(body.plain(), "abc\n", "the break is kept");
     assert!(body.undo());
     assert_eq!(body.plain(), "abc");
+}
+
+#[test]
+fn text_that_fills_the_document_stays_when_a_line_or_a_picture_after_it_does_not_fit() {
+    for over in [Run::rule(), Run::picture(1, Style::default())] {
+        let full = Paragraph::new(vec![Run::plain("x".repeat(MAX_CHARS)), over], ListKind::Bullet);
+        let t = RichText::from_paragraphs(vec![full]);
+        assert_eq!((t.len(), t.paragraphs().len(), t.paragraphs()[0].runs.len()), (MAX_CHARS, 1, 1));
+    }
+}
+
+#[test]
+fn an_object_stays_when_the_text_on_both_sides_of_it_changes() {
+    let table = Run::table(std::sync::Arc::new(
+        crate::rich::PastedTable::new(
+            1,
+            vec![vec![crate::rich::TableCell {
+                lines: Default::default(),
+                header: Default::default(),
+                colspan: 1,
+                rowspan: 1,
+                background: Default::default(),
+                alignment: Default::default(),
+            }]],
+        )
+        .unwrap(),
+    ));
+    for object in [Run::rule(), Run::picture(7, Style::default()), table] {
+        let of = |a: &str, b: &str| {
+            let item = |runs| Paragraph::new(runs, ListKind::Bullet);
+            RichText::from_paragraphs(vec![
+                item(vec![Run::plain(a)]),
+                item(vec![object.clone()]),
+                item(vec![Run::plain("mid")]),
+                item(vec![object.clone()]),
+                item(vec![Run::plain(b)]),
+            ])
+        };
+        let mut t = of("Above", "Below");
+        t.set_text(&of("Over", "Under").text()).unwrap();
+        assert_eq!(t, of("Over", "Under"));
+        // One more than there was is text from outside: it is left out.
+        t.set_text(&format!("A\n{OBJECT}\nmid\n{OBJECT}\nB{OBJECT}C")).unwrap();
+        assert_eq!(t, of("A", "BC"));
+        // One of two gone, and nothing says which: neither is put back in the other's place.
+        t.set_text(&format!("X\n{OBJECT}\nY")).unwrap();
+        assert_eq!(t.text(), "X\n\nY");
+    }
+}
+
+#[test]
+fn a_text_near_the_size_limit_can_shrink_before_a_line_and_grow_after_it() {
+    let of = |a: usize, b: usize| {
+        let runs = vec![Run::plain("a".repeat(a)), Run::rule(), Run::plain("b".repeat(b))];
+        RichText::from_paragraphs(vec![Paragraph::new(runs, ListKind::None)])
+    };
+    let mut t = of(MAX_CHARS - 100, 10);
+    let new = format!("x{OBJECT}{}", "y".repeat(5000));
+    t.set_text(&new).unwrap();
+    assert!(t.has_rules() && t.text() == new);
+    // A text over the limit is cut when it is all there is, and refused beside another.
+    let mut t = RichText::new();
+    t.set_text(&"y".repeat(MAX_CHARS + 5)).unwrap();
+    assert_eq!(t.len(), MAX_CHARS);
+    assert!(t.set_text(&format!("{}\nz", t.text())).is_err());
+    assert_eq!(t.len(), MAX_CHARS);
+}
+
+#[test]
+fn any_number_of_lines_stays_when_the_text_on_both_sides_of_them_changes() {
+    let of = |a: &str, b: &str| {
+        let mut runs = vec![Run::plain(a)];
+        runs.extend((0..100_000).map(|_| Run::rule()));
+        runs.push(Run::plain(b));
+        RichText::from_paragraphs(vec![Paragraph::new(runs, ListKind::None)])
+    };
+    let mut t = of("A", "B");
+    t.set_text(&of("C", "D").text()).unwrap();
+    assert_eq!(t, of("C", "D"));
 }

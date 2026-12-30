@@ -175,7 +175,7 @@ impl<S: Read + Write> Smtp<S> {
     pub fn auth(&mut self, user: &str, password: &str) -> Result<(), ProtoError> {
         self.password_sent = false;
         if user.contains('\0') || password.contains('\0') {
-            return Err(ProtoError::Auth(said!("the user name or password has a character that can't be sent")));
+            return Err(ProtoError::Unsent(said!("the user name or password has a character that can't be sent")));
         }
         self.secrets.add(password);
         self.verb = Some("AUTH");
@@ -252,7 +252,7 @@ impl<S: Read + Write> Smtp<S> {
     fn auth_token(&mut self, mechanism: &str, offered: bool, token: &str, payload: &str, failure_answer: &str) -> Result<(), ProtoError> {
         self.sasl_failure = None;
         if !offered {
-            return Err(ProtoError::Auth(said!("the server offers no way to sign in with an access token")));
+            return Err(ProtoError::Unsent(said!("the server offers no way to sign in with an access token")));
         }
         self.secrets.add(token);
         self.secrets.add(payload);
@@ -366,8 +366,18 @@ impl<S: Read + Write> Smtp<S> {
         }
         log::trace!("C: ({size} bytes)");
         self.handed_over = true;
-        self.wire.write(&data)?;
-        self.wire.flush()?;
+        if let Err(cut_off) = self.wire.write(&data).and_then(|()| self.wire.flush()) {
+            // A server that turns a message down while it is being written says so and hangs up: what
+            // it said may still be there to read, and only a refusal of it is taken from there.
+            if cut_off == crate::line::closed()
+                && let Ok(reply) = self.reply()
+                && matches!(reply.class(), 4 | 5)
+            {
+                self.refusal = Some(reply.code);
+                return Err(self.refused(&reply));
+            }
+            return Err(cut_off);
+        }
         let reply = self.reply()?;
         if reply.class() != 2 {
             // Only a 4xx or a 5xx refuses it. Another answer (a 1xx, a 3xx, a 6xx) leaves it unknown
@@ -394,6 +404,12 @@ impl<S: Read + Write> Smtp<S> {
     /// server took it. Before that, nothing of the message reached the server.
     pub fn may_have_gone(&self) -> bool {
         self.handed_over && self.refusal.is_none()
+    }
+
+    /// Whether the last [`send`](Self::send) was answered with a 421: the server is closing the
+    /// connection (RFC 5321 §3.8), and nothing more can be sent on it.
+    pub fn is_closing(&self) -> bool {
+        self.refusal == Some(421)
     }
 
     /// The Message-ID the server gave the message the last [`send`](Self::send) handed it, when its
@@ -615,6 +631,8 @@ fn data_block(message: &[u8]) -> (Vec<u8>, usize) {
     (out, size)
 }
 
+#[cfg(test)]
+mod cut_off_tests;
 #[cfg(test)]
 mod dsn_tests;
 #[cfg(test)]

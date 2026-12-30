@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use mailcraft_model::{FlagStatus, Id, Importance};
 
-use super::{GROUP_H, GROUP_TEXT, LIST_TEXT, PREVIEW_TOP, ROW_INSET, SENDER_TEXT, SENDER_Y, SUBJECT_Y, TEXT_LEFT, TEXT_RIGHT};
+use super::{GROUP_H, GROUP_TEXT, LIST_TEXT, PREVIEW_TOP, ROW_INSET, SENDER_TEXT, SENDER_Y, SUBJECT_Y, TEXT_LEFT, TIME_GAP};
 use crate::server_search::Link;
 use crate::theme::{Tokens, paint_clipped, regular, semibold};
 use crate::{MailApp, icons};
@@ -200,7 +200,9 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
         let left = rect.min.x + TEXT_LEFT;
         // The time ends where a message row's does, in from a floating scroll bar as that is, so
         // the two lists' times line up.
-        let (time_end, text_end) = (super::time_end(app, rect), rect.max.x - TEXT_RIGHT);
+        let (time_end, text_end) = (super::time_end(app, rect), super::text_end(app, rect));
+        // The time on the sender's line, as in the list's rows (View › Compact Rows, #2313).
+        let compact = app.session.prefs.compact_rows;
         let (line1, line2) = (rect.min.y + SENDER_Y, rect.min.y + SUBJECT_Y);
         // The marks at the right of the sender's line: the flag in its column, the rest before it.
         let mut x = time_end;
@@ -213,6 +215,31 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
         if m.flag != FlagStatus::None {
             app.hit.add("serverResultFlag", index as u64, flag);
         }
+        let lines = app.session.prefs.preview_lines;
+        let preview_y = rect.min.y + PREVIEW_TOP + 7.0;
+        let when = mailcraft_engine::list::when(&m);
+        // Whole date and time (#2868): the time under the date, where there is a line for it.
+        let (date, time) = if compact || lines > 0 {
+            crate::dates::list_date_split(&app.session, m.account, when)
+        } else {
+            (crate::dates::list_date(&app.session, m.account, when), None)
+        };
+        let (font, color) = if unread { (semibold(LIST_TEXT), t.text_ink_on(t.accent_text, under)) } else { (regular(LIST_TEXT), t.text) };
+        let mut at = p.text(pos2(time_end, if compact { line1 } else { line2 }), Align2::RIGHT_CENTER, &date, font.clone(), color);
+        // What the time takes of the end of the sender's line, or of the subject's.
+        let time_room = at.width() + TIME_GAP;
+        let mut under_date = 0.0;
+        if let Some(time) = &time {
+            let below = p.text(pos2(time_end, if compact { line2 } else { preview_y }), Align2::RIGHT_CENTER, time, font.clone(), color);
+            under_date = below.width() + TIME_GAP;
+            at = at.union(below);
+        }
+        app.hit.add("serverResultTime", index as u64, at);
+        if compact {
+            x -= time_room;
+        }
+        // (With the time under the date it is on the subject's line in compact rows.)
+        let subject_room = if compact { under_date } else { time_room };
         let mut marker = |icon: &str, color| {
             icons::paint(p, Rect::from_center_size(pos2(x - 6.0, line1), vec2(12.0, 12.0)), icon, color, t.accent);
             x -= 15.0;
@@ -228,16 +255,11 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
         let who = m.from.shown_name(mailcraft_engine::columns::SHOWN_NAME);
         let who_font = if unread { semibold(SENDER_TEXT) } else { regular(SENDER_TEXT) };
         paint_clipped(p, pos2(left, line1), (text_end.min(x - 4.0) - left).max(0.0), &who, who_font, t.text);
-        let date = crate::dates::mail_label(&app.session, m.account, mailcraft_engine::list::when(&m));
-        let (font, color) = if unread { (semibold(LIST_TEXT), t.text_ink_on(t.accent_text, under)) } else { (regular(LIST_TEXT), t.text) };
-        let at = p.text(pos2(time_end, line2), Align2::RIGHT_CENTER, &date, font.clone(), color);
-        app.hit.add("serverResultTime", index as u64, at);
-        let date_w = at.width();
         // In a search of every mailbox the folder it is in, under the time (or before it, with no
         // preview), then its categories; its preview before them.
-        let lines = app.session.prefs.preview_lines;
-        let preview_y = rect.min.y + PREVIEW_TOP + 7.0;
-        let (mut sx, tail_y) = if lines > 0 { (time_end, preview_y) } else { (time_end - date_w - 8.0, line2) };
+        let (mut sx, tail_y) =
+            if lines > 0 { (if compact { time_end } else { time_end - under_date }, preview_y) } else { (time_end - subject_room, line2) };
+        let tail_from = sx;
         if let Some(folder) = super::shows_folder(&app.session).then(|| app.session.mailbox.folder(r.folder)).flatten() {
             let label = crate::nav::result_folder_label(&app.session.mailbox, folder);
             sx = super::paint_result_folder(p, pos2(sx, tail_y), &label, &t) - 6.0;
@@ -248,14 +270,15 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
             p.rect_filled(Rect::from_center_size(pos2(sx - 5.0, tail_y), vec2(10.0, 10.0)), 2.0, color);
             sx -= 13.0;
         }
-        let subject_end = if lines > 0 { text_end.min(time_end - date_w - 8.0) } else { text_end.min(sx - 6.0) };
+        let tail_end = super::end_before_tail(app, text_end, tail_from, sx);
+        // (Never past the time's end, where a message row's Delete comes up.)
+        let subject_end = (if lines > 0 { text_end } else { tail_end }).min(time_end - subject_room);
         let subject = if m.subject.trim().is_empty() { tl!("(no subject)") } else { m.subject.as_str() };
         paint_clipped(p, pos2(left, line2), (subject_end - left).max(0.0), subject, font, color);
         if lines > 0 {
-            let end = text_end.min(sx - 6.0);
             // What the reading pane would show of it (`Message::shown_text`), never a text part beside HTML.
             let preview: String = m.shown_text().split_whitespace().collect::<Vec<_>>().join(" ");
-            paint_clipped(p, pos2(left, preview_y), (end - left).max(0.0), &preview, regular(LIST_TEXT), t.text_dim);
+            paint_clipped(p, pos2(left, preview_y), (tail_end - left).max(0.0), &preview, regular(LIST_TEXT), t.text_dim);
         }
     }
     // Read out as the row shows it, in columns or not: "(no subject)" for a message without one.

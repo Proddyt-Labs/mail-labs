@@ -299,3 +299,50 @@ fn what_a_style_sheet_hid_is_not_carried() {
     assert!(out.contains("KEPT") && !out.contains("PREHEADER") && !out.contains("MOBILE") && !out.contains("<style"), "{out}");
     assert_eq!(quotable(&out), out);
 }
+
+/// #1652: the picture an HTML signature can't be saved with, as its address is written.
+#[test]
+fn a_signature_names_the_first_picture_that_is_a_file_here() {
+    let found = |html: &str| signature_file_picture(html);
+    for src in [
+        "logo.png",
+        "images/a:b.png",
+        "/images/logo.png",
+        "./logo.png",
+        "file:///home/priya/badge.png",
+        "FILE:logo.png",
+        "fi\nle:///logo.png",
+        r"C:\Signatures\logo.png",
+        "c:/logo.png",
+        r"\\server\share\logo.png",
+        "///share/logo.png",
+        "Standard_files/image001.png",
+    ] {
+        let html = format!("<p>Priya</p><img src=\"https://lumen.example/a.png\"><table><tr><td><img alt=\"Logo\" src=\"{src}\"></td></tr></table>");
+        assert_eq!(found(&html).as_deref(), Some(src));
+        assert!(!signature_html(&html, None).contains("Logo"), "{src} is not sent");
+    }
+    assert_eq!(found("<img src=\"one.png\"><img src=\"two.png\">").as_deref(), Some("one.png"));
+    assert_eq!(found("<img src=\"a&amp;b.png\">").as_deref(), Some("a&b.png"));
+}
+
+/// What goes out, what has no address, and what would not be sent from the web either is no
+/// reason to refuse a signature.
+#[test]
+fn a_signature_with_no_picture_from_a_file_names_none() {
+    for html in [
+        "",
+        "<p>logo.png</p><a href=\"logo.png\">logo</a>",
+        "<img src=\"https://lumen.example/logo.png\"><img src=\"HTTP://lumen.example/logo.png\"><img src=\"//lumen.example/logo.png\">",
+        "<img src=\"cid:logo\"><img src=\"data:image/png;base64,AAAA\"><img src=\"data:nonsense\">",
+        "<img><img src=\"\"><img src=\" \">",
+        "<!-- <img src=\"logo.png\"> --><template><img src=\"logo.png\"></template><noscript><img src=\"logo.png\"></noscript>",
+        "<!--[if gte vml 1]><v:imagedata src=\"Standard_files/image001.png\"/><![endif]-->",
+        "<img hidden src=\"logo.png\"><img style=\"display:none\" src=\"logo.png\"><div hidden><img src=\"logo.png\"></div>",
+        "<style>.no{display:none}</style><img class=\"no\" src=\"logo.png\">",
+        "<img width=\"1\" height=\"1\" src=\"spacer.gif\">",
+        "<img src=\"logo.png\"><body><p>Priya</p></body>",
+    ] {
+        assert_eq!(signature_file_picture(html), None, "{html}");
+    }
+}

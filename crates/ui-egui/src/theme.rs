@@ -181,6 +181,11 @@ pub struct Tokens {
     pub accent_text: Color32,
     /// Text/icon colour drawn on top of `accent`.
     pub on_accent: Color32,
+    /// The button that goes ahead with what can't be undone (a deletion for good): its red, under
+    /// the pointer, and the label on it (4.5:1 on both, 7:1 in High Contrast).
+    pub danger: Color32,
+    pub danger_hover: Color32,
+    pub on_danger: Color32,
     pub input: Color32,
     pub input_border: Color32,
     pub group_label: Color32,
@@ -337,6 +342,9 @@ impl Tokens {
             accent,
             accent_text: c(0x06, 0x34, 0xC4),
             on_accent,
+            danger: c(0xB4, 0x23, 0x18),
+            danger_hover: c(0x8E, 0x1B, 0x12),
+            on_danger: Color32::WHITE,
             input: Color32::WHITE,
             input_border,
             group_label: c(0x5A, 0x62, 0x73),
@@ -444,6 +452,9 @@ impl Tokens {
             accent,
             accent_text: c(0x8F, 0xBF, 0xFF),
             on_accent,
+            danger: c(0xB4, 0x23, 0x18),
+            danger_hover: c(0x8E, 0x1B, 0x12),
+            on_danger: Color32::WHITE,
             input: surface,
             input_border,
             group_label: dim,
@@ -612,7 +623,8 @@ impl Tokens {
             band: shaded.then(|| self.row_shade()),
             flag: flagged.then_some(self.flagged_row),
             selection,
-            hover: (selected.is_none() && hovered).then_some(self.hover_subtle),
+            // (A flagged row under the pointer stays in its tint, a little deeper.)
+            hover: (selected.is_none() && hovered).then(|| if flagged { self.text.gamma_multiply(LIST_FLAGGED_HOVER) } else { self.hover_subtle }),
         }
     }
 
@@ -720,7 +732,7 @@ pub(crate) use mailcraft_engine::system_fonts::{FONT_DIR_DEPTH, FONT_DIR_ENTRIES
 /// The system's Japanese face, by the name of its file, best first (#1870). The first group of
 /// [`FALLBACK_FACES`] starts with a Chinese face, which draws the kanji Japanese shares with
 /// Chinese in their Chinese shapes; when the interface is in Japanese, this face goes in front of
-/// it ([`prefer_japanese`]). It is read only then, and only once, at most [`FALLBACK_FONT_CAP`]
+/// it ([`prefer_cjk`]). It is read only then, and only once, at most [`FALLBACK_FONT_CAP`]
 /// bytes and apart from the fallbacks' own count and total.
 ///
 /// On Windows MS Gothic comes first: egui 0.37 centres a fallback face's row in the first font's
@@ -873,8 +885,9 @@ impl SystemFont {
                 let Some(bytes) = read_font(path, cap.min(FALLBACK_FONTS_CAP.saturating_sub(total))) else { continue };
                 total = total.saturating_add(bytes.len() as u64);
                 used.push(path);
-                // The first face of a collection: `FontData::from_owned` takes face 0.
-                self.fallbacks.push(Arc::new(FontData::from_owned(bytes)));
+                // The first face of a collection: `FontData::from_owned` takes face 0 (the face
+                // the interface's language wants is put in front later, `cjk_face`).
+                self.fallbacks.push(Arc::new(regular_weight(FontData::from_owned(bytes))));
                 break;
             }
         }
@@ -1087,12 +1100,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     install_fonts_with(ctx, &SystemFont::load());
 }
 
-/// [`install_fonts`], with the Japanese face in front of the fallbacks when `japanese` (the
-/// interface is in Japanese, #1870: [`prefer_japanese`]).
-pub fn install_fonts_preferring(ctx: &egui::Context, japanese: bool) {
+/// [`install_fonts`], with the face of `region` in front of the fallbacks (the interface is in
+/// that language, #1870, #3358: [`prefer_cjk`]).
+pub fn install_fonts_preferring(ctx: &egui::Context, region: Option<Cjk>) {
     let mut fonts = font_definitions();
-    let face = if japanese { japanese_face() } else { None };
-    prefer_japanese(&mut fonts, face.as_ref(), japanese);
+    let face = region.and_then(|r| cjk_face(&fonts, r).map(|face| (r, face)));
+    prefer_cjk(&mut fonts, face.as_ref().map(|(r, f)| (*r, f)));
     ctx.set_fonts(fonts);
 }
 
@@ -1217,8 +1230,108 @@ pub fn font_definitions_with(system: &SystemFont) -> FontDefinitions {
     fonts
 }
 
-/// The name the Japanese face ([`JAPANESE_FACES`]) is registered under.
-pub const JAPANESE_FACE: &str = "SystemJapanese";
+/// The name prefix of the face drawn in front of the system's fallback faces (#1870, #3358): the
+/// slot is [`Cjk::slot`], so the name says which face is in it.
+pub const CJK_FACE: &str = "SystemCjk";
+
+/// How many faces of a collection are looked at for the one wanted: Noto Sans CJK has five.
+const CJK_FACES_MAX: u32 = 32;
+
+/// Which regional shapes of the Han characters to draw (#1870, #3358): the faces of Noto Sans CJK
+/// and Source Han Sans are one collection, and egui draws the first face unless told another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cjk {
+    Japanese,
+    Korean,
+    SimplifiedChinese,
+    /// Taiwan.
+    TraditionalChinese,
+    HongKong,
+}
+
+impl Cjk {
+    /// The region's letters in a CJK face's family name (`Noto Sans CJK SC`).
+    fn tag(self) -> &'static str {
+        match self {
+            Cjk::Japanese => "JP",
+            Cjk::Korean => "KR",
+            Cjk::SimplifiedChinese => "SC",
+            Cjk::TraditionalChinese => "TC",
+            Cjk::HongKong => "HK",
+        }
+    }
+
+    /// The name of the font slot for this region ([`CJK_FACE`]).
+    fn slot(self) -> String {
+        format!("{CJK_FACE}{}", self.tag())
+    }
+
+    /// What a system locale (`zh_TW.UTF-8`, `zh-Hant-HK`, `ko_KR`, `ja-JP`) asks for; `None` for
+    /// any other language.
+    pub fn from_locale(locale: &str) -> Option<Cjk> {
+        let lower = locale.to_ascii_lowercase();
+        let mut parts = lower.split(['_', '-', '.', '@']);
+        match parts.next()? {
+            "ja" => Some(Cjk::Japanese),
+            "ko" => Some(Cjk::Korean),
+            "zh" => {
+                let rest: Vec<&str> = parts.collect();
+                let has = |what: &[&str]| rest.iter().any(|p| what.contains(p));
+                Some(if has(&["hk", "mo"]) {
+                    Cjk::HongKong
+                } else if has(&["tw", "hant"]) {
+                    Cjk::TraditionalChinese
+                } else {
+                    Cjk::SimplifiedChinese
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// What the interface wants: its own language if it is Chinese or Japanese, else the
+    /// system's locale; `None` leaves the fonts as they are.
+    pub fn wanted(lang: mailcraft_i18n::Lang, locale: Option<&str>) -> Option<Cjk> {
+        match lang {
+            mailcraft_i18n::Lang::Japanese => Some(Cjk::Japanese),
+            mailcraft_i18n::Lang::ChineseSimplified => Some(Cjk::SimplifiedChinese),
+            _ => locale.and_then(Cjk::from_locale),
+        }
+    }
+}
+
+/// The index of the face of the collection `bytes` that is the family `tag` (`SC`) of, by the
+/// names in each face's name table, not by its place: `None` for a font of one face, a name that
+/// is not there, or anything that doesn't read (the first face is then used, as before). A face
+/// with embedded bitmaps is passed over ([`hide_bitmap_strikes`] hides them in the first face only).
+fn cjk_face_index(bytes: &[u8], tag: &str) -> Option<u32> {
+    use skrifa::{MetadataProvider as _, raw::FileRef, raw::TableProvider as _, raw::types::Tag, string::StringId};
+    let FileRef::Collection(collection) = FileRef::new(bytes).ok()? else { return None };
+    (0..collection.len().min(CJK_FACES_MAX)).find(|&i| {
+        let Ok(font) = skrifa::FontRef::from_index(bytes, i) else { return false };
+        let bitmaps = [b"EBDT", b"EBLC", b"EBSC"].iter().any(|t| font.data_for_tag(Tag::new(t)).is_some());
+        !bitmaps
+            && is_face(bytes, i)
+            && [StringId::FAMILY_NAME, StringId::TYPOGRAPHIC_FAMILY_NAME].into_iter().any(|id| {
+                font.localized_strings(id).take(16).any(|name| name.chars().take(64).collect::<String>().split(' ').any(|word| word == tag))
+            })
+    })
+}
+
+/// `data` drawn at the regular weight when it is a variable font with a weight axis: egui draws
+/// the font's default, and Noto Sans CJK's variable collection has ExtraLight (100) as that
+/// (#3358). A static font, or one with no weight axis, is as it was.
+fn regular_weight(data: FontData) -> FontData {
+    let wanted =
+        data.variation_axes().into_iter().find(|axis| axis.tag.to_be_bytes() == *b"wght").map(|axis| 400.0_f32.clamp(axis.range.min, axis.range.max));
+    match wanted {
+        Some(weight) => {
+            let tweak = egui::FontTweak { coords: egui::epaint::text::VariationCoords::new([(b"wght", weight)]), ..data.tweak.clone() };
+            data.tweak(tweak)
+        }
+        None => data,
+    }
+}
 
 /// The system's Japanese face ([`JAPANESE_FACES`]), read the first time it is asked for and kept
 /// for the life of the program; `None` where there is none, and in the browser.
@@ -1254,53 +1367,75 @@ pub fn japanese_face_from(dirs: &[std::path::PathBuf]) -> Option<Arc<FontData>> 
         .iter()
         .filter_map(|name| found.get(&name.to_lowercase()))
         .find_map(|path| read_font(path, FALLBACK_FONT_CAP))
-        .map(|bytes| Arc::new(FontData::from_owned(bytes)))
+        .map(|bytes| Arc::new(regular_weight(FontData::from_owned(bytes))))
 }
 
-/// Put `face`, the Japanese face, in front of the system's fallback faces in every family of
-/// `fonts` when `japanese` (#1870), so that kanji are drawn in their Japanese shapes and not in
-/// the Chinese face's that is first among the fallbacks; take it out again, face and all, when
-/// not. In place, so that the faces other parts of the program gave egui (a message's fonts,
-/// `fonts.rs`) stay. Whether `fonts` changed.
-pub fn prefer_japanese(fonts: &mut FontDefinitions, face: Option<&Arc<FontData>>, japanese: bool) -> bool {
+/// The face for `region`: for Japanese the system's own Japanese file ([`japanese_face`]) when
+/// it has one, else the region's face of a collection among the fallbacks of `fonts`, by its
+/// name ([`cjk_face_index`]). That one shares the collection's bytes with the fallback, so
+/// nothing is read or kept a second time. `None` when there is none, and the fonts stay as they are.
+pub fn cjk_face(fonts: &FontDefinitions, region: Cjk) -> Option<Arc<FontData>> {
+    if region == Cjk::Japanese
+        && let Some(face) = japanese_face()
+    {
+        return Some(face);
+    }
+    fonts.font_data.iter().filter(|(name, _)| name.starts_with("SystemFallback")).find_map(|(_, data)| {
+        let index = cjk_face_index(data.bytes(), region.tag())?;
+        // (The weight is worked out again: each face has axes of its own.)
+        let tweak = egui::FontTweak { coords: Default::default(), ..data.tweak.clone() };
+        Some(Arc::new(regular_weight(FontData { index, tweak, ..(**data).clone() })))
+    })
+}
+
+/// Put `face` in front of the system's fallback faces in every family of `fonts` (#1870, #3358),
+/// so that the Han characters are drawn in the shapes of its region and not in those of the
+/// first fallback; take any such face out again, face and all, when `None`. In place, so that the
+/// faces other parts of the program gave egui (a message's fonts, `fonts.rs`) stay. Whether
+/// `fonts` changed.
+pub fn prefer_cjk(fonts: &mut FontDefinitions, face: Option<(Cjk, &Arc<FontData>)>) -> bool {
     let before = fonts.families.clone();
     for faces in fonts.families.values_mut() {
-        faces.retain(|name| name != JAPANESE_FACE);
+        faces.retain(|name| !name.starts_with(CJK_FACE));
     }
-    match face.filter(|_| japanese) {
-        Some(face) => {
-            fonts.font_data.insert(JAPANESE_FACE.into(), face.clone());
-            for faces in fonts.families.values_mut() {
-                let at = faces.iter().position(|name| name.starts_with("SystemFallback")).unwrap_or(faces.len());
-                faces.insert(at, JAPANESE_FACE.into());
-            }
-        }
-        None => {
-            fonts.font_data.remove(JAPANESE_FACE);
+    fonts.font_data.retain(|name, _| !name.starts_with(CJK_FACE));
+    if let Some((region, face)) = face {
+        let slot = region.slot();
+        fonts.font_data.insert(slot.clone(), face.clone());
+        for faces in fonts.families.values_mut() {
+            let at = faces.iter().position(|name| name.starts_with("SystemFallback")).unwrap_or(faces.len());
+            faces.insert(at, slot.clone());
         }
     }
     fonts.families != before
 }
 
-/// Whether the Japanese face is among the fonts egui draws with in `ctx`.
-pub fn japanese_preferred(ctx: &egui::Context) -> bool {
-    ctx.fonts(|f| f.definitions().families.get(&FontFamily::Proportional).is_some_and(|faces| faces.iter().any(|name| name == JAPANESE_FACE)))
+/// The region whose face is among the fonts egui draws with in `ctx`.
+pub fn cjk_preferred(ctx: &egui::Context) -> Option<Cjk> {
+    let all = [Cjk::Japanese, Cjk::Korean, Cjk::SimplifiedChinese, Cjk::TraditionalChinese, Cjk::HongKong];
+    ctx.fonts(|f| {
+        let faces = f.definitions().families.get(&FontFamily::Proportional)?;
+        all.into_iter().find(|region| faces.contains(&region.slot()))
+    })
 }
 
-/// Have egui draw kanji in their Japanese shapes when `japanese` (the interface is in Japanese),
-/// and as before when not ([`prefer_japanese`]); nothing is done when that is so already, or when
-/// the system has no Japanese face, or before egui's first pass, when it has no fonts to look at
-/// ([`install_fonts_preferring`] is for then).
-pub fn set_japanese_preferred(ctx: &egui::Context, japanese: bool) {
-    if ctx.cumulative_pass_nr() == 0 || japanese_preferred(ctx) == japanese {
+/// Have egui draw the Han characters in the shapes `region` has (the interface is in that
+/// language, or the system is) and as before when `None` ([`prefer_cjk`]); nothing is done when
+/// that is so already, or when the system has no such face, or before egui's first pass, when it
+/// has no fonts to look at ([`install_fonts_preferring`] is for then).
+pub fn set_cjk_preferred(ctx: &egui::Context, region: Option<Cjk>) {
+    if ctx.cumulative_pass_nr() == 0 {
         return;
     }
-    let face = if japanese { japanese_face() } else { None };
-    if japanese && face.is_none() {
+    // Looked for once for each change of region, not once a frame.
+    let asked = egui::Id::unique("cjk-asked");
+    if ctx.data(|d| d.get_temp::<Option<Cjk>>(asked)) == Some(region) {
         return;
     }
+    ctx.data_mut(|d| d.insert_temp(asked, region));
     let mut fonts = ctx.fonts(|f| f.definitions().clone());
-    if prefer_japanese(&mut fonts, face.as_ref(), japanese) {
+    let face = region.and_then(|r| cjk_face(&fonts, r).map(|face| (r, face)));
+    if prefer_cjk(&mut fonts, face.as_ref().map(|(r, f)| (*r, f))) {
         ctx.set_fonts(fonts);
     }
 }
@@ -1463,6 +1598,9 @@ pub fn apply(ctx: &egui::Context, preference: egui::ThemePreference, choice: &Th
         s.text_styles.insert(egui::TextStyle::Heading, semibold(17.0));
         s.text_styles.insert(egui::TextStyle::Monospace, mono(12.0));
         s.interaction.tooltip_delay = 0.45;
+        // No slanted lines in a resizable dialog's corner: they ran into the buttons at its foot.
+        // Its edges and corners still resize it, and the pointer says so.
+        s.visuals.resize_corner_size = 0.0;
     });
     ctx.options_mut(|o| {
         o.fallback_theme = egui::Theme::Light;
@@ -1537,6 +1675,8 @@ pub fn avatar_color(key: &str, t: &Tokens) -> Color32 {
 
 /// How much of a selected row's fill is laid over a flag's tint, so the tint shows through.
 pub const LIST_FLAGGED_SELECTION: f32 = 0.72;
+/// How much of the text's colour the pointer lays over a flag's tint.
+const LIST_FLAGGED_HOVER: f32 = 0.06;
 
 /// The layers of a message-list row, from the bottom up ([`Tokens::list_row_layers`]): each one
 /// that is there is painted in this order, and the row's coloured text is fitted to [`Self::under`].

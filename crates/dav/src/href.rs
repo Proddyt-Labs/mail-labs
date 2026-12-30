@@ -193,7 +193,7 @@ impl Origin {
 
     /// The part of an address after the authority (path and query), the address having to be on
     /// this origin.
-    fn path_of(&self, url: &str) -> Result<String, HrefError> {
+    pub(crate) fn path_of(&self, url: &str) -> Result<String, HrefError> {
         let origin = Origin::parse(url).map_err(|_| HrefError::Malformed)?;
         if &origin != self {
             return Err(HrefError::OffOrigin);

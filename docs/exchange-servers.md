@@ -37,7 +37,7 @@ against this server.
 
 ### How sending keeps to "never twice"
 
-Within a run the send is one request that is never repeated. An answer that is lost or unclear holds the message as "may have been sent", and the draft is kept. The draft is taken away only after a clear success; a draft whose make was never answered is found by its marker first, and if it cannot be found or taken away the next run deletes it, and sends nothing.
+Within a run the send is one request that is never repeated, unless the server says it turned the request away before doing anything with it (`ErrorServerBusy`, or a 429 for too many requests): that is waited out and asked again. Over a limit that passes by itself (`ErrorExceededConnectionCount`, `ErrorSubmissionQuotaExceeded`, `ErrorExceededMessageLimit`) nothing more is sent in that run; the messages wait in the Outbox and go with a later one, tried about every five minutes while MailCraft is open. A message for too many recipients is held, since waiting doesn't change that. An answer that is lost or unclear holds the message as "may have been sent", and the draft is kept. The draft is taken away only after a clear success; a draft whose make was never answered is found by its marker first, and if it cannot be found or taken away the next run deletes it, and sends nothing.
 
 This does not close every window. If MailCraft is killed, or the computer loses power, between the server's answer and the moment the answer is taken in, the message is still in the Outbox and the next run sends it again. It is the same for Microsoft accounts. Look in Sent Items first if a run ended that way.
 
@@ -68,6 +68,46 @@ a calendar other than the main one, a series deleted on the server, and any of i
 Exchange Server. Notes or people that MailCraft keeps only in part (notes longer than it keeps,
 somebody with no address it can write back) are never written back; that was tried only against
 made-up answers.
+
+### Address books (own books, #1270)
+
+An Exchange server account's own address books are read from the server's contacts folders. A
+listing of several pages can step over a contact that is still there, so a contact the listing
+leaves out is not taken for deleted: it is asked for under its own id first, and only the
+server's own "not found" for that id removes the copy. An answer that speaks of other ids, or in
+another order, settles nothing and the rows are asked again one at a time. A run makes a capped
+number of these lookups, shared by the account's books and going round them from one refresh to
+the next; a book whose lookups are all refused stops asking for the rest of the run.
+A book's window moves on by the number of contacts it asked about: contacts removed from the book
+meanwhile can make the next window pass over as many, which a later turn of the window reaches.
+A new contact whose answer was lost waits for a whole read of its book to say whether the server
+made it; when no read of the book stands whole for a day (a book whose listing leaves out more
+contacts than a refresh can ask about), it is sent again, as for a JMAP account, and may then be
+made twice. That takes a run that has read this very book since: after one that was stopped in it,
+could read none of its contacts, got a list that broke off or moved, or never got to it, the contact
+goes on waiting, for as long as every run ends that way (a book that can never be listed, whose
+number of contacts the server never gives readably, or that the run never has room left for). A book
+counts as read though some of its contacts were not (the server refused them, answered with others,
+or the run had asked for as many one by one as it may), and so does one longer than a run lists: the
+contact may be among those, and is then made twice.
+
+**Not tried:** all of this ran only against made-up answers of an in-process stand-in server,
+never against an Exchange Server; a run against the owner's Exchange Server 2019 is still to
+come.
+
+A new contact is sent with what it has and nothing empty. Its full name (`DisplayName`) is the
+name to show it was given, else its first, middle and last names together, and follows them when
+one is changed ([MS-OXOCNTC] 2.2.1.1.8 and 3.1.5.1: the client makes it). A contact the server
+said it made is looked for in the next whole list of its folder: when it isn't there, it is kept
+on this computer and the owner told, as the server may never have kept it. Tried only against
+made-up answers, never an Exchange Server.
+
+An Exchange server keeps no labels of a contact's e-mail addresses, phone numbers and postal
+addresses, only fixed places: a "work" number is under `BusinessPhone`, the second of two home
+addresses under `EmailAddress1`. An entry that comes back from the place it was sent to keeps the
+label and the order it has here. One that another program moved, changed or added has the label of
+its place, and so has an e-mail or postal address whose place its label here no longer explains,
+once another program took the one before it away.
 
 ## Exchange Server 2019
 
@@ -177,6 +217,47 @@ server, with the numbers published on #964; the stand-in's tests reproduce what 
 | `ItemShape` | Doesn't | Every `SyncFolderItems` answer whose base shape isn't `IdOnly` carries each item's full `MimeContent` — 32 items came as 47 MB, without the body being asked for. `IdOnly` answers correctly |
 | First download | Worked | Its pages were light enough to read |
 | Every run after the first | Stalled (fixed in #1783) | The next page outweighed the 16 MiB any answer is read at, was dropped, and the folder's state could never move past it: one problem every send/receive and no new mail, ever. Such pages are now asked for fewer changes at a time until the server's answers fit (#1783) |
+
+## Servers whose TLS offers only CBC cipher suites (#977)
+
+**Reported:** an organisation's own Exchange Server 2013 (build 15.0.1497.48) on premises, by a
+tester with release 0.17.0. Exchange Web Services, IMAP and SMTP answer over TLS 1.2 with CBC
+suites alone: no AES-GCM suite, no ChaCha20, no TLS 1.3. The certificate was sound (a public
+certification authority, the server's own name, in date) and no fingerprint was needed — the
+handshake ends before any certificate is checked, because no suite is one both sides speak.
+
+| What the server offers | 443 (EWS) | 993 (IMAP) | 587 (SMTP) |
+|---|---|---|---|
+| `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` | no | no | no |
+| `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` | no | no | no |
+| `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256` | no | no | no |
+| `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384` | **yes** | no | **yes** |
+| `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256` | **yes** | **yes** | **yes** |
+| `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA` | **yes** | **yes** | **yes** |
+| `TLS_RSA_WITH_AES_256_CBC_SHA` | **yes** | **yes** | **yes** |
+| TLS 1.3 | no | no | no |
+
+rustls implements no CBC suite ([why](https://github.com/rustls/rustls/blob/main/rustls/src/manual/tlsvulns.rs)),
+so no connection of any kind can be made to such a server: not IMAP, not SMTP, not Exchange Web
+Services. Nothing in the account's settings changes that, and no certificate is at fault.
+
+What it reads as:
+
+| Path | Before |
+|---|---|
+| IMAP, SMTP | "the server offers only older encryption (CBC suites) that MailCraft doesn't use; its administrator can turn on the AES-GCM suites" (#977) |
+| Exchange Web Services | "Couldn't set up a secure connection with the server" — the words kept for a certificate nobody may trust, so the cause had to be measured by hand (fixed in #2724: the transport's reason takes that line's place) |
+
+### What the owner can do
+
+**The server's own settings are the cure.** Windows' SCHANNEL cipher suite order on the
+Client Access servers, with `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` and
+`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` enabled (and TLS 1.3, where the version of Windows has
+it). The same order serves IIS, IMAP and SMTP. It also lets the RSA key-exchange suites
+(`TLS_RSA_WITH_AES_256_CBC_SHA`, without forward secrecy) be turned off.
+
+**Not tried:** any other server of this shape (an Exchange Server 2010 or 2013 hardened by an old
+SCHANNEL guide, or a Windows Server 2008 R2 default).
 
 ## Not yet tried
 

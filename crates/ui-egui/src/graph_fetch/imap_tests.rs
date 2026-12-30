@@ -135,6 +135,8 @@ fn a_password_the_imap_server_refused_is_not_tried_again_this_session() {
     refused.1.send(result).unwrap();
     app.drive_fetch();
     assert!(app.jmap_refused.contains(&account) && !app.passwords.contains_key(&account));
+    // And the window says it, as it does for a run turned down (#1556).
+    assert!(app.session.mailbox.account(account).unwrap().sign_in_needed);
     // Every round after it, the background and the opened message alike: no way to fetch, the
     // password the window still held or typed again before is no good either.
     assert!(way(&app, account, SignInFor::Owner).is_none());
@@ -195,6 +197,78 @@ fn the_background_waits_while_the_server_turns_the_sign_in_away() {
     answer(&jobs);
     app.drive_fetch();
     assert!(matches!(way(&app, account, SignInFor::Background), Some(Way::Imap(_))));
+}
+
+/// A download is the sign-in it started with: one turned down by the server the account had before
+/// an edit, or with a password another has taken the place of since, forgets and marks nothing,
+/// whether the owner opened the message or the background fetched it (#1556).
+#[test]
+fn a_download_turned_down_for_another_server_or_password_forgets_and_marks_nothing() {
+    for (background, changed) in [false, true].into_iter().flat_map(|b| ["server", "address", "password"].map(|c| (b, c))) {
+        let label = format!("background: {background}, changed: {changed}");
+        let (mut app, waiting, jobs) = window(true);
+        let account = app.session.mailbox.message(waiting).unwrap().account;
+        if background {
+            app.execute("account.edit", json!({"id": account, "keepOffline": "all"})).unwrap();
+            app.resume_fetch();
+        } else {
+            app.session.sel.messages = vec![waiting];
+        }
+        app.drive_fetch();
+        let (job, tx) = jobs.lock().unwrap().pop().unwrap();
+        assert_eq!(job.request.background, background, "{label}");
+        // (An edit lets go of the password: the same one is typed for the new sign-in.)
+        let edit = match changed {
+            "server" => json!({"id": account, "incoming": {"host": "imap.mail.example", "port": 1993}}),
+            "address" => json!({"id": account, "email": "ada.new@mail.example"}),
+            _ => json!({"id": account}),
+        };
+        app.execute("account.edit", edit).unwrap();
+        let now = if changed == "password" { "hunter3" } else { "hunter2" };
+        app.passwords.insert(account, now.into());
+        tx.send(GraphFetchResult { account, email: "ada@mail.example".into(), auth_refused: true, ..Default::default() }).unwrap();
+        app.drive_fetch();
+        assert!(!app.session.mailbox.account(account).unwrap().sign_in_needed, "{label}");
+        assert!(!app.jmap_refused.contains(&account) && app.passwords.get(&account).is_some_and(|p| p == now), "{label}");
+    }
+}
+
+/// A message that came down is a sign-in that went through: the account needs none any more (#1556),
+/// whether the owner opened it or the background fetched it. Not one that brought nothing, nor one
+/// that went with a password or to a server the account no longer has.
+#[test]
+fn a_download_that_was_let_in_takes_the_mark_away() {
+    let cases = ["", "nothing", "password", "server"];
+    for (background, changed) in [false, true].into_iter().flat_map(|b| cases.map(|c| (b, c))) {
+        let label = format!("background: {background}, changed: {changed}");
+        let (mut app, waiting, jobs) = window(true);
+        let account = app.session.mailbox.message(waiting).unwrap().account;
+        if background {
+            app.execute("account.edit", json!({"id": account, "keepOffline": "all"})).unwrap();
+            app.resume_fetch();
+        } else {
+            app.session.sel.messages = vec![waiting];
+        }
+        app.note_sign_in_needed(account, true);
+        app.drive_fetch();
+        assert_eq!(jobs.lock().unwrap().len(), 1, "{label}");
+        match changed {
+            "password" => drop(app.passwords.insert(account, "hunter3".into())),
+            "server" => {
+                app.execute("account.edit", json!({"id": account, "incoming": {"host": "imap.elsewhere.example", "port": 993}})).unwrap();
+                app.note_sign_in_needed(account, true);
+            }
+            _ => {}
+        }
+        if changed == "nothing" {
+            let (_, tx) = jobs.lock().unwrap().pop().unwrap();
+            tx.send(GraphFetchResult { account, email: "ada@mail.example".into(), ..Default::default() }).unwrap();
+        } else {
+            answer(&jobs);
+        }
+        app.drive_fetch();
+        assert_eq!(app.session.mailbox.account(account).unwrap().sign_in_needed, !changed.is_empty(), "{label}");
+    }
 }
 
 /// A server that cannot be reached, or fails some other way, is no refusal: it is asked again.

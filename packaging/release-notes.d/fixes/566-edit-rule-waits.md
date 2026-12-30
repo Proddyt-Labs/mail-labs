@@ -1,0 +1,1 @@
+- In the Rules window, Edit Rule is greyed, with why, for a rule that went to be made on its server while the server hasn't said yet whether it made it; it opened the rule, and Save was refused ([#992](https://github.com/GITHUB_REPOSITORY/issues/992)).

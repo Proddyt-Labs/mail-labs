@@ -8,13 +8,14 @@
 //!
 //! The rules, each held where a request is made ([`Run::call`]):
 //!
-//! - **The password is per origin and goes only in answer to that origin's own `Basic` challenge.**
+//! - **The password is per origin and goes only in answer to that origin's own challenge.**
 //!   Every request starts without a credential. A 401 that offers `Basic` (or is iCloud's own
-//!   without it, [`status::basic_may_answer`]) is answered, once, with
+//!   without it, [`status::basic_may_answer`]) or `Digest` ([`Login::answer`]) is answered, once, with
 //!   the password the owner's settings hold for *that origin* (the caller's closure is asked for it
 //!   by origin, and only when a challenge came); a 401 to the credential is "wrong password" and
-//!   stops the run (no other host is tried: lockouts). After a challenge the same origin gets the
-//!   credential up front for the rest of the run. An origin that is not one of the account's homes
+//!   stops the run (no other host is tried: lockouts), but one that says that Digest's nonce is too
+//!   old is answered with the new one, once for a request, and is the server's error after that.
+//!   After a challenge the same origin gets the credential up front for the rest of the run. An origin that is not one of the account's homes
 //!   is never asked, so never given anything.
 //! - **TLS, and the pinned certificate.** An `https://` address (a plain `http://` one only to this
 //!   machine, for tests), with the one certificate the owner trusted when there is one
@@ -62,7 +63,8 @@ use std::time::{Duration, Instant};
 
 use mailcraft_dav::answer::{Collections, Entry, Multistatus};
 use mailcraft_dav::href::{Origin, TrustedOrigin};
-use mailcraft_dav::http::{HttpExchange, HttpRequest, HttpResponse, Secret, TransportError};
+use mailcraft_dav::http::{HttpExchange, HttpRequest, HttpResponse, TransportError};
+use mailcraft_dav::login::Login;
 use mailcraft_dav::request::{Endpoint, Kind, MAX_MULTIGET, MAX_PAGE, RequestError, Stamp};
 use mailcraft_dav::status::{self, Verdict};
 use mailcraft_model::dav_down::{MAX_READ, MAX_RESOURCES, MAX_RUN_CHANGES, MAX_RUN_RAW};
@@ -378,6 +380,16 @@ fn refuses(code: u16) -> bool {
     (400..500).contains(&code) && !matches!(code, 408 | 423 | 425)
 }
 
+/// Random bytes for Digest's client nonce. (Zeros if the system had none to give: no connection is
+/// made without them either.)
+pub(crate) fn random() -> [u8; 16] {
+    let mut bytes = [0; 16];
+    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_err() {
+        bytes = [0; 16];
+    }
+    bytes
+}
+
 impl Run<'_> {
     fn add_site(&mut self, url: &str) -> bool {
         let Some(key) = mailcraft_model::origin_of(url) else { return false };
@@ -505,7 +517,8 @@ impl Run<'_> {
             match self.call(site, href, &build) {
                 Ok(response) => {
                     answer.outcome = match status::classify(&response, self.now) {
-                        Verdict::Done | Verdict::Gone => DavGone::Deleted,
+                        Verdict::Done => DavGone::Deleted,
+                        Verdict::Gone => DavGone::Missing,
                         Verdict::PreconditionFailed => DavGone::Changed,
                         Verdict::Forbidden | Verdict::PreconditionRequired => DavGone::Refused,
                         Verdict::Other(code) if refuses(code) => DavGone::Refused,
@@ -704,7 +717,7 @@ impl Run<'_> {
     ) -> Result<HttpResponse, Fail> {
         let mut target = url.to_string();
         let mut redirects = 0;
-        let mut retried = false;
+        let (mut retried, mut renewed) = (false, false);
         (self.redirected, self.unsure) = (false, false);
         loop {
             if self.requests >= self.limits.requests || self.started.elapsed() >= self.limits.patience {
@@ -749,14 +762,25 @@ impl Run<'_> {
             };
             match status::classify(&response, self.now) {
                 Verdict::Unauthorized => {
+                    if sent_credential
+                        && !renewed
+                        && let Some(held) = self.sites.get_mut(site)
+                        && let Some(authed) = held.authed.as_ref().and_then(|authed| authed.renewed(&response))
+                    {
+                        held.authed = Some(authed);
+                        renewed = true;
+                        continue;
+                    }
+                    // (It has nothing against the password, so that isn't said to be wrong: the window
+                    // would forget it.)
+                    if sent_credential && self.sites.get(site).and_then(|held| held.authed.as_ref()).is_some_and(|authed| authed.too_old(&response)) {
+                        return Err(Fail::Stop(DavProblem::ServerErrors));
+                    }
                     if sent_credential {
                         self.refused.extend(self.sites.get(site).map(|held| held.key.clone()).filter(|key| !self.refused.contains(key)));
                         return Err(Fail::Stop(DavProblem::WrongPassword));
                     }
-                    if !self.sites.get(site).is_some_and(|held| status::basic_may_answer(&response, &held.origin)) {
-                        return Err(Fail::Stop(DavProblem::UnsupportedSignIn));
-                    }
-                    self.answer_challenge(site)?;
+                    self.answer_challenge(site, &response)?;
                 }
                 Verdict::Redirect(status) => {
                     redirects += 1;
@@ -768,7 +792,8 @@ impl Run<'_> {
                     let Some(held) = self.sites.get(site) else { return Err(Fail::Skip) };
                     let next = response.header("location").and_then(|location| held.origin.resolve(&target, location).ok());
                     match next {
-                        Some(next) if redirects <= MAX_REDIRECTS => target = next,
+                        // (Another request, for which the nonce may be too old again.)
+                        Some(next) if redirects <= MAX_REDIRECTS => (target, renewed) = (next, false),
                         // Another origin, an address that is none, or too many: nothing goes there.
                         _ => return Err(self.sent_elsewhere(&request)),
                     }
@@ -798,15 +823,19 @@ impl Run<'_> {
         if self.kind == Kind::Calendar && !request.is_repeatable() { Fail::Skip } else { Fail::Stop(DavProblem::Redirected) }
     }
 
-    /// The origin challenged with `Basic`: the credential for it, asked for now and for this origin
-    /// alone.
-    fn answer_challenge(&mut self, site: usize) -> Result<(), Fail> {
+    /// The origin challenged with `response`: the credential for it, asked for now and for this
+    /// origin alone, when the challenge is one it can answer.
+    fn answer_challenge(&mut self, site: usize, response: &HttpResponse) -> Result<(), Fail> {
         let Some(held) = self.sites.get(site) else { return Err(Fail::Skip) };
+        // (Asked first whether any password could: it isn't taken out for nothing.)
+        if !Login::can_answer(response, &held.origin) {
+            return Err(Fail::Stop(DavProblem::UnsupportedSignIn));
+        }
         let Some(password) = (self.passwords)(&held.key) else { return Err(Fail::Stop(DavProblem::NeedsPassword)) };
-        let Ok(secret) = Secret::basic(&self.user, &password) else {
+        let Ok(login) = Login::new(&self.user, &password, random()) else {
             return Err(Fail::Stop(DavProblem::WrongPassword));
         };
-        let authed = Endpoint::new(held.trusted.clone(), Some(secret));
+        let authed = Endpoint::new(held.trusted.clone(), login.answer(response, &held.origin));
         if let Some(held) = self.sites.get_mut(site) {
             held.authed = Some(authed);
             held.challenged = true;

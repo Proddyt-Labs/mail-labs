@@ -140,7 +140,11 @@ fn no_address_change_writes_an_entry_empty() {
     const HOME: &str = "grace@home.example";
     const OTHER: &str = "grace@elsewhere.example";
     type Case = (Vec<Labeled>, &'static [(&'static str, &'static str)]);
-    let cases: [Case; 7] = [
+    let cases: [Case; 10] = [
+        // (Added to a contact that had none, by each label it can be given, #2747.)
+        (vec![Labeled::new("work", WORK)], &[("EmailAddress1", WORK)]),
+        (vec![Labeled::new("personal", WORK)], &[("EmailAddress1", WORK)]),
+        (vec![Labeled::new("home", HOME)], &[("EmailAddress2", HOME)]),
         (vec![Labeled::new("work", WORK), Labeled::new("home", HOME)], &[("EmailAddress1", WORK), ("EmailAddress2", HOME)]),
         (vec![Labeled::new("other", OTHER)], &[("EmailAddress3", OTHER)]),
         (vec![Labeled::new("", WORK), Labeled::new("other", OTHER)], &[("EmailAddress1", WORK), ("EmailAddress3", OTHER)]),

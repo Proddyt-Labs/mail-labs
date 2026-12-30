@@ -10,7 +10,8 @@
 //! the only text put in them is escaped.
 
 use crate::href::{HrefError, Origin, TrustedOrigin};
-use crate::http::{EndpointError, HttpRequest, Method, Secret};
+use crate::http::{EndpointError, HttpRequest, HttpResponse, Method};
+use crate::login::Auth;
 use crate::xml::{CALDAV, CARDDAV, DAV};
 use std::fmt;
 
@@ -156,7 +157,7 @@ fn time_range(start: Option<&Stamp>, end: Option<&Stamp>) -> Result<String, Requ
 #[derive(Clone)]
 pub struct Endpoint {
     origin: Origin,
-    auth: Option<Secret>,
+    auth: Option<Auth>,
 }
 
 impl fmt::Debug for Endpoint {
@@ -179,13 +180,24 @@ fn document(root: &str, body: &str) -> Vec<u8> {
 impl Endpoint {
     /// An endpoint on the account's own origin that sends `auth` with every request, or none. The
     /// type keeps a credential from being paired with an origin a server named.
-    pub fn new(origin: TrustedOrigin, auth: Option<Secret>) -> Self {
+    pub fn new(origin: TrustedOrigin, auth: Option<Auth>) -> Self {
         Self { origin: origin.origin().clone(), auth }
     }
     /// An endpoint that sends `auth` to the origin a discovery has granted it to
     /// ([`crate::discovery::Grant`], which only a discovery can make).
-    pub(crate) fn granted(grant: &crate::discovery::Grant, auth: Secret) -> Self {
+    pub(crate) fn granted(grant: &crate::discovery::Grant, auth: Auth) -> Self {
         Self { origin: grant.origin().clone(), auth: Some(auth) }
+    }
+    /// The same endpoint signing in anew after `response`, a 401 to a request it signed in, when the
+    /// password was not what was refused ([`Auth::renewed`]).
+    pub fn renewed(&self, response: &HttpResponse) -> Option<Self> {
+        let auth = self.auth.as_ref()?.renewed(response)?;
+        Some(Self { origin: self.origin.clone(), auth: Some(auth) })
+    }
+    /// Whether `response`, a 401 to a request it signed in, says nothing against the password
+    /// ([`Auth::too_old`]).
+    pub fn too_old(&self, response: &HttpResponse) -> bool {
+        self.auth.as_ref().is_some_and(|auth| auth.too_old(response))
     }
     /// An endpoint that sends no credential: a probe, or anything on an origin a server named.
     pub fn anonymous(origin: Origin) -> Self {
@@ -203,7 +215,11 @@ impl Endpoint {
     fn build(&self, method: Method, url: &str, fields: &[(&str, &str)], body: Vec<u8>) -> Result<HttpRequest, RequestError> {
         let url = self.resolve(url)?;
         let mut all: Vec<(&str, &str)> = fields.to_vec();
-        if let Some(auth) = &self.auth {
+        let auth = match &self.auth {
+            Some(auth) => Some(auth.value(method, &self.origin.path_of(&url)?)),
+            None => None,
+        };
+        if let Some(auth) = &auth {
             all.push(("Authorization", auth.expose()));
         }
         Ok(HttpRequest::new(method, &url, &all, body)?)

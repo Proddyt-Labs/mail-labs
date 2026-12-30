@@ -46,10 +46,13 @@ pub enum Kind {
     Compose,
     /// An appointment or a meeting.
     Appointment,
+    /// The calendar, and the contacts (#287).
+    Calendar,
+    People,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Message, Kind::Compose, Kind::Appointment];
+    pub const ALL: [Kind; 5] = [Kind::Message, Kind::Compose, Kind::Appointment, Kind::Calendar, Kind::People];
 
     /// Its name in `ui.json`.
     pub fn name(self) -> &'static str {
@@ -57,6 +60,8 @@ impl Kind {
             Kind::Message => "message",
             Kind::Compose => "compose",
             Kind::Appointment => "appointment",
+            Kind::Calendar => "calendar",
+            Kind::People => "people",
         }
     }
 }

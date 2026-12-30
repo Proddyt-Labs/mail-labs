@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tasks: to-do items.
 
-use mailcraft_model::{AccountChoice, Id, Importance, Mailbox, Message, Origin, Task};
-use mailcraft_time::Date;
+use mailcraft_model::{AccountChoice, Id, Importance, Mailbox, Message, Origin, Task, TaskRepeat};
+use mailcraft_time::{Date, DateTime};
 use serde_json::{Value, json};
 
 use super::tasks_remote::{keeps_tasks, task_accounts, tasks_home};
@@ -22,8 +22,11 @@ pub fn specs() -> Vec<CommandSpec> {
             .selection(needs_task),
         CommandSpec::new("tasks.delete", "Delete", "Home › Delete", delete).params(ONE).selection(needs_task),
         CommandSpec::new("tasks.complete", "Mark Complete", "Home › Manage Task", complete)
-            .params(r#"{"value"?: bool (default: toggle), "id"?: number}"#)
+            .params(r#"{"value"?: bool (default: toggle), "id"?: number} — a task that repeats makes the next one, which the answer has as `next`"#)
             .selection(needs_task),
+        CommandSpec::new("tasks.recurrence", "Recurrence", "Home › Manage Task", recurrence)
+            .params(r#"{"recurrence": the rule as in tasks.new | null (it no longer repeats), "id"?: number}"#)
+            .selection(needs_repeatable),
         CommandSpec::new("tasks.select", "Select Task", "Tasks", select).pure().params(r#"{"id": number | null} (null selects nothing; anything else that isn't an id is refused)"#),
         CommandSpec::new("tasks.get", "Get Task", "Tasks", get).pure().params(ONE),
         CommandSpec::new("tasks.statusReport", "Send Status Report", "Home › Manage Task", status::report)
@@ -44,10 +47,22 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 const ONE: &str = r#"{"id"?: number} (default: the selected task). An `id` that names nothing (null, text, 0, a fraction) is refused"#;
-const TASK: &str = r#"{"title": string, "notes"?: string, "due"?: "YYYY-MM-DD" | null, "start"?: "YYYY-MM-DD" | null, "importance"?: "low"|"normal"|"high", "categories"?: [string], "reminder"?: "YYYY-MM-DDTHH:MM" | null, "account"?: number} — `account`: the account whose To Do keeps it, 0 for this computer (default: whose tasks the list shows; with all of them, where the last one was put; if nobody has said, it stays here and can be offered to an account later). The list moves to show it"#;
+const TASK: &str = r#"{"title": string, "notes"?: string, "due"?: "YYYY-MM-DD" | null, "start"?: "YYYY-MM-DD" | null, "importance"?: "low"|"normal"|"high", "categories"?: [string], "reminder"?: "YYYY-MM-DDTHH:MM" | null, "recurrence"?: {"freq": "daily"|"weekly"|"monthly"|"yearly", "interval"?: n, "byDay"?: ["mon",…], "nth"?: 1-5|-1, "count"?: n, "until"?: "YYYY-MM-DD"} | null, "account"?: number} — `recurrence`: it repeats from its due date (default: today; moved to the rule's first day, `start` and `reminder` with it) and completing it makes the next one, from today on; only for a task on this computer. `account`: the account whose To Do keeps it, 0 for this computer (default: whose tasks the list shows; with all of them, where the last one was put; if nobody has said, it stays here and can be offered to an account later). The list moves to show it"#;
+
+const ONLY_HERE: &str = "only a task on this computer can repeat, not one in Microsoft To Do";
+const NOT_DONE: &str = "a completed task can't repeat";
 
 fn needs_task(s: &Session) -> Option<&'static str> {
     if s.sel.task.is_none() { Some("select a task first") } else { None }
+}
+
+fn needs_repeatable(s: &Session) -> Option<&'static str> {
+    match s.sel.task.and_then(|id| s.mailbox.task(id)) {
+        None => Some("select a task first"),
+        Some(t) if !t.origin.is_local() => Some(ONLY_HERE),
+        Some(t) if t.is_complete() => Some(NOT_DONE),
+        Some(_) => None,
+    }
 }
 
 fn target(s: &Session, v: &Value) -> Result<Id, CmdError> {
@@ -56,6 +71,7 @@ fn target(s: &Session, v: &Value) -> Result<Id, CmdError> {
 }
 
 fn apply(s: &Session, t: &mut Task, v: &Value) -> Result<(), CmdError> {
+    let was_due = t.due;
     if let Some(title) = p::str(v, "title") {
         t.title = title.replace(['\r', '\n'], " ").trim().chars().take(500).collect();
     }
@@ -75,9 +91,79 @@ fn apply(s: &Session, t: &mut Task, v: &Value) -> Result<(), CmdError> {
         t.categories = c;
     }
     if v.get("reminder").is_some() {
-        t.reminder = p::datetime(v, "reminder")?.map(|at| at.to_timestamp(s.offset_at(s.now())));
+        let given = p::datetime(v, "reminder")?;
+        // (One that only goes along with the due date, as many days and at the same time, says
+        // nothing about the time of the later ones.)
+        let moved = was_due.zip(t.due).map_or(0, |(was, due)| was.days_until(due));
+        let along = t.reminder.map(|at| s.local(at)).map(|at| (at.date.add_days(moved), at.hour, at.minute));
+        let goes_along = v.get("due").is_some() && given.map(|at| (at.date, at.hour, at.minute)) == along;
+        t.reminder = given.map(|at| s.instant_of(at));
+        let skipped = given.and_then(|at| skipped(s, at));
+        if let Some(series) = t.repeat.as_mut().filter(|_| skipped.is_some() || !goes_along) {
+            series.remind_at = skipped;
+        }
     }
     Ok(())
+}
+
+/// How the to-do repeats, once `v` has been applied to the rest of it.
+fn apply_recurrence(s: &Session, t: &mut Task, v: &Value) -> Result<(), CmdError> {
+    match v.get("recurrence") {
+        Some(Value::Null) => t.repeat = None,
+        Some(rule) => {
+            let rule = super::calendar::parse_recurrence(rule, t.repeat.as_ref().map(|series| &series.rule))?;
+            if !t.origin.is_local() {
+                return Err(fail(ONLY_HERE));
+            }
+            if t.is_complete() {
+                return Err(fail(NOT_DONE));
+            }
+            let going_on = t.repeat.as_ref().filter(|_| v.get("due").is_none()).and_then(|series| series.ending_as(&rule));
+            if going_on.is_some() {
+                t.repeat = going_on;
+            } else {
+                // (Set, so that the start and the reminder go along from there.)
+                let due = *t.due.get_or_insert_with(|| s.today());
+                let repeat = TaskRepeat::starting(rule, due).ok_or_else(|| bad("`recurrence` gives no day"))?;
+                let days = t.move_due(repeat.day);
+                let remind_at = match &t.repeat {
+                    Some(series) => series.remind_at,
+                    None => p::datetime(v, "reminder")?.and_then(|at| skipped(s, at)),
+                };
+                t.repeat = Some(TaskRepeat { remind_at, ..repeat });
+                // (On the same day it stays as it was said.)
+                if days != 0 {
+                    move_reminder(s, t, days);
+                }
+            }
+        }
+        None => {}
+    }
+    if t.repeat.is_some() && t.due.is_none() {
+        return Err(fail("a task that repeats needs a due date"));
+    }
+    Ok(())
+}
+
+/// Move the reminder by `days`, to the same time on the owner's clock. A time the clocks skip on
+/// that day is kept for the next one.
+fn move_reminder(s: &Session, t: &mut Task, days: i64) {
+    let Some(at) = t.reminder else { return };
+    let mut wall = s.local(at);
+    if let Some(minutes) = t.repeat.as_ref().and_then(|series| series.remind_at).filter(|m| *m < 24 * 60) {
+        wall = DateTime { hour: (minutes / 60) as u8, minute: (minutes % 60) as u8, ..wall };
+    }
+    wall.date = wall.date.add_days(days);
+    let at = s.instant_of(wall);
+    t.reminder = Some(at);
+    if let Some(series) = &mut t.repeat {
+        series.remind_at = skipped(s, wall);
+    }
+}
+
+/// The time of `at`, in minutes of the day, when the clocks skip it on that day.
+fn skipped(s: &Session, at: DateTime) -> Option<u16> {
+    (s.local(s.instant_of(at)) != at).then(|| u16::from(at.hour) * 60 + u16::from(at.minute))
 }
 
 /// Whose tasks the list shows: what the owner chose, while it means something. With no account
@@ -173,6 +259,7 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
             s.mailbox.task_place = Some(place);
         }
     }
+    apply_recurrence(s, &mut t, v)?;
     // Its categories take the spelling of its account's list; a new name joins it.
     if p::strings(v, "categories").is_some() {
         t.categories = super::category::spelled_all(s, t.origin.account, &t.categories, &[], t.origin.account)?;
@@ -209,10 +296,26 @@ fn edit(s: &mut Session, v: &Value) -> CmdResult {
         return Err(bad("a task stays in its account"));
     }
     let had = t.categories.clone();
+    let was_due = t.due;
     apply(s, &mut t, v)?;
+    // One that repeats is due another day: its start and reminder stay as far before it, for the
+    // ones that follow have them as this one does.
+    if t.repeat.is_some()
+        && let Some((was, due)) = was_due.zip(t.due)
+    {
+        let days = was.days_until(due);
+        if v.get("start").is_none() {
+            t.start = t.start.map(|start| start.add_days(days));
+        }
+        // (Due the same day, it stays as it was said.)
+        if v.get("reminder").is_none() && days != 0 {
+            move_reminder(s, &mut t, days);
+        }
+    }
     if t.title.is_empty() {
         return Err(fail("a task needs a title"));
     }
+    apply_recurrence(s, &mut t, v)?;
     if p::strings(v, "categories").is_some() {
         t.categories = super::category::spelled_all(s, t.origin.account, &t.categories, &had, t.origin.account)?;
     }
@@ -220,6 +323,12 @@ fn edit(s: &mut Session, v: &Value) -> CmdResult {
     t.local_only = t.kept_here;
     *s.mailbox.task_mut(id)? = t;
     Ok(json!({"id": id}))
+}
+
+/// `tasks.edit` of how it repeats, and nothing else.
+fn recurrence(s: &mut Session, v: &Value) -> CmdResult {
+    let rule = v.get("recurrence").ok_or_else(|| bad("`recurrence` is a rule, or null for none"))?;
+    edit(s, &json!({"id": target(s, v)?, "recurrence": rule}))
 }
 
 fn delete(s: &mut Session, v: &Value) -> CmdResult {
@@ -240,10 +349,16 @@ fn delete(s: &mut Session, v: &Value) -> CmdResult {
 
 fn complete(s: &mut Session, v: &Value) -> CmdResult {
     let id = target(s, v)?;
-    let now = s.now();
+    let (now, today) = (s.now(), s.today());
     let t = s.mailbox.task_mut(id)?;
     t.local_only = t.kept_here;
     let done = p::bool(v, "value").unwrap_or(!t.is_complete());
+    let mut next = None;
+    if done && !t.is_complete() {
+        // The series goes on with the next one: this one, marked incomplete again, makes no other.
+        next = t.next(today).map(|next| (next, t.reminder, t.due));
+        t.repeat = None;
+    }
     t.completed = if done { Some(t.completed.unwrap_or(now)) } else { None };
     let message = t.message;
     // A to-do made from a flagged message keeps that flag in step.
@@ -252,7 +367,13 @@ fn complete(s: &mut Session, v: &Value) -> CmdResult {
     {
         m.flag = if done { mailcraft_model::FlagStatus::Complete } else { mailcraft_model::FlagStatus::Flagged };
     }
-    Ok(json!({"id": id, "complete": done}))
+    let next = next.map(|(mut next, reminder, was)| {
+        let days = was.zip(next.due).map_or(0, |(was, due)| was.days_until(due));
+        next.reminder = reminder;
+        move_reminder(s, &mut next, days);
+        s.mailbox.add_task(next)
+    });
+    Ok(json!({"id": id, "complete": done, "next": next}))
 }
 
 fn select(s: &mut Session, v: &Value) -> CmdResult {
@@ -275,6 +396,7 @@ pub(super) fn task_json(s: &Session, t: &Task) -> Value {
         "complete": t.is_complete(), "completed": t.completed.map(mailcraft_time::format_iso_utc), "overdue": t.is_overdue(s.today()),
         "dueLabel": t.due_label(s.today()), "importance": t.importance, "categories": t.categories, "message": t.message,
         "reminder": t.reminder.map(|r| s.local(r).iso()), "account": t.origin.account, "keptAt": kept_at(&s.mailbox, &t.origin),
+        "recurrence": t.repeat.as_ref().map(|r| json!({"rule": r.rule, "text": r.rule.describe(r.first)})),
     })
 }
 

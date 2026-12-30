@@ -326,6 +326,16 @@ impl SealedListing {
     }
 }
 
+/// The HTML signature a message was written with, and where it was put ([`Message::signature`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct KeptSignature {
+    /// As its owner wrote it.
+    pub html: String,
+    /// Where it starts in the body, HTML or plain text: the bytes before it, CRs not counted.
+    pub at: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Message {
@@ -393,7 +403,7 @@ pub struct Message {
     pub answered: bool,
     pub forwarded: bool,
     pub draft: bool,
-    /// A local draft saved with HTML to retain editable pictures, but composed as plain text.
+    /// A local draft saved with HTML to retain editable pictures and horizontal lines, but composed as plain text.
     /// Sending rebuilds the message in its chosen format; this flag never becomes a MIME header.
     #[serde(skip_serializing_if = "is_false")]
     pub draft_plain: bool,
@@ -488,8 +498,15 @@ pub struct Message {
     /// copy that comes down is matched to it by its Message-ID instead of being added.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
     pub synced: Option<RemoteFlags>,
+    /// What the message's IMAP server last said of its categories and its forwarded mark, which
+    /// it keeps as keywords: what differs here was changed here ([`crate::keywords`]).
+    #[serde(skip_serializing_if = "crate::keywords::ServerKeywords::is_empty", deserialize_with = "crate::sync::lenient_or_default")]
+    pub keywords: crate::keywords::ServerKeywords,
     /// For an IMAP message too large to download, of which only the header is here: its size on
-    /// the server in bytes, as the server gave it (`RFC822.SIZE`); 0 for every other message.
+    /// the server in bytes, as the server gave it (`RFC822.SIZE`); 0 for every other message. For
+    /// an Exchange server account's, found too large when it was fetched (#3129): the size its
+    /// server lists, or just past the most that is taken when that is less; it stays
+    /// [`Message::unfetched`], so that nothing takes it for whole, and isn't asked for again.
     /// A synchronisation sets it from what the server says; unlike the header [`NOT_DOWNLOADED`],
     /// which any sender can write into a message, nothing in a message's MIME can. A mailbox file
     /// (one opened from elsewhere too) or a synchronisation result given to `sync.apply` can hold
@@ -607,7 +624,8 @@ pub struct Message {
     #[serde(skip_serializing_if = "is_false")]
     pub vanished: bool,
     /// The server's copy was gone before it could be fetched: only the headers and preview it
-    /// had are here, kept as they are, and nothing will fetch the rest (R3 spec S19).
+    /// had are here, kept as they are, and nothing will fetch the rest (R3 spec S19). Also what lost
+    /// its text or a file in a copy of the mailbox (#3329): a draft, or one that was still to go.
     #[serde(skip_serializing_if = "is_false")]
     pub incomplete: bool,
     /// Some of its header fields, recipients (To, Cc) or categories were left out as it was read,
@@ -644,6 +662,15 @@ pub struct Message {
     /// what to check. It isn't sent again until the owner says so. Empty for every other message.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub held: String,
+    /// For a held message of an Outbox (#1686): the hold happened before anything of it was handed
+    /// to a server, so nothing went. Open Draft and Cancel Send may take it back to be corrected
+    /// and sent once ([`Message::held`] and the Outbox copy go with it). Set only when
+    /// [`Message::blind_sent`] is empty, and always moved with `held` ([`Message::set_held`],
+    /// [`Message::clear_held`]). False for a 5xx refusal, a lost answer (it may have gone), a
+    /// shared-mailbox hold, and a message held by an older version, which has no fact stored and
+    /// so can't be taken back (the safe side).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub held_unsent: bool,
     /// Send later (#950): for a message in an Outbox, the time (seconds since 1970) before which
     /// it is not sent. It is due once the clock says that time or a later one, judged at each run
     /// ([`Message::waits_until`]); there is no timer that decides. `None` for mail that goes at
@@ -677,6 +704,12 @@ pub struct Message {
     /// False for mail Send didn't queue.
     #[serde(skip_serializing_if = "is_false", deserialize_with = "crate::sync::lenient_or_default")]
     pub unsigned_at_send: bool,
+    /// The HTML signature it was written with, for a draft in plain text and a message waiting to be
+    /// sent, whose bodies don't say it (#1652): opened to be written again, it has its signature.
+    /// Read here alone: written to no message and given to no server. Gone once the message is
+    /// filed as sent.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
+    pub signature: Option<Box<KeptSignature>>,
     /// Encrypt (#30 R16a), as the owner set it for this message: `None` while they haven't, and
     /// the account's Encrypt when every recipient has a key holds. A reply to an Encrypted message
     /// is begun with it on. Kept with a draft.
@@ -910,6 +943,36 @@ impl Message {
         self.unfetched || self.incomplete || self.not_downloaded > 0
     }
 
+    /// Hold this message in the Outbox with `reason` (#2347, #1686). `unsent` records that nothing
+    /// of it went, so Open Draft and Cancel Send can take it back ([`Message::held_unsent`]); pass
+    /// it true only for a hold found before anything was handed over and only when no Bcc copy has
+    /// gone. The reason and the fact are always set together, so the fact never goes stale.
+    pub fn set_held(&mut self, reason: String, unsent: bool) {
+        self.held = reason;
+        self.held_unsent = unsent;
+    }
+
+    /// It has been sent: no draft any more, nor anything kept to write it again with.
+    pub fn no_longer_draft(&mut self) {
+        self.draft = false;
+        self.server_draft = None;
+        self.signature = None;
+    }
+
+    /// Take this message out of its hold: the reason and the "nothing went" fact go together
+    /// (#1686), so a later hold, a take-back or a move can never leave a stale takeable fact.
+    pub fn clear_held(&mut self) {
+        self.held.clear();
+        self.held_unsent = false;
+    }
+
+    /// Whether it isn't fetched and never will be: too large to take ([`Message::not_downloaded`]), of
+    /// an account whose server knows it by an id (#3129). An IMAP message with that mark may be asked
+    /// for again: its server says anew how large it is.
+    pub fn never_coming(&self) -> bool {
+        self.unfetched && self.not_downloaded > 0 && (self.server.is_some() || self.moving_out.is_some())
+    }
+
     /// Whether the message waits for its Send time (#950) at the clock's `now`: it has one and it
     /// has not come. The one test every run asks before it sends from an Outbox, so that nothing
     /// delayed goes early, whatever the account; a clock set back only makes it wait longer.
@@ -935,6 +998,11 @@ impl Message {
         // Kept as sent by the account it was sent from, it is not another account's (#2211 review):
         // that one's server files no copy of it to take it for, nor to delete when it goes.
         self.sent_clear &= account == self.account;
+        if account != self.account {
+            self.keywords.elsewhere();
+        } else if self.synced.is_some() {
+            self.keywords.there_anew();
+        }
         // (One an earlier build kept: it says so now, as any kept since does from the start.)
         if self.sent_kept && account != self.account {
             self.sent_kept_by.get_or_insert(self.account);
@@ -962,13 +1030,32 @@ impl Message {
     /// `false` too for one whose server can't say ([`Message::parts_sealed`]): it shows no paperclip, but a
     /// rule or a search must not take that for "has none".
     pub fn has_attachments(&self) -> bool {
-        !self.parts_sealed && ((self.unfetched && self.attachments_on_server) || self.listed_attachments().next().is_some())
+        self.has_attachments_within(&mut crate::shown::ShownBudget::of(u64::MAX)).unwrap_or(false)
+    }
+
+    /// [`Message::has_attachments`], when telling needs no HTML read, or what its HTML shows in
+    /// place is remembered or fits in `budget` ([`crate::shown::shown_ids_within`]); `None`: not
+    /// told. For a search, which asks it of many messages and must stop in time.
+    pub fn has_attachments_within(&self, budget: &mut crate::shown::ShownBudget<'_>) -> Option<bool> {
+        // (A part no HTML can show in place answers without the HTML being read.)
+        if self.parts_sealed {
+            return Some(false);
+        }
+        if (self.unfetched && self.attachments_on_server) || self.attachments.iter().any(|a| !crate::shown::may_be_shown(a)) {
+            return Some(true);
+        }
+        if self.attachments.is_empty() || self.html_not_here() {
+            return Some(false);
+        }
+        let ids = crate::shown::shown_ids_within(self.body.html.as_deref().unwrap_or(""), budget)?;
+        Some(self.attachments.iter().any(|a| !crate::shown::shown_in_place(&ids, a)))
     }
 
     /// The attachments the attachment list shows, with their index: everything except pictures
-    /// the HTML body shows in place ([`crate::shown`]: an `<img>` asks for it by `cid:`, and it is
-    /// a PNG, JPEG, GIF or WebP by its bytes) and that is marked inline. A part the body draws
-    /// is marked inline when the message is read in, however its sender labelled it
+    /// the HTML body shows in place ([`crate::shown`]: an `<img>` asks for it by `cid:` where some
+    /// look of the message has a place for it, and it is a PNG, JPEG, GIF or WebP by its bytes)
+    /// and that is marked inline. A picture the HTML hides in every look is listed (#2806). A part
+    /// the body draws is marked inline when the message is read in, however its sender labelled it
     /// (`mailcraft_mime_model::mark_drawn`: a signature picture sent as `Content-Disposition:
     /// attachment`, or one Graph calls `isInline: false`), so the mark goes with the body to disk.
     /// A file merely marked "inline" by the sending program, which no `<img>` of the body asks
@@ -977,16 +1064,20 @@ impl Message {
     /// `Content-ID` is taken to be one it shows, until the HTML is read and says; a file that is
     /// no picture is listed all the same.
     pub fn listed_attachments(&self) -> impl Iterator<Item = (usize, &Attachment)> {
-        let html_kept = self.body.html.is_none() && self.kept.as_ref().is_some_and(|k| k.html.is_some() && !k.failed);
+        let html_kept = self.html_not_here();
         // Read only when some part may be one it shows.
-        let may_show = self.attachments.iter().any(|a| a.inline && !a.content_id.is_empty());
+        let may_show = self.attachments.iter().any(crate::shown::may_be_shown);
         let ids = if may_show && !html_kept { crate::shown::shown_ids(self.body.html.as_deref().unwrap_or("")) } else { Default::default() };
-        self.attachments.iter().enumerate().filter(move |(_, a)| {
-            let shown = a.inline
-                && !a.content_id.is_empty()
-                && if html_kept { crate::shown::is_picture_part(a) } else { crate::shown::shown_in_place(&ids, a) };
-            !shown
-        })
+        self.attachments
+            .iter()
+            .enumerate()
+            .filter(move |(_, a)| !(crate::shown::may_be_shown(a) && (html_kept || crate::shown::shown_in_place(&ids, a))))
+    }
+
+    /// Whether its HTML is kept outside memory and may still be brought in: what it shows in place
+    /// is not told yet ([`Message::listed_attachments`]).
+    fn html_not_here(&self) -> bool {
+        self.body.html.is_none() && self.kept.as_ref().is_some_and(|k| k.html.is_some() && !k.failed)
     }
 
     /// The subject without `Re:` / `Fw:` prefixes: what a conversation is about.

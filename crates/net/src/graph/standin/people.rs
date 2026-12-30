@@ -15,8 +15,11 @@
 //! `ErrorGroupIsUsedInNonGroupURI`; `GET /groups?$filter=mail eq '{address}'` finds it (and a
 //! group that isn't a unified one, without `Unified`); its calendar is at `/groups/{id}/calendar`,
 //! `/calendar/calendarView` and `/events/{id}`, and says `canEdit: true` (where the service says
-//! false), so that only MailCraft's own rule keeps it read-only. A token that may not
-//! read groups ([`State::groups_refused`]) gets 403 `ErrorAccessDenied` for all of `/groups`.
+//! false), so that only MailCraft's own rule decides whether it is changed. A token that may not
+//! read groups ([`State::groups_refused`]) gets 403 `ErrorAccessDenied` for all of `/groups`; one
+//! that may only read them ([`State::groups_read_only`]), or whose owner isn't a member
+//! ([`Person::member`]), gets it for any change there (#2353). `POST /me/checkMemberGroups`
+//! says which of the groups asked about the owner is a member of.
 
 use mailcraft_time::Timestamp;
 use serde_json::{Value, json};
@@ -54,6 +57,8 @@ pub struct Person {
     /// For a group: whether it is a Microsoft 365 group (`groupTypes: ["Unified"]`) rather than a
     /// distribution list.
     pub unified: bool,
+    /// For a group (#2353): the owner of the token is a member, who may change its calendar.
+    pub member: bool,
 }
 
 impl State {
@@ -81,7 +86,7 @@ impl State {
         let calendar = self.add_person(address, name, Access::Edit);
         let id = format!("00000000-0000-4000-8000-{:012}", self.made);
         if let Some(group) = self.people.iter_mut().find(|person| person.calendars.first().is_some_and(|c| c.id == calendar)) {
-            (group.group, group.unified) = (id.clone(), unified);
+            (group.group, group.unified, group.member) = (id.clone(), unified, true);
         }
         id
     }
@@ -155,11 +160,27 @@ impl State {
                 let Some(at) = self.people.iter().position(|person| !person.group.is_empty() && person.group.eq_ignore_ascii_case(id)) else {
                     return Err(refuse(404, "Request_ResourceNotFound", "Resource does not exist."));
                 };
+                if method != "GET" && (self.groups_read_only || self.people.get(at).is_some_and(|group| !group.member)) {
+                    return Err(refuse(403, "ErrorAccessDenied", "Access is denied. Check credentials and try again."));
+                }
                 let whose = format!("groups/{id}");
                 self.person_calendar(asked, method, at, tail, whose)
             }
             _ => Err(refuse(405, "MethodNotAllowed", "The method is not allowed on this resource.")),
         }
+    }
+
+    /// `POST /me/checkMemberGroups` (#2353): the groups asked about that the owner of the
+    /// token is a member of.
+    pub(super) fn check_member_groups(&self, asked: &Asked) -> Result<Answer, Refusal> {
+        if self.groups_refused {
+            return Err(refuse(403, "ErrorAccessDenied", "Access is denied. Check credentials and try again."));
+        }
+        let body = asked.json();
+        let Some(ids) = body.get("groupIds").and_then(Value::as_array) else { return Err(bad("The groups to check are missing.")) };
+        let member = |id: &&Value| id.as_str().is_some_and(|id| self.people.iter().any(|p| p.member && p.group.eq_ignore_ascii_case(id)));
+        let value: Vec<Value> = ids.iter().filter(member).cloned().collect();
+        Ok((200, Some(json!({"value": value}))))
     }
 
     /// The calendar of the person (or group) `at`, as the owner's is, its links naming `whose`.

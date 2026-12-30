@@ -475,7 +475,8 @@ fn what_a_run_says_of_its_sign_in() {
     let piece = |refused: Option<bool>, error: &str| SyncResult { auth_refused: refused, errors: vec![error.to_string()], ..Default::default() };
     assert!(sign_in_refused(&piece(Some(true), "")));
     assert!(!sign_in_refused(&piece(Some(false), "the sign-in page is down")));
-    assert!(sign_in_refused(&piece(None, "AccessTokenExpired")) && !sign_in_refused(&piece(None, "no route to host")));
+    // The run's own word alone counts, never the words of a problem (#1556).
+    assert!(!sign_in_refused(&piece(None, "AccessTokenExpired")) && !sign_in_refused(&piece(None, "no route to host")));
 
     let clean = SyncTotals::default();
     assert_eq!(Verdict::of(false, &clean, false), Verdict { keep: true, ..Default::default() });

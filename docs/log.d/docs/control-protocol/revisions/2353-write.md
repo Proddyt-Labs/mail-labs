@@ -1,0 +1,1 @@
+| 2026-12-27 | minor | A Microsoft 365 group's calendar opened with `calendar.openShared` can be changed by a member once the organisation's administrator allows `Group.ReadWrite.All`, and is read-only otherwise, changes already made in it waiting until it may be changed again (#2353) |

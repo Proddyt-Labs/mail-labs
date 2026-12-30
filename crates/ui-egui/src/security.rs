@@ -401,12 +401,12 @@ fn remove_private_key(app: &mut MailApp, p: &Value) -> Result<Value, String> {
             ),
             &[("format", format_name(key.format)), ("who", &crate::own_keys::clip(&who))],
         );
-        app.set_dialog(Some(Dialog::Confirm {
+        let ask = Dialog::Confirm {
             command: "ui.removePrivateKey".to_string(),
             params: json!({"fingerprint": key.fingerprint}),
             ask: Box::new(Question::new(tl!("Remove Your Key"), text, tl!("Remove"), json!({"confirmed": true}))),
-        }));
-        return Ok(json!({"pending": "confirm"}));
+        };
+        return app.ask_in(Some(ask), "confirm");
     }
     // The owner's own answer: never input the control channel injected, or one of its requests.
     if app.driven {
@@ -427,12 +427,12 @@ fn remove_private_key(app: &mut MailApp, p: &Value) -> Result<Value, String> {
             tl!("Unlock the store and try again, or let MailCraft stop keeping track of the key: it may then still be there.")
         );
         app.security.said = Some((false, said));
-        app.set_dialog(Some(Dialog::Confirm {
+        let ask = Dialog::Confirm {
             command: "ui.removePrivateKey".to_string(),
             params: json!({"fingerprint": key.fingerprint}),
             ask: Box::new(Question::new(tl!("Remove Your Key"), text, tl!("Stop Tracking"), json!({"confirmed": true, "stopTracking": true}))),
-        }));
-        return Ok(json!({"pending": "confirm"}));
+        };
+        return app.ask_in(Some(ask), "confirm");
     }
     app.ui.imported_keys.retain(|k| k.store_key != key.store_key);
     let said = if given_up {

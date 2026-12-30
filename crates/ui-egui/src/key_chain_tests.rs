@@ -1404,3 +1404,30 @@ fn the_search_list_keeps_its_enter_and_escape() {
         assert_eq!(search(&h), "", "{how}: the next Escape clears it");
     }
 }
+
+/// Recurrence on the ribbon opens the selected task with its recurrence editor (#3122): Escape
+/// closes the editor alone, and Enter in it is its OK, not the form's.
+#[test]
+fn the_recurrence_editor_of_a_task_has_the_keys() {
+    let mut h = window("view.tasks");
+    let id = h.state_mut().session.run("tasks.new", &json!({"title": "Water the plants", "due": "2026-10-16"})).unwrap()["id"].clone();
+    run(&mut h, "tasks.select", json!({"id": id}));
+    let editing = |h: &Window| matches!(&h.state().dialog, Some(Dialog::Form(form)) if form.modal());
+    for (how, press) in PRESSES {
+        h.state_mut().run("tasks.recurrence", json!({})).unwrap();
+        h.run_steps(3);
+        assert!(editing(&h), "{how}: the editor is open");
+        assert!(h.query_all_by_label("Task Recurrence").next().is_some() && h.query_all_by_label("Time").next().is_none(), "{how}");
+        press(&mut h, Key::Escape);
+        assert!(!editing(&h) && dialog(&h) == Some("editTask"), "{how}: the form stays");
+        press(&mut h, Key::Escape);
+        assert_eq!(dialog(&h), None, "{how}");
+    }
+    h.state_mut().run("tasks.recurrence", json!({})).unwrap();
+    h.run_steps(3);
+    PRESSES[0].1(&mut h, Key::Enter);
+    let repeats = |h: &Window| h.state().session.mailbox.task(id.as_u64().unwrap()).unwrap().repeat.is_some();
+    assert!(!editing(&h) && dialog(&h) == Some("editTask") && !repeats(&h), "nothing is saved yet");
+    PRESSES[0].1(&mut h, Key::Enter);
+    assert!(dialog(&h).is_none() && repeats(&h));
+}

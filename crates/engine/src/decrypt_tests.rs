@@ -14,14 +14,14 @@ use crate::decrypt::{Decryption, Failure, MAX_KEPT, Plain};
 use crate::{Part, Session};
 
 const CA: &[u8] = include_bytes!("../../smime/testdata/ca.rsa.der");
-const DETACHED: &[u8] = include_bytes!("../../smime/testdata/detached.eml");
+pub(crate) const DETACHED: &[u8] = include_bytes!("../../smime/testdata/detached.eml");
 
 /// 2026-11-09.
 const NOW: i64 = 1_794_182_400;
 const SECRET: &str = "the vault code is 4417";
 
 /// An S/MIME message whose CMS is EnvelopedData (nothing inside it is read by the engine).
-fn smime(from: &str, subject: &str) -> Vec<u8> {
+pub(crate) fn smime(from: &str, subject: &str) -> Vec<u8> {
     format!(
         "From: {from}\r\nTo: bob@smime.example\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=smime.p7m\r\n\r\nMA8GCSqGSIb3DQEHA6ACMAA=\r\n"
     )
@@ -29,7 +29,7 @@ fn smime(from: &str, subject: &str) -> Vec<u8> {
 }
 
 /// A PGP/MIME message (the packets inside aren't read by the engine either).
-fn pgp_mime(from: &str) -> Vec<u8> {
+pub(crate) fn pgp_mime(from: &str) -> Vec<u8> {
     format!(
         "From: {from}\r\nTo: bob@smime.example\r\nSubject: Minutes\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"=-e1\"\r\n\r\n--=-e1\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--=-e1\r\nContent-Type: application/octet-stream; name=\"encrypted.asc\"\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nwcDMA3wvqk35PDeyAQv/\r\n-----END PGP MESSAGE-----\r\n--=-e1--\r\n"
     )

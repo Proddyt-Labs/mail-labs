@@ -582,18 +582,18 @@ fn hex_of(sum: ring::digest::Context) -> String {
     sum.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// How long [`Watch::holds`] takes the mailbox file for what it was before it looks at it again.
-const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 0 } else { 100 });
-
 /// The mailbox file while what is beside it is removed: a cloud drive or a backup may put another in
 /// its place at any moment, whose content the removal would then take.
+///
+/// It is looked at right before each removal ([`Watch::holds`]). That leaves the moment between the look
+/// and the removal, which no file system closes: a file put there in it can cost the one piece being
+/// removed, and no more.
 struct Watch<'a> {
     file: &'a Path,
     /// Whether it is the one that has no need of what is removed: asked when it looks changed.
     /// `None`: it can't be told just now (a virus scanner has the file).
     is: &'a dyn Fn() -> Option<bool>,
     seen: Option<Seen>,
-    looked: std::time::Instant,
     /// `Some(false)` once it was seen to be another, `None` once it couldn't be told: nothing more is
     /// removed after either.
     stands: Option<bool>,
@@ -631,7 +631,7 @@ impl<'a> Watch<'a> {
     fn new(file: &'a Path, is: &'a dyn Fn() -> Option<bool>) -> Watch<'a> {
         // (Looked at before it is read: a change in between shows the next time.)
         let seen = seen(file);
-        Watch { file, is, seen, looked: std::time::Instant::now(), stands: told(is) }
+        Watch { file, is, seen, stands: told(is) }
     }
 
     /// It was seen to be another file.
@@ -639,13 +639,9 @@ impl<'a> Watch<'a> {
         self.stands == Some(false)
     }
 
-    /// Whether the mailbox file is still the one it was, as of a moment ago.
+    /// Whether the mailbox file is still the one it was, looked at now; once it isn't, it never is again.
+    /// (One question to the file system each time, a small part of what the removal after it costs.)
     fn holds(&mut self) -> bool {
-        if self.looked.elapsed() < LOOK_AGAIN { self.stands == Some(true) } else { self.holds_now() }
-    }
-
-    /// [`Watch::holds`], looked at now; once it isn't that one, it never is again.
-    fn holds_now(&mut self) -> bool {
         if self.stands != Some(true) {
             return false;
         }
@@ -654,7 +650,6 @@ impl<'a> Watch<'a> {
             self.stands = told(self.is);
         }
         self.seen = now;
-        self.looked = std::time::Instant::now();
         self.stands == Some(true)
     }
 }
@@ -765,6 +760,11 @@ impl Marker {
         out.sync_all()
     }
 
+    /// Whether it was written on this computer ([`here`]).
+    fn is_ours(&self, file: &Path) -> bool {
+        self.here.is_some() && self.here == here(&beside(file, CONVERTING))
+    }
+
     /// Which of the two files it speaks of the mailbox file is: the new one (`true`), or the old one,
     /// of a conversion that never got to the switch (`false`). `None`: neither, or it can't be told,
     /// and nothing beside it is anybody's to remove.
@@ -792,8 +792,7 @@ impl Marker {
             return Some(true);
         }
         // (Elsewhere the old file may only be what hasn't arrived yet of a switch made there.)
-        let ours = self.here.is_some() && self.here == here(&beside(file, CONVERTING));
-        (!self.switched && ours && from.is(file, head)).then_some(false)
+        (!self.switched && self.is_ours(file) && from.is(file, head)).then_some(false)
     }
 }
 
@@ -938,9 +937,9 @@ pub fn in_sealed_place(path: &Path) -> bool {
 }
 
 /// The owner said that the mailbox at `path` is to be in the clear, though an encrypted one's content
-/// is beside it ([`in_sealed_place`]). That content stays. It holds until an encrypted mailbox is
-/// opened there again ([`remember`]), or, where it can't be noted (a full disk), for as long as the
-/// program runs: the owner isn't kept from their mail by that.
+/// is beside it ([`in_sealed_place`]). That content stays. It holds until encryption is turned on, or an
+/// encrypted mailbox is opened there again ([`remember`]), or, where it can't be noted (a full disk),
+/// for as long as the program runs: the owner isn't kept from their mail by that.
 pub fn accept_plain(path: &Path) {
     let file = resolve(path);
     let noted = Note::change(&file, |note| {
@@ -1109,6 +1108,10 @@ fn convert(path: &Path, to: Option<Arc<Vault>>, agreed: &Agreed, progress: &Conv
         }
     };
     seal::set_folder(&file, None);
+    if to.vault.is_some() {
+        // (The owner's yes to a file in the clear was to the one that was here.)
+        lock(&ACCEPTED).remove(&file);
+    }
     // What is known here is of the old file and folder. The next save writes the file whole, from
     // the same items; what they keep on disk is named as before, and found in the new folder.
     let State { live, named_before, .. } = &mut *st;
@@ -1668,7 +1671,7 @@ fn note_change(file: &Path, encrypted: bool) -> Result<(), String> {
     let before = Marker::read(file).filter(|marker| !marker.sealed && in_clear).and_then(|marker| marker.from);
     Note::change(file, |note| {
         note.unsure = false;
-        note.plain = in_clear && (note.plain || !encrypted);
+        note.plain = in_clear && !encrypted;
         note.sealed = encrypted;
         if let Some(Is::Sealed(id)) = before {
             note.ids.insert(id);
@@ -1725,7 +1728,7 @@ fn finish(path: &Path, from: &Form, encrypted: Option<&dyn Fn(&Path) -> bool>, k
     sync_dir_of(file);
     passed(9)?;
     // (One that can't be read is left to its owner as what couldn't be removed is.)
-    refused |= !watch.holds_now();
+    refused |= !watch.holds();
     if watch.replaced() {
         log::error!("{}: {REPLACED}", file.display());
         leave_alone(file);
@@ -1835,7 +1838,9 @@ fn remove_form(form: &Form, keep: &Keep, watch: &mut Watch<'_>) -> Left {
             out.left.push(form.content.clone());
         }
     }
-    if real(&form.documents) && (!watch.holds_now() || fs::remove_dir_all(&form.documents).is_err()) && real(&form.documents) {
+    // (All of them after one look: they are copies of what a server has, and are read again when one is
+    // missing, `crate::dav_raw`.)
+    if real(&form.documents) && (!watch.holds() || fs::remove_dir_all(&form.documents).is_err()) && real(&form.documents) {
         out.again = true;
         out.left.push(form.documents.clone());
     }
@@ -1897,6 +1902,14 @@ fn look(path: &Path, locked: bool) {
         // when the file the marker speaks of is put back.)
         if standing.is_none() && !marker.void {
             leave_alone(file);
+        } else if marker.void
+            && !marker.broken
+            && locked
+            && marker.is_ours(file)
+            && no_folders
+            && parts_left(file, &marker, vault.is_some()).is_empty()
+        {
+            drop_void(file, &marker);
         } else if let Err(e) = Note::change(file, |note| note.unsure = true) {
             log::warn!("{}: that couldn't be noted ({e})", file.display());
         }
@@ -1916,6 +1929,25 @@ fn look(path: &Path, locked: bool) {
         return;
     }
     log::warn!("{}: files from a change of its encryption are beside it, for its owner to see to (File › Info)", file.display());
+}
+
+/// Remove a `<file>.converting` of this computer's that is void, with nothing else beside the mailbox
+/// `file`: what comes there later is no more anybody's to remove without it ([`remove_left`]).
+fn drop_void(file: &Path, marker: &Marker) {
+    let noted = Note::change(file, |note| {
+        note.unsure = false;
+        // (Only it may have said so: `earlier_ids`.)
+        if let Some(Is::Sealed(id)) = &marker.from {
+            note.ids.insert(id.clone());
+        }
+    });
+    match noted {
+        Ok(()) => {
+            let _ = fs::remove_file(beside(file, CONVERTING));
+            sync_dir_of(file);
+        }
+        Err(e) => log::warn!("{}: what a change of its encryption left beside it couldn't be noted yet ({e})", file.display()),
+    }
 }
 
 /// [`look_beside`] on a thread of its own, if there is anything to look at: for whoever just opened

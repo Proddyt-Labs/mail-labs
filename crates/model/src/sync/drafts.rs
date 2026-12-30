@@ -139,6 +139,11 @@ pub struct ServerDraft {
     /// looked for once, after it was sent or queued Encrypted (#30 part 7): not looked for again.
     #[serde(skip_serializing_if = "is_false")]
     pub clear_looked: bool,
+    /// The words written in it here were lost with their content file before a server had them: they
+    /// are the server's, earlier ones (asked for while it is not fetched), and its owner is told so
+    /// until it is saved again (#3255). The rest of it is as it was made here.
+    #[serde(skip_serializing_if = "is_false")]
+    pub earlier: bool,
 }
 
 impl ServerDraft {
@@ -324,6 +329,9 @@ pub struct DraftDone {
     /// The server's change key of it after all of this, when it was read.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub change_key: String,
+    /// The Message-ID the server gave it, read with the change key; a server's word (#1175).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub message_id: String,
     /// The fields named went up.
     #[serde(skip_serializing_if = "is_false")]
     pub fields: bool,

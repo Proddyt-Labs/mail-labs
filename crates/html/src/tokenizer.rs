@@ -73,6 +73,8 @@ pub(crate) enum Token<'a> {
 pub(crate) struct Tokenizer<'a> {
     src: &'a str,
     pos: usize,
+    /// Where the last token given starts.
+    start: usize,
     /// Set after the start tag of a raw-text element: its content comes next.
     raw: Option<&'static str>,
     /// The text of the `<style>` elements skipped over since the last token was given, each with its
@@ -82,12 +84,17 @@ pub(crate) struct Tokenizer<'a> {
 
 impl<'a> Tokenizer<'a> {
     pub fn new(src: &'a str) -> Tokenizer<'a> {
-        Tokenizer { src, pos: 0, raw: None, styles: Vec::new() }
+        Tokenizer { src, pos: 0, start: 0, raw: None, styles: Vec::new() }
     }
 
     /// How far into the input the tokens given so far go, in bytes.
     pub fn pos(&self) -> usize {
         self.pos
+    }
+
+    /// Where the last token given starts in the input, in bytes: its `<`, for a tag.
+    pub fn start(&self) -> usize {
+        self.start
     }
 
     fn bytes(&self) -> &'a [u8] {
@@ -242,6 +249,7 @@ impl<'a> Iterator for Tokenizer<'a> {
             if self.pos >= b.len() {
                 return None;
             }
+            self.start = self.pos;
             if let Some(name) = self.raw.take() {
                 let end = find_end_tag(b, self.pos, name).unwrap_or(b.len());
                 let text = self.slice(self.pos, end);

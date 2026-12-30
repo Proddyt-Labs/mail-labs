@@ -41,6 +41,7 @@ use mailcraft_model::Id;
 use mailcraft_model::sync::{EwsFetchRequest, EwsMailRequest, EwsMailResult, EwsScope, SyncPhase};
 use serde_json::{Value, json};
 
+use crate::graph_fetch::SignedInWith;
 use crate::{MailApp, MailRun, dialogs};
 
 /// What the host is asked to run ([`crate::Services::ews`]).
@@ -113,6 +114,9 @@ impl EwsFrame {
         self.taken = true;
     }
 }
+
+/// Most lines of its problems a run keeps, as many as are shown of an account.
+const MAX_TOLD: usize = 60;
 
 impl MailApp {
     /// The password a job of the Exchange server account `account` goes with, when one is at hand:
@@ -260,25 +264,40 @@ impl MailApp {
 
     /// The server turned the password of `account` down: the next Send/Receive asks for it again,
     /// and no round by itself (nor a read of the calendar, [`crate::ews_calendar`]) goes back until
-    /// then. What the system remembered is no good either.
-    pub(crate) fn ews_password_refused(&mut self, account: Id) {
+    /// then. What the system remembered is no good either. The window says so until a sign-in goes
+    /// through (#1556). `used` is the password that was turned down, when known: one the owner
+    /// typed since is kept for the next run, and none of the rest is so then
+    /// ([`MailApp::forget_password_turned_down`], whose answer this gives); the system's copy goes
+    /// all the same, which only ever holds one a server took before.
+    pub(crate) fn ews_password_refused(&mut self, account: Id, used: Option<&str>) -> bool {
+        // (An online archive's sign-in is its owner's, so the owner is the one marked, #1818.)
         let account = self.ews_credential_account(account);
-        self.passwords.remove(&account);
-        self.jmap_refused.insert(account);
-        self.ews_refused.insert(account);
+        let counts = self.forget_password_turned_down(account, used);
+        if counts {
+            self.note_sign_in_needed(account, true);
+            self.jmap_refused.insert(account);
+            self.ews_refused.insert(account);
+        }
         if let (Some(store), Some(a)) = (&self.services.secrets, self.session.mailbox.account(account)) {
             let key = Self::secret_key("password", a);
             store.delete(&key);
             self.secret_cache.remove(&key);
         }
+        counts
     }
 
-    /// The server of `account` turned down `used`, the password a look-up went with: forgotten as
-    /// [`Self::ews_password_refused`] says, unless the owner has given another meanwhile, which is
-    /// kept.
-    pub(crate) fn ews_password_refused_with(&mut self, account: Id, used: &str) {
-        if self.ews_secret(account).as_deref() == Some(used) {
-            self.ews_password_refused(account);
+    /// Who a look-up of `account` that goes with the password `secret` signs in as: noted when it
+    /// starts, for [`Self::ews_password_refused_with`].
+    pub(crate) fn ews_signs_in_with(&self, account: Id, secret: &str) -> SignedInWith {
+        (self.signer(self.ews_credential_account(account)), secret.to_string())
+    }
+
+    /// The server of `account` turned down `used`, what a look-up went with: its password is
+    /// forgotten as [`Self::ews_password_refused`] says, unless the owner has given another
+    /// meanwhile, which is kept, or changed how the account signs in (#1556).
+    pub(crate) fn ews_password_refused_with(&mut self, account: Id, used: &SignedInWith) {
+        if self.ews_secret(account).as_deref() == Some(&*used.1) && self.ews_signs_in_with(account, &used.1) == *used {
+            self.ews_password_refused(account, Some(&used.1));
         }
     }
 
@@ -310,8 +329,7 @@ impl MailApp {
         // dialog says why it asks, and the status bar keeps Sign In Again if it is closed.)
         let Some(secret) = self.ews_secret(account) else {
             let dialog = dialogs::Dialog::open("password", self, &json!({"account": holder}));
-            self.set_dialog(dialog);
-            return Ok(json!({"pending": "password"}));
+            return self.ask_in(dialog, "password");
         };
         // The owner asked: a password turned down before is tried again.
         if !quiet {
@@ -378,7 +396,9 @@ impl MailApp {
         self.session.driver.round.push_only_next.remove(&account);
         (self.sync_refused, self.sync_password, self.ews_run_trouble, self.ews_run_stopped) = (false, sent, false, false);
         self.sync_password_kept = false;
-        self.ews_run_said = false;
+        // (An online archive signs in as its owner, #1818.)
+        self.sync_signer = self.signer(holder);
+        self.ews_run_said.clear();
         self.ews_run_follows = follows;
         self.ews_run_marks = (push_only, light_next);
         self.ews_run_took = (push_marked, light_marked);
@@ -423,8 +443,9 @@ impl MailApp {
 
     /// What the engine said of a piece of a run of `account` that it took in: at the end of a run
     /// that read, the folders it could not read (File › Info names them until the next run), and the
-    /// problems it had, each said once. (Also for a run beside the first, [`crate::ews_push_lane`].)
-    pub(crate) fn note_ews_answer(&mut self, account: Id, said: &Value, run_ended: bool) {
+    /// problems it had, each said once a run (`told`: those it said so far). (Also for a run beside
+    /// the first, [`crate::ews_push_lane`].)
+    pub(crate) fn note_ews_answer(&mut self, account: Id, said: &Value, run_ended: bool, told: &mut Vec<String>) {
         let lines = |key: &str| -> Vec<String> {
             said[key].as_array().map(|all| all.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
         };
@@ -443,7 +464,52 @@ impl MailApp {
                 self.ews_unreadable.insert(account, folders);
             }
         }
-        self.note_sync_problems(account, &lines("errors"), false);
+        let mut errors = lines("errors");
+        errors.retain(|line| {
+            // (Past the most, a new line is not passed on: it would be said again at the end.)
+            if told.contains(line) || told.len() >= MAX_TOLD {
+                return false;
+            }
+            told.push(line.clone());
+            true
+        });
+        self.note_sync_problems(account, &errors, false);
+    }
+
+    /// A run of `account` that read all it was to read is over: nothing is left of the last run's
+    /// problems, and what this one `said` stays to be read (a folder the server kept and why, a
+    /// change it refused, #3303).
+    pub(crate) fn note_ews_run_ended(&mut self, account: Id, said: &[String]) {
+        // (What a run that read only some said just before: the folder it says came back is read
+        // back by this run, and the line would go before it could be read.)
+        let mut said = said.to_vec();
+        for line in self.ews_carried.remove(&account).unwrap_or_default() {
+            if said.len() < MAX_TOLD && !said.contains(&line) {
+                said.push(line);
+            }
+        }
+        if said.is_empty() {
+            self.note_sync_problems(account, &[], true);
+            return;
+        }
+        self.sync_problems.retain(|(a, ..)| *a != account);
+        self.keep_sync_problems(account, &said);
+    }
+
+    /// A run of `account` that was to read only some is over: what it `said` is said again by the
+    /// whole run after it ([`MailApp::note_ews_run_ended`]). (Not of one that was to read
+    /// everything and failed: once the next goes through, what stopped it is over.)
+    pub(crate) fn note_ews_part_ended(&mut self, account: Id, said: &[String]) {
+        // (An account removed meanwhile has nothing to carry.)
+        if said.is_empty() || self.session.mailbox.account(account).is_none() {
+            return;
+        }
+        let carried = self.ews_carried.entry(account).or_default();
+        for line in said {
+            if carried.len() < MAX_TOLD && !carried.contains(line) {
+                carried.push(line.clone());
+            }
+        }
     }
 
     /// Take in what the Exchange run under way has brought so far, a few pieces a frame (each one
@@ -469,9 +535,19 @@ impl MailApp {
                     // (A light look at the folder on screen is quiet when it fails too: the log has it.)
                     let quiet_look = self.folder_look_running(account);
                     self.session.end_run_unfinished(account);
-                    self.archive_run_ended(account, false, true);
+                    // (One that only went up read nothing, #3486.)
+                    if !self.ews_run_marks.0 {
+                        self.archive_run_ended(account, false, &[]);
+                    }
                     let then = self.folder_look_ended(account);
-                    (self.sync_rx, self.sync_refused, self.sync_password) = (None, false, None);
+                    self.sync_rx = None;
+                    // A piece said the password was turned down before it stopped (#1556): it goes
+                    // as at a run's end, and the account is marked, so the next try asks again.
+                    if std::mem::take(&mut self.sync_refused) && self.runs_sign_in(self.ews_credential_account(account)) {
+                        let used = self.sync_password.clone();
+                        self.ews_password_refused(account, used.as_deref());
+                    }
+                    self.sync_sign_in_over();
                     if quiet_look {
                         self.folder_look_quiet_end();
                     } else {
@@ -492,15 +568,20 @@ impl MailApp {
             if opening != self.session.openings() {
                 self.services.sync_cancel.store(true, Ordering::Relaxed);
                 if last {
-                    (self.sync_rx, self.sync_run, self.sync_refused, self.sync_password) = (None, None, false, None);
+                    (self.sync_rx, self.sync_run, self.sync_refused) = (None, None, false);
                     // (Another mailbox: nothing of the folder look is about it any more.)
                     let _ = self.folder_look_ended(account);
+                    self.sync_sign_in_over();
                     self.session.sync_status.clear();
                     return;
                 }
                 continue;
             }
-            self.sync_refused |= piece.auth_refused;
+            // (A piece of a run for the address or server the account had before, edited while the
+            // run was under way, says nothing of its sign-in: the engine doesn't take it in either.)
+            let ours = self.runs_sign_in(self.ews_credential_account(account))
+                && mailcraft_engine::cmd::ews_mail::run_is_for(&self.session.mailbox, account, &piece.email, &piece.url, &piece.username);
+            self.sync_refused |= ours && piece.auth_refused;
             // New mail may be waiting to be fetched whole: the background looks again.
             if !piece.pages.is_empty() {
                 self.session.driver.fetch.wake();
@@ -509,7 +590,12 @@ impl MailApp {
             self.ews_run_trouble |= untrusted;
             // The server answered with its folders or its mail: it took the password (#802).
             if piece.server_answered() {
-                self.keep_accepted_password(self.ews_credential_account(account));
+                let holder = self.ews_credential_account(account);
+                self.keep_accepted_password(holder);
+                // (And the sign-in went through, #1556: an online archive's is its owner's.)
+                if ours && !self.sync_refused {
+                    self.note_sign_in_needed(holder, false);
+                }
             }
             // What File › Info says: how this run signed in, and a certificate that needs a say.
             if !piece.signed_in_with.is_empty() {
@@ -529,6 +615,7 @@ impl MailApp {
             let kept = self.folder_look_running(account).then(|| (self.session.sync_progress.clone(), self.session.sync_status.clone()));
             let quiet_look = kept.is_some();
             let (applied, took) = self.take_counted(account, piece, apply_ews_mail);
+            let applied_ok = applied.is_ok();
             self.run_line_down(account, took);
             if let Some((progress, status)) = kept {
                 (self.session.sync_progress, self.session.sync_status) = (progress, status);
@@ -542,12 +629,13 @@ impl MailApp {
                     // too little to say which folders can't be read: what File > Info says of
                     // them stays as the last whole run left it, #3027 review.)
                     let limited = self.ews_run_marks.0 || self.ews_run_marks.1;
-                    self.note_ews_answer(account, &said, last && !limited);
+                    let mut told = std::mem::take(&mut self.ews_run_said);
+                    self.note_ews_answer(account, &said, last && !limited, &mut told);
+                    self.ews_run_said = told;
                     // (A read is judged as the engine judges it: a change the server refused is
                     // said, but doesn't make the read a failed one, #1834 review. These are the
                     // first run's own: a run beside it keeps its own, `crate::ews_push_lane`.)
                     self.ews_run_trouble |= said["readFailed"].as_bool().unwrap_or(true);
-                    self.ews_run_said |= said["errors"].as_array().is_some_and(|errors| !errors.is_empty());
                 }
                 Err(e) => {
                     self.ews_run_trouble = true;
@@ -581,45 +669,59 @@ impl MailApp {
             let restarts = matches!(self.sync_run, Some((_, _, true, _)));
             // (Whether the owner asked for this run, or it came by itself.)
             let asked = matches!(self.sync_run, Some((_, _, _, false)));
+            let said = std::mem::take(&mut self.ews_run_said);
+            // (A run whose last piece couldn't be taken in ended nothing: it leaves what was carried.)
+            let went_through = whole && applied_ok;
             // Called off for something else (a shared mailbox's first read): it goes on after.
             if let Some((whose, _, true, quiet)) = self.sync_run.take() {
                 self.session.driver.round.queue.push_front((whose, quiet));
                 self.put_run_marks_back(whose);
             }
+            // (Only a refusal of the sign-in the account still has, #1556 review: one edited after
+            // the refusal came keeps its password and its mark.)
             if std::mem::take(&mut self.sync_refused) {
-                self.ews_password_refused(account);
-                // A run the owner asked for asks for the password again at once, rather than only
-                // say it was turned down (#971); a question already open (Add Account's last page,
-                // say) is left as it is, and the password is asked for once it is closed. A round
-                // by itself asks nothing: the status bar offers Sign In Again. (An online archive's
-                // password is its owner's, #1818.)
-                let holder = self.ews_credential_account(account);
-                if asked && self.dialog.is_none() {
-                    let dialog = dialogs::Dialog::open("password", self, &json!({"account": holder}));
-                    self.set_dialog(dialog);
-                } else if asked {
-                    self.ews_ask_again = Some(holder);
+                if !self.runs_sign_in(self.ews_credential_account(account)) {
+                    log::info!("ews mail: the sign-in turned down was the one the account had before an edit; nothing forgotten");
+                } else {
+                    let used = self.sync_password.clone();
+                    let counts = self.ews_password_refused(account, used.as_deref());
+                    // A run the owner asked for asks for the password again at once, rather than only
+                    // say it was turned down (#971); a question already open (Add Account's last page,
+                    // say) is left as it is, and the password is asked for once it is closed. A round
+                    // by itself asks nothing: the status bar offers Sign In Again. (An online archive's
+                    // password is its owner's, #1818. Not when another was typed meanwhile.)
+                    let holder = self.ews_credential_account(account);
+                    let asked = asked && counts;
+                    if asked && self.dialog.is_none() {
+                        let dialog = dialogs::Dialog::open("password", self, &json!({"account": holder}));
+                        self.set_dialog(dialog);
+                    } else if asked {
+                        self.ews_ask_again = Some(holder);
+                    }
                 }
             } else if untrusted {
                 // The certificate question comes first (File › Info): no round by itself tries again.
                 self.jmap_refused.insert(account);
-            } else if whole {
+            } else if went_through {
                 // It went through: that password is worth remembering (when the owner lets it be,
                 // and no piece said so before), and nothing is left of the last run's problems.
                 self.keep_accepted_password(account);
                 self.ews_certificate.remove(&account);
-                self.note_sync_problems(account, &[], true);
+                self.note_ews_run_ended(account, &said);
+            } else if !self.ews_run_follows {
+                self.note_ews_part_ended(account, &said);
             }
             // (Stopped to make way for something that goes first, and started again after it, a
             // read isn't a failed one: it goes on when it starts again, #1834 review. Stopped by
-            // the owner, or by anything else, it is.)
+            // the owner, or by anything else, it is. One that only went up read nothing, and says
+            // nothing of the reads, #3486.)
+            let push_only = self.ews_run_marks.0;
             let stopped = std::mem::take(&mut self.ews_run_stopped);
             let trouble = std::mem::take(&mut self.ews_run_trouble);
-            let said = std::mem::take(&mut self.ews_run_said);
-            if !(restarts && stopped && !trouble) {
-                self.archive_run_ended(account, !trouble && !stopped, said);
+            if !push_only && !(restarts && stopped && !trouble) {
+                self.archive_run_ended(account, !trouble && !stopped, &said);
             }
-            self.sync_password = None;
+            self.sync_sign_in_over();
             self.note_pushed(account);
             if quiet_look {
                 self.folder_look_quiet_end();
@@ -682,10 +784,10 @@ impl MailApp {
         }
     }
 
-    /// A run of `account` ended, `read` when it went through, `said` when it told the owner of
-    /// something (a change the server refused, say): for an online archive, whether it is read
+    /// A run of `account` ended, `read` when it went through, `said` what it told the owner
+    /// (a change the server refused, say): for an online archive, whether it is read
     /// again by itself (#1818). One that failed waits for the owner to ask.
-    pub(crate) fn archive_run_ended(&mut self, account: Id, read: bool, said: bool) {
+    pub(crate) fn archive_run_ended(&mut self, account: Id, read: bool, said: &[String]) {
         if !self.session.mailbox.account(account).is_some_and(mailcraft_model::Account::is_archive) {
             return;
         }
@@ -693,9 +795,7 @@ impl MailApp {
             self.archive_failed.remove(&account);
             // (Never `whole`, so the end of a run that went well clears what earlier ones said
             // went wrong here, #1834 review; not what this one said.)
-            if !said {
-                self.note_sync_problems(account, &[], true);
-            }
+            self.note_ews_run_ended(account, said);
         } else {
             self.archive_failed.insert(account);
         }

@@ -501,3 +501,44 @@ fn events_without_a_uid_whose_titles_differ_only_in_what_is_tidied_away_are_one_
     assert_eq!((again["added"].as_u64(), again["updated"].as_u64(), again["removed"].as_u64()), (Some(0), Some(0), Some(0)));
     assert_eq!(s.mailbox.events, before);
 }
+
+/// What of a calendar on the web can't be kept is said once; and a copy that an earlier version read is
+/// asked for whole, once, whether the file changed or not, its events staying the same ones.
+#[test]
+fn a_series_that_cannot_be_kept_is_said_once_and_an_earlier_reading_is_made_again() {
+    let mut s = session();
+    let id = subscribe(&mut s);
+    let file = ics(&[("a", "Training", "20261116T180000Z"), ("b", "Accounts", "20261130T180000Z"), ("c", "Final", "20261120T180000Z")])
+        .replace("UID:a\r\n", "UID:a\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=2,16\r\n")
+        .replace("UID:b\r\n", "UID:b\r\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1\r\n");
+    let short = json!([
+        "Accounts: shown on the first day only. How it repeats can't be kept.",
+        "Training: shown on some of its days only. How it repeats can't be kept."
+    ]);
+    assert_eq!(came(&mut s, id, &file, "\"v1\"")["messages"], short);
+    // Another version of the file, with something else changed.
+    assert_eq!(came(&mut s, id, &file.replace("SUMMARY:Final", "SUMMARY:Cup final"), "\"v2\"")["messages"], json!([]));
+    let asked = |s: &mut Session| s.run("sync.subscriptionRequest", &json!({"all": true})).unwrap()["requests"][0]["etag"].clone();
+    assert_eq!(asked(&mut s), "\"v2\"");
+    // One that happened once begins to repeat, and one is no longer kept whole.
+    // (Without a zone, which a series would keep, it is otherwise the same event.)
+    let file = file.replace("20261120T180000Z", "20261120T180000");
+    let hourly = file.replace("UID:c\r\n", "UID:c\r\nRRULE:FREQ=HOURLY\r\n");
+    let said = json!(["Final: shown on the first day only. How it repeats can't be kept."]);
+    assert_eq!(came(&mut s, id, &file, "\"v2\"")["messages"], json!([]));
+    assert_eq!(came(&mut s, id, &hourly, "\"v2\"")["messages"], said);
+    assert_eq!(came(&mut s, id, &hourly, "\"v2\"")["messages"], json!([]));
+
+    // As it was read before.
+    let training = id_of(&s, id, "Training");
+    let right = s.mailbox.event(training).unwrap().clone();
+    s.mailbox.event_mut(training).unwrap().recurrence = Some(mailcraft_model::Recurrence::every(mailcraft_model::Freq::Monthly));
+    let accounts = id_of(&s, id, "Accounts");
+    s.mailbox.event_mut(accounts).unwrap().first_only = false;
+    s.mailbox.calendars.iter_mut().find(|c| c.id == id).unwrap().subscription.as_mut().unwrap().reader = 0;
+    assert_eq!(asked(&mut s), "");
+    let said = came(&mut s, id, &file, "\"v2\"");
+    assert_eq!((said["messages"].clone(), said["added"].as_u64(), said["removed"].as_u64()), (short, Some(0), Some(0)));
+    assert_eq!(s.mailbox.event(training), Some(&right));
+    assert_eq!(asked(&mut s), "\"v2\"");
+}

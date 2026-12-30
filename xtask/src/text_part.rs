@@ -408,8 +408,8 @@ fn joined_at(code: &str, mark: char) -> String {
     out
 }
 
-/// The list: each line a path and a count, then `#` and why; blank lines and `#` lines aside.
-pub fn parse_list(list: &str) -> Result<Vec<(&str, usize)>, String> {
+/// The list in `file`: each line a path and a count, then `#` and why; blank lines and `#` lines aside.
+pub fn parse_list<'a>(file: &str, list: &'a str) -> Result<Vec<(&'a str, usize)>, String> {
     let mut out = Vec::new();
     for (i, line) in list.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -418,9 +418,9 @@ pub fn parse_list(list: &str) -> Result<Vec<(&str, usize)>, String> {
         }
         let mut words = line.split_whitespace();
         let (Some(path), Some(count), None) = (words.next(), words.next(), words.next()) else {
-            return Err(format!("{LIST}:{}: want `<path> <count>  # why`", i + 1));
+            return Err(format!("{file}:{}: want `<path> <count>  # why`", i + 1));
         };
-        let count = count.parse().map_err(|_| format!("{LIST}:{}: `{count}` is not a count", i + 1))?;
+        let count = count.parse().map_err(|_| format!("{file}:{}: `{count}` is not a count", i + 1))?;
         out.push((path, count));
     }
     Ok(out)
@@ -459,7 +459,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         .filter(|(_, n)| *n > 0)
         .collect();
     let list = std::fs::read_to_string(root.join(LIST)).map_err(|e| format!("{LIST}: {e}"))?;
-    let listed = parse_list(&list)?;
+    let listed = parse_list(LIST, &list)?;
     let problems = problems(&found, &listed);
     if problems.is_empty() {
         println!("text-part: {} file(s) read a text part as it is, all listed", found.len());

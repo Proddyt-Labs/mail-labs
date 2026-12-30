@@ -295,7 +295,8 @@ impl Session {
         }
         // (A category renamed here, for the events that aren't kept here, goes with them or by
         // itself, #851.)
-        Some(upload).filter(|upload| !upload.ops.is_empty() || upload.rename.is_some())
+        // (So do reminders dismissed or snoozed here, #2860.)
+        Some(upload).filter(|upload| !upload.ops.is_empty() || upload.rename.is_some() || !upload.reminders.is_empty())
     }
 
     /// The accounts whose calendar a Microsoft server keeps.

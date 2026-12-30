@@ -34,6 +34,7 @@ fn session(kind: AccountKind) -> (Session, Id) {
     s.mailbox.calendars = vec![Calendar { id: 900, name: "Calendar".into(), visible: true, ..Default::default() }];
     let id = s.mailbox.add_account(account(kind));
     s.run("account.davSet", &json!({"id": id, "calendarHomes": ["https://dav.example.org/cal/ada/"]})).unwrap();
+    crate::cmd::dav_account::answer_sending(&mut s, id, Some(true), Some(true)).unwrap();
     let weekly = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:weekly\r\nDTSTART:20261015T100000Z\r\nDTEND:20261015T110000Z\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Swim\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     apply(&mut s, id, Some(listing()), vec![read(vec![change("a.ics", "\"1\"", weekly)], true, true, "token")]);
     assert_eq!(of_dav(&s), (1, 1));
@@ -420,6 +421,7 @@ fn given_up_back_over_the_cap(full: bool) {
     let (mut s, id) = session(AccountKind::Imap);
     s.mailbox.account_mut(id).unwrap().oauth = None;
     s.run("account.davSet", &json!({"id": id, "contactHomes": [BOOKS]})).unwrap();
+    crate::cmd::dav_account::answer_sending(&mut s, id, Some(true), Some(true)).unwrap();
     second_comes(&mut s, id);
     let most = mailcraft_model::DavServer::MAX_COLLECTIONS;
     books(&mut s, id, most - 2);
@@ -469,12 +471,10 @@ fn given_up_back_over_the_cap(full: bool) {
     assert!(s.mailbox.event(trip).is_none(), "the server's event goes with its calendar");
     let kept = s.mailbox.event(packing).and_then(|e| s.mailbox.calendar(e.calendar)).unwrap();
     assert!(kept.origin.is_local() && !kept.is_subscribed(), "what was made here stays on this computer");
-    if full {
-        assert_eq!(s.mailbox.event(packing).map(|e| e.calendar), Some(back), "it stays, and its calendar with it");
-        assert!(s.mailbox.event(packing).unwrap().origin.is_local(), "and is no server's any more");
-    } else {
-        assert!(s.mailbox.calendar(back).is_none() && s.mailbox.calendar(900).is_some(), "the calendar goes, nothing else");
-    }
+    let longer = s.mailbox.events.values().find(|e| e.title == "Trip, longer").and_then(|e| s.mailbox.calendar(e.calendar)).unwrap();
+    assert!(longer.origin.is_local() && !longer.is_subscribed(), "and so does what was changed here, whatever room there is");
+    assert!(s.mailbox.event(packing).unwrap().origin.is_local(), "and is no server's any more");
+    assert!(s.mailbox.calendar(back).is_none() && (full || s.mailbox.calendar(900).is_some()), "the calendar goes, nothing else");
 }
 
 /// A calendar that came since a step stays through its undo also when the step had as many collections

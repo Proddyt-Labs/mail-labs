@@ -10,7 +10,8 @@
 //! [`text_preview`] give the first words of a message on one line, for a message list.
 //! [`quotable`] writes a message's HTML out again for the original under a reply or forward: its
 //! look, without anything that runs, embeds or tracks; [`quotable_with_pictures`] with the
-//! pictures written into it, each to go as a part of its own.
+//! pictures written into it, each to go as a part of its own. [`link_addresses`] makes links of the
+//! web and e-mail addresses written as ordinary text, for a message that is being read.
 //!
 //! There is no CSS engine here. A short whitelist of presentational facts is read from inline
 //! `style` attributes and old-style attributes (`style.rs`): text and background colour, bold,
@@ -34,7 +35,9 @@ pub mod corpus;
 mod data;
 mod entities;
 pub mod fonts;
+mod found;
 mod grid;
+mod imgs;
 mod look;
 mod media;
 mod preview;
@@ -46,15 +49,21 @@ mod text;
 mod tokenizer;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub use bg::{BgOffset, BgPicture, BgRepeat, BgSize, MAX_BG_OFFSET_PX, MAX_BG_SIZE_PX};
 pub use bidi::{MAX_LTR_RUNS, has_right_to_left, ltr_runs};
-pub use blocks::{MAX_HIDDEN_TEXT, Read, parse, parse_in, parse_text, parse_text_own, parse_text_with_tables};
+pub use blocks::{
+    InPlace, MAX_HIDDEN_TEXT, Read, parse, parse_in, parse_text, parse_text_in_place, parse_text_own, parse_text_with_tables,
+    parse_text_with_tables_in_place,
+};
 pub use copied::{COPIED_CELL_MARK, CopiedCells, copied_cells};
 pub use data::{MAX_DATA_PICTURE_BYTES, MAX_DATA_PICTURES, MAX_DATA_PICTURES_BYTES, Picture, looks_like_svg};
 pub use entities::{escape, unescape};
+pub use found::{MAX_FOUND_LINKS, link_addresses};
 pub use grid::{Grid, Place, grid};
+pub use imgs::{ImgTag, TextImg, img_tags, text_imgs};
 pub use media::{Env, MAX_ENVS as MAX_MEDIA_ENVS, envs as media_envs, verdicts as media_verdicts};
 
 /// The media lists of a message's style sheets and `<style media>` attributes, each once, in the
@@ -64,7 +73,7 @@ pub fn media_lists(html: &str) -> Vec<String> {
     sheet::media_lists(html)
 }
 pub use preview::{MAX_PREVIEW_CHARS, preview, text_preview};
-pub use quote::{WrittenPicture, quotable, quotable_in, quotable_with_pictures, signature_html, split_draft_quote};
+pub use quote::{WrittenPicture, quotable, quotable_in, quotable_with_pictures, signature_file_picture, signature_html, split_draft_quote};
 pub use shown::{MAX_PICTURES, MAX_STAND_IN_CHARS, Shown, Withheld, is_offered, shown, shown_counted, shown_text, shows_html, stand_in_label};
 pub use style::{MAX_FAMILIES, MAX_FONT_PX};
 pub use text::{autolink, blocks_to_text, from_text, quote_to_text, text_and_hidden, text_blocks, to_text};
@@ -117,6 +126,10 @@ pub const MAX_ROW_SPAN: u16 = 200;
 /// The smallest font size a message can ask for, in CSS pixels. Smaller text is shown at this
 /// size (text of 2 pixels or less is a hiding trick and is not shown at all).
 pub const MIN_FONT_PX: u8 = 10;
+
+/// The furthest a message can raise or lower text ([`Span::rise`]), in hundredths of the size of
+/// the text round it, however deep its superscripts nest.
+pub const MAX_RISE: i8 = 60;
 
 /// A colour a message asks for (sRGB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -273,6 +286,14 @@ pub struct Span {
     /// browser; `underline` is a line the message asks for whether or not it is a link.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bare: bool,
+    /// The link is MailCraft's own, made of an address that stands in the message as ordinary text
+    /// ([`link_addresses`]): it leads where its text says, and the sender made no link there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub found: bool,
+    /// The span goes on the one before it, which [`link_addresses`] cut where an address starts or
+    /// ends: the two were one span of the message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
     /// The text colour the message asks for. A UI checks it against the background it really
     /// paints on before using it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +312,15 @@ pub struct Span {
     /// into the composer keeps the first, when it is one of the few the composer knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
+    /// How far the text is raised above the line it stands in (superscript), or below 0 lowered
+    /// (subscript), in hundredths of the size of the text on that line: at most [`MAX_RISE`] either
+    /// way, 0 for ordinary text. A UI makes no line taller for it.
+    #[serde(default, skip_serializing_if = "is_zero_i8")]
+    pub rise: i8,
+}
+
+fn is_zero_i8(n: &i8) -> bool {
+    *n == 0
 }
 
 impl Span {
@@ -375,7 +405,7 @@ pub struct Block {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub beside: bool,
     /// The block is part of a list item: the item itself, or a further paragraph, heading,
-    /// preformatted text, picture or table inside one, and the blocks of that table's cells. What
+    /// preformatted text, picture, rule or table inside one, and the blocks of that table's cells. What
     /// it looks like is its `kind`; a paste into the composer reads all of it as the item's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_item: bool,
@@ -396,6 +426,15 @@ pub struct Block {
     /// How a rule looks, where the source draws it with a border (a `Rule` block only).
     #[serde(default, skip_serializing_if = "is_default_line")]
     pub line: Line,
+    /// Which list item (`<li>`) text or a rule is directly or further inside of, counted from 1 in the
+    /// order they open: what tells the blocks of one item from the next one's. 0 for none, and
+    /// for a picture or a table.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub item: u32,
+    /// The marker and the depth of the list item a rule stands at the start of, before any of the
+    /// item's text (a `Rule` block only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leads: Option<(Marker, u8)>,
 }
 
 fn is_no_inset(inset: &[u8; 2]) -> bool {
@@ -404,6 +443,10 @@ fn is_no_inset(inset: &[u8; 2]) -> bool {
 
 fn is_default_line(line: &Line) -> bool {
     *line == Line::default()
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 fn is_zero_u8(n: &u8) -> bool {
@@ -422,6 +465,8 @@ impl Block {
             space: 0,
             beside: false,
             in_item: false,
+            item: 0,
+            leads: None,
             gap: 0,
             line_height: None,
             inset: [0, 0],
@@ -637,6 +682,40 @@ pub fn cid_sources(html: &str, most_tokens: usize) -> CidSources<'_> {
     CidSources { tokens: tokenizer::Tokenizer::new(html), read: 0, most: most_tokens, pictures: 0, cut: false, done: !any }
 }
 
+/// Of the `cid:` addresses `asked` ([`cid_sources`]), those some look of the message has a place
+/// for: it draws a picture for the address, or leaves it out for its size alone (a spacer of two
+/// pixels or less). Not one every look leaves out: in a `<template>`, hidden by an attribute or a
+/// style, or past what the pane lays out ([`MAX_BLOCKS`], a table's caps). And whether every look
+/// was asked: when the message has more than are told apart ([`MAX_MEDIA_ENVS`]), or a long one
+/// has more than are laid out (`MAX_LAID_OUT` bytes in all), another may still draw the others.
+/// Last, how many looks it was laid out in: what it cost, for a caller with a budget.
+///
+/// The message is laid out once for each look its `@media` gives it ([`media_envs`]), the wide
+/// light one first, until each address has its place: once, for most mail.
+pub fn cids_shown(html: &str, asked: &HashSet<String>) -> (HashSet<String>, bool, usize) {
+    if asked.is_empty() {
+        return (HashSet::new(), true, 0);
+    }
+    let (mut shown, mut looks) = (HashSet::new(), 0usize);
+    let mut place = |env: &Env| {
+        looks = looks.saturating_add(1);
+        shown.extend(blocks::cid_pictures(html, env).into_iter().filter(|src| asked.contains(src)));
+        shown.len() >= asked.len()
+    };
+    if place(&Env::default()) {
+        return (shown, true, looks);
+    }
+    let (envs, every) = media::envs(&media_lists(html));
+    let most = MAX_LAID_OUT / html.len().clamp(1, MAX_INPUT);
+    // (The first is the wide light one.)
+    let all = envs.iter().take(most).skip(1).any(&mut place);
+    (shown, all || (every && envs.len() <= most), looks)
+}
+
+/// Most bytes of HTML [`cids_shown`] lays out in all: two looks of the longest message, every one
+/// of an ordinary one.
+const MAX_LAID_OUT: usize = 2 * MAX_INPUT;
+
 /// The addresses [`cid_sources`] gives.
 pub struct CidSources<'a> {
     tokens: tokenizer::Tokenizer<'a>,
@@ -653,6 +732,12 @@ pub struct CidSources<'a> {
 }
 
 impl CidSources<'_> {
+    /// Whether there is nothing more to give: told at once, before anything is read, of HTML with
+    /// no `<img>`.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
     /// Whether it stopped at the most tokens it may read, short of the end of the HTML. (Where
     /// the pane stops reading, at [`MAX_INPUT`], it stops too, and that is the end.)
     pub fn cut(&self) -> bool {
@@ -776,6 +861,8 @@ mod bg_tests;
 #[cfg(test)]
 mod cid_sources_tests;
 #[cfg(test)]
+mod cids_shown_tests;
+#[cfg(test)]
 mod comment_tests;
 #[cfg(test)]
 mod copied_tests;
@@ -786,7 +873,11 @@ mod data_tests;
 #[cfg(test)]
 mod float_tests;
 #[cfg(test)]
+mod found_tests;
+#[cfg(test)]
 mod grid_tests;
+#[cfg(test)]
+mod imgs_tests;
 #[cfg(test)]
 mod inline_tests;
 #[cfg(test)]
@@ -802,6 +893,8 @@ mod text_link_tests;
 #[cfg(test)]
 mod two_column_tests;
 
+#[cfg(test)]
+mod rise_tests;
 #[cfg(test)]
 mod url_tests;
 

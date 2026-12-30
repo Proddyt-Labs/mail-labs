@@ -98,7 +98,7 @@ fn keeps_original(m: &Message) -> bool {
 }
 
 /// Whether `m`, of an account of `kind`, is one a save writes as its server holds it, asked for
-/// first: it keeps no bytes it came as, isn't a draft and had nothing taken out here, and its
+/// first: it keeps no bytes it came as, isn't a draft, isn't too large to come and had nothing taken out here, and its
 /// account's server gives a message's copy and has this one.
 fn server_has_copy(kind: Option<AccountKind>, m: &Message) -> bool {
     server_gives_copy(kind)
@@ -108,6 +108,7 @@ fn server_has_copy(kind: Option<AccountKind>, m: &Message) -> bool {
         && !m.parts_removed
         && !m.incomplete
         && m.moving_out.is_none()
+        && !m.never_coming()
         && m.server.as_ref().is_some_and(|s| !s.gone && !s.id.is_empty())
 }
 
@@ -135,16 +136,20 @@ impl Session {
     /// in: what came for the message the save waits for, taken out of the answer when nothing else
     /// takes it in (it is whole here already), else copied. `None` when the answer isn't to a fetch
     /// of it; an answer that is and doesn't bring it says it didn't come, so that the save goes on
-    /// rather than asking again.
-    pub(crate) fn copy_for_save(&self, messages: &[Id], result: &mut GraphFetchResult) -> Option<ServerCopy> {
+    /// rather than asking again, and so does one that brings a version the mailbox won't take in
+    /// ([`graph_down::outdated`]).
+    pub(crate) fn copy_for_save(&mut self, messages: &[Id], result: &mut GraphFetchResult) -> Option<ServerCopy> {
         let message = self.driver.fetch.for_save.as_ref().filter(|f| f.copy == ServerCopy::Asked && f.opening == self.openings())?.message;
         if !messages.contains(&message) {
             return None;
         }
         let Some(m) = self.mailbox.message(message).filter(|m| m.account == result.account) else { return Some(ServerCopy::NotSent) };
         let Some(on_server) = m.server.as_ref().map(|s| s.id.as_str()) else { return Some(ServerCopy::NotSent) };
+        if graph_down::outdated(&self.mailbox, &mut self.graph_index, result.account, &result.versions).contains(on_server) {
+            return Some(ServerCopy::NotSent);
+        }
         let Some(at) = result.fetched.iter().position(|f| f.id == on_server) else { return Some(ServerCopy::NotSent) };
-        let taken_in = graph_down::still_to_fetch(&self.mailbox, m) || graph_down::wants_from_source(m);
+        let taken_in = graph_down::may_take(&self.mailbox, m) || graph_down::wants_from_source(m);
         let bytes = if taken_in { result.fetched.get(at).map(|f| f.mime.clone()).unwrap_or_default() } else { result.fetched.remove(at).mime };
         Some(if bytes.is_empty() { ServerCopy::NotSent } else { ServerCopy::Came(bytes) })
     }
@@ -195,13 +200,13 @@ pub fn partial(m: &Message) -> Option<CmdError> {
     if m.incomplete {
         return Some(failed!("only the headers of “{subject}” are here, so it can't be saved as a message", subject));
     }
-    if m.unfetched {
+    if m.unfetched && !m.never_coming() {
         return Some(failed!("“{subject}” isn't downloaded yet: open it once you're online, then save it", subject));
     }
     if m.not_downloaded > 0 {
         return Some(failed!("“{subject}” was too large to download: only its header is here, so it can't be saved as a message", subject));
     }
-    if m.kept.as_deref().is_some_and(|k| k.failed) {
+    if m.kept.as_deref().is_some_and(|k| k.failed) || crate::says_unavailable(m) {
         return Some(failed!("the text of “{subject}” can't be read on this computer, so it can't be saved as a message", subject));
     }
     None

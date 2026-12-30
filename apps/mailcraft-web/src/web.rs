@@ -400,11 +400,13 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
                 // would go down with it (never crash). A file over the most a message carries,
                 // one past the most files of a pick, and every one from the first that would
                 // take the pick past the most bytes together are delivered unread, saying why.
-                // The one file of any other pick (a mailbox, a file to import) is read whole,
-                // whatever its size: those caps are an attachment's, not a mailbox's.
+                // One file to import has a cap of its own (#3366). A mailbox is read whole,
+                // whatever its size: those caps are not a mailbox's.
                 let plan = if many {
                     let sizes: Vec<u64> = files.iter().map(|f| f.inner().size() as u64).collect();
                     mailcraft_ui_egui::files::reads_of_pick(&sizes)
+                } else if picked_for == "import" {
+                    files.iter().map(|f| mailcraft_ui_egui::files::unread_import(f.inner().size() as u64)).collect()
                 } else {
                     vec![None; files.len()]
                 };

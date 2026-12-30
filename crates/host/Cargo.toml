@@ -28,4 +28,6 @@ zeroize = "1"
 [dev-dependencies]
 # The stand-in for Microsoft Graph, to show that a job sends nothing it must not.
 mailcraft-net = { workspace = true, features = ["stand-in"] }
+# A sign-in the provider refuses, as the network layer says it (#1556).
+mailcraft-proto = { workspace = true }
 serde_json = { workspace = true }

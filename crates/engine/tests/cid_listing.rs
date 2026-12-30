@@ -90,6 +90,19 @@ fn a_picture_an_img_asks_for_is_shown_in_place_and_goes_with_a_reply() {
     assert!(listed(&m));
 }
 
+/// A picture the pane has just room for (its last block) stays in the quote of a reply, whose
+/// header lines come before it: its file goes with it.
+#[test]
+fn a_picture_at_the_last_place_the_pane_has_goes_with_a_reply() {
+    let html = |lines: usize| format!("{}<img src=\"cid:z9@a.example\">", "<p>a</p>".repeat(lines));
+    let read = |lines: usize| mailcraft_mime_model::parse(&raw(&html(lines), "image/png", PNG_B64));
+    let last = (19_900..=20_000).rev().find(|lines| !listed(&read(*lines))).unwrap();
+    assert!(listed(&read(last + 1)));
+    let mut s = session();
+    let (pictures, sent) = reply_carries(&mut s, read(last));
+    assert_eq!((pictures.len(), sent.len()), (1, 1), "{last}");
+}
+
 fn pst_item(subject: &str, html: &str, name: &str, mime: &str, data: &[u8], hidden: bool) -> MessageSpec {
     let mut props = vec![
         (0x3705, w::int32(1)),
@@ -227,6 +240,32 @@ fn a_file_labelled_attachment_is_listed_when_its_img_is_never_drawn() {
         let sent = forward_sends(m);
         assert!(sent.len() == 1 && !sent[0].inline, "{html}");
     }
+}
+
+/// #2806: the same of a picture its sender labelled inline, however the HTML hides it; a reply
+/// doesn't carry it, a forward does.
+#[test]
+fn a_picture_labelled_inline_is_listed_when_no_look_draws_it() {
+    let img = "<img src=\"cid:image001.png@01DB0000.0000AAAA\">";
+    for html in [
+        format!("<p>Hi</p><template>{img}</template>"),
+        format!("<p>Hi</p><div hidden>{img}</div>"),
+        format!("<p>Hi</p><div style=\"display:none\">{img}</div>"),
+        format!("<style>.h {{ display: none }}</style><p>Hi</p><p class=h>{img}</p>"),
+    ] {
+        let mut m = mailcraft_mime_model::parse(&mixed(&html, &[SIG]));
+        m.attachments[0].inline = true;
+        assert!(listed(&m), "{html}");
+        let (pictures, sent) = reply_carries(&mut session(), m.clone());
+        assert!(pictures.is_empty() && sent.is_empty(), "{html}: {pictures:?} {sent:?}");
+        assert_eq!(forward_sends(m).len(), 1, "{html}");
+    }
+    // Drawn by the narrow look alone, it is shown in place.
+    let narrow =
+        format!("<style>.n {{ display: none }} @media (max-width: 600px) {{ .n {{ display: block }} }}</style><p>Hi</p><p class=n>{img}</p>");
+    let mut m = mailcraft_mime_model::parse(&mixed(&narrow, &[SIG]));
+    m.attachments[0].inline = true;
+    assert!(!listed(&m));
 }
 
 #[test]

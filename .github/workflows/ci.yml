@@ -130,7 +130,7 @@ jobs:
           save-if: false
       - run: cargo run --locked --package xtask -- ci
         env:
-          XTASK_CI_ONLY: fmt,assets,baseline,spdx,test-files,text-part,workflows,layers,wasm-clock,i18n,release-notes,docs-log
+          XTASK_CI_ONLY: fmt,assets,baseline,spdx,test-files,text-part,account-list,workflows,layers,wasm-clock,i18n,release-notes,docs-log
       # No CASA or DASA status is worse than before the change, unless the owner approved an
       # exception (docs/casa-requirements.md).
       - name: Security baseline, against the base

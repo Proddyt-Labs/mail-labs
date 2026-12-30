@@ -414,6 +414,44 @@ mod in_step {
         assert_eq!((s.rows().len(), s.unsearched), (12, 0), "the background read the rest");
     }
 
+    /// With the index on, a search for attachments works out the newest messages first too, though
+    /// it meets them in the order they were added (#2806 review).
+    #[test]
+    fn a_search_for_attachments_from_the_index_works_out_the_newest_first() {
+        let tmp = Temp::new("files-newest");
+        let (path, first, _) = kept(&tmp);
+        let mut s = session(&path);
+        s.wait_for_word_index();
+        let folder = s.mailbox.folders.iter().find(|f| f.account == first && f.kind == FolderKind::Inbox).unwrap().id;
+        let filler = "<p>Autumn offers on everything in store, this week only.</p>".repeat(500);
+        // The later a message was added, the newer it is: the order of ids is the wrong one.
+        let ids: Vec<Id> = (0..6)
+            .map(|i| {
+                let mut m = message(0, &format!("Hidden {i}"), "Shop", "");
+                (m.folder, m.account, m.date, m.received) = (folder, first, 2_000_000_000 + 3600 * i, 0);
+                m.body.html = Some(format!("<p>Hidden picture, indexed {i}</p>{filler}<p hidden><img src=\"cid:logo@a.example\"></p>"));
+                let logo = mailcraft_model::Attachment::new("logo.png", "image/png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec());
+                m.attachments = vec![mailcraft_model::Attachment { content_id: "logo@a.example".into(), inline: true, ..logo }];
+                (m.date, s.mailbox.add_message(m).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_values()
+            .rev()
+            .collect();
+        let each = s.mailbox.message(ids[0]).unwrap().body.html.as_deref().unwrap().len() as u64;
+        s.view.scope = crate::Scope::Everywhere;
+        // Every one of them in the index first.
+        s.search_work = u64::MAX;
+        s.view.search = "hidden".into();
+        s.wait_for_word_index();
+        assert_eq!(s.rows().len(), 6);
+        s.search_work = 2 * each + each / 2;
+        s.view.search = "has:attachment subject:hidden".into();
+        let found: Vec<Id> = s.rows().iter().map(|r| r.id).collect();
+        assert!((2..=4).contains(&found.len()) && found.len() + s.unsearched == 6, "{found:?}, {} unsearched", s.unsearched);
+        assert_eq!(found, ids[..found.len()], "the newest");
+    }
+
     /// #301: a whole address after `from:` finds that sender's mail alone, answered from the word
     /// index: its words narrow the messages, and the address is looked at on each.
     #[test]
@@ -1588,6 +1626,110 @@ fn allocation_failure_during_replace_invalidates_old_slot_and_retries() {
     assert!(index.try_insert(Doc::of(&updated, &updated.body.text), None));
     assert!(index.slot_of(1).is_some());
     assert_eq!(found(&index, "brandnewtoken", words::ALL), [1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn parking_a_different_mailbox_does_not_wait_for_an_old_index_open() {
+    let tmp = Temp::new("switch-while-opening");
+    let (path, _, _) = in_step::kept(&tmp);
+    let index = crate::store::words_file(&path);
+    assert!(std::process::Command::new("mkfifo").arg(&index).status().unwrap().success());
+    let mut session = in_step::session(&path);
+    let _ = session.rows();
+    let words = session.words().unwrap();
+    assert!(words.building());
+    let shared = words.shared.clone();
+    let (returned, gate) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let parking_returned = gate.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+        std::fs::OpenOptions::new().write(true).open(index).unwrap();
+        parking_returned
+    });
+    session.path = Some(tmp.0.join("other.mailcraft"));
+    let parked = session.let_go_of_words();
+    let cancelled = shared.cancel.load(Ordering::Relaxed);
+    let _ = returned.send(());
+    assert!(writer.join().unwrap(), "parking waited for the old index open");
+    assert!(!parked, "the old mailbox's worker was still running");
+    assert!(cancelled, "switching while parked should cancel the old worker");
+}
+
+#[cfg(unix)]
+#[test]
+fn switching_visible_mailbox_returns_rows_before_the_old_worker_can_finish() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = Temp::new("visible-switch-while-opening");
+    let (path, _, _) = in_step::kept(&tmp);
+    let index = crate::store::words_file(&path);
+    assert!(std::process::Command::new("mkfifo").arg(&index).status().unwrap().success());
+
+    let mut session = in_step::session(&path);
+    let before = session.rows();
+    let shared = session.words().unwrap().shared.clone();
+    let (returned, gate) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        // If rows joins the worker, release the read so the test can report the failure.
+        let rows_returned = gate.recv_timeout(Duration::from_secs(2)).is_ok();
+        std::fs::OpenOptions::new().write(true).open(index).unwrap();
+        rows_returned
+    });
+    session.path = Some(tmp.0.join("other.mailcraft"));
+    session.view.search = "Meeting".into();
+    let after = session.rows();
+    let _ = returned.send(());
+    assert!(writer.join().unwrap(), "visible rows waited for the old index open");
+    assert!(!Arc::ptr_eq(&before, &after), "the new mailbox gets its own rows");
+    assert!(shared.cancel.load(Ordering::Relaxed), "the old visible worker should be cancelled");
+    session.wait_for_word_index();
+    assert_eq!(session.words().unwrap().mailbox(), session.path.as_deref().unwrap());
+}
+
+#[test]
+fn cancelling_an_index_read_leaves_the_file_for_the_next_open() {
+    let tmp = Temp::new("cancelled-index-read");
+    let file = tmp.0.join("words");
+    let mut index = Index::new(Some(file.clone()));
+    let original = message(1, "First message", "Ada", "original words");
+    index.insert(Doc::of(&original, &original.body.text), None);
+    index.flush();
+
+    let bytes = std::fs::read(&file).unwrap();
+    let mut input = std::io::Cursor::new(&bytes);
+    let mut partial = Index::new(None);
+    let checks = std::cell::Cell::new(0);
+    let active = || {
+        checks.set(checks.get() + 1);
+        checks.get() <= 2
+    };
+    assert!(!partial.read_from(&mut input, bytes.len() as u64, &active).unwrap());
+    assert!(input.position() < bytes.len() as u64, "the rest of the records were skipped");
+
+    let cancelled = AtomicBool::new(true);
+    assert!(open_or_new(&file, &cancelled).is_none());
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(found(&Index::open(&file).unwrap(), "original", words::BODY), [1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_index_worker_keeps_the_original_target_when_the_mailbox_alias_changes() {
+    let tmp = Temp::new("worker-mailbox-target");
+    let previous = tmp.0.join("previous.mailcraft");
+    let current = tmp.0.join("current.mailcraft");
+    let alias = tmp.0.join("alias.mailcraft");
+    let mailbox = Mailbox::with_local_account("Avery", "avery@example.org");
+    crate::store::save(&previous, &mailbox).unwrap();
+    crate::store::save(&current, &mailbox).unwrap();
+    std::os::unix::fs::symlink(&previous, &alias).unwrap();
+    let mut index = Words::open(&alias, Vec::new());
+    index.wait();
+
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&current, &alias).unwrap();
+    assert_eq!(index.worker_mailbox(), std::fs::canonicalize(&previous).unwrap(), "the lock follows the worker's original target");
 }
 
 /// #3101: a posting that can't be added leaves the message out, and uses its slot up, so that

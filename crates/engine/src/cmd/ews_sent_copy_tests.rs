@@ -661,3 +661,14 @@ fn a_message_with_no_message_id_is_not_kept_beside_its_copy() {
     went(&mut s, account, id);
     assert!(s.mailbox.message(id).is_none(), "the server's copy comes down as the message sent");
 }
+
+/// #1652: what is kept to write it again with goes once it is filed as sent.
+#[test]
+fn a_message_that_went_keeps_no_copy_of_its_signature() {
+    let (mut s, account, original, _) = setup();
+    let id = reply(&mut s, account, original);
+    s.mailbox.message_mut(id).unwrap().signature = Some(Box::new(mailcraft_model::KeptSignature { html: "<p>Ada</p>".into(), at: 0 }));
+    went(&mut s, account, id);
+    assert!(s.mailbox.message(id).unwrap().sent_kept);
+    assert_eq!(s.mailbox.message(id).unwrap().signature, None);
+}

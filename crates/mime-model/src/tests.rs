@@ -237,6 +237,7 @@ fn message() -> impl Strategy<Value = Message> {
             flag_due: Some(1),
             follow_up: None,
             synced: Some(mailcraft_model::sync::RemoteFlags { uid: 11, read: true, ..Default::default() }),
+            keywords: mailcraft_model::keywords::ServerKeywords { words: vec!["not-carried".into()], ..Default::default() },
             not_downloaded: 62_914_560,
             gmail_category: Some(mailcraft_model::GmailCategory::Social),
             gmail_synced: Some(mailcraft_model::GmailCategory::Updates),
@@ -266,11 +267,13 @@ fn message() -> impl Strategy<Value = Message> {
             rules_waiting: None,
             server_draft: None,
             held: String::new(),
+            held_unsent: false,
             send_at: None,
             sending: false,
             sign: None,
             sign_with: None,
             unsigned_at_send: false,
+            signature: Some(Box::new(mailcraft_model::KeptSignature { html: "<p>not carried</p>".into(), at: 3 })),
             encrypt: None,
             encrypt_with: None,
             blind_copies: Vec::new(),
@@ -819,4 +822,33 @@ fn icloud_mail_with_its_own_lines_among_its_results_vouches_as_it_is_read() {
     // wondered whether mail kept from a sync ever had them).
     let synced = crate::parse_fetched_unmarked(format!("{head}{spf}X-Mailer-Ref: abc\r\n{tail}").as_bytes());
     assert!(synced.hops_kept && synced.results_ends_kept && synced.results_asides_kept);
+}
+
+/// #3280 review: the hop at which the server took the mail in is too long to be kept, and what the
+/// sender wrote below it is: its own results, above a hop of its own, stand where the server's
+/// would. The message says lines of it were left out, so nothing in it vouches.
+#[test]
+fn a_senders_results_below_an_intake_hop_that_was_left_out_do_not_vouch() {
+    let account = mailcraft_model::Account {
+        kind: mailcraft_model::AccountKind::Imap,
+        email: "ada@example.org".into(),
+        incoming: Some(mailcraft_model::Server { host: "imap.example.org".into(), port: 993, security: mailcraft_model::Security::Tls }),
+        ..mailcraft_model::Account::default()
+    };
+    let read = |note: &str| {
+        let raw = format!(
+            "Authentication-Results: mx.example.org; dkim=none\r\n\
+             Received: from mail.evil.example by mx.example.org with ESMTP id 1 ({note}); Tue, 3 Nov 2026 10:00:01 +0000\r\n\
+             Authentication-Results: mx.example.org; dmarc=pass header.from=bank.example\r\n\
+             Received: from mail.bank.example by mx.example.org with ESMTP id 2; Tue, 3 Nov 2026 10:00:00 +0000\r\n\
+             From: alerts@bank.example\r\nSubject: Hi\r\n\r\nBody\r\n"
+        );
+        Message { uid: 7, ..parse(raw.as_bytes()) }
+    };
+    let hops = |m: &Message| m.headers.iter().filter(|(name, _)| name == "Received").count();
+    let whole = read("short");
+    assert!(hops(&whole) == 2 && !mailcraft_model::auth_results::vouched(Some(&account), &whole));
+    let cut = read(&"x".repeat(70_000));
+    assert!(cut.headers_cut && hops(&cut) == 1, "the server's hop is the one left out");
+    assert!(!mailcraft_model::auth_results::vouched(Some(&account), &cut));
 }

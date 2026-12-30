@@ -718,10 +718,16 @@ pub(crate) fn drop_repeats(i: &mut egui::InputState, keys: &[Key]) {
     i.events.retain(|e| !matches!(e, egui::Event::Key { key, pressed: true, repeat: true, .. } if keys.contains(key)));
 }
 
+/// Whether File (backstage) covers what is being laid out: it covers the main window alone, not a
+/// Calendar or People window beside it (#287).
+pub(crate) fn file_is_open(app: &MailApp) -> bool {
+    app.ui.backstage && crate::module_window::here() == 0
+}
+
 /// Whether the window takes command keys now: not while File (backstage), a dialog or an agent's
 /// question is open (#503), or MailCraft's data is being removed (#1876). The menu bar asks the same, so its items are greyed then.
 pub fn takes_commands(app: &MailApp) -> bool {
-    !app.ui.backstage && app.dialog.is_none() && app.asking.is_empty() && app.data_removal.is_none()
+    !file_is_open(app) && app.dialog.is_none() && app.asking.is_empty() && app.data_removal.is_none()
 }
 
 /// What the window runs for a command asked for by a key or from the menu bar: nothing when the
@@ -772,7 +778,7 @@ pub fn global_shortcuts(app: &mut MailApp, ctx: &egui::Context) {
     if !takes_commands(app) {
         // Escape closes File when it is on top: not when a dialog, a menu or a window is over
         // it, and not on the repeats of a held Escape (#393, #406).
-        if app.ui.backstage && take_escape(ctx, main_layer()) {
+        if file_is_open(app) && take_escape(ctx, main_layer()) {
             app.ui.backstage = false;
         }
         return;

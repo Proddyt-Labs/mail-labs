@@ -120,6 +120,38 @@ fn the_rules_read_once_a_period_however_many_answers_come() {
     assert_eq!(filed(&s, a), (1, 2));
 }
 
+/// A rule that asks for attachments lays out the HTML of mail whose only file is a picture it may
+/// show in place (#2806): within the same work, and the rest waits its turn.
+#[test]
+fn a_rule_about_attachments_keeps_to_the_budget_too() {
+    let (mut s, a) = imap();
+    let archive = s.mailbox.folder_of_kind(a, FolderKind::Archive).unwrap();
+    s.mailbox.rules.clear();
+    let files = json!({"name": "Files", "conditions": [{"type": "hasAttachment"}], "actions": [{"type": "moveTo", "value": archive}]});
+    s.run("rules.add", &files).unwrap();
+    // (The first body of the period, whatever it costs, and nothing more.)
+    (s.rule_work, s.rule_period) = (1, std::time::Duration::from_secs(3600));
+    let mut came = arriving(a, "budget-files", 2..=5);
+    for m in &mut came.folders[0].new {
+        let html = m.body.html.take().unwrap();
+        m.body.html = Some(format!("{html}<p hidden><img src=\"cid:logo@a.example\"></p>"));
+        let logo = mailcraft_model::Attachment::new("logo.png", "image/png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec());
+        m.attachments = vec![mailcraft_model::Attachment { content_id: "logo@a.example".into(), inline: true, ..logo }];
+    }
+    apply_sync(&mut s, came).unwrap();
+    assert_eq!(filed(&s, a), (1, 3));
+    for _ in 0..3 {
+        apply_sync(&mut s, SyncResult { account: a, ..Default::default() }).unwrap();
+    }
+    assert_eq!(filed(&s, a), (1, 3), "the same period");
+    // One more each period, until none waits.
+    s.rule_period = std::time::Duration::ZERO;
+    for n in 2..=4 {
+        apply_sync(&mut s, SyncResult { account: a, ..Default::default() }).unwrap();
+        assert_eq!(filed(&s, a), (n, 4 - n));
+    }
+}
+
 /// What the rules do to a message is the same whether its body was read as it came or at a later
 /// turn: no rule runs before the body is read, so none changes what an earlier one reads.
 #[test]

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
 use crate::sync::{GraphFolder, GraphMessage, SendOutcome, ServerMessage};
-use crate::{Address, FolderKind, Message};
+use crate::{Address, FolderKind, Message, SenderAddress};
 
 const ME: &str = "ada@example.org";
 const SESSION: &str = "https://mail.example.org/jmap/session?account=ada@example.org";
@@ -23,6 +23,8 @@ fn request() -> JmapMailRequest {
         bearer: true,
         window: 300,
         list_folders: true,
+        identities: true,
+        identities_since: Some("i7".into()),
         scope: JmapScope::Light { also: vec![format!("M-{ME}"), "M2".into()] },
         known: vec![
             JmapKnown { mailbox: "M1".into(), ids: vec![format!("E-{ME}"), "E2".into(), "E3".into()] },
@@ -62,6 +64,8 @@ fn result() -> JmapMailResult {
         threads: vec![crate::sync::ThreadOf { id: "E5".into(), thread: "T5".into(), ..Default::default() }],
         email: ME.into(),
         session: SESSION.into(),
+        identities: Some(vec![crate::SenderAddress { email: ME.into(), display_name: format!("Ada {ME}"), ..Default::default() }]),
+        identities_state: Some("i8".into()),
         changes: vec![
             JmapChangeDone { change: JmapChange::Destroy { id: "E9".into() }, outcome: JmapOutcome::Done { id: String::new() } },
             JmapChangeDone {
@@ -218,6 +222,8 @@ fn the_pieces_of_a_run_come_together() {
             changes: vec![JmapChangeDone { change: JmapChange::Destroy { id: "E9".into() }, outcome: JmapOutcome::Gone }],
             errors: vec!["One".into()],
             progress: Some(GraphProgress { folder: "M1".into(), read: 0, total: 2, number: 1, folders: 2 }),
+            identities: Some(vec![SenderAddress { email: ME.into(), ..Default::default() }]),
+            identities_state: Some("i8".into()),
             ..Default::default()
         },
         JmapMailResult {
@@ -239,6 +245,8 @@ fn the_pieces_of_a_run_come_together() {
     assert_eq!((whole.changes.len(), whole.errors.join(", ").as_str(), whole.listing.map(|l| l.folders.len())), (1, "One, Two", Some(1)));
     // The progress of the piece that had one stays until another says more.
     assert_eq!(whole.progress.map(|p| p.total), Some(2));
+    // Likewise the identities (#2377).
+    assert_eq!((whole.identities.map(|all| all.len()), whole.identities_state.as_deref()), (Some(1), Some("i8")));
 }
 
 /// What the server says it stores (#1520) is what the last piece that says so says, yes or no.
@@ -264,11 +272,11 @@ fn debug_output_has_counts_only() {
     }
     assert_eq!(
         format!("{request:?}"),
-        "JmapMailRequest { account: 3, bearer: true, window: 300, list_folders: true, scope: \"light+2\", mailboxes: 2, known: 3, changes: 3, sends: 1, background: true, contact_ops: Some(1), calendars: true }"
+        "JmapMailRequest { account: 3, bearer: true, window: 300, list_folders: true, identities: true, scope: \"light+2\", mailboxes: 2, known: 3, changes: 3, sends: 1, background: true, contact_ops: Some(1), calendars: true }"
     );
     assert_eq!(
         format!("{result:?}"),
-        "JmapMailResult { account: 3, changes: 4, sent: 1, listed: Some(1), pages: 1, messages: 1, errors: 1, busy_for: Some(30), partial: true, whole: true, stopped: true, progress: true, auth_refused: true, contacts_sent: Some(0), contact_books: 1, calendars: Some(0), calendar_events: 1 }"
+        "JmapMailResult { account: 3, changes: 4, sent: 1, identities: Some(1), listed: Some(1), pages: 1, messages: 1, errors: 1, busy_for: Some(30), partial: true, whole: true, stopped: true, progress: true, auth_refused: true, contacts_sent: Some(0), contact_books: 1, calendars: Some(0), calendar_events: 1 }"
     );
 }
 

@@ -182,7 +182,12 @@ fn mask(text: &Text) -> Text {
             (*k, arg)
         })
         .collect();
-    Text { template: text.template, args }
+    let masked = Text { template: text.template, args };
+    // How a server answered (`NO` to `AUTHENTICATE`): our own words, kept with its words put aside.
+    match text.server_answer() {
+        Some((status, command)) => Text::verbatim(format!("{status}{}: {masked}", command.map(|c| format!(" to {c}")).unwrap_or_default())),
+        _ => masked,
+    }
 }
 
 impl ProblemLog {

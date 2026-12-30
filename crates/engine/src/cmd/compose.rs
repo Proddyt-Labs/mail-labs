@@ -3,15 +3,16 @@
 //! Writing mail: new messages, replies, forwards, drafts, sending.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use mailcraft_mime_model::rich::{Img, to_html_with};
-use mailcraft_model::rich::RichText;
+use mailcraft_model::rich::{Paragraph, RichText};
 use mailcraft_model::signature::Picture;
 use mailcraft_model::sync::{DirectoryKind, DirectoryPerson, DraftKind, DraftOf, DraftState, MAX_CHECK_NAMES, MAX_RESOLVE_PEOPLE, ServerDraft};
 use mailcraft_model::{
-    AccountKind, Address, Answers, Attachment, Body, FlagStatus, FolderKind, FollowUp, Id, Importance, MAX_FOLLOW_UP_AHEAD, Message, NOT_DOWNLOADED,
-    NOT_DOWNLOADED_NOTE, RichBody, Signature, format_list, is_valid_email,
+    AccountKind, Address, Answers, Attachment, Body, FlagStatus, FolderKind, FollowUp, Id, Importance, KeptSignature, MAX_FOLLOW_UP_AHEAD, Message,
+    NOT_DOWNLOADED, NOT_DOWNLOADED_NOTE, RichBody, Signature, format_list, is_valid_email,
 };
 use serde_json::{Value, json};
 
@@ -54,6 +55,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("compose.set", "Edit Message", "Message", set)
             .pure()
             .params(r#"{"to"?: string, "cc"?: string, "bcc"?: string, "subject"?: string, "body"?: string, "importance"?: "low"|"normal"|"high", "account"?: number, "from"?: string (the address it is from: the account's own, or one of its sender addresses, account.senderAddresses; "" for its own. Another account without `from` sends from that one's own)}"#)
+            .when_writing(needs_compose),
+        CommandSpec::new("compose.prependText", "Prepend Text", "Message", prepend_text)
+            .pure()
+            .params(r#"{"compose"?: number, "text": string} — insert plain text at the start of the named message being written (default: the current one), in one undo step. The existing text and the signature editor are left alone. The selection stays on what it selected before"#)
             .when_writing(needs_compose),
         CommandSpec::new("compose.replaceSubject", "Replace Subject Text", "Message", replace_subject)
             .pure()
@@ -270,7 +275,124 @@ fn put_signature(c: &mut Compose, sig: Option<&Signature>, at: usize) -> Result<
         }),
         _ => None,
     };
+    c.signature_left_out = sig.is_none();
     Ok(())
+}
+
+/// Take the signature out of the message for a change of From to an account without one, and
+/// the blank line above it with it: the text is left as a message started there has it.
+fn take_signature_out(c: &mut Compose) -> Result<(), CmdError> {
+    let paragraphs = c.body.text().paragraphs();
+    // The line break before the blank line above it, when there is text (or the line to write a
+    // reply on) above that.
+    let blank = paragraphs.iter().position(|p| p.signature).filter(|a| *a >= 2).and_then(|a| {
+        let empty = paragraphs.get(a - 1).is_some_and(|p| p.chars() == 0);
+        let start: usize = paragraphs.iter().take(a).map(|p| p.chars() + 1).sum();
+        start.checked_sub(2).filter(|_| empty)
+    });
+    put_signature(c, None, 0)?;
+    if let Some(at) = blank {
+        // The caret and the selection stay in the text where they were (a deletion leaves the
+        // caret where it was made).
+        let was = c.body.selection();
+        c.body.delete(at, at + 1).map_err(|e| fail(e.to_string()))?;
+        let moved = |p: usize| if p > at { p - 1 } else { p };
+        c.body.select(moved(was.anchor), moved(was.head)).map_err(|e| fail(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Whether `line` is the line an original quoted in the text starts with, in any interface
+/// language.
+fn is_original_line(line: &str) -> bool {
+    mailcraft_i18n::Lang::ALL.iter().any(|lang| line.trim() == lang.t(ORIGINAL))
+}
+
+/// Whether `line` is a line drawn across, as the original in HTML starts with ([`QUOTE_HEADER`]).
+pub(super) fn is_rule_line(line: &Paragraph) -> bool {
+    !line.runs.is_empty() && line.runs.iter().all(|r| r.rule)
+}
+
+/// The lines of the original that `text` is, without the blank ones round it
+/// ([`Compose::original_lines`]).
+pub(super) fn original_lines(text: &RichText) -> std::sync::Arc<[String]> {
+    let lines = text.paragraphs();
+    // (A line drawn across, which an original in HTML starts with, isn't blank.)
+    let written = |line: &Paragraph| line.chars() > 0;
+    let from = lines.iter().position(written).unwrap_or(0);
+    let to = lines.iter().rposition(written).map_or(0, |i| i + 1);
+    lines.get(from..to).unwrap_or_default().iter().map(Paragraph::text).collect()
+}
+
+/// Put `sig` in a message that has none because its account had none, where a message started
+/// with it has it: after the owner's text with a blank line above it, and in a reply or forward
+/// started with its original quoted in the text, above that original.
+fn put_signature_back(c: &mut Compose, sig: &Signature) -> Result<(), CmdError> {
+    let paragraphs = c.body.text().paragraphs();
+    let start_of = |i: usize| paragraphs.iter().take(i).map(|p| p.chars() + 1).sum::<usize>();
+    // The opening line of the original quoted in the text, told by the From line under it: one
+    // the owner wrote or pasted above it is their text. Anywhere else (a new message, a reply
+    // started without its original, a forward as an attachment) there is none.
+    // (An original in HTML made text of the message has a line drawn across there.)
+    let opens = |line: &Paragraph| is_original_line(&line.text()) || is_rule_line(line);
+    let by_from_line =
+        |from_line: &str| paragraphs.windows(2).position(|w| matches!(w, [line, next] if opens(line) && next.text().trim() == from_line.trim()));
+    // The original as it went in, when it is still so: the owner may have copied its first lines
+    // into their text, and it may quote a message with the same ones itself.
+    let whole = c
+        .original_lines
+        .as_deref()
+        .filter(|lines| !lines.is_empty())
+        .and_then(|lines| paragraphs.windows(lines.len()).rposition(|w| w.iter().zip(lines).all(|(p, line)| p.text() == *line)));
+    let heading = whole.or_else(|| c.original_in_text.as_deref().and_then(by_from_line));
+    // A blank line above the signature, and one between it and the original: the blank line the
+    // original starts with is cut in two (put back when the owner took it away).
+    enum Place {
+        /// At the start of this blank line.
+        Blank(usize),
+        /// A blank line put in before the line that starts here.
+        BlankBefore(usize),
+        /// A blank line put in after the text, which ends here.
+        BlankAfter(usize),
+    }
+    let place = match heading {
+        Some(i) if i >= 1 && paragraphs.get(i - 1).is_some_and(|p| p.chars() == 0) => Place::Blank(start_of(i - 1)),
+        Some(i) => Place::BlankBefore(start_of(i)),
+        None if paragraphs.len() > 1 && paragraphs.last().is_some_and(|p| p.chars() == 0) => Place::Blank(c.body.text().len()),
+        None => Place::BlankAfter(c.body.text().len()),
+    };
+    // The caret and the selection stay in the text where they were: what goes in goes in after
+    // them, unless they are below it.
+    let was = c.body.selection();
+    let len_before = c.body.text().len();
+    let mut blank_line = |at: usize| c.body.insert_at(at, "\n", &mailcraft_model::rich::Style::default()).map_err(|e| fail(e.to_string()));
+    let at = match place {
+        Place::Blank(at) => at,
+        Place::BlankBefore(at) => {
+            blank_line(at)?;
+            at
+        }
+        Place::BlankAfter(at) => {
+            blank_line(at)?;
+            at + 1
+        }
+    };
+    // At the start of a blank line, the signature goes in under it.
+    put_signature(c, Some(sig), at)?;
+    let grown = c.body.text().len().saturating_sub(len_before);
+    // A caret at the place stays before what went in; a selection never takes it in: one that
+    // starts there starts after it, one that ends there ends before it.
+    let (start, end) = (was.anchor.min(was.head), was.anchor.max(was.head));
+    let moved = |p: usize, after_at: bool| if p < at || (p == at && !after_at) { p } else { p.saturating_add(grown) };
+    // One across the place is let go for a caret where its moving end was: what is typed next
+    // would replace the signature.
+    let (start, end) = if start == end || (start < at && end > at) {
+        (moved(was.head, false), moved(was.head, false))
+    } else {
+        (moved(start, true), moved(end, false))
+    };
+    let (anchor, head) = if was.anchor <= was.head { (start, end) } else { (end, start) };
+    c.body.select(anchor, head).map_err(|e| fail(e.to_string()))
 }
 
 /// A message starting with `sig` at `at`: how it starts is not a step to undo.
@@ -313,6 +435,13 @@ fn own_sent_copy_from(s: &Session, m: &Message) -> Option<String> {
     s.mailbox.account(folder.account)?.sender_address(&m.from.email).map(|x| x.email.clone())
 }
 
+/// Whether the owner sent `m`, as far as who it is from says: from one of the owner's own addresses,
+/// or their own sent copy from a send-as address ([`own_sent_copy_from`]). Not by its folder alone:
+/// mail that came in can be moved to Sent Items. (A `From:` can be forged: this is no check of it.)
+pub fn is_from_owner(s: &Session, m: &Message) -> bool {
+    is_owners(s, &m.from.email) || own_sent_copy_from(s, m).is_some()
+}
+
 /// Whether a Reply All to mail from `from`, answered from `account`, leaves `a` out of its recipients: the
 /// addresses the reply is from, not those of the owner's other accounts; mail the owner sent skips every
 /// owner address.
@@ -333,9 +462,15 @@ fn sender_of(s: &Session, account: Id, from: Option<&str>) -> Result<String, Cmd
     if from.eq_ignore_ascii_case(a.email.trim()) {
         return Ok(String::new());
     }
-    a.sender_address(from)
-        .map(|x| x.email.clone())
-        .ok_or_else(|| failed!("{address} isn't one of this account's sender addresses (add it in Account Settings)", address = shown_address(from)))
+    if let Some(x) = a.sender_address(from) {
+        return Ok(x.email.clone());
+    }
+    // A JMAP account's list is its server's (#2377): nothing is added to it here.
+    Err(if a.sender_addresses_from_server() {
+        failed!("{address} isn't one of the addresses this account's server lets it send from", address = shown_address(from))
+    } else {
+        failed!("{address} isn't one of this account's sender addresses (add it in Account Settings)", address = shown_address(from))
+    })
 }
 
 fn is_response(mode: ComposeMode) -> bool {
@@ -366,6 +501,7 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
         subject: text("subject", link.subject),
         // A blank line, then the signature.
         body: RichBody::from_plain(&if sig.is_some() { format!("{body}\n") } else { body }),
+        signature_left_out: sig.is_none(),
         ..Default::default()
     };
     if let Some(sig) = &sig {
@@ -394,7 +530,7 @@ fn reply_source(s: &Session, v: &Value) -> Result<Message, CmdError> {
     if s.mailbox.message(id).is_none() {
         return Err(failed!("no message with id {id}", id));
     }
-    s.loaded_for_reply(id).map(|m| Message::clone(&m))
+    s.loaded_for_reply(id, s.prefs.quote_on_reply).map(|m| Message::clone(&m))
 }
 
 /// `RE: subject`, unless it already starts that way.
@@ -470,11 +606,19 @@ fn reply_from(s: &Session, m: &Message) -> String {
     }
 }
 
+/// The From line [`quoted`] writes under the opening line of `m`, and by which its original is
+/// found again when a signature goes in above it.
+fn original_from_line(s: &Session, m: &Message) -> String {
+    let [from, ..] = header_names(s);
+    format!("{from} {}", m.from.shown_full(QUOTED_NAME))
+}
+
 /// The original message under a reply or forward, as plain text.
 fn quoted(s: &Session, m: &Message, shown_by: Id) -> String {
-    let [from, sent, to, cc, subject] = header_names(s);
+    let [_, sent, to, cc, subject] = header_names(s);
     let mut out = format!("\n\n{}\n", s.interface_language.t(ORIGINAL));
-    out.push_str(&format!("{from} {}\n", m.from.shown_full(QUOTED_NAME)));
+    out.push_str(&original_from_line(s, m));
+    out.push('\n');
     out.push_str(&format!("{sent} {}\n", sent_on(s, m, shown_by)));
     for (label, list) in [(&to, &m.to), (&cc, &m.cc)] {
         let line = quoted_list(list);
@@ -507,6 +651,11 @@ pub(crate) const QUOTE_MARK: &str = "<div id=\"mailcraft-quote\">";
 /// cleaned on restoration, just as a quoted original is; the comments grant no permissions.
 const SIGNATURE_START: &str = "<!--mailcraft-signature-->";
 const SIGNATURE_END: &str = "<!--/mailcraft-signature-->";
+/// The element round it, a second boundary for the servers and programs that drop comments from the
+/// HTML they keep (#1652): its opening tag up to [`signature_mark`], which says what was in it. Only
+/// in a draft, never in the body of a message sent.
+const SIGNATURE_BOX: &str = "<div id=\"mailcraft-signature-";
+const SIGNATURE_BOX_END: &str = "</div>";
 
 // The header values are escaped before they are written, so only MailCraft's
 // generated block can contain the closing delimiter before the original begins.
@@ -690,8 +839,10 @@ fn shown_html(m: &Message) -> Option<&str> {
     envs.iter().any(shows).then_some(html)
 }
 
+/// The pictures of `m` that `html`, its quote in a reply, refers to. (The quote has left out those
+/// the original hides; every one it kept goes with it.)
 fn shown_pictures(m: &Message, html: &str) -> Vec<Attachment> {
-    let ids = mailcraft_model::shown::shown_ids(html);
+    let ids = mailcraft_model::shown::asked_ids(html);
     m.attachments.iter().filter(|a| mailcraft_model::shown::shown_in_place(&ids, a)).cloned().collect()
 }
 
@@ -840,6 +991,11 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
     if m.unfetched && s.mailbox.account(m.account).is_some_and(|a| a.kind == mailcraft_model::AccountKind::Imap) {
         return Err(fail("this message isn't downloaded yet: open it once you're online, then reply to it or forward it"));
     }
+    // Too large to download, so that only a preview is here, or an IMAP message's note that says so
+    // (#3129): a forward would send that as the message, without its files. A reply quotes it.
+    if mode == ComposeMode::Forward && m.not_downloaded > 0 {
+        return Err(fail(super::ews_mail::too_large_said(s, &m)));
+    }
     // (Answered from the account that sends: the copy here is this command's own. Its quoted
     // date is still by the clock of the account it is in, an online archive's too.)
     let shown_by = m.account;
@@ -881,6 +1037,11 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
     // An original in HTML is carried below with its look; one in plain text is quoted in the body,
     // and so is one whose HTML the reading pane shows its text for.
     let (shown, envs) = as_shown(s, &m, place);
+    // What the message says in place of a text that can't be read isn't what its sender wrote
+    // (#3277): never quoted as that. (File › Options can turn quoting off for replies.)
+    if quoting && shown.is_none() && crate::says_unavailable(&m) {
+        return Err(failed!("the text of “{subject}” can't be read on this computer, so it can't be quoted", subject = subject_of(&m)));
+    }
     let mut attachments = Vec::new();
     let quote = match shown {
         Some(html) if quoting => {
@@ -906,7 +1067,8 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
         }
         _ => None,
     };
-    let body = if quoting && quote.is_none() { quoted(s, &m, shown_by) } else { String::new() };
+    let original_in_text = (quoting && quote.is_none()).then(|| original_from_line(s, &m));
+    let body = if original_in_text.is_some() { quoted(s, &m, shown_by) } else { String::new() };
     let sig = chosen_signature(s, m.account, &from, None, true);
     // Follow the original as read, except that replies keep the chosen HTML signature's formatting.
     let html = shown.is_some() || (mode != ComposeMode::Forward && sig.as_ref().and_then(Signature::html).is_some());
@@ -932,8 +1094,11 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
         references: if mode == ComposeMode::Forward { Vec::new() } else { references },
         // A reply to or forward of an Encrypted message is Encrypted too, unless the owner turns it off (#30 R16).
         encrypt: super::encrypting::was_encrypted(&m).then_some(true),
+        signature_left_out: sig.is_none(),
+        original_in_text,
         ..Default::default()
     };
+    c.original_lines = c.original_in_text.is_some().then(|| original_lines(c.body.text()));
     if let Some(sig) = &sig {
         start_with(&mut c, sig, 1)?;
     }
@@ -966,10 +1131,10 @@ fn reply_and_delete(s: &mut Session, v: &Value) -> CmdResult {
     let deleted = match bin {
         Some(bin) => {
             s.mailbox.move_message(id, bin)?;
-            // (The message selected next is left unread, #2004: the reply is usually written in
-            // the reading pane. Not when File › Options opens replies in a window of their own,
-            // or this runs from a message's own window, but the engine isn't told either.)
-            super::select_after_removal_unopened(s, &before, &[id]);
+            // (If the reply stays in the reading pane, `s.compose_id().is_some()` queues the next
+            // message in `waiting_read` so it stays unread until the pane clears; if the reply
+            // opens in a window of its own, the window marks it read once the pane shows it.)
+            super::select_after_removal(s, &before, &[id]);
             true
         }
         None => false,
@@ -1077,6 +1242,7 @@ fn forward_attached(s: &mut Session, ids: &[Id], focus: Id) -> CmdResult {
         // A line to write on, a blank one, then the signature.
         body: RichBody::from_plain(if sig.is_some() { "\n" } else { "" }),
         attachments,
+        signature_left_out: sig.is_none(),
         ..Default::default()
     };
     if let Some(sig) = &sig {
@@ -1102,7 +1268,7 @@ pub fn forward_check(s: &Session, ids: &[Id], fetched_first: bool) -> Result<(),
         if m.incomplete {
             return Err(failed!("only the headers of “{subject}” are here, so it can't be forwarded as an attachment", subject = subject_of(m)));
         }
-        if m.unfetched && !fetched_first {
+        if m.unfetched && !fetched_first && !m.never_coming() {
             return Err(failed!(
                 "“{subject}” isn't downloaded yet: open it once you're online, then forward it as an attachment",
                 subject = subject_of(m)
@@ -1179,14 +1345,20 @@ fn numbered(name: String, taken: &[Attachment]) -> String {
 /// Message `id` whole as an `.eml` attachment, as Forward as Attachment and Attach Item attach
 /// it, read in first: refused when its text can't be read here or was never downloaded.
 fn eml_attachment(s: &Session, id: Id) -> Result<Attachment, CmdError> {
-    let m = s.loaded_message(id)?;
-    if m.kept.as_deref().is_some_and(|k| k.failed) {
+    let m = s.loaded_message(id).map_err(|e| match s.mailbox.message(id).filter(|m| m.kept.as_deref().is_some_and(|k| k.failed)) {
+        Some(m) => {
+            failed!("the text of “{subject}” can't be read on this computer, so it can't be forwarded as an attachment", subject = subject_of(m))
+        }
+        None => e,
+    })?;
+    // (In a copy of a mailbox only the words say so.)
+    if crate::says_unavailable(&m) {
         return Err(failed!(
             "the text of “{subject}” can't be read on this computer, so it can't be forwarded as an attachment",
             subject = subject_of(&m)
         ));
     }
-    if not_downloaded(&m) {
+    if m.not_downloaded > 0 || not_downloaded(&m) {
         return Err(too_large_to_download(&m));
     }
     // Kept as Encrypted with no bytes of it here (a draft kept Encrypted, or a message sent
@@ -1273,11 +1445,34 @@ fn goes_along(name: &str) -> bool {
         )
 }
 
+/// Whether message `m` can be opened to be written again: not in a copy of a mailbox that has only
+/// what it says in place of its text (#3277), which would go as the owner's own.
+fn has_its_text(m: &Message) -> Result<(), CmdError> {
+    if crate::says_unavailable(m) {
+        return Err(failed!("the text of “{subject}” can't be read on this computer, so it can't be edited", subject = subject_of(m)));
+    }
+    Ok(())
+}
+
+/// Whether message `m`, a draft or one in the Outbox, is all here to be written again: not one that
+/// lost a file in a copy of a mailbox (#3329), which would go, or replace its server's copy, with an
+/// empty one.
+pub(super) fn is_all_here(m: &Message) -> Result<(), CmdError> {
+    if m.incomplete {
+        return Err(failed!("only a part of “{subject}” is on this computer, so it can't be edited", subject = subject_of(m)));
+    }
+    Ok(())
+}
+
 fn edit_draft(s: &mut Session, v: &Value) -> CmdResult {
     let mut m = source_message(s, v)?;
+    has_its_text(&m)?;
+    is_all_here(&m)?;
     // A message waiting in the Outbox for its Send time is taken out of the queue to be changed
-    // (#950): it goes only when Send is pressed again, with its time kept.
-    if !m.draft && super::send_later::waits_in_outbox(s, &m) {
+    // (#950): it goes only when Send is pressed again, with its time kept. One held because it
+    // couldn't go as it was, before anything of it went (#1686), is taken out the same way, so a
+    // wrong address can be corrected and it goes once.
+    if !m.draft && (super::send_later::waits_in_outbox(s, &m) || super::send_later::held_recoverable(s, &m)) {
         super::send_later::cancel_send(s, m.id)?;
         m = source_message(s, &json!({"id": m.id}))?;
     }
@@ -1303,11 +1498,15 @@ fn edit_draft(s: &mut Session, v: &Value) -> CmdResult {
     if m.sealed_draft {
         return Err(fail(SEALED_DRAFT));
     }
+    if m.never_coming() {
+        return Err(fail(super::ews_mail::too_large_said(s, &m)));
+    }
     // Only its headers are here: written over, the server's whole draft would be lost.
     if m.unfetched {
         return Err(fail("this draft isn't downloaded yet: open it once you're online, then edit it"));
     }
-    let compose = s.open_compose(Compose { mode: ComposeMode::Draft, draft: Some(m.id), ..reopened(s, &m)? })?;
+    let earlier_draft = m.server_draft.as_ref().is_some_and(|sd| sd.earlier);
+    let compose = s.open_compose(Compose { mode: ComposeMode::Draft, draft: Some(m.id), earlier_draft, ..reopened(s, &m)? })?;
     Ok(json!({"composing": true, "draft": m.id, "compose": compose}))
 }
 
@@ -1325,7 +1524,7 @@ fn resend(s: &mut Session, v: &Value) -> CmdResult {
     if m.draft {
         return Err(fail("that message is a draft: open it to send it"));
     }
-    if !is_owners(s, &m.from.email) && own_sent_copy_from(s, &m).is_none() {
+    if !is_from_owner(s, &m) {
         return Err(fail("only a message you sent can be sent again"));
     }
     // An Encrypted message that was sent is kept as the Encrypted message: its text can't be had
@@ -1333,9 +1532,13 @@ fn resend(s: &mut Session, v: &Value) -> CmdResult {
     if super::encrypting::was_encrypted(&m) {
         return Err(fail("this message was Encrypted when it was sent, and can't be sent again from here until MailCraft can decrypt"));
     }
+    if m.never_coming() {
+        return Err(fail(super::ews_mail::too_large_said(s, &m)));
+    }
     if m.unfetched || m.incomplete || not_downloaded(&m) {
         return Err(fail("this message isn't downloaded: open it once you're online, then send it again"));
     }
+    has_its_text(&m)?;
     let c = reopened(s, &m)?;
     let account = composing_account(s, c.account);
     let compose = s.open_compose(Compose { mode: ComposeMode::New, dirty: true, account, ..c })?;
@@ -1407,24 +1610,142 @@ fn asked_receipt(m: &Message) -> bool {
     m.read_receipt || m.has_header("Disposition-Notification-To")
 }
 
+/// The element round a signature in a draft ([`SIGNATURE_BOX`]).
+struct SignatureBox<'h> {
+    outer: Range<usize>,
+    inner: Range<usize>,
+    /// [`signature_mark`] of what was put in it.
+    mark: &'h str,
+}
+
+fn signature_box(html: &str) -> Option<SignatureBox<'_>> {
+    let start = html.find(SIGNATURE_BOX)?;
+    let (mark, _) = html.get(start + SIGNATURE_BOX.len()..)?.split_once("\">")?;
+    let inner = start + SIGNATURE_BOX.len() + mark.len() + 2;
+    let mut open = 1usize;
+    for (at, _) in html.get(inner..)?.match_indices('<') {
+        let at = inner + at;
+        let tag = |name: &str| html.get(at..at + name.len()).is_some_and(|t| t.eq_ignore_ascii_case(name));
+        if tag("<div") {
+            open = open.saturating_add(1);
+        } else if tag(SIGNATURE_BOX_END) {
+            open -= 1;
+            if open == 0 {
+                return Some(SignatureBox { outer: start..at + SIGNATURE_BOX_END.len(), inner: inner..at, mark });
+            }
+        }
+    }
+    None
+}
+
+/// What tells whether anybody wrote in a signature since: its words, white space aside, and how
+/// many pictures it has, as a short digest (the same in every build: it is written in the draft).
+pub(super) fn signature_mark(html: &str) -> String {
+    let (html, _) = mailcraft_mime_model::rich::html_signature_parts(html, &|n| format!("sig-{n}"));
+    let words: String = super::signature::html_stand_in(&html).text().split_whitespace().collect();
+    let pictures = html.matches("<img ").count();
+    <sha2::Sha256 as sha2::Digest>::digest(format!("{pictures} {words}").as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The place `at` in `text`, counted in bytes without the CRs a server may take out.
+fn without_cr(text: &str, at: usize) -> Option<usize> {
+    let mut left = at;
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\r' {
+            continue;
+        }
+        if left == 0 {
+            return Some(i);
+        }
+        left -= 1;
+    }
+    (left == 0).then_some(text.len())
+}
+
+/// Where the HTML signature stands in `html`, whose quoted original starts at `quote_at`, what is in
+/// its boundaries, and whether those are the box. Never what may be words of the owner's (#1652):
+/// between boundaries only what nobody wrote in since; without them only where the message says it
+/// was put, or, for a message that says nothing (a draft from before there were boundaries, one
+/// sent), a table or a picture of a signature in Settings, whole, at the end of the text. What shows
+/// is looked at after, see `restored_signature`.
+fn signature_place(s: &Session, m: &Message, html: &str, quote_at: Option<usize>) -> Option<(Range<usize>, Range<usize>, bool)> {
+    let own = html.get(..quote_at.unwrap_or(html.len()))?;
+    let settings = || s.mailbox.signatures.iter().filter_map(Signature::html);
+    let kept = m.signature.as_deref();
+    let known = |source: &str, mark: Option<&str>| {
+        let now = signature_mark(source);
+        mark == Some(now.as_str()) || kept.map(|k| k.html.as_str()).into_iter().chain(settings()).any(|html| signature_mark(html) == now)
+    };
+    // (A copy of it, pasted: which is the signature can't be told.)
+    if own.matches(SIGNATURE_BOX).nth(1).is_some() {
+        return None;
+    }
+    if let Some(found) = signature_box(own) {
+        // The comments round it go with it, where they still are.
+        let (before, after) = (own.get(..found.outer.start)?, own.get(found.outer.end..)?);
+        let start = before.strip_suffix(SIGNATURE_START).unwrap_or(before).len();
+        let end = own.len() - after.strip_prefix(SIGNATURE_END).unwrap_or(after).len();
+        return known(own.get(found.inner.clone())?, Some(found.mark)).then_some((start..end, found.inner, true));
+    }
+    if let Some(start) = html.find(SIGNATURE_START) {
+        let inner = start + SIGNATURE_START.len();
+        let end = inner + html.get(inner..)?.find(SIGNATURE_END)?;
+        let outer = start..end + SIGNATURE_END.len();
+        let (before, source, after) = (html.get(..start)?, html.get(inner..end)?, html.get(outer.end..)?);
+        let twice =
+            before.contains(SIGNATURE_END) || source.contains(SIGNATURE_START) || after.contains(SIGNATURE_START) || after.contains(SIGNATURE_END);
+        return (!twice && known(source, None)).then_some((outer, inner..end, false));
+    }
+    let written = |html: &str| mailcraft_html::signature_html(html, None);
+    let at = if let Some(kept) = kept {
+        let (start, written) = (without_cr(own, kept.at)?, written(&kept.html));
+        (!written.trim().is_empty() && own.get(start..)?.starts_with(&written)).then(|| start..start + written.len())?
+    } else {
+        settings()
+            .map(written)
+            .filter(|w| w.contains("<table") || w.contains("<img "))
+            .filter_map(|w| own.find(&w).filter(|at| own.rfind(&w) == Some(*at)).map(|start| start..start + w.len()))
+            .filter(|at| own.get(at.end..).is_some_and(nothing_below))
+            .max_by_key(Range::len)?
+    };
+    Some((at.clone(), at, false))
+}
+
+/// Whether nothing of the owner's stands in `html`, what is below a signature: nothing at all, or a
+/// plain-text original quoted there.
+fn nothing_below(html: &str) -> bool {
+    let text = mailcraft_html::to_text(html);
+    let text = text.trim();
+    let original = mailcraft_i18n::Lang::ALL.iter().any(|l| text.starts_with(l.t(ORIGINAL)));
+    original || (text.is_empty() && mailcraft_html::images(&mailcraft_html::parse_text(html)).is_empty())
+}
+
+/// `m` as it is handed over to be sent: a draft let go from the Outbox (before #1747) without what
+/// says in a draft where its signature stands.
+pub(super) fn without_draft_marks(mut m: Message) -> Message {
+    let Some(html) = m.body.html.as_mut().filter(|_| m.draft) else { return m };
+    let own = html.find(QUOTE_MARK).unwrap_or(html.len());
+    if let Some(SignatureBox { outer, inner, .. }) = html.get(..own).and_then(signature_box) {
+        html.replace_range(inner.end..outer.end, "");
+        html.replace_range(outer.start..inner.start, "");
+    }
+    *html = html.replace(SIGNATURE_START, "").replace(SIGNATURE_END, "");
+    m
+}
+
 /// Recover a bounded, cleaned HTML signature and only the raster parts it actually draws.
-fn restored_signature<'h>(m: &Message, html: &'h str, quote_at: Option<usize>) -> Option<(&'h str, InsertedSignature, &'h str)> {
+fn restored_signature<'h>(s: &Session, m: &Message, html: &'h str, quote_at: Option<usize>) -> Option<(&'h str, InsertedSignature, &'h str)> {
     let html_draft = m.draft && !m.draft_plain;
     if html_draft && html.len() > mailcraft_html::MAX_INPUT {
         return None;
     }
-    let (before, tail) = html.split_once(SIGNATURE_START)?;
-    let (source, after) = tail.split_once(SIGNATURE_END)?;
+    let (outer, inner, boxed) = signature_place(s, m, html, quote_at)?;
+    let (before, source, after) = (html.get(..outer.start)?, html.get(inner)?, html.get(outer.end..)?);
     // A saved signature's expanded CID markup uses the HTML read limit, as on main.
-    if source.len() > mailcraft_html::MAX_INPUT
-        || before.contains(SIGNATURE_END)
-        || source.contains(SIGNATURE_START)
-        || after.contains(SIGNATURE_START)
-        || after.contains(SIGNATURE_END)
-    {
+    if source.len() > mailcraft_html::MAX_INPUT {
         return None;
     }
-    let body_after = html.get(html.len() - after.len()..quote_at.unwrap_or(html.len()))?;
+    let body_after = html.get(outer.end..quote_at.unwrap_or(html.len()))?;
     let cleaned = mailcraft_html::signature_html(source, None);
     if html_draft && cleaned.is_empty() {
         return None;
@@ -1433,8 +1754,15 @@ fn restored_signature<'h>(m: &Message, html: &'h str, quote_at: Option<usize>) -
     // that content visible by removing its surrounding context. Only split when cleaning
     // the whole message and cleaning the three sections produce the same presentation.
     let matches_whole = |visible: fn(&str) -> String| {
-        let split = format!("{}{}{}", visible(before), visible(source), visible(after));
-        visible(html) == split
+        let (whole, sections) = (visible(html), [visible(before), visible(source), visible(after)]);
+        if !boxed {
+            return whole == sections.concat();
+        }
+        // The box is in what is shown of the whole, which is compared section by section: an element
+        // another program put round the whole message is then no difference.
+        let Some(SignatureBox { outer, inner, .. }) = signature_box(&whole) else { return false };
+        let shown = |range: Range<usize>| whole.get(range).unwrap_or_default();
+        [visible(shown(0..outer.start)), shown(inner).to_string(), visible(shown(outer.end..whole.len()))] == sections
     };
     // Restoration reads the signature in the default environment. An intersection of media
     // environments can agree even when this read would bring hidden text back.
@@ -1460,6 +1788,30 @@ fn restored_signature<'h>(m: &Message, html: &'h str, quote_at: Option<usize>) -
     Some((before, InsertedSignature { text, html: Some(cleaned), parts, ..Default::default() }, after))
 }
 
+/// The text of `m`, kept in plain text, with the HTML signature it was written with marked in it
+/// again, when its words still stand where they were put (#1652).
+fn plain_signature(s: &Session, m: &Message, text: &str) -> Option<(RichText, InsertedSignature)> {
+    let kept = m.signature.as_deref()?;
+    let signature = super::signature::html_stand_in(&kept.html);
+    let words = signature.to_plain();
+    let (before, rest) = text.split_at_checked(without_cr(text, kept.at)?)?;
+    let after = rest.strip_prefix(words.as_str())?;
+    // (A line ends as the text's lines do: at a CR alone it is no whole line, and nothing is left out.)
+    let below = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n'));
+    let whole_lines = (before.is_empty() || before.ends_with('\n')) && (after.is_empty() || below.is_some());
+    if words.trim().is_empty() || !whole_lines {
+        return None;
+    }
+    let lines = |text: &str| RichText::from_plain(text).paragraphs().to_vec();
+    let mut paragraphs = before.strip_suffix('\n').map(|b| lines(b.strip_suffix('\r').unwrap_or(b))).unwrap_or_default();
+    paragraphs.extend(signature.paragraphs().iter().map(|p| mailcraft_model::rich::Paragraph { signature: true, ..p.clone() }));
+    paragraphs.extend(below.map(lines).unwrap_or_default());
+    let body = RichText::from_paragraphs(paragraphs);
+    let text = body.signature()?;
+    let name = s.mailbox.account(m.account).map(|a| a.signature.clone()).unwrap_or_default();
+    Some((body, InsertedSignature { name, text, html: Some(kept.html.clone()), ..Default::default() }))
+}
+
 /// Whether the original quoted in `m`, a draft opened again or a sent message to send again, was
 /// an Encrypted message (`Quote::encrypted`): `m` itself is, or the original it says it answers
 /// is, as far as that original is still here and the same message. One whose original isn't
@@ -1476,13 +1828,15 @@ fn reopened(s: &Session, m: &Message) -> Result<Compose, CmdError> {
     let html = m.body.html.as_deref();
     let quote_at = html.and_then(|html| html.find(QUOTE_MARK));
     let html_draft = m.draft && !m.draft_plain;
-    let marked = html.filter(|html| html.contains(SIGNATURE_START));
-    let restored = marked.and_then(|html| {
+    // (The box of an original quoted below is no mark of this draft's: its sender wrote it.)
+    let marked = html
+        .filter(|html| html.contains(SIGNATURE_START) || html.get(..quote_at.unwrap_or(html.len())).is_some_and(|own| own.contains(SIGNATURE_BOX)));
+    let restored = html.and_then(|html| {
         if html_draft {
-            restored_signature(m, html, quote_at)
+            restored_signature(s, m, html, quote_at)
         } else {
             let own = html.get(..quote_at.unwrap_or(html.len()))?;
-            restored_signature(m, own, None)
+            restored_signature(s, m, own, None)
         }
     });
     // A failed signature check only changes how the signature is restored. Preserve the
@@ -1534,64 +1888,132 @@ fn reopened(s: &Session, m: &Message) -> Result<Compose, CmdError> {
     };
     // The pictures the owner put in the text come back where they were (#547), once each, checked
     // as a new one is; they are the text's, no longer attachments.
-    let mut pictures: Vec<Picture> = Vec::new();
-    let mut taken: Vec<String> = Vec::new();
-    // A picture refused once is refused again, without its bytes copied and checked again for
-    // each time the HTML shows it, and each Content-ID is found without going through the
-    // attachments again (#2414): the HTML may show one picture millions of times.
-    let mut refused: HashSet<String> = HashSet::new();
     let mut inline: HashMap<&str, &Attachment> = HashMap::new();
     for a in m.attachments.iter().filter(|a| a.inline) {
         inline.entry(a.content_id.as_str()).or_insert(a);
     }
-    let mut claim = |img: &mailcraft_mime_model::rich::ImgRef| {
-        if let Some(at) = taken.iter().position(|cid| *cid == img.cid) {
-            return pictures.get(at).map(|p| p.id);
-        }
-        if refused.contains(&img.cid) {
-            return None;
-        }
-        let picture = (|| {
-            let a = inline.get(img.cid.as_str())?;
-            // Signature pictures become ordinary body pictures on reopen. Allocate above every
-            // existing pic- id so a signature id cannot collide with one later in the document.
-            let id = if let Some(id) = img.cid.strip_prefix(PICTURE_CID) {
-                id.split('.').next()?.parse().ok()?
-            } else {
-                img.cid.strip_prefix("sig-")?.split('.').next()?.parse::<u32>().ok()?;
-                let highest = m
-                    .attachments
-                    .iter()
-                    .filter_map(|a| a.content_id.strip_prefix(PICTURE_CID)?.split('.').next()?.parse::<u32>().ok())
-                    .chain(pictures.iter().map(|p| p.id))
-                    .max();
-                highest.map_or(Some(mailcraft_model::pictures::FIRST_ID), |id| id.checked_add(1))?
-            };
-            mailcraft_model::pictures::take(&pictures, id, &a.name, a.data.to_vec(), &img.alt, img.width)
-        })();
-        let Some(picture) = picture else {
-            refused.insert(img.cid.clone());
-            return None;
-        };
-        let id = picture.id;
-        pictures.push(picture);
-        taken.push(img.cid.clone());
-        Some(id)
+    let own_id = |cid: &str| {
+        let id = cid.strip_prefix(PICTURE_CID)?.split('.').next()?.parse::<u32>().ok()?;
+        (id >= mailcraft_model::pictures::FIRST_ID || cid.ends_with("@mailcraft.invalid")).then_some(id)
     };
-    let rich = own_html.as_deref().map(|html| match &restored {
-        Some((before, signature, after)) => {
-            let before = mailcraft_mime_model::rich::from_html_with_pictures(before, &mut claim);
-            let after = mailcraft_mime_model::rich::from_html_with_pictures(after, &mut claim);
-            let mut paragraphs = before.paragraphs().to_vec();
-            paragraphs.extend(signature.text.paragraphs().iter().map(|p| mailcraft_model::rich::Paragraph { signature: true, ..p.clone() }));
-            if !after.is_empty() {
-                paragraphs.extend_from_slice(after.paragraphs());
+    let signature_id = |cid: &str| cid.strip_prefix("sig-").and_then(|id| id.split('.').next()).is_some_and(|id| id.parse::<u32>().is_ok());
+    let read_pictures = |omitted: &HashMap<String, bool>| {
+        let eligible = |img: &mailcraft_mime_model::rich::ImgRef| omitted.get(&img.cid) != Some(&img.small);
+        let mut pictures: Vec<Picture> = Vec::new();
+        let mut taken: Vec<(String, bool)> = Vec::new();
+        // A picture refused once is refused again, without its bytes copied and checked again for
+        // each time the HTML shows it, and each Content-ID is found without going through the
+        // attachments again (#2414): the HTML may show one picture millions of times.
+        let mut refused: HashSet<String> = HashSet::new();
+        let mut claim = |img: &mailcraft_mime_model::rich::ImgRef| {
+            // Only the `<img>`s the text shows are asked about (`mark_pictures`, by the reading of the
+            // text: none hidden, in a comment or a `<template>`), and one the reading leaves out for
+            // being two pixels or less, as a tracker is (`ImgRef::small`). Such a small one of this
+            // program's (a picture's `pic-` or a signature's `sig-` Content-ID) is the owner's: they
+            // may have made it that small. One of another program's is no picture of the text. It is
+            // refused here, before anything is noted of it, so that an `<img>` of the same part that
+            // the text does show is still taken.
+            if img.small && own_id(&img.cid).is_none() && !signature_id(&img.cid) {
+                return None;
             }
-            RichText::from_paragraphs(paragraphs)
+            if let Some(at) = taken.iter().position(|(cid, _)| *cid == img.cid) {
+                return pictures.get(at).map(|p| p.id);
+            }
+            if refused.contains(&img.cid) {
+                return None;
+            }
+            let picture = (|| {
+                // (Refused before its bytes are copied: past the cap, `take` refuses it.)
+                if pictures.len() >= mailcraft_model::pictures::MAX_PICTURES {
+                    return None;
+                }
+                let a = inline.get(img.cid.as_str())?;
+                // Never a part that another part shares its Content-ID with, under this program's own
+                // form as under any other, nor one with no Content-ID (as every ordinary file): the
+                // parts taken leave the attachments by Content-ID, and the others would go too.
+                // A picture this program put in the text comes back under its own id. Any other
+                // inline part the HTML shows, a signature's or one another program wrote (Outlook's
+                // `image001.png@…`, #2579), becomes an ordinary picture of the text under a new id:
+                // above every `pic-` id of the draft's and every id taken so far, so it meets none
+                // later in the text, and never below the first id a picture may have.
+                let (mut highest, mut sharing) = (pictures.iter().map(|p| p.id).max(), 0usize);
+                for part in &m.attachments {
+                    highest = highest.max(own_id(&part.content_id));
+                    sharing += usize::from(part.content_id == img.cid);
+                }
+                if img.cid.is_empty() || sharing > 1 {
+                    return None;
+                }
+                let id = match own_id(&img.cid) {
+                    Some(id) => id,
+                    None => {
+                        let first = mailcraft_model::pictures::FIRST_ID;
+                        highest.map_or(Some(first), |id| id.checked_add(1))?.max(first)
+                    }
+                };
+                mailcraft_model::pictures::take(&pictures, id, &a.name, a.data.to_vec(), &img.alt, img.width)
+            })();
+            let Some(picture) = picture else {
+                refused.insert(img.cid.clone());
+                return None;
+            };
+            let id = picture.id;
+            pictures.push(picture);
+            taken.push((img.cid.clone(), img.small));
+            Some(id)
+        };
+        let rich = own_html.as_deref().map(|html| match &restored {
+            Some((before, signature, after)) => {
+                let before = mailcraft_mime_model::rich::from_html_with_selected_pictures(before, &eligible, &mut claim);
+                let after = mailcraft_mime_model::rich::from_html_with_selected_pictures(after, &eligible, &mut claim);
+                let mut paragraphs = before.paragraphs().to_vec();
+                paragraphs.extend(signature.text.paragraphs().iter().map(|p| Paragraph { signature: true, ..p.clone() }));
+                if !after.is_empty() {
+                    paragraphs.extend_from_slice(after.paragraphs());
+                }
+                RichText::from_paragraphs(paragraphs)
+            }
+            None => mailcraft_mime_model::rich::from_html_with_selected_pictures(html, &eligible, &mut claim),
+        });
+        (rich, pictures, taken)
+    };
+    let (mut rich, mut pictures, mut taken) = read_pictures(&HashMap::new());
+    // The in-place read can stop before a candidate or leave it out. Give its
+    // place to the following pictures, or to an earlier tiny copy of that part.
+    let held: HashSet<u32> = rich.as_ref().map(RichText::pictures).unwrap_or_default().into_iter().collect();
+    let omitted: HashMap<_, _> = pictures.iter().zip(&taken).filter(|(p, _)| !held.contains(&p.id)).map(|(_, candidate)| candidate.clone()).collect();
+    if !omitted.is_empty() {
+        // The HTML is untrusted. At most one replay, and only keep it if it
+        // preserves the pictures that already made it into the draft text.
+        let (retry, retry_pictures, retry_taken) = read_pictures(&omitted);
+        let retry_held: HashSet<u32> = retry.as_ref().map(RichText::pictures).unwrap_or_default().into_iter().collect();
+        let retry_cids: HashSet<&str> =
+            retry_pictures.iter().zip(&retry_taken).filter(|(p, _)| retry_held.contains(&p.id)).map(|(_, (cid, _))| cid.as_str()).collect();
+        if pictures.iter().zip(&taken).all(|(p, (cid, _))| !held.contains(&p.id) || retry_cids.contains(cid.as_str())) {
+            (rich, pictures, taken) = (retry, retry_pictures, retry_taken);
         }
-        None => mailcraft_mime_model::rich::from_html_with_pictures(html, &mut claim),
-    });
+    }
     let picture_seq = pictures.iter().map(|p| p.id.saturating_sub(mailcraft_model::pictures::FIRST_ID).saturating_add(1)).max().unwrap_or(0);
+    // A picture whose `<img>` the text then left out (in an element the text hides, as one with
+    // `display:none`, or past what a text holds) would be neither shown nor sent: its part stays
+    // the attachment it was.
+    let held: HashSet<u32> = rich.as_ref().map(RichText::pictures).unwrap_or_default().into_iter().collect();
+    let (pictures, taken): (Vec<Picture>, Vec<String>) =
+        pictures.into_iter().zip(taken).filter(|(p, _)| held.contains(&p.id)).map(|(p, (cid, _))| (p, cid)).unzip();
+    // A saved draft uses generated Content-IDs for these pictures too. Keep the
+    // distinction when it is opened again, including a draft saved in Plain Text.
+    let pictures_as_files = pictures
+        .iter()
+        .zip(&taken)
+        .filter(|(_, cid)| {
+            if own_id(cid).is_some() {
+                cid.strip_suffix("@mailcraft.invalid").and_then(|local| local.split('.').nth(1)) == Some(PICTURE_AS_FILE_MARK)
+            } else {
+                !signature_id(cid)
+            }
+        })
+        .map(|(p, _)| p.id)
+        .collect();
     let attachments = quoted_files.unwrap_or_else(|| m.attachments.clone());
     let mut attachments: Vec<Attachment> = attachments.into_iter().filter(|a| !taken.contains(&a.content_id)).collect();
     // Cleaning the combined body can truncate even a signature that fitted on its own.
@@ -1607,6 +2029,17 @@ fn reopened(s: &Session, m: &Message) -> Result<Compose, CmdError> {
             signature
         },
     );
+    // A draft written in HTML opens in rich text, reduced to what can be written here.
+    let (body, signature) = match rich {
+        Some(rich) => (rich, signature),
+        None => {
+            let text = m.body.text.as_str();
+            match plain_signature(s, m, text) {
+                Some((text, signature)) => (text, Some(signature)),
+                None => (RichText::from_plain(text), None),
+            }
+        }
+    };
     Ok(Compose {
         account: m.account,
         // From the sender address it was from, while the account still has it (#797).
@@ -1616,12 +2049,9 @@ fn reopened(s: &Session, m: &Message) -> Result<Compose, CmdError> {
         bcc: format_list(&m.bcc),
         reply_to: format_list(&m.reply_to),
         subject: m.subject.clone(),
-        // A draft written in HTML opens in rich text, reduced to what can be written here.
-        body: match rich {
-            Some(rich) => RichBody::new(rich),
-            None => RichBody::from_plain(&m.body.text),
-        },
+        body: RichBody::new(body),
         pictures,
+        pictures_as_files,
         picture_seq,
         signature,
         format: if m.body.html.is_some() && !(m.draft && m.draft_plain) { BodyFormat::Html } else { BodyFormat::Plain },
@@ -1664,10 +2094,13 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     };
     let new_from = from.clone().unwrap_or_else(|| was_from.clone());
     // Sent from another account or address, the message takes its signature, unless the owner
-    // edited the one in it.
-    // ponytail: a message that started with no signature gets none; add one when owners ask.
+    // edited the one in it. One that has none because its account had none takes it too, unless
+    // the owner has put one in by hand since.
     let swap = match s.compose.as_ref() {
-        Some(c) if (new_account != c.account || !new_from.eq_ignore_ascii_case(&c.from)) && c.signature_unedited() => {
+        Some(c)
+            if (new_account != c.account || !new_from.eq_ignore_ascii_case(&c.from))
+                && (c.signature_unedited() || (c.signature_left_out && c.body.text().signature().is_none())) =>
+        {
             Some(chosen_signature(s, new_account, &new_from, None, is_response(c.mode)))
         }
         _ => None,
@@ -1693,7 +2126,13 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     let c = compose_mut(s)?;
     let before = c.clone();
     if let Some(sig) = swap {
-        put_signature(c, sig.as_ref(), 0)?;
+        match (sig.as_ref(), c.signature.is_some()) {
+            (Some(sig), false) => put_signature_back(c, sig)?,
+            (None, true) => take_signature_out(c)?,
+            // Nothing to take out: the text and the selection stay as they are.
+            (None, false) => c.signature_left_out = true,
+            (Some(sig), true) => put_signature(c, Some(sig), 0)?,
+        }
         c.signature_file_warning = warning.unwrap_or_default();
     }
     for (key, field) in [("to", &mut c.to), ("cc", &mut c.cc), ("bcc", &mut c.bcc), ("replyTo", &mut c.reply_to)] {
@@ -1742,6 +2181,20 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     let c = compose_mut(s)?;
     if *c != before {
         c.dirty = true;
+    }
+    done()
+}
+
+/// Put the reply before the existing draft text, independent of the active editor and caret.
+fn prepend_text(s: &mut Session, v: &Value) -> CmdResult {
+    p::only(v, &["text"])?;
+    let text = p::req_str(v, "text")?;
+    let c = compose_mut(s)?;
+    let len = c.body.text().len();
+    c.body.insert_at(0, text, &mailcraft_model::rich::Style::default()).map_err(|e| fail(e.to_string()))?;
+    if c.body.text().len() != len {
+        c.dirty = true;
+        c.note_body_edit();
     }
     done()
 }
@@ -2254,8 +2707,16 @@ fn build_as(s: &Session, c: &Compose, sending: bool, message_id: Option<&str>) -
             s.rev().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ c.body.text().len() as u64 ^ (c.subject.len() as u64) << 32,
         ),
     };
-    let (body, attachments) = body_and_attachments(c, &message_id, !sending);
+    let (body, attachments, at) = body_and_attachments(c, &message_id, !sending);
+    // Its HTML signature, unless the body is a draft's, which says it all itself. (In plain text,
+    // the pictures of one opened from a draft are gone.)
+    let signature = c
+        .signature_html()
+        .filter(|_| (sending || body.html.is_none()) && (body.html.is_some() || c.signature.as_ref().is_some_and(|i| i.parts.is_empty())))
+        .zip(at)
+        .map(|(html, at)| Box::new(KeptSignature { html: html.to_string(), at }));
     Ok(Message {
+        signature,
         account: account.id,
         in_reply_to: c.in_reply_to.clone(),
         references: c.references.clone(),
@@ -2293,7 +2754,8 @@ fn build_as(s: &Session, c: &Compose, sending: bool, message_id: Option<&str>) -
 
 /// Prepare the body and its parts together so embedded HTML-signature pictures are decoded once
 /// and use the same Content-IDs in both the body and its attachments.
-fn body_and_attachments(c: &Compose, message_id: &str, draft: bool) -> (Body, Vec<Attachment>) {
+/// Also answers where in the body the signature stands ([`KeptSignature::at`]).
+fn body_and_attachments(c: &Compose, message_id: &str, draft: bool) -> (Body, Vec<Attachment>, Option<usize>) {
     let mut attachments = attachments_of(c, message_id);
     let signature = c.signature_html().filter(|_| c.format == BodyFormat::Html && sent_signature(c).is_some()).map(|html| {
         let local = message_id.split('@').next().unwrap_or("");
@@ -2340,16 +2802,25 @@ fn body_and_attachments(c: &Compose, message_id: &str, draft: bool) -> (Body, Ve
         if !replacements.is_empty() {
             html = remap_signature_sources(&html, &replacements);
         }
-        if draft || !pictures.is_empty() {
-            html = format!("{SIGNATURE_START}{html}{SIGNATURE_END}");
+        if draft {
+            html = format!("{SIGNATURE_BOX}{}\">{html}{SIGNATURE_BOX_END}", signature_mark(&html));
         }
+        html = format!("{SIGNATURE_START}{html}{SIGNATURE_END}");
         (html, pictures)
     });
-    let body = body_of(c, message_id, signature.as_ref().map(|(html, _)| html.as_str()));
+    let (mut body, mut at) = body_of(c, message_id, signature.as_ref().map(|(html, _)| html.as_str()));
     if let Some((_, pictures)) = signature {
+        if let Some(html) = body.html.as_mut() {
+            // (Only this program's own mark can be the first: the text above it is escaped.)
+            let start = html.find(SIGNATURE_START);
+            at = start.and_then(|start| html.get(..start)).map(|before| before.len() - before.matches('\r').count());
+            if !draft && pictures.is_empty() {
+                *html = html.replacen(SIGNATURE_START, "", 1).replacen(SIGNATURE_END, "", 1);
+            }
+        }
         attachments.extend(pictures);
     }
-    (body, attachments)
+    (body, attachments, at)
 }
 
 /// Rewrite image sources in a single pass over HTML produced by html_signature_parts.
@@ -2385,14 +2856,18 @@ pub(super) fn remap_signature_sources(html: &str, replacements: &HashMap<String,
 }
 
 /// What is sent of the owner's text: HTML with a plain-text part, or plain text only.
-/// The original quoted below follows it, in both forms.
-fn body_of(c: &Compose, message_id: &str, signature_html: Option<&str>) -> Body {
+/// The original quoted below follows it, in both forms. In plain text, also where the signature
+/// stands ([`KeptSignature::at`]).
+fn body_of(c: &Compose, message_id: &str, signature_html: Option<&str>) -> (Body, Option<usize>) {
     let text = c.body.text();
     let quote_text = c.quote.as_ref().map_or("", |q| q.text.as_str());
     let quote_html = c.quote.as_ref().map(|q| q.html.as_str());
     // The pictures the owner put in the text (#547): `<img>`s of the HTML, `[picture]` in words.
-    let img = |id: u32| c.pictures.iter().find(|p| p.id == id).map(|p| Img::of(p, picture_cid(p, message_id)));
+    let img = |id: u32| c.pictures.iter().find(|p| p.id == id).map(|p| Img::of(p, picture_cid(c, p, message_id)));
     let say = |id: u32| {
+        if c.format == BodyFormat::Plain && c.pictures_as_files.contains(&id) {
+            return None;
+        }
         c.pictures
             .iter()
             .find(|p| p.id == id)
@@ -2400,13 +2875,12 @@ fn body_of(c: &Compose, message_id: &str, signature_html: Option<&str>) -> Body 
     };
     let Some((before, sig, after)) = sent_signature(c) else {
         let plain = format!("{}{quote_text}", text.to_plain_with(say));
-        return match c.format {
-            BodyFormat::Html => Body { text: plain, html: Some(mailcraft_mime_model::rich::document(&to_html_with(text, &img), quote_html)) },
-            BodyFormat::Plain => Body { text: plain, html: None },
-        };
+        let html = (c.format == BodyFormat::Html).then(|| mailcraft_mime_model::rich::document(&to_html_with(text, &img), quote_html));
+        return (Body { text: plain, html }, None);
     };
     // The signature laid out as it was made, its pictures the message's own parts.
     let parts = [before.as_ref().map(|t| t.to_plain_with(say)), Some(sig.plain()), after.as_ref().map(|t| t.to_plain_with(say))];
+    let at = parts.first().and_then(Option::as_ref).map_or(0, |before| before.len() - before.matches('\r').count() + 1);
     let plain = format!("{}{quote_text}", parts.into_iter().flatten().collect::<Vec<_>>().join("\n"));
     match c.format {
         BodyFormat::Html => {
@@ -2417,9 +2891,10 @@ fn body_of(c: &Compose, message_id: &str, signature_html: Option<&str>) -> Body 
                 Some(signature_html.map_or_else(|| mailcraft_mime_model::rich::signature_html(&sig, &cid), str::to_string)),
                 after.as_ref().map(|t| to_html_with(t, &img)),
             ];
-            Body { text: plain, html: Some(mailcraft_mime_model::rich::document(&html.into_iter().flatten().collect::<String>(), quote_html)) }
+            let html = mailcraft_mime_model::rich::document(&html.into_iter().flatten().collect::<String>(), quote_html);
+            (Body { text: plain, html: Some(html) }, None)
         }
-        BodyFormat::Plain => Body { text: plain, html: None },
+        BodyFormat::Plain => (Body { text: plain, html: None }, Some(at)),
     }
 }
 
@@ -2439,30 +2914,33 @@ fn signature_cid(p: &Picture, message_id: &str) -> String {
 
 /// A picture the owner put in the text: its Content-ID, unique to the message and naming nothing
 /// of the owner. (A draft reads it back by the `pic-<id>.` it starts with.)
-fn picture_cid(p: &Picture, message_id: &str) -> String {
+fn picture_cid(c: &Compose, p: &Picture, message_id: &str) -> String {
     let local = message_id.split('@').next().unwrap_or("");
+    if c.pictures_as_files.contains(&p.id) {
+        return format!("{PICTURE_CID}{}.{PICTURE_AS_FILE_MARK}.{local}@mailcraft.invalid", p.id);
+    }
     format!("{PICTURE_CID}{}.{local}@mailcraft.invalid", p.id)
 }
 
 /// What a Content-ID of a picture the owner put in the text starts with.
 const PICTURE_CID: &str = "pic-";
+const PICTURE_AS_FILE_MARK: &str = "file";
 
-/// What goes with the message: the attachments, and in HTML the pictures of the text, of the
-/// signature and of the quoted original (a forward's, in Plain Text, as ordinary files).
+/// What goes with the message: the attachments and the pictures in the text, signature and
+/// quoted original. Plain Text keeps a forward's pictures and reopened foreign pictures as files.
 fn attachments_of(c: &Compose, message_id: &str) -> Vec<Attachment> {
     let mut all = Vec::new();
-    if c.format == BodyFormat::Html {
-        // Only the pictures the text shows (one that was deleted stays for undo, not for sending).
-        let held: std::collections::HashSet<u32> = c.body.text().pictures().into_iter().collect();
-        all.extend(c.pictures.iter().filter(|p| held.contains(&p.id)).map(|p| Attachment {
-            name: if p.name.is_empty() { format!("picture.{}", p.mime.rsplit('/').next().unwrap_or("png")) } else { p.name.clone() },
-            mime: p.mime.clone(),
-            content_id: picture_cid(p, message_id),
-            inline: true,
-            data: p.data.clone(),
-            ..Default::default()
-        }));
-    }
+    // A picture deleted from the text stays for undo, not for sending.
+    let held: HashSet<u32> = c.body.text().pictures().into_iter().collect();
+    let inline = c.format == BodyFormat::Html;
+    all.extend(c.pictures.iter().filter(|p| held.contains(&p.id) && (inline || c.pictures_as_files.contains(&p.id))).map(|p| Attachment {
+        name: if p.name.is_empty() { format!("picture.{}", p.mime.rsplit('/').next().unwrap_or("png")) } else { p.name.clone() },
+        mime: p.mime.clone(),
+        content_id: if inline { picture_cid(c, p, message_id) } else { String::new() },
+        inline,
+        data: p.data.clone(),
+        ..Default::default()
+    }));
     if c.format == BodyFormat::Html
         && let Some((_, sig, _)) = sent_signature(c)
     {
@@ -2606,6 +3084,9 @@ pub(super) fn send_now(s: &mut Session) -> CmdResult {
     // An account that sends its mail queues the message for the next Send/Receive; a local one
     // has nowhere to send it, so it is filed as sent (and delivered to local accounts it names).
     let queued = account.kind.sends_mail();
+    if !queued {
+        m.signature = None;
+    }
     // Unsigned, with Sign left to the account's setting: it goes so, though Always is turned on
     // before it goes (#2168). (One to be signed carries its key already; Sign stays the owner's.)
     m.unsigned_at_send = queued && m.sign.is_none() && m.sign_with.is_none();
@@ -2700,13 +3181,14 @@ fn save_draft(s: &mut Session, _: &Value) -> CmdResult {
     m.draft = true;
     // An agent or a script started it: opening the draft later still leaves the original (#1584).
     m.agent_started = c.agent_started || old.as_ref().is_some_and(|o| o.agent_started);
-    // A draft is editable state, not the outgoing plain-text representation. Keep its pictures
-    // and positions without changing the format chosen by the owner. Send always uses build_as
-    // with the original Compose, so draft-only pictures never leak into a plain-text send.
-    if c.format == BodyFormat::Plain && c.has_pictures() {
+    // A draft is editable state, not the outgoing plain-text representation. Keep its pictures,
+    // its horizontal lines and their positions without changing the format chosen by the owner.
+    // Send uses the original format and its attachment rules.
+    if c.format == BodyFormat::Plain && (c.has_pictures() || c.body.text().has_rules()) {
         let html = Compose { format: BodyFormat::Html, ..c.clone() };
-        (m.body, m.attachments) = body_and_attachments(&html, &m.message_id, false);
+        (m.body, m.attachments, _) = body_and_attachments(&html, &m.message_id, true);
         m.draft_plain = true;
+        m.signature = None;
     }
     // A reply or forward kept as a draft still knows its original, to be marked once it is sent.
     m.answers = answers_of(s, &c).or_else(|| old.as_ref().and_then(|o| o.answers.clone()));
@@ -2716,7 +3198,12 @@ fn save_draft(s: &mut Session, _: &Value) -> CmdResult {
     // rather than made a second time (R3.4.1).
     if let Some(old) = old.as_ref().filter(|o| o.account == m.account) {
         (m.server, m.server_draft, m.uid, m.synced) = (old.server.clone(), old.server_draft.clone(), old.uid, old.synced);
+        (m.keywords, m.forwarded) = (old.keywords.clone(), old.forwarded);
         (m.read, m.flag, m.flag_due, m.categories, m.pinned) = (old.read, old.flag, old.flag_due, old.categories.clone(), old.pinned);
+        // (Saved again, it is what its owner makes of it: no earlier version any more, #3255.)
+        if let Some(sd) = m.server_draft.as_mut() {
+            sd.earlier = false;
+        }
     }
     // A draft that is to be Encrypted stays on this computer, on every kind of account: what a
     // server would be given of it is its clear text (R20). Here it is kept Encrypted to the owner's

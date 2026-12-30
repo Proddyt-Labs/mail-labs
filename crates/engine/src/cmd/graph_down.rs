@@ -25,6 +25,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
+use super::mail::check_again;
 use mailcraft_model::messages::Chunk;
 use mailcraft_model::sync::{GraphMessage, GraphProgress, MessagePage, ServerMessage, merge_categories};
 use mailcraft_model::time::Timestamp;
@@ -187,7 +188,10 @@ pub fn take_page(mb: &mut Mailbox, index: &mut ServerIndex, account: Id, page: &
     let in_sent = mb.folder(folder).is_some_and(|f| f.kind == FolderKind::Sent);
     let sent_items = in_sent && mb.keeps_drafts_on_server(account);
     // (Nor in an online archive, which only holds mail moved there, #1834 review.)
-    let ruling = sorting && mb.account(account).is_some_and(|a| !a.is_shared() && !a.is_archive());
+    // (Nor a Zimbra account's while nothing of its changes goes up yet: a rule's move or send
+    // would wait for an upload this part never makes. Junk sorting by the Safe/Blocked Senders
+    // lists stays.)
+    let ruling = sorting && mb.account(account).is_some_and(|a| !a.is_shared() && !a.is_archive() && a.kind != AccountKind::Zimbra);
     let archive = mb.account(account).is_some_and(mailcraft_model::Account::is_archive);
     // What was sent from here as MIME and is kept in Sent Items until the server's copy comes down
     // (`graph_send::send_done_at`): that copy, listed, is the same message, taken by its Message-ID.
@@ -206,6 +210,15 @@ pub fn take_page(mb: &mut Mailbox, index: &mut ServerIndex, account: Id, page: &
     } else {
         Vec::new()
     };
+    // What was sent from here as the server's draft and has left Drafts there (#1175). Not what this
+    // page lists under the draft's own id: that is it, whatever else has its Message-ID.
+    let own = |m: &Message| page.messages.iter().any(|there| m.server.as_ref().is_some_and(|s| s.id == there.server.id));
+    let unlisted: Vec<Id> = mb
+        .messages
+        .values()
+        .filter(|m| sent_items && m.account == account && m.folder == folder && awaited(m).is_some() && !own(m))
+        .map(|m| m.id)
+        .collect();
     // What was sent from here as MIME and turned away (or is being sent): a server that refuses a
     // send (Send As denied, say) may have kept what it was given in Drafts, under an id this
     // mailbox has never seen. That copy, listed, is the same message, taken by its Message-ID: not
@@ -257,12 +270,18 @@ pub fn take_page(mb: &mut Mailbox, index: &mut ServerIndex, account: Id, page: &
         if let Ok(m) = mb.message_mut(m) {
             // A draft sent here, gone from Drafts there: Exchange has filed it, and a listing of it
             // as a draft outside Sent Items is no longer one from before that (#1160).
+            let sent_here = m.sent_here;
             if m.sent_here && !in_sent {
                 m.sent_here = false;
             }
-            if let Some(s) = m.server.as_mut().filter(|s| s.folder == page.folder && !s.gone) {
+            if let Some(s) = m.server.as_mut().filter(|s| s.folder == page.folder) {
+                // (Sent Items may list it only in a later run: [`sweep`] waits for that, #1175. Also
+                // of one found gone already, as a change made here was sent to it.)
+                if let Some(filing) = s.filing.as_mut().filter(|_| sent_here) {
+                    filing.left = Some(down.rule_clock().now);
+                }
+                down.gone += usize::from(!s.gone);
                 s.gone = true;
-                down.gone += 1;
             }
         }
     }
@@ -403,6 +422,15 @@ pub fn take_page(mb: &mut Mailbox, index: &mut ServerIndex, account: Id, page: &
                         }
                     }
                 }
+                // The copy of a draft sent here that left Drafts, filed under a new id: the same
+                // message. (Two it could be of: a message of its own, as ever, #1175.)
+                let still = |id: &&Id| mb.message(**id).and_then(awaited).is_some_and(|(of, _)| *of == message.message_id);
+                if let [mine] = unlisted.iter().filter(still).copied().collect::<Vec<_>>()[..] {
+                    index.note(mb, account, &there.server.id, mine);
+                    update(mb, account, mine, folder, &page.folder, there, answers);
+                    down.changed += 1;
+                    continue;
+                }
                 // The server's copy of a message held in the Outbox, kept in Drafts when it refused
                 // the send: its id is put on the message held, which stays the one message it was.
                 // It is marked as a draft saved from here, so that it is not taken for mail the
@@ -530,6 +558,7 @@ pub(crate) fn new_message(folder: Id, server_folder: &str, there: &GraphMessage)
         from: there.from.clone(),
         to: there.to.clone(),
         cc: there.cc.clone(),
+        reply_to: there.reply_to.clone().unwrap_or_default(),
         subject: there.subject.clone(),
         date: there.sent,
         received: there.received,
@@ -569,6 +598,8 @@ fn update(mb: &mut Mailbox, account: Id, id: Id, folder: Id, server_folder: &str
         // the sent message, and only what was changed here stays a draft.
         let mut copy = new_message(folder, server_folder, there);
         copy.draft = there.draft.unwrap_or(true);
+        // Plain text by the owner's choice, whatever form the draft went up in.
+        copy.draft_plain = copy.draft && m.draft_plain;
         // The server's own version, a draft on its word: so kept through a save and the repair
         // of sent copies an earlier version took for drafts, wherever the server has it.
         if copy.draft {
@@ -606,6 +637,10 @@ fn update(mb: &mut Mailbox, account: Id, id: Id, folder: Id, server_folder: &str
     let flag_bit_alone = mb.account(account).is_some_and(|a| a.kind == AccountKind::Jmap);
     let Ok(m) = mb.message_mut(id) else { return false };
     let now = &there.server;
+    // (Listed at last: known as new mail would be, by the Message-ID others answer it by, #1175.)
+    if let Some((id, _)) = awaited(m) {
+        m.message_id = id.clone();
+    }
     if m.read == last.read.unwrap_or(false)
         && let Some(now_read) = now.read
     {
@@ -686,8 +721,10 @@ fn update(mb: &mut Mailbox, account: Id, id: Id, folder: Id, server_folder: &str
     // What was sent may not be what was last seen of the draft: it is fetched afresh.
     let sent = m.draft && there.draft == Some(false) && !m.server_draft.as_ref().is_some_and(|d| d.pending);
     if sent {
-        m.draft = false;
-        m.server_draft = None;
+        m.no_longer_draft();
+    } else if !m.draft && there.draft == Some(false) {
+        // (One queued here whose answer was lost, and which went: nothing to write it again with, #1652.)
+        m.signature = None;
     }
     // And the other way: one taken for sent because it was new to this mailbox in Sent Items (a
     // draft another program moved there, or in an account added fresh) is a draft again once the
@@ -700,7 +737,9 @@ fn update(mb: &mut Mailbox, account: Id, id: Id, folder: Id, server_folder: &str
     if drafted {
         m.draft = true;
     }
-    if changed_there || sent || drafted {
+    // (So is the copy of a draft sent here that got another id: the server says what it is.)
+    let afresh = changed_there || sent || drafted || last.id != now.id;
+    if afresh {
         // Changed elsewhere only: the server's version, fetched afresh.
         // (Its recipients and subject are the listing's now, and so is whether it left some out.
         // What else is here of it is the version downloaded before, kept until the new one comes,
@@ -717,35 +756,77 @@ fn update(mb: &mut Mailbox, account: Id, id: Id, folder: Id, server_folder: &str
             m.from = there.from.clone();
         }
         m.stale = true;
+        // (Too large before, or without a file it lost; what it is now is found out by asking, #3129.)
+        (m.not_downloaded, m.incomplete) = (0, false);
         m.attachments_on_server = there.has_attachments.unwrap_or(m.attachments_on_server);
         if let Some(sd) = m.server_draft.as_mut() {
             sd.synced = None;
         }
     }
+    // Where replies go, while the listing is all that is known of it (#2835): a message downloaded has
+    // it from its own header, and a draft that waits for its words alone has the owner's (#3255).
+    if m.unfetched
+        && !check_again::wants_words(m)
+        && let Some(reply_to) = &there.reply_to
+    {
+        m.reply_to.clone_from(reply_to);
+    }
     // A delta never says a size (#300): the last one known, of the whole message when it was
     // fetched, stays; but not for a draft changed elsewhere, sent or a draft again, whose new
     // version is still to be fetched and may be smaller than the background fetch's limit, which
     // its old size is held against, and is no size a rule may go by (#566).
-    let size = if now.size > 0 || changed_there || sent || drafted { now.size } else { last.size };
+    let size = if now.size > 0 || afresh { now.size } else { last.size };
     // The conversation id, as the size: one a listing doesn't say (a JMAP server's marks alone)
     // is the last one known (#795).
     let (thread, thread_asked, thread_tries) =
         if now.thread.is_empty() { (last.thread.clone(), last.thread_asked, last.thread_tries) } else { (now.thread.clone(), false, 0) };
     let read = now.read.or(last.read);
-    m.server = Some(ServerMessage { folder: server_folder.to_string(), gone: false, size, thread, thread_asked, thread_tries, read, ..now.clone() });
+    // So is a draft's version: the next that differs from it is a new one (#3129).
+    let change_key = if m.draft && now.change_key.is_empty() { last.change_key } else { now.change_key.clone() };
+    let folder = server_folder.to_string();
+    let filing = last.filing.filter(|_| m.sent_here && in_drafts);
+    m.server = Some(ServerMessage { folder, gone: false, size, thread, thread_asked, thread_tries, read, change_key, filing, ..now.clone() });
     *m != before
+}
+
+/// How long after a draft sent here left Drafts it stays without Sent Items listing it, in seconds.
+pub(super) const SENT_LISTED_WITHIN: i64 = 15 * 60;
+
+/// The Message-ID Sent Items is to list `m` by, a draft sent here, and when it left Drafts (#1175).
+fn awaited(m: &Message) -> Option<(&String, Timestamp)> {
+    let filing = m.server.as_ref()?.filing.as_deref()?;
+    Some((&filing.message_id, filing.left?))
+}
+
+/// The drafts sent here that left Drafts there a short while ago and that Sent Items may be yet to
+/// list (#1175): still gone, but not removed. Not one that lies elsewhere here, nor one beside
+/// another message of its Message-ID (its copy, or one it can't be told from). A clock set back
+/// ends it.
+fn awaiting_sent_items(mb: &Mailbox, account: Id, now: Timestamp) -> HashSet<Id> {
+    let sent = mb.folder_of_kind(account, FolderKind::Sent);
+    let here = || mb.messages.values().filter(|m| m.account == account && Some(m.folder) == sent && m.server.is_some());
+    let waits = |m: &&Arc<Message>| {
+        let Some((id, left)) = awaited(m) else { return false };
+        let twin = |o: &Arc<Message>| o.id != m.id && (o.message_id == *id || awaited(o).is_some_and(|(other, _)| other == id));
+        (0..SENT_LISTED_WITHIN).contains(&now.saturating_sub(left)) && !here().any(twin)
+    };
+    here().filter(waits).map(|m| m.id).collect()
 }
 
 /// Every folder's delta reached its end: what is still gone from every folder is gone here too.
 pub fn sweep(mb: &mut Mailbox, account: Id, since: Option<Timestamp>, down: &mut Down) {
     // But for a draft saved here that waits to go up: it is made on the server anew (S26); and
     // for what waits in the Outbox, or is held there (R3.4.2): it stays, for the owner to see.
+    // (Never one that went and was put there while Sent Items had yet to list it: with no server
+    // record it would be sent a second time, #1175.)
     let outbox = mb.folder_of_kind(account, mailcraft_model::FolderKind::Outbox);
+    let awaiting = awaiting_sent_items(mb, account, down.rule_clock().now);
     for m in mb.messages.values_mut() {
-        let keeps = (m.draft && m.server_draft.as_ref().is_some_and(|d| d.pending)) || Some(m.folder) == outbox;
+        let keeps = (m.draft && m.server_draft.as_ref().is_some_and(|d| d.pending)) || (Some(m.folder) == outbox && awaited(m).is_none());
         let waits = m.account == account && keeps && m.server.as_ref().is_some_and(|s| s.gone);
         if waits {
             let m = std::sync::Arc::make_mut(m);
+            check_again::no_words_come(m);
             m.server = None;
             if let Some(sd) = m.server_draft.as_mut() {
                 sd.synced = None;
@@ -768,6 +849,7 @@ pub fn sweep(mb: &mut Mailbox, account: Id, since: Option<Timestamp>, down: &mut
         .filter(|m| {
             let received = if m.received != 0 { m.received } else { m.date };
             m.account == account
+                && !awaiting.contains(&m.id)
                 && since.is_some_and(|since| received != 0 && received < since)
                 && m.server.as_ref().is_some_and(|s| s.gone)
                 && super::graph_up::has_unsent(mb, account, m)
@@ -782,7 +864,7 @@ pub fn sweep(mb: &mut Mailbox, account: Id, since: Option<Timestamp>, down: &mut
         }
     }
     let before = mb.messages.len();
-    mb.messages.retain(|_, m| !(m.account == account && m.server.as_ref().is_some_and(|s| s.gone)));
+    mb.messages.retain(|id, m| !(m.account == account && m.server.as_ref().is_some_and(|s| s.gone)) || awaiting.contains(id));
     down.removed += before - mb.messages.len();
     // What was put back after a refused copy and is still there once every folder was read (or
     // passed over, its counts the same): one run nearer to being the server's message as any other.
@@ -936,9 +1018,11 @@ pub fn take_fetched_as(mb: &mut Mailbox, index: &mut ServerIndex, account: Id, i
     // Only while it is still what it was when it was asked for (AU3-16): headers only, no change
     // of the owner's waiting to go up, not queued to be sent. An answer that comes after it was
     // fetched another way, edited or sent is dropped, so that it never undoes what was done here.
-    if !mb.message(here).is_some_and(|m| still_to_fetch(mb, m) || wants_from_source(m)) {
+    // (One marked too large meanwhile is taken: here it is, so it isn't, #3129.)
+    if !mb.message(here).is_some_and(|m| may_take(mb, m) || wants_from_source(m)) {
         return None;
     }
+    let words_alone = mb.message(here).is_some_and(check_again::wants_words);
     // Whole, not only the bytes it came as: a draft as the server has it now, what a change made
     // here is worked out from.
     if take_mime(mb, here, account, mime, true)?
@@ -947,18 +1031,62 @@ pub fn take_fetched_as(mb: &mut Mailbox, index: &mut ServerIndex, account: Id, i
     {
         let state = mailcraft_model::sync::DraftState::of(m);
         let sd = m.server_draft.get_or_insert_with(Default::default);
-        if !sd.pending {
+        if words_alone {
+            // (The words are the server's, the rest its owner's.)
+            if let Some(synced) = sd.synced.as_mut() {
+                synced.body = state.body;
+            }
+        } else if !sd.pending {
             sd.synced = Some(state);
         }
     }
     Some(here)
 }
 
+/// The ids among `versions` (each draft's change key when it was asked for, by its id) of the drafts
+/// `account` has in another version by now, or as a message that was sent (#3129): what a fetch says
+/// of them is of the older one.
+pub(crate) fn outdated(mb: &Mailbox, index: &mut ServerIndex, account: Id, versions: &BTreeMap<String, String>) -> HashSet<String> {
+    let mut old = |id: &str, asked: &str| {
+        let Some(m) = index.find(mb, account, id).and_then(|id| mb.message(id)) else { return false };
+        let now = m.server.as_ref().map_or("", |s| s.change_key.as_str());
+        !m.draft || (!now.is_empty() && !asked.is_empty() && now != asked)
+    };
+    versions.iter().filter(|(id, asked)| old(id, asked)).map(|(id, _)| id.clone()).collect()
+}
+
+/// Marks the message `id` of `account`, found to be larger than the `most` that is taken (#3129,
+/// [`Message::not_downloaded`]): its headers and preview stay, still not fetched, and it isn't asked
+/// for again. When only its answer was too large (`measured` is false), the size its server lists has
+/// to say so as well. Not a draft in a version that isn't known (`versioned`), which the next may not
+/// be, nor a message that is whole here and asks for the bytes it came as alone (#30). Which message
+/// it was, when it is marked now.
+// lean: a version that takes larger messages has to clear the marks its limit covers.
+pub(crate) fn mark_too_large(
+    mb: &mut Mailbox,
+    index: &mut ServerIndex,
+    account: Id,
+    id: &str,
+    (measured, versioned): (bool, bool),
+    most: u64,
+) -> Option<Id> {
+    let here = index.find(mb, account, id).or_else(|| moving_out(mb, account, id))?;
+    let m = mb.message(here).filter(|m| still_to_fetch(mb, m))?;
+    let listed = m.server.as_ref().map_or(0, |s| s.size);
+    if !(measured || listed > most) || (m.draft && !versioned) || (m.original_wanted && !m.stale) {
+        return None;
+    }
+    // (A server may list less than the message weighs written out.)
+    mb.message_mut(here).ok()?.not_downloaded = listed.max(most.saturating_add(1));
+    Some(here)
+}
+
 /// Message `here`, fetched whole as `mime` from the server of `account`: its text, attachments
 /// and headers from it, with what the mailbox keeps of it (where it is, its marks, its server
 /// state) as it was. An IMAP account's too (#653, [`super::imap_fetch`]). With `alone`, one that
-/// asked for the bytes it came as alone (#30, Check again or a move) takes only those. Whether it
-/// was taken whole; `None` when there is no such message.
+/// asked for the bytes it came as alone (#30, Check again or a move) takes only those. A draft
+/// changed here whose words alone are gone takes only the words ([`check_again::wants_words`],
+/// #3255). Whether it was taken whole; `None` when there is no such message.
 pub(crate) fn take_mime(mb: &mut Mailbox, here: Id, account: Id, mime: &[u8], alone: bool) -> Option<bool> {
     // (Its pictures are marked below, once it is known whether it is a draft.)
     let mut read = crate::mime::parse_fetched_unmarked(mime);
@@ -999,9 +1127,14 @@ pub(crate) fn take_mime(mb: &mut Mailbox, here: Id, account: Id, mime: &[u8], al
             }
             // (What it shows stays, and may be less than came, #3139. A draft is the owner's own.)
             m.parts_cut |= read.parts_cut && !m.draft;
-            (m.unfetched, m.attachments_on_server) = (false, false);
+            (m.unfetched, m.not_downloaded, m.attachments_on_server) = (false, 0, false);
             return Some(false);
         }
+    }
+    if check_again::wants_words(m) {
+        m.parts_sealed = sealed;
+        check_again::take_words(m, read);
+        return Some(true);
     }
     // What a listing left out of its recipients and subject comes with it whole, but for one of
     // them the download doesn't give, which stays as the listing said (#566).
@@ -1078,9 +1211,13 @@ pub(crate) fn take_mime(mb: &mut Mailbox, here: Id, account: Id, mime: &[u8], al
     }
     // What it is now is all of it: nothing the mailbox kept on disk of its preview is its body.
     m.kept = None;
-    m.unfetched = false;
+    (m.unfetched, m.not_downloaded) = (false, 0);
     m.stale = false;
     m.attachments_on_server = false;
+    // (All of a draft is as the server has it: nothing told of an earlier version holds.)
+    if let Some(sd) = m.server_draft.as_mut() {
+        sd.earlier = false;
+    }
     // Its size is that of the MIME brought (#300), which the fetch caps and which is measured
     // here: kept for when it is back to its preview, and taken anew at every fetch, so that a
     // draft changed elsewhere and fetched again doesn't keep the size it had.
@@ -1163,18 +1300,32 @@ pub(crate) fn wants_from_source(m: &Message) -> bool {
 }
 
 /// Whether `m` is one to fetch whole, and may take what was fetched: it is still only its headers
-/// here, has no change of the owner's waiting to go up, and isn't in an Outbox. Only such a message
-/// is asked for, so that one whose answer would be dropped is never asked for again and again.
+/// here, isn't known to be too large to take, has no change of the owner's waiting to go up (but
+/// for a draft whose words alone are awaited, [`check_again::wants_words`]), and isn't in an Outbox.
+/// Only such a message is asked for, so that one whose answer would be dropped is never asked for
+/// again and again.
 pub(crate) fn still_to_fetch(mb: &Mailbox, m: &Message) -> bool {
+    !m.never_coming() && may_take(mb, m)
+}
+
+/// Whether `m` takes what was fetched of it, asked for or not: [`still_to_fetch`], but also of one
+/// marked too large since it was asked for.
+pub(crate) fn may_take(mb: &Mailbox, m: &Message) -> bool {
     // (The cheap tests first: the folder is looked up by a walk over the folders, and this is asked
     // of every message of the mailbox, most of them whole: tens of milliseconds for a large one.)
-    m.unfetched && !m.server_draft.as_ref().is_some_and(|d| d.pending) && !mb.folder(m.folder).is_some_and(|f| f.kind == FolderKind::Outbox)
+    m.unfetched && !change_waits(m) && !mb.folder(m.folder).is_some_and(|f| f.kind == FolderKind::Outbox)
 }
 
 /// [`still_to_fetch`] for a walk over many messages, `outboxes` being the mailbox's Outboxes,
 /// found once for all of them.
 fn waits_to_be_fetched(m: &Message, outboxes: &[Id]) -> bool {
-    m.unfetched && !m.server_draft.as_ref().is_some_and(|d| d.pending) && !outboxes.contains(&m.folder)
+    m.unfetched && !m.never_coming() && !change_waits(m) && !outboxes.contains(&m.folder)
+}
+
+/// Whether `m`, not fetched, has a change of the owner's waiting to go up that what is fetched would
+/// undo.
+fn change_waits(m: &Message) -> bool {
+    m.server_draft.as_ref().is_some_and(|d| d.pending) && !check_again::wants_words(m)
 }
 
 /// Back to its headers and `preview` (#143): what [`take_fetched_as`] brought in goes, and the
@@ -1296,12 +1447,20 @@ pub(crate) fn keeps_whole(mb: &Mailbox, account: Id) -> Option<u64> {
 mod delivery_receipt_tests;
 
 #[cfg(test)]
+#[path = "graph_down_reply_to_tests.rs"]
+mod reply_to_tests;
+
+#[cfg(test)]
 #[path = "graph_down_size_tests.rs"]
 mod size_tests;
 
 #[cfg(test)]
 #[path = "graph_down_flag_tests.rs"]
 mod flag_tests;
+
+#[cfg(test)]
+#[path = "graph_sent_awaited_tests.rs"]
+mod sent_awaited_tests;
 
 #[cfg(test)]
 #[path = "graph_sent_not_draft_tests.rs"]

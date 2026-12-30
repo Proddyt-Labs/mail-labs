@@ -10,6 +10,8 @@ mod account_name_tests;
 #[cfg(test)]
 mod account_order_tests;
 #[cfg(test)]
+mod account_sign_in_tests;
+#[cfg(test)]
 mod account_zone_tests;
 #[cfg(test)]
 mod after_removal_read_tests;
@@ -31,6 +33,7 @@ mod auto_replies_tests;
 pub mod calendar;
 pub mod calendar_extra;
 pub mod calendar_opened;
+pub mod calendar_reminders;
 pub mod calendar_settings;
 pub mod calendar_subscribed;
 pub mod categories_remote;
@@ -64,6 +67,8 @@ pub mod dav_account;
 #[cfg(test)]
 mod dav_account_tests;
 #[cfg(test)]
+mod dav_aside_tests;
+#[cfg(test)]
 mod dav_beside_tests;
 pub mod dav_contacts;
 #[cfg(test)]
@@ -77,6 +82,8 @@ pub mod dav_sync;
 #[cfg(test)]
 mod dav_sync_tests;
 #[cfg(test)]
+mod dav_two_way_tests;
+#[cfg(test)]
 mod default_account_tests;
 #[cfg(test)]
 mod delivery_receipt_tests;
@@ -85,6 +92,10 @@ pub mod device_limits;
 mod device_limits_relist_tests;
 #[cfg(test)]
 mod device_limits_tests;
+#[cfg(test)]
+mod draft_line_tests;
+#[cfg(test)]
+mod draft_signature_tests;
 pub mod edit;
 pub mod encrypting;
 #[cfg(test)]
@@ -105,6 +116,8 @@ pub mod folder;
 #[cfg(test)]
 mod folder_empty_tests;
 #[cfg(test)]
+mod folder_kept_tests;
+#[cfg(test)]
 mod folder_kind_tests;
 #[cfg(test)]
 mod folder_new_tests;
@@ -112,9 +125,13 @@ mod folder_new_tests;
 mod folder_order_tests;
 #[cfg(test)]
 mod folder_properties_tests;
+#[cfg(test)]
+mod folder_sync_tests;
 pub mod followup;
 #[cfg(test)]
 mod followup_tests;
+#[cfg(test)]
+mod foreign_picture_cid_tests;
 pub mod format;
 #[cfg(test)]
 mod format_tests;
@@ -177,6 +194,9 @@ pub mod keys;
 mod keys_tests;
 #[cfg(test)]
 mod leave_compose_tests;
+mod line_marks;
+#[cfg(test)]
+mod list_dates_tests;
 pub mod mail;
 #[cfg(test)]
 mod message_summary_tests;
@@ -194,6 +214,7 @@ mod offline_tests;
 mod open_conversation_tests;
 #[cfg(test)]
 mod opened_file_tests;
+pub mod organisation;
 #[cfg(test)]
 mod outgoing_own_sign_in_tests;
 #[cfg(test)]
@@ -229,6 +250,7 @@ mod refused_delete_tests;
 #[cfg(test)]
 mod relay_without_sign_in_tests;
 pub mod remote;
+pub(crate) mod repeats;
 #[cfg(test)]
 mod reply_to_first_tests;
 #[cfg(test)]
@@ -266,6 +288,8 @@ pub mod search_server;
 mod search_suggest_tests;
 pub mod send_later;
 pub mod send_receive;
+#[cfg(test)]
+mod send_recover_tests;
 pub mod senders;
 #[cfg(test)]
 mod senders_tests;
@@ -289,6 +313,8 @@ pub mod tasks_remote;
 #[cfg(test)]
 mod tasks_remote_tests;
 #[cfg(test)]
+mod tasks_repeat_tests;
+#[cfg(test)]
 mod tasks_tests;
 mod thread_ids;
 pub mod todo;
@@ -307,12 +333,15 @@ mod unsubscribe_tests;
 mod upcoming_reminders_tests;
 pub mod view;
 #[cfg(test)]
+mod view_holder_jobs_tests;
+#[cfg(test)]
 mod wipe_tests;
 pub mod writing_tools;
 #[cfg(test)]
 mod writing_tools_tests;
 #[cfg(test)]
 mod written_quote_tests;
+mod zimbra_down;
 pub mod zimbra_mail;
 #[cfg(test)]
 mod zone_tests;
@@ -346,6 +375,7 @@ pub fn registry() -> Registry {
     v.extend(calendar::specs());
     v.extend(calendar_extra::specs());
     v.extend(calendar_opened::specs());
+    v.extend(calendar_reminders::specs());
     v.extend(calendar_subscribed::specs());
     v.extend(calendar_settings::specs());
     v.extend(zones::specs());
@@ -374,6 +404,7 @@ pub fn registry() -> Registry {
     v.extend(signing::specs());
     v.extend(encrypting::specs());
     v.extend(senders::specs());
+    v.extend(organisation::specs());
     v.extend(graph_mail::specs());
     v.extend(imap_fetch::specs());
     v.extend(jmap_mail::specs());
@@ -521,14 +552,17 @@ fn rules_held(s: &Session, m: &Message) -> bool {
 /// pictures count. An error when some of it can't be read (why, for the log): the rules wait then.
 /// Not for a calendar part that is gone for good: it stays out, and the rules that read it can't
 /// tell ([`mailcraft_model::Condition::unread_in`]), while the others act. Answers what
-/// `rules::let_go_of_header` takes, once they have run.
-fn bring_in_for_rules(s: &mut Session, id: Id, words: bool) -> Result<Option<rules::Brought>, String> {
+/// `rules::let_go_of_header` takes, once they have run. Which pictures count is told by laying the
+/// HTML out: `laid_out` gets what that took of the rules' work, to be charged.
+fn bring_in_for_rules(s: &mut Session, id: Id, words: bool, laid_out: &mut u64) -> Result<Option<rules::Brought>, String> {
     // (A body comes in without hidden text that can't be read, as if it had none.)
     if words {
         s.content(id, crate::session::Part::Hidden).map_err(|e| e.to_string())?;
     }
     s.load_where(id, |_| false).map_err(|e| e.to_string())?;
-    let Some(parts) = s.mailbox.message(id).map(|m| s.mailbox.rule_parts_shown(m)) else { return Ok(None) };
+    let mut budget = mailcraft_model::shown::ShownBudget::of(u64::MAX);
+    let Some(parts) = s.mailbox.message(id).map(|m| s.mailbox.rule_parts_shown(m, &mut budget)) else { return Ok(None) };
+    *laid_out = u64::MAX - budget.work;
     if parts.files > mailcraft_model::MAX_RULE_FILES {
         return Err("its files are too large".into());
     }
@@ -572,7 +606,8 @@ fn rules_due(s: &mut Session) -> Vec<Id> {
         else {
             continue;
         };
-        let brought = bring_in_for_rules(s, id, parts.words);
+        let mut laid_out = 0;
+        let brought = bring_in_for_rules(s, id, parts.words, &mut laid_out);
         let loaded = brought.is_ok();
         match brought {
             Ok(header) => {
@@ -595,8 +630,9 @@ fn rules_due(s: &mut Session) -> Vec<Id> {
         // with pictures the body turned out not to show: never less than was read. Charge it after the
         // rules have run so the first message still has its turn whatever its body costs.
         if let Some(work) = &mut s.mailbox.rule_work {
-            work.left = work.left.saturating_sub(parts.bytes);
-            work.fresh &= parts.bytes == 0;
+            let bytes = parts.bytes.saturating_add(laid_out);
+            work.left = work.left.saturating_sub(bytes);
+            work.fresh &= bytes == 0;
         }
         if !loaded {
             continue;
@@ -645,9 +681,8 @@ pub(crate) fn select_after_removal(s: &mut Session, before: &[Row], removed: &[I
     }
 }
 
-/// [`select_after_removal`], what it selects left as it is, not marked read: for Reply and
-/// Delete, whose reply is usually written in the reading pane. Whether the selection changed (a
-/// message of it was removed).
+/// [`select_after_removal`], what it selects left as it is, not marked read. Whether the
+/// selection changed (a message of it was removed).
 pub(crate) fn select_after_removal_unopened(s: &mut Session, before: &[Row], removed: &[Id]) -> bool {
     let gone: HashSet<Id> = removed.iter().copied().collect();
     if !s.sel.messages.iter().any(|id| gone.contains(id)) {

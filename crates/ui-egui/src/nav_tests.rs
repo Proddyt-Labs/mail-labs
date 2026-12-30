@@ -314,6 +314,85 @@ fn rows_go_down_the_pane_in_order() {
     assert!(row.min.y >= favorites.max.y - 0.5 && row.max.y <= heading.min.y + 0.5);
 }
 
+/// With the pin on the Favorites heading on, the Favorites stay at the top of the pane while the
+/// folders under them scroll; off (as it starts), they scroll with them.
+#[test]
+fn the_favorites_stay_put_when_pinned_and_scroll_when_not() {
+    for pinned in [true, false] {
+        let mut harness = window();
+        harness.state_mut().ui.pin_favorites = pinned;
+        // A pane too short for its folders.
+        harness.set_size(egui::vec2(1280.0, 400.0));
+        harness.run_steps(3);
+        let account = harness.state().session.mailbox.accounts.first().unwrap().id;
+        let favorites = harness.state().hit.rect("folderHeading", FAVORITES).unwrap();
+        let heading = harness.state().hit.rect("folderHeading", account).unwrap();
+        harness.event(egui::Event::PointerMoved(heading.center()));
+        harness.step();
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -3.0 * ROW_H),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        harness.run_steps(3);
+        let scrolled = harness.state().hit.rect("folderHeading", account).unwrap();
+        assert!(scrolled.min.y < heading.min.y - ROW_H, "the folders scrolled: {heading:?} -> {scrolled:?}");
+        let now = harness.state().hit.rect("folderHeading", FAVORITES).unwrap();
+        assert_eq!(now == favorites, pinned, "pinned {pinned}: {favorites:?} -> {now:?}");
+    }
+}
+
+/// A drag near the bottom edge of the pinned Favorites scrolls them, as it does the folders under (#2359).
+#[test]
+fn a_drag_near_the_edge_of_the_pinned_favorites_scrolls_them() {
+    let mut harness = window();
+    {
+        let mb = &mut harness.state_mut().session.mailbox;
+        let ids: Vec<Id> = mb.folders.iter().map(|f| f.id).collect();
+        for id in ids {
+            mb.folder_mut(id).unwrap().favorite = true;
+        }
+    }
+    harness.state_mut().ui.pin_favorites = true;
+    // A pane too short for its Favorites: they take 40% of it at most, and scroll.
+    harness.set_size(egui::vec2(1280.0, 400.0));
+    harness.run_steps(3);
+    let account = harness.state().session.mailbox.accounts.first().unwrap().id;
+    let favorites = harness.state().hit.rect("folderHeading", FAVORITES).unwrap();
+    let below = harness.state().hit.rect("folderHeading", account).unwrap();
+    // The pointer is down at the bottom edge of the pinned part (above the 7 px rule under it), a folder dragged there.
+    let at = pos2(favorites.center().x, below.min.y - 7.0 - 4.0);
+    harness.event(egui::Event::PointerMoved(at));
+    harness.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    let ctx = harness.ctx.clone();
+    for _ in 0..4 {
+        egui::DragAndDrop::set_payload(&ctx, FolderDrag { id: 1, favorite: true });
+        harness.step();
+    }
+    let now = harness.state().hit.rect("folderHeading", FAVORITES).unwrap();
+    assert!(now.min.y < favorites.min.y - 1.0, "the pinned Favorites scrolled: {favorites:?} -> {now:?}");
+}
+
+/// The pin is off until it is clicked, which does not fold the Favorites; a second click turns it off,
+/// and the choice is saved with the settings.
+#[test]
+fn the_pin_on_the_favorites_heading_toggles_and_is_remembered() {
+    let mut harness = window();
+    assert!(!harness.state().ui.pin_favorites);
+    let pin = harness.state().hit.rect("favoritesPin", 0).unwrap();
+    click(&mut harness, pin.center());
+    assert!(harness.state().ui.pin_favorites);
+    assert!(!harness.state().ui.collapsed_folders.contains(&FAVORITES), "the pin is not the heading");
+    let saved = serde_json::to_string(&harness.state().prefs()).unwrap();
+    let restored: crate::UiState = serde_json::from_str(&saved).unwrap();
+    assert!(restored.pin_favorites);
+    let pin = harness.state().hit.rect("favoritesPin", 0).unwrap();
+    click(&mut harness, pin.center());
+    assert!(!harness.state().ui.pin_favorites);
+}
+
 /// A click on the Favorites heading or on an account's folds what is under it away, another
 /// brings it back, and the choice is saved with the settings.
 #[test]
@@ -1061,4 +1140,34 @@ fn an_imap_servers_subfolder_isnt_dragged_to_another_level() {
     assert!(harness.state().hit.rect("folderHeadingDrop", account).is_none());
     let_go(&mut harness, heading);
     assert_eq!(harness.state().session.mailbox.folder(sub).unwrap().parent, Some(alpha));
+}
+
+/// A total is its brackets and digits alone, with no pill under them.
+#[test]
+fn a_total_has_no_pill() {
+    let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
+    app.autosave = false;
+    let mut h =
+        egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut MailApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let shapes = &h.output().shapes;
+    let totals: Vec<egui::Rect> = shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with('[') => Some(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+            _ => None,
+        })
+        .collect();
+    assert!(!totals.is_empty(), "the sample has a Drafts or Junk Email total");
+    let pill = |of: egui::Rect| {
+        shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.height() == 18.0 && r.rect.contains(of.center())))
+    };
+    assert!(totals.iter().all(|t| !pill(*t)), "{totals:?}");
 }

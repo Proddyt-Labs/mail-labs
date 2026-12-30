@@ -172,15 +172,8 @@ internal class CoreReadSource(
         (core.network() as? NetworkKind.Online)?.dataSaving == true
     }
 
-    private fun linksOf(blocks: List<BlockView>): Map<String, LinkInfo> {
-        val found = LinkedHashMap<String, LinkInfo>()
-        fun add(url: String?) {
-            if (url == null || found.size >= MAX_LINKS || url in found) return
-            val target = uniffi.mailcraft_mobile.linkTarget(url) ?: return
-            found[url] = LinkInfo(target.kind.goes(), target.shown)
-        }
-        walkLinks(blocks, ::add)
-        return found
+    private fun linksOf(blocks: List<BlockView>): Map<String, LinkInfo> = linkIndex(blocks) { url ->
+        uniffi.mailcraft_mobile.linkTarget(url)?.let { LinkInfo(it.kind.goes(), it.shown) }
     }
 
     private companion object {
@@ -201,10 +194,30 @@ internal fun uniffi.mailcraft_mobile.SenderFacts?.toFacts() =
     this?.let { MessageFacts(it.address, it.junk, it.vouched, it.known) }
         ?: MessageFacts("", junk = true, vouched = false, known = false)
 
-/** Calls [found] with every link in [blocks], the spans' and the pictures', inside tables too. */
-internal fun walkLinks(blocks: List<BlockView>, found: (String?) -> Unit) {
+/**
+ * Where each link in [blocks] goes, as [target] says (null: it is not followed), for at most
+ * [MAX_LINKS] of them: the sender's first, then those the core made of addresses in the text, so
+ * that these never take the place of one of the sender's.
+ */
+internal fun linkIndex(blocks: List<BlockView>, target: (String) -> LinkInfo?): Map<String, LinkInfo> {
+    val index = LinkedHashMap<String, LinkInfo>()
+    fun add(url: String?) {
+        if (url == null || index.size >= MAX_LINKS || url in index) return
+        index[url] = target(url) ?: return
+    }
+    for (made in listOf(false, true)) {
+        walkLinks(blocks) { url, found -> if (found == made) add(url) }
+    }
+    return index
+}
+
+/**
+ * Calls [each] with every link in [blocks], the spans' and the pictures', inside tables too, and
+ * whether the core made it of an address in the text.
+ */
+internal fun walkLinks(blocks: List<BlockView>, each: (String?, Boolean) -> Unit) {
     for (block in allBlocks(blocks)) {
-        block.spans.forEach { found(it.link) }
-        (block.kind as? BlockKindView.Image)?.let { found(it.link) }
+        block.spans.forEach { each(it.link, it.found) }
+        (block.kind as? BlockKindView.Image)?.let { each(it.link, false) }
     }
 }

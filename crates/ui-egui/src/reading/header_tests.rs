@@ -288,6 +288,28 @@ fn an_open_line_scrolls_and_leaves_the_body_in_sight_in_a_short_window() {
 }
 
 #[test]
+fn a_message_whose_body_is_not_here_is_not_said_to_have_no_text() {
+    use egui_kittest::kittest::Queryable as _;
+    let empty = web_message(0, "sender@example.org", "Empty", &[]);
+    let server = Some(mailcraft_model::sync::ServerMessage { id: "M0".into(), folder: "F1".into(), ..Default::default() });
+    let waiting = mailcraft_model::Message { unfetched: true, server, subject: "Waiting".into(), ..empty.clone() };
+    let too_large = mailcraft_model::Message { not_downloaded: 5_000_000, subject: "Too large".into(), ..waiting.clone() };
+    for (m, said) in [(waiting, "Only the beginning of this message is here"), (too_large, "This message is too large to download")] {
+        let (app, ids) = app_with(vec![m]);
+        let mut h = window(app, (1280.0, 800.0));
+        select(&mut h, ids[0]);
+        h.run_steps(3);
+        assert!(h.query_by_label_contains(said).is_some(), "{said}");
+        assert!(h.query_by_label_contains("This message has no text").is_none(), "{said}");
+    }
+    let (app, ids) = app_with(vec![empty]);
+    let mut h = window(app, (1280.0, 800.0));
+    select(&mut h, ids[0]);
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("This message has no text").is_some(), "one that is here and empty still is");
+}
+
+#[test]
 fn open_lines_together_leave_the_body_in_sight_in_a_short_window() {
     use egui_kittest::kittest::Queryable as _;
     let mut m = message(60);

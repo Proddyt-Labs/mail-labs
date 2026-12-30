@@ -42,6 +42,7 @@ mod links;
 mod list;
 mod mail_accounts;
 mod message;
+mod notices;
 mod people_tasks;
 mod pictures;
 mod platform;
@@ -73,6 +74,8 @@ mod fetch_review_tests;
 #[cfg(test)]
 mod fetch_tests;
 #[cfg(test)]
+mod found_links_tests;
+#[cfg(test)]
 mod host_failure_tests;
 #[cfg(test)]
 mod inline_pictures_tests;
@@ -92,6 +95,8 @@ mod list_tests;
 mod long_text_tests;
 #[cfg(test)]
 mod mail_accounts_tests;
+#[cfg(test)]
+mod notices_tests;
 #[cfg(test)]
 mod people_tasks_tests;
 #[cfg(test)]
@@ -136,7 +141,9 @@ pub use error::{CoreError, HostError};
 pub use events::{Event, EventSink, StorageNotice};
 pub use fetch::{FetchFailure, OpenState, ServerSearchAnswer};
 pub use limits::{DeviceStorage, DownloadSettings, KeepWindow};
-pub use platform::{NetworkKind, NotificationRecord, NotificationTopic, NotifiedMessage, Platform, RedirectKind, SecretStore, TroubleKind};
+pub use platform::{
+    NetworkKind, NoticeGroup, NotificationRecord, NotificationTopic, NotifiedMessage, Platform, RedirectKind, SecretStore, TroubleKind,
+};
 pub use records::*;
 pub use reminders::{MAX_SCHEDULED, MAX_SKIPPED, ReminderKind, ReminderSchedule, ScheduledReminder};
 pub use settings::{AccountSignature, DeviceSettings, KeepOfflineChange, OfflineFreed, ThinResult};

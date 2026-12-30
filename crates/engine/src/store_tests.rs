@@ -617,7 +617,7 @@ fn a_missing_content_folder_never_stops_the_mailbox_from_opening() {
 
 /// Make `link` point at `target`, if this system and this user can. A junction stands in for a
 /// directory link on Windows, where links proper need a privilege.
-fn link(target: &Path, link: &Path) -> bool {
+pub(super) fn link(target: &Path, link: &Path) -> bool {
     #[cfg(unix)]
     return std::os::unix::fs::symlink(target, link).is_ok();
     #[cfg(windows)]
@@ -2201,6 +2201,9 @@ mod original;
 
 #[path = "store_lost_content_tests.rs"]
 mod lost_content;
+
+#[path = "store_unreadable_tests.rs"]
+mod unreadable;
 
 #[path = "store_send_state_tests.rs"]
 mod send_state;

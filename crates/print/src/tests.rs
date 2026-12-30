@@ -668,3 +668,81 @@ fn pictures_are_capped_by_the_bytes_they_take_too() {
     // 64 MB a document, about 0.5 MB each.
     assert!(kept > 0 && kept < 200, "{kept}");
 }
+
+/// Superscript prints above its line and subscript below it, each line as tall as it was, and what
+/// is under and behind the text goes on through it.
+#[test]
+fn superscript_prints_raised_and_subscript_lowered() {
+    let mut faces = font::FaceSet::new(&fonts()).unwrap();
+    let mut pictures = picture::Pictures::default();
+    let html = "<p>Xe 5<sup>th</sup> H<sub>2</sub>O</p><p>after</p><p><u style='background:#ff0'>Ya<sup>up</sup></u></p>";
+    let mut ops = |html: &str| -> Vec<layout::Op> {
+        layout::pages(&[doc(html)], &mut faces, &mut pictures, &Options::default()).into_iter().flat_map(|p| p.ops).collect()
+    };
+    let at = |ops: &[layout::Op], want: &str| {
+        ops.iter()
+            .find_map(|op| match op {
+                layout::Op::Text { y, size, text, .. } if text.trim() == want => Some((*y, *size)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {want}"))
+    };
+    let raised = ops(html);
+    let ((line, size), (up, small)) = (at(&raised, "Xe 5"), at(&raised, "th"));
+    assert!(((line - up) / size - 0.33).abs() < 0.01 && small < size, "{line} {up} {size} {small}");
+    assert!(((at(&raised, "2").0 - line) / size - 0.2).abs() < 0.01);
+    let flat = ops(&html.replace("sup>", "b>").replace("sub>", "b>"));
+    assert_eq!(at(&raised, "after").0, at(&flat, "after").0, "no line is taller");
+    // (The first line is the rule under the fields.)
+    let lines: Vec<f32> = raised.iter().filter_map(|op| if let layout::Op::Line { y1, .. } = op { Some(*y1) } else { None }).skip(1).collect();
+    assert!(lines.len() == 2 && lines[0] == lines[1], "an underline for each part, at one height: {lines:?}");
+    let fills: Vec<(f32, f32)> = raised.iter().filter_map(|op| if let layout::Op::Rect { y, h, .. } = op { Some((*y, *h)) } else { None }).collect();
+    assert!(fills.len() >= 2 && fills[fills.len() - 1] == fills[fills.len() - 2], "one highlight: {fills:?}");
+}
+
+/// However far a message raises or lowers it, and however tight its lines, text keeps out of the
+/// lines above and below.
+#[test]
+fn raised_text_stays_in_its_line() {
+    let mut faces = font::FaceSet::new(&fonts()).unwrap();
+    let mut pictures = picture::Pictures::default();
+    for (up, down) in [("9999px", "-9999px"), ("super", "sub")] {
+        let html = format!(
+            "<p style='line-height:1'>above<br>Xe<span style='vertical-align:{up}'>up</span><br>He<span style='vertical-align:{down}'>low</span><br>below</p>"
+        );
+        let pages = layout::pages(&[doc(&html)], &mut faces, &mut pictures, &Options::default());
+        let at = |want: &str| {
+            let found = pages[0].ops.iter().find_map(|op| match op {
+                layout::Op::Text { y, size, text, .. } if text.trim() == want => Some((*y, *size)),
+                _ => None,
+            });
+            found.unwrap_or_else(|| panic!("no {want}"))
+        };
+        let ((above, size), (below, _)) = (at("above"), at("below"));
+        assert!(at("up").0 < at("Xe").0 && at("low").0 > at("He").0, "{up}");
+        // (Below the letters of the line above, and above the capitals of the one below.)
+        assert!(at("up").0 - 0.7 * size >= above + 0.2 * size, "{up}: {} under {above}", at("up").0);
+        assert!(at("low").0 <= below - 0.9 * size, "{down}: {} over {below}", at("low").0);
+    }
+}
+
+/// The marker of an item that starts with a superscript stands on the line.
+#[test]
+fn a_list_marker_is_not_raised_with_the_text_after_it() {
+    let mut faces = font::FaceSet::new(&fonts()).unwrap();
+    let mut pictures = picture::Pictures::default();
+    let pages = layout::pages(&[doc("<ol><li><sup>1</sup>note</li></ol>")], &mut faces, &mut pictures, &Options::default());
+    let at = |want: &str| {
+        pages[0].ops.iter().find_map(|op| if let layout::Op::Text { y, text, .. } = op { (text.trim() == want).then_some(*y) } else { None }).unwrap()
+    };
+    assert!(at("1") < at("note"));
+    assert_eq!(at("1."), at("note"));
+}
+
+/// The text of a page has a superscript in its line, where it is read.
+#[test]
+fn a_page_reads_a_superscript_in_its_line() {
+    let text =
+        page_text(&[doc("<p>Tuesday the 5<sup>th</sup> of May, H<sub>2</sub>O</p><p><sup>1</sup>note</p>")], &fonts(), &Options::default()).unwrap();
+    assert!(text[0].contains("Tuesday the 5th of May, H2O\n1note"), "{}", text[0]);
+}

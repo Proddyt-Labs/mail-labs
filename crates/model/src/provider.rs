@@ -145,15 +145,30 @@ const HOSTING_PLATFORMS: &[&str] = &[
     "myshopify.com",
 ];
 
+/// The states and territories of the United States, each a suffix under `.us` (`ca.us`).
+const US_STATES: &[&str] = &[
+    "ak", "al", "ar", "as", "az", "ca", "co", "ct", "dc", "de", "fl", "ga", "gu", "hi", "ia", "id", "il", "in", "ks", "ky", "la", "ma", "md", "me",
+    "mi", "mn", "mo", "ms", "mt", "nc", "nd", "ne", "nh", "nj", "nm", "nv", "ny", "oh", "ok", "or", "pa", "pr", "ri", "sc", "sd", "tn", "tx", "ut",
+    "va", "vi", "vt", "wa", "wi", "wv", "wy",
+];
+
+/// The levels under a state of the United States that are suffixes of their own: its schools'
+/// (`k12.ca.us`), community colleges' and libraries'.
+const US_STATE_LEVELS: &[&str] = &["k12", "cc", "lib"];
+
 /// Whether `domain` (in lower case) is a suffix anybody may have a name of their own under: a
-/// country's second level (`co.uk`) or a hosting platform (`github.io`). A name under it is
-/// somebody's; the suffix is nobody's.
+/// country's second level (`co.uk`), a state of the United States or a level under it
+/// (`ca.us`, `k12.ca.us`), or a hosting platform (`github.io`). A name under it is somebody's;
+/// the suffix is nobody's.
 // shortcut: the common ones, not the Public Suffix List; take that list if sites or servers come out wrong.
 pub fn is_public_suffix(domain: &str) -> bool {
+    let us_state = |name: &str| name.split_once('.').is_some_and(|(state, top)| top == "us" && US_STATES.contains(&state));
     HOSTING_PLATFORMS.contains(&domain)
         || domain
             .split_once('.')
             .is_some_and(|(second, top)| top.len() == 2 && top.bytes().all(|b| b.is_ascii_lowercase()) && COUNTRY_SECOND_LEVELS.contains(&second))
+        || us_state(domain)
+        || domain.split_once('.').is_some_and(|(level, state)| US_STATE_LEVELS.contains(&level) && us_state(state))
 }
 
 /// Whether `domain` (in lower case) is a hosting platform's or a name its customers have under

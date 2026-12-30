@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -91,6 +92,9 @@ internal class MailListContext(
     val avatars: Map<ULong, ByteArray>? = null,
 )
 
+/** The Shell's snackbar host, where it has one: the list's notices are shown there, above the floating buttons. */
+internal val LocalShellSnackbar = staticCompositionLocalOf<SnackbarHostState?> { null }
+
 /**
  * The Mail tab's list: the filter chips (search and funnel are in the top bar), the Inbox split's tabs, how fresh the
  * list is, and the rows. A row swipes (the two actions the owner chose) and a long press opens all
@@ -102,10 +106,13 @@ internal fun MailListScreen(
     ui: MailListUi,
     actions: MailListActions,
     modifier: Modifier = Modifier,
+    /** The shell's host, which the system places above the floating buttons; null: the list draws its own. */
+    shellSnackbar: SnackbarHostState? = LocalShellSnackbar.current,
 ) {
     val texts = context.texts
     val query = ui.query
-    val snackbar = remember { SnackbarHostState() }
+    val own = remember { SnackbarHostState() }
+    val snackbar = shellSnackbar ?: own
     NoticeEffect(texts, ui.notice, snackbar, actions)
     ui.question?.let { asked -> DeleteForGood(texts, asked) { yes -> actions.onAnswer(asked, yes) } }
     Box(modifier = modifier.fillMaxSize()) {
@@ -132,7 +139,7 @@ internal fun MailListScreen(
             }
             ListBody(context, ui, actions)
         }
-        SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter))
+        if (shellSnackbar == null) SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter))
     }
 }
 

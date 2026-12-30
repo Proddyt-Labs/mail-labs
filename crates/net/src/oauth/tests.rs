@@ -1765,11 +1765,11 @@ fn the_name_of_a_sign_in_is_kept_as_names_are() {
 
 /// What an administrator is asked to approve: everything the program asks an owner for, and what
 /// later shared-mailbox slices will ask for.
-const ADMIN_SCOPES: &str = "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Contacts.Read https://graph.microsoft.com/MailboxSettings.Read https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/MailboxConfigItem.Read https://graph.microsoft.com/Mail.ReadBasic https://graph.microsoft.com/Mail.ReadWrite.Shared https://graph.microsoft.com/Mail.Send.Shared https://graph.microsoft.com/Calendars.ReadWrite.Shared https://graph.microsoft.com/Tasks.ReadWrite https://graph.microsoft.com/MailboxSettings.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite.Shared https://graph.microsoft.com/Group.Read.All https://graph.microsoft.com/User.RevokeSessions.All offline_access openid profile email";
+const ADMIN_SCOPES: &str = "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Contacts.Read https://graph.microsoft.com/MailboxSettings.Read https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/MailboxConfigItem.Read https://graph.microsoft.com/Mail.ReadBasic https://graph.microsoft.com/Mail.ReadWrite.Shared https://graph.microsoft.com/Mail.Send.Shared https://graph.microsoft.com/Calendars.ReadWrite.Shared https://graph.microsoft.com/Tasks.ReadWrite https://graph.microsoft.com/MailboxSettings.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite.Shared https://graph.microsoft.com/Group.Read.All https://graph.microsoft.com/Group.ReadWrite.All https://graph.microsoft.com/User.Read https://graph.microsoft.com/User.RevokeSessions.All offline_access openid profile email";
 /// The same, service by service.
 const ADMIN_SCOPES_MAIL: &str =
     "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access openid profile email";
-const ADMIN_SCOPES_GRAPH: &str = "https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Contacts.Read https://graph.microsoft.com/MailboxSettings.Read https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/MailboxConfigItem.Read https://graph.microsoft.com/Mail.ReadBasic https://graph.microsoft.com/Mail.ReadWrite.Shared https://graph.microsoft.com/Mail.Send.Shared https://graph.microsoft.com/Calendars.ReadWrite.Shared https://graph.microsoft.com/Tasks.ReadWrite https://graph.microsoft.com/MailboxSettings.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite.Shared https://graph.microsoft.com/Group.Read.All https://graph.microsoft.com/User.RevokeSessions.All offline_access openid profile email";
+const ADMIN_SCOPES_GRAPH: &str = "https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Contacts.Read https://graph.microsoft.com/MailboxSettings.Read https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/MailboxConfigItem.Read https://graph.microsoft.com/Mail.ReadBasic https://graph.microsoft.com/Mail.ReadWrite.Shared https://graph.microsoft.com/Mail.Send.Shared https://graph.microsoft.com/Calendars.ReadWrite.Shared https://graph.microsoft.com/Tasks.ReadWrite https://graph.microsoft.com/MailboxSettings.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite.Shared https://graph.microsoft.com/Group.Read.All https://graph.microsoft.com/Group.ReadWrite.All https://graph.microsoft.com/User.Read https://graph.microsoft.com/User.RevokeSessions.All offline_access openid profile email";
 /// A directory's id and an application's, both invented.
 const DIRECTORY: &str = "3a1c5e7b-9d2f-4a6c-8e0b-1d3f5a7c9e2b";
 const APPLICATION: &str = "0f6c8d2a-1b3e-4c5d-9e7f-a1b2c3d4e5f6";
@@ -2262,23 +2262,38 @@ fn group_calendars_are_asked_for_with_reading_groups_and_nothing_of_other_people
     let granted = r#"{"token_type":"Bearer","expires_in":3600,"access_token":"groups-access","refresh_token":"re-fresh-3"}"#;
     let unasked = r#"{"error":"invalid_grant","error_description":"AADSTS65001: The user or administrator has not consented to use the application with ID 'client-1' named 'MailCraft'.","error_codes":[65001],"suberror":"consent_required"}"#;
     let server = FakeHttp::answering(ok(granted));
-    let got = refresh_graph_group_calendars_at(&endpoints_of(&server), &oauth(), "re-fresh").unwrap();
+    let got = refresh_graph_group_calendars_at(&endpoints_of(&server), &oauth(), "re-fresh", false).unwrap();
     assert_eq!((got.tokens.access.as_str(), got.tokens.refresh.as_str(), server.asked()), ("groups-access", "re-fresh-3", 1));
     // Reading groups, and who signs in: nothing else, and never writing them.
     assert_eq!(form_of(&server, 0)["scope"], "https://graph.microsoft.com/Group.Read.All offline_access openid profile email");
     // A token that the server says covers less than reading groups is no token for them.
     let narrower = r#"{"token_type":"Bearer","expires_in":3600,"access_token":"plain","refresh_token":"re-fresh-4","scope":"https://graph.microsoft.com/Calendars.ReadWrite"}"#;
     let server = FakeHttp::answering(ok(narrower));
-    assert!(refresh_graph_group_calendars_at(&endpoints_of(&server), &oauth(), "re-fresh").unwrap_err().is_consent_needed());
+    assert!(refresh_graph_group_calendars_at(&endpoints_of(&server), &oauth(), "re-fresh", false).unwrap_err().is_consent_needed());
     // Not consented to by the organisation: nothing is read without it.
     let server = FakeHttp::answering(response("400 Bad Request", unasked));
-    assert!(refresh_graph_group_calendars_at(&endpoints_of(&server), &oauth(), "re-fresh").unwrap_err().is_consent_needed());
+    assert!(refresh_graph_group_calendars_at(&endpoints_of(&server), &oauth(), "re-fresh", false).unwrap_err().is_consent_needed());
     assert_eq!(server.asked(), 1);
-    // No sign-in's page, nor any other job's token, asks for it.
+    // Changing them (#2353): `Group.ReadWrite.All` alone in its place, and a token the
+    // server says only reads them is no token for changing them.
+    let server = FakeHttp::answering(ok(granted));
+    refresh_graph_group_calendars_at(&endpoints_of(&server), &oauth(), "re-fresh", true).unwrap();
+    assert_eq!(
+        form_of(&server, 0)["scope"],
+        "https://graph.microsoft.com/Group.ReadWrite.All https://graph.microsoft.com/User.Read offline_access openid profile email"
+    );
+    let reads = r#"{"token_type":"Bearer","expires_in":3600,"access_token":"plain","refresh_token":"re-fresh-5","scope":"https://graph.microsoft.com/Group.Read.All"}"#;
+    let server = FakeHttp::answering(ok(reads));
+    assert!(refresh_graph_group_calendars_at(&endpoints_of(&server), &oauth(), "re-fresh", true).unwrap_err().is_consent_needed());
+    // Nor is one that changes groups but can't ask whom the owner's groups are (`User.Read`).
+    let blind = r#"{"token_type":"Bearer","expires_in":3600,"access_token":"plain","refresh_token":"re-fresh-6","scope":"https://graph.microsoft.com/Group.ReadWrite.All"}"#;
+    let server = FakeHttp::answering(ok(blind));
+    assert!(refresh_graph_group_calendars_at(&endpoints_of(&server), &oauth(), "re-fresh", true).unwrap_err().is_consent_needed());
+    // No sign-in's page, nor any other job's token, asks for either.
     for resource in [Resource::Mail, Resource::Graph, Resource::GraphMail] {
         let page = Endpoints::for_resource(&oauth(), resource);
         let all = format!("{} {} {} {}", page.scope, page.consent, page.fewer, page.lesser);
-        assert!(!all.contains("Group."), "{all}");
+        assert!(!all.contains("Group.") && !all.contains("User.Read"), "{all}");
     }
     assert!(!opened_calendars_scope().contains("Group.") && !shared_calendar_scope().contains("Group."));
 }

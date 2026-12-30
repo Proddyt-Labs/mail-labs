@@ -90,6 +90,7 @@ fn sign_in_request(cancel: &Arc<AtomicBool>) -> SignInRequest {
         oauth: settings(),
         email: "avery@lumen.example".into(),
         refresh: String::new(),
+        refresh_refused: Default::default(),
         client_secret: String::new(),
         cancel: cancel.clone(),
         quiet: false,

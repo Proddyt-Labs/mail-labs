@@ -181,6 +181,18 @@ fn a_sign_in_the_server_refuses_holds_what_waits_with_why() {
     assert!(server.state().sent.is_empty());
 }
 
+/// A server that offers no way to take a token was never shown it, and holds what waits all the
+/// same: the next run would meet the same server (#1556).
+#[test]
+fn a_server_that_takes_no_token_holds_what_waits_and_never_sees_it() {
+    let server = StandIn::start().unwrap();
+    let smtp = Fake::smtp(SmtpWorld { no_xoauth2: true, ..world() });
+    let all = run(&server, Some(&route(&smtp)), vec![up(message(5), "")]);
+    assert!(matches!(only(&all).outcome, SendOutcome::Held { lost: false, .. }), "{:?}", all.sent);
+    assert!(smtp.world().delivered.is_empty() && smtp.world().sign_ins == 0);
+    assert!(server.state().sent.is_empty(), "nothing sent through Graph");
+}
+
 /// Microsoft turns SMTP off for many newer accounts: said in plain words on the message, and the
 /// server's own stay in the run's error. Never through Graph instead.
 #[test]
@@ -412,4 +424,22 @@ fn a_message_with_nobody_left_to_send_to_does_not_take_the_message_id_of_the_one
     let filed: Vec<_> = all.sent.iter().map(|d| (d.message, d.outcome.clone(), d.filed_as.as_str())).collect();
     assert_eq!(filed, [(5, SendOutcome::Sent, "first@outlook.example"), (6, SendOutcome::Sent, "")], "{:?}", all.errors);
     assert_eq!(smtp.world().delivered.len(), 1, "nothing was sent for the second");
+}
+
+/// A message the server hangs up on every time waits, says so, and doesn't hold up the rest; a
+/// server that hangs up on them all is asked once more and no further.
+#[test]
+fn a_message_the_server_hangs_up_on_does_not_hold_up_the_rest() {
+    let server = StandIn::start().unwrap();
+    let smtp = Fake::smtp(SmtpWorld { hang_up_on_recipient: "eve@example.net".into(), ..world() });
+    let mut eve = message(1);
+    eve.to = vec![Address::new("Eve", "eve@example.net")];
+    let all = run(&server, Some(&route(&smtp)), vec![up(eve, ""), up(message(2), ""), up(message(3), "")]);
+    assert_eq!(all.sent.iter().map(|d| (d.message, &d.outcome)).collect::<Vec<_>>(), [(2, &SendOutcome::Sent), (3, &SendOutcome::Sent)]);
+    assert_eq!(all.errors.len(), 1, "{:?}", all.errors);
+    assert_eq!(smtp.world().connections, 2);
+    let smtp = Fake::smtp(SmtpWorld { hang_up_on_mail: true, ..world() });
+    let all = run(&server, Some(&route(&smtp)), vec![up(message(1), ""), up(message(2), ""), up(message(3), "")]);
+    assert!(all.sent.is_empty(), "{:?}", all.sent);
+    assert_eq!(smtp.world().connections, 2);
 }

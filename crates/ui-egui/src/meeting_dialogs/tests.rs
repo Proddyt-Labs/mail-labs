@@ -334,7 +334,7 @@ fn a_change_a_calendar_server_cannot_take_is_refused_before_anything_is_asked() 
         app.session.mailbox.event(planning).unwrap();
         (app.session.sel.event, app.session.sel.event_day) = (Some(planning), Some(day));
         let said = app.run(id, params.clone());
-        if app.dialog.take().is_some() || !said.as_ref().is_err_and(|why| why.contains("can't send changes to it yet")) {
+        if app.dialog.take().is_some() || !said.as_ref().is_err_and(|why| why.contains("can only be read")) {
             wrong.push(format!("{id} {params}: {said:?}"));
         }
     }
@@ -353,7 +353,8 @@ fn deleting_a_calendar_servers_series_asks_which_while_changes_go_up() {
     let planning = id_of(&harness, "Planning");
     on_a_calendar_server(&mut harness, planning);
     let app = harness.state_mut();
-    app.session.switch_dav(Some("1"));
+    app.session.switch_dav(None);
+    app.session.mailbox.accounts.iter_mut().filter_map(|a| a.dav.as_mut()).for_each(|d| d.send_calendars = Some(true));
     let event = app.session.mailbox.event_mut(planning).unwrap();
     (event.attendees, event.recurrence) = (Vec::new(), Some(mailcraft_model::Recurrence::default()));
     let day = event.start.date;

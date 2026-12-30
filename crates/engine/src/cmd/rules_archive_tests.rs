@@ -49,6 +49,22 @@ fn a_rule_made_from_the_archives_mail_is_its_owners() {
     assert_eq!([account_of(&s, in_view), account_of(&s, named)], [Some(owner); 2]);
 }
 
+/// A file can leave an online archive with no owner, and nothing else: a rule made with its folder
+/// in view and no account named is refused, as one named for it is, never one for every account.
+#[test]
+fn with_only_an_archive_whose_owner_is_gone_a_new_rule_is_refused() {
+    let (mut s, owner, archive, old, _, _) = session();
+    s.mailbox.accounts.retain(|a| a.id != owner);
+    s.view.folder = old;
+    let before = s.mailbox.rules.clone();
+    let rule = json!({"name": "Read", "conditions": [{"type": "toMe"}], "actions": [{"type": "markRead"}]});
+    assert!(s.run("rules.add", &rule).is_err());
+    let mut named = rule.clone();
+    named["account"] = json!(archive);
+    assert!(s.run("rules.add", &named).is_err());
+    assert_eq!(s.mailbox.rules, before);
+}
+
 /// Run Rules Now over a folder of the archive runs the owner's rules there, one or all.
 #[test]
 fn run_rules_now_over_the_archive_runs_its_owners_rules() {

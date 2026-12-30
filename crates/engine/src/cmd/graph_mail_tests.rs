@@ -173,11 +173,11 @@ fn what_is_changed_here_goes_up_as_the_difference_from_the_server() {
         request.changes,
         // Parents before what lies in them.
         [
-            FolderChange::Move { folder: sales, id: "sa".into(), parent: String::new() },
+            FolderChange::Move { folder: sales, id: "sa".into(), name: "Sales/Marketing".into(), parent: String::new() },
             FolderChange::Rename { folder: projects, id: "pr".into(), name: "Projects 2026".into() },
             FolderChange::Create { folder: made, name: "Receipts/2026".into(), parent: String::new(), parent_folder: None },
             // Delete Folder is a move into Deleted Items, as Outlook does.
-            FolderChange::Move { folder: ab, id: "ab".into(), parent: "de".into() },
+            FolderChange::Move { folder: ab, id: "ab".into(), name: "A\\B".into(), parent: "de".into() },
             FolderChange::Create { folder: under, name: "Q1".into(), parent: String::new(), parent_folder: Some(made) },
         ]
     );
@@ -216,6 +216,26 @@ fn what_is_changed_here_goes_up_as_the_difference_from_the_server() {
     let gone = FolderChangeDone { change: request.changes[0].clone(), outcome: ChangeOutcome::Gone };
     take(&mut s, account, GraphMailResult { changes: vec![gone], email: ACCOUNT_EMAIL.into(), ..Default::default() });
     assert!(s.mailbox.queued.is_empty() && unpushed(&s, account) == 0);
+}
+
+/// #3382: a deletion waiting to go up is for the server folder the owner deleted, so nothing here is
+/// ever tied to that folder, whatever the server answers of a new one of its name.
+#[test]
+fn a_new_folder_is_never_tied_to_one_whose_deletion_waits() {
+    let (mut s, account) = session();
+    take(&mut s, account, listed(server(), true));
+    let projects = s.mailbox.folder_by_server(account, "pr").unwrap();
+    s.run("folder.delete", &json!({"id": projects})).unwrap();
+    s.run("folder.delete", &json!({"id": projects})).unwrap();
+    let made = s.run("folder.new", &json!({"name": "Projects", "parent": null, "account": account})).unwrap()["id"].as_u64().unwrap();
+    let change = graph_mail_request(&s, account).unwrap().changes.into_iter().find(|c| matches!(c, FolderChange::Create { .. })).unwrap();
+    let outcome = ChangeOutcome::Done { folder: folder("pr", "", "Projects", FolderKind::Custom) };
+    let changes = vec![FolderChangeDone { change, outcome }];
+    take(&mut s, account, GraphMailResult { changes, email: ACCOUNT_EMAIL.into(), ..Default::default() });
+    assert!(s.mailbox.folder(made).unwrap().server.is_none(), "it is still to be made");
+    let changes = graph_mail_request(&s, account).unwrap().changes;
+    assert!(changes.iter().any(|c| matches!(c, FolderChange::Create { folder, .. } if *folder == made)), "{changes:?}");
+    assert!(changes.iter().any(|c| matches!(c, FolderChange::Delete { id, .. } if id == "pr")), "{changes:?}");
 }
 
 #[test]

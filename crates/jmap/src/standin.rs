@@ -223,6 +223,10 @@ pub struct Data {
     pub submission: bool,
     /// The identities the account may send as ([`Data::identity`] adds one; one for [`USER`] is there).
     pub identities: Vec<Identity>,
+    /// The identities as each state of them was given out by `Identity/get`, for `Identity/changes`.
+    pub identity_states: BTreeMap<String, Vec<Identity>>,
+    /// `Identity/changes` answers `cannotCalculateChanges`, whatever state it is asked from.
+    pub forget_identity_states: bool,
     /// The blobs that were uploaded, by id (the last 1,000).
     pub uploads: BTreeMap<String, Vec<u8>>,
     /// The ids of those blobs, oldest first: which goes when one more than are kept comes.
@@ -331,6 +335,8 @@ impl Data {
             max_upload: 25_000_000,
             submission: true,
             identities: vec![Identity { id: "I0".into(), name: String::new(), email: USER.into() }],
+            identity_states: BTreeMap::new(),
+            forget_identity_states: false,
             uploads: BTreeMap::new(),
             upload_order: VecDeque::new(),
             submitted: Vec::new(),
@@ -707,7 +713,7 @@ impl Data {
         let served = match name {
             "Mailbox/get" | "Email/query" | "Email/get" | "Email/set" | "Email/import" => using.contains(&MAIL),
             "Mailbox/set" => self.profile.fixed_mailboxes && using.contains(&MAIL),
-            "Identity/get" | "EmailSubmission/set" => self.submission && using.contains(&SUBMISSION),
+            "Identity/get" | "Identity/changes" | "EmailSubmission/set" => self.submission && using.contains(&SUBMISSION),
             "AddressBook/get" | "ContactCard/get" | "ContactCard/changes" | "ContactCard/query" | "ContactCard/set" => {
                 self.contacts.on && using.contains(&CONTACTS)
             }
@@ -725,6 +731,7 @@ impl Data {
             "Email/set" => self.email_set(&args),
             "Email/import" => self.email_import(&args),
             "Identity/get" => self.identity_get(&args),
+            "Identity/changes" => self.identity_changes(&args),
             "EmailSubmission/set" => self.submission_set(&args),
             "Email/get" => self.email_get(&args),
             "Calendar/get" | "CalendarEvent/query" | "CalendarEvent/get" => self.calendars_method(name, &args),

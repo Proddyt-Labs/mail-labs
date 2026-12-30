@@ -3,7 +3,9 @@
 //! Reminders that fire: a small window listing the events whose reminder time has come, with
 //! Dismiss and Snooze, as the incumbent has. What is due is the engine's answer
 //! (`view::due_reminders`); what was dismissed is kept with the window's settings, what was put
-//! off only for this run.
+//! off only for this run. The server that keeps a Microsoft account's events is told of both
+//! (`calendar.dismissReminder`, `calendar.snoozeReminder`, #2860), so that Outlook on the owner's
+//! other devices doesn't raise the reminder again.
 //!
 //! The window is drawn in a pass of its own (a deferred viewport), not inside the main window's:
 //! a compositor gives a minimized window no frames (KDE Plasma and others on Wayland), and the
@@ -15,8 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Align2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use mailcraft_engine::cmd::calendar_reminders;
 use mailcraft_engine::cmd::view::{Reminder, due_reminders};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{plain_button, primary_button, primary_button_width};
@@ -251,12 +254,49 @@ fn anything(app: &MailApp) -> bool {
     !app.reminders.showing.is_empty() || !app.reminders.mail.is_empty()
 }
 
+/// The reminders `one` names (an event and its occurrence), or all that are showing.
+fn named(app: &MailApp, one: Option<(u64, &str)>) -> Vec<(u64, String)> {
+    match one {
+        Some((event, occurrence)) => vec![(event, occurrence.to_string())],
+        None => app.reminders.showing.iter().map(|r| (r.event, r.start.iso())).collect(),
+    }
+}
+
+/// Tell the servers that keep these reminders' events what the owner did with them (#2860), so
+/// that Outlook on the owner's other devices does the same: `command` for each event of a
+/// Microsoft account's own calendars, with `extra` params. The rest are kept on this computer
+/// only, as they always were. Never for an agent: the owner's reminders are the owner's (the
+/// commands are refused to one).
+fn tell_servers(app: &mut MailApp, command: &str, named: &[(u64, String)], extra: Option<(&str, Value)>) {
+    if app.session.agent.is_some() {
+        return;
+    }
+    let told = |event: &u64| calendar_reminders::told_to_server(&app.session, *event);
+    let list: Vec<Value> = named
+        .iter()
+        .filter(|(event, _)| told(event))
+        .take(calendar_reminders::MAX_NAMED)
+        .map(|(event, occurrence)| json!({"event": event, "occurrence": occurrence}))
+        .collect();
+    if list.is_empty() {
+        return;
+    }
+    let mut params = serde_json::Map::new();
+    params.insert("reminders".into(), Value::Array(list));
+    if let Some((name, value)) = extra {
+        params.insert(name.into(), value);
+    }
+    // (Hidden here all the same: what the server makes of it changes nothing on this computer.)
+    if let Err(e) = app.execute(command, Value::Object(params)) {
+        log::info!("reminders: {command} wasn't noted for the server: {e}");
+    }
+}
+
 /// Dismiss one reminder (`event` and `occurrence`), or all that are showing.
 pub fn dismiss(app: &mut MailApp, one: Option<(u64, &str)>) -> usize {
-    let keys: Vec<String> = match one {
-        Some((event, occurrence)) => vec![key(app, event, occurrence)],
-        None => app.reminders.showing.iter().map(|r| key_of(app, r)).collect(),
-    };
+    let named = named(app, one);
+    let keys: Vec<String> = named.iter().map(|(event, occurrence)| key(app, *event, occurrence)).collect();
+    tell_servers(app, "calendar.dismissReminder", &named, None);
     let mut n = keys.len();
     for k in keys {
         if !app.ui.dismissed_reminders.contains(&k) {
@@ -282,13 +322,20 @@ pub fn dismiss(app: &mut MailApp, one: Option<(u64, &str)>) -> usize {
     n
 }
 
-/// Put one reminder, or all that are showing, off for `minutes`.
+/// Put one reminder, or all that are showing, off for `minutes`: the owner's Snooze, which the
+/// servers are told of.
 pub fn snooze(app: &mut MailApp, one: Option<(u64, &str)>, minutes: u64) -> usize {
+    let named = named(app, one);
+    tell_servers(app, "calendar.snoozeReminder", &named, Some(("minutes", json!(minutes.clamp(1, 10_080)))));
+    put_off(app, one, minutes)
+}
+
+/// [`snooze`] on this computer only: closing the window is no answer to a reminder, and no server
+/// is told of it. Told, it would ring again on every device of the owner's, also what they had put
+/// off for longer or dismissed on another one since.
+fn put_off(app: &mut MailApp, one: Option<(u64, &str)>, minutes: u64) -> usize {
     let until = now_ms() + minutes.clamp(1, 10_080) as f64 * 60_000.0;
-    let keys: Vec<String> = match one {
-        Some((event, occurrence)) => vec![key(app, event, occurrence)],
-        None => app.reminders.showing.iter().map(|r| key_of(app, r)).collect(),
-    };
+    let keys: Vec<String> = named(app, one).iter().map(|(event, occurrence)| key(app, *event, occurrence)).collect();
     let mut n = keys.len();
     for k in keys {
         // Due again once the time is up: told of again then.
@@ -430,13 +477,13 @@ fn apply(app: &mut MailApp, ctx: &egui::Context) {
                     app.status(e);
                 }
             }
-            // Closing the window puts what is showing off for a while; it comes back, as a
-            // reminder should.
+            // Closing the window puts what is showing off for a while, on this computer only; it
+            // comes back, as a reminder should.
             Action::Close => {
                 if !anything(app) {
                     app.reminders.asked_for = false;
                 } else {
-                    let _ = app.execute("ui.snoozeReminders", json!({"minutes": 5}));
+                    put_off(app, None, 5);
                 }
             }
         }
@@ -832,3 +879,7 @@ mod tests {
         open(&mut app, daily, at(Date::new(9999, 12, 31).unwrap(), 23, 59));
     }
 }
+
+#[cfg(test)]
+#[path = "reminders_server_tests.rs"]
+mod server_tests;

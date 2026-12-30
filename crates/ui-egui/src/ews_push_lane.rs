@@ -65,11 +65,23 @@ pub(crate) struct ExtraRun {
     called_off: bool,
     /// The owner pressed Stop: it ends at its next safe place and is not made again.
     stopped: bool,
-    /// The password it went with, worth remembering once the server takes it (as the first run's is).
-    sent: Option<String>,
+    /// The password it went with, worth remembering once the server takes it (as the first run's
+    /// is), and the one a refusal is of.
+    sent: Option<mailcraft_model::secret::Secret>,
+    /// That password was handed to the system to remember: once a run.
+    kept: bool,
+    /// Who its account signed in as when it started ([`MailApp::signer`]): a refusal counts at its
+    /// end only while the account still does, as the first run's (#1556 review).
+    signer: Option<String>,
     /// A piece said the server turned the password down, or a certificate asks the owner.
     refused: bool,
     untrusted: bool,
+    /// What it told the owner went wrong, as the first run's is kept.
+    said: Vec<String>,
+    /// Something went wrong in some piece of it, and a piece said it was stopped: an online
+    /// archive's run is judged by these at its end, as the first run's is.
+    trouble: bool,
+    halted: bool,
 }
 
 impl ExtraRun {
@@ -255,9 +267,11 @@ impl MailApp {
     /// Hand the run to the host and keep it as one beside the first.
     fn hand_extra(&mut self, account: Id, request: EwsMailRequest, secret: String, push_only: bool, quiet: bool, baseline: usize) -> bool {
         let cancel = Arc::new(AtomicBool::new(false));
-        let sent = Some(secret.clone());
+        let sent = Some(secret.as_str().into());
         let job = EwsJob { request, secret: secret.into(), cancel: cancel.clone(), on_screen: self.ews_on_screen.clone() };
         let Ok(pieces) = self.hand_ews(account, job) else { return false };
+        // (An online archive signs in as its owner, #1818.)
+        let signer = self.signer(self.ews_credential_account(account));
         self.ews_extra.push(ExtraRun {
             account,
             opening: self.session.openings(),
@@ -269,8 +283,13 @@ impl MailApp {
             called_off: false,
             stopped: false,
             sent,
+            kept: false,
+            signer,
             refused: false,
             untrusted: false,
+            said: Vec::new(),
+            trouble: false,
+            halted: false,
         });
         true
     }
@@ -388,6 +407,10 @@ impl MailApp {
         if !push_only {
             self.logged_problems.end_run(account, "mail");
         }
+        // A piece said the password was turned down before it stopped (#1556): as at a run's end.
+        if self.ews_extra[at].refused {
+            self.extra_refused(at);
+        }
         self.note_pushed(account);
     }
 
@@ -395,10 +418,20 @@ impl MailApp {
     fn take_in_extra(&mut self, at: usize, piece: EwsMailResult) {
         let (account, push_only) = (self.ews_extra[at].account, self.ews_extra[at].push_only);
         let (last, whole) = (!piece.partial, piece.whole);
-        self.ews_extra[at].refused |= piece.auth_refused;
-        // The server answered with its folders or its mail: it took the password (#802).
+        // (A piece for the address or server the account had before says nothing of its sign-in,
+        // as for the first run's, #1556.)
+        let ours = self.ews_extra[at].signer == self.signer(self.ews_credential_account(account))
+            && mailcraft_engine::cmd::ews_mail::run_is_for(&self.session.mailbox, account, &piece.email, &piece.url, &piece.username);
+        self.ews_extra[at].refused |= ours && piece.auth_refused;
+        self.ews_extra[at].trouble |= !piece.errors.is_empty() || piece.auth_refused || !piece.blocked.is_empty() || !piece.untrusted.is_empty();
+        self.ews_extra[at].halted |= piece.stopped;
+        // The server answered with its folders or its mail: it took the password (#802), and the
+        // sign-in went through (#1556).
         if piece.server_answered() {
             self.keep_extra_password(at);
+            if ours && !self.ews_extra[at].refused {
+                self.note_sign_in_needed(self.ews_credential_account(account), false);
+            }
         }
         let mut saw = false;
         if !push_only {
@@ -409,6 +442,7 @@ impl MailApp {
         // (What the server took lowers its line at once, as the first run's does: a change the
         // owner makes before the next look still counts, [`MailApp::call_off_extra_for_changes`].)
         let (applied, took) = self.take_counted(account, piece, apply_ews_mail);
+        let whole = whole && applied.is_ok();
         if let Some(run) = self.ews_extra.get_mut(at) {
             run.baseline = run.baseline.saturating_sub(took);
         }
@@ -419,12 +453,20 @@ impl MailApp {
                 self.ews_calendar_run_read(stretch, &said);
                 // (A rule's desktop alert for mail this run took in, as for the first run's.)
                 crate::alerts::downloaded(self, &said);
-                self.note_ews_answer(account, &said, last && !push_only);
+                if let Some(run) = self.ews_extra.get_mut(at) {
+                    run.trouble |= said["readFailed"].as_bool().unwrap_or(true);
+                }
+                let mut told = self.ews_extra.get_mut(at).map(|run| std::mem::take(&mut run.said)).unwrap_or_default();
+                self.note_ews_answer(account, &said, last && !push_only, &mut told);
+                if let Some(run) = self.ews_extra.get_mut(at) {
+                    run.said = told;
+                }
             }
             Err(e) => {
                 // A piece that was refused is not skipped over: the run is called off.
                 self.status(e.to_string());
                 self.session.driver.sending.doubted();
+                self.ews_extra[at].trouble = true;
                 if !last {
                     self.ews_extra[at].cancel();
                 }
@@ -438,12 +480,29 @@ impl MailApp {
     /// The password the run at `at` went with is worth remembering (when the owner lets it be): once
     /// a run at most, and never after a piece said a sign-in was refused.
     fn keep_extra_password(&mut self, at: usize) {
-        if self.ews_extra[at].refused || !self.ui.remember_sign_in {
+        let remember = self.ui.remember_sign_in;
+        let Some(run) = self.ews_extra.get_mut(at) else { return };
+        if run.refused || run.kept || !remember {
             return;
         }
-        let Some(sent) = self.ews_extra[at].sent.take() else { return };
-        let account = self.ews_extra[at].account;
+        let Some(sent) = run.sent.clone() else { return };
+        run.kept = true;
+        let account = run.account;
         self.keep_password_sent(account, &sent);
+    }
+
+    /// The run at `at` was turned down: as the first run's refusal ([`MailApp::poll_ews`]), only
+    /// while its account still signs in as it did when the run started. One edited since (another
+    /// user name or server) keeps its password and its mark, which the refusal said nothing of;
+    /// and a password typed since is kept to be tried (#1556 review).
+    fn extra_refused(&mut self, at: usize) {
+        let Some(run) = self.ews_extra.get(at) else { return };
+        let (account, signer, sent) = (run.account, run.signer.clone(), run.sent.clone());
+        if signer.is_none() || self.signer(self.ews_credential_account(account)) != signer {
+            log::info!("ews run: the sign-in turned down beside the first was the one it had before an edit; nothing forgotten");
+            return;
+        }
+        self.ews_password_refused(account, sent.as_deref());
     }
 
     /// What a piece of a run that reads says besides its mail: more to fetch whole, how the run
@@ -479,14 +538,26 @@ impl MailApp {
             self.session.driver.round.queue.push_front((account, quiet));
         }
         if refused {
-            self.ews_password_refused(account);
+            self.extra_refused(at);
         } else if untrusted {
             // The certificate question comes first (File › Info): no round by itself tries again.
             self.jmap_refused.insert(account);
         } else if whole && !push_only {
             self.keep_extra_password(at);
             self.ews_certificate.remove(&account);
-            self.note_sync_problems(account, &[], true);
+            let said = self.ews_extra.get_mut(at).map(|run| std::mem::take(&mut run.said)).unwrap_or_default();
+            self.note_ews_run_ended(account, &said);
+        } else if push_only {
+            let said = self.ews_extra.get_mut(at).map(|run| std::mem::take(&mut run.said)).unwrap_or_default();
+            self.note_ews_part_ended(account, &said);
+        }
+        // (An online archive is judged by the whole run, as the first run's is, [`MailApp::poll_ews`]:
+        // one called off to be started again and stopped, with nothing wrong, is no failed read. One
+        // that only went up read nothing, and says nothing of the reads, #3486.)
+        let (trouble, halted) = self.ews_extra.get(at).map_or((true, true), |run| (run.trouble, run.halted));
+        if !push_only && !(called_off && halted && !trouble) {
+            let said = self.ews_extra.get_mut(at).map(|run| std::mem::take(&mut run.said)).unwrap_or_default();
+            self.archive_run_ended(account, !trouble && !halted, &said);
         }
         self.note_pushed(account);
     }

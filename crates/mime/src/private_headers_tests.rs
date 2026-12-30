@@ -8,7 +8,7 @@
 
 use crate::{Address, FlagStatus, Message};
 
-use crate::{OPENED_FILE_HEADER, PLACE_HEADER, PST_ITEM_HEADER, WriteOptions, carries_place, parse, write, write_mbox, write_placed};
+use crate::{OPENED_FILE_HEADER, PLACE_HEADER, PST_ITEM_HEADER, WriteOptions, carries_place, field_value, parse, write, write_mbox, write_placed};
 
 fn message() -> Message {
     Message {
@@ -91,4 +91,8 @@ fn a_copy_is_known_by_its_own_marker_alone() {
         assert!(!carries_place(header, marker), "{marker}");
     }
     assert!(!carries_place(b"From: a@lumen.example\r\n\r\n", "m-1"));
+    // The value itself, folded or not; none for a field that is missing or empty.
+    let folded = b"Message-ID:\r\n <a@lumen.example>\r\nX-Empty:  \r\nmessage-id: <b@lumen.example>\r\n\r\nMessage-ID: <c@lumen.example>";
+    assert_eq!(field_value(folded, "message-id").as_deref(), Some("<a@lumen.example>"));
+    assert_eq!((field_value(folded, "X-Empty"), field_value(folded, "Subject"), field_value(b"", "Subject")), (None, None, None));
 }

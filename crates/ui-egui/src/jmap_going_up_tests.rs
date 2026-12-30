@@ -316,6 +316,9 @@ fn emptying_a_folder_says_the_server_is_told_only_when_the_server_has_some_of_it
     app.execute("mail.delete", json!({"ids": [one]})).unwrap();
     assert_eq!(app.session.mailbox.message(one).map(|m| m.folder), Some(trash));
     assert!(asks(&app).contains("They are removed from the mail server too."), "{}", asks(&app));
+    // Nor is that left out because a folder only this computer has goes along (#3342).
+    app.session.mailbox.add_folder(ada, Some(trash), "Mine").unwrap();
+    assert!(asks(&app).ends_with("2 messages, 1 folder. They are removed from the mail server too."), "{}", asks(&app));
 }
 
 #[test]
