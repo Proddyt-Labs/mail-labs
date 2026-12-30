@@ -2534,7 +2534,7 @@ fn event_from_fields(op: &EventOp) -> RemoteEvent {
         all_day,
         show_as: fields.show_as.unwrap_or_default(),
         private: fields.private.unwrap_or(false),
-        reminder_minutes: fields.reminder.as_ref().map(|reminder| reminder.minutes),
+        reminder_minutes: fields.reminder.as_ref().filter(|reminder| reminder.on).map(|reminder| reminder.minutes),
         recurrence,
         series_day: fields.repeat.as_ref().map(|repeat| repeat.first),
         attendees: fields.attendees.clone().unwrap_or_default(),
