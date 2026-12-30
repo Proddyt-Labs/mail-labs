@@ -57,7 +57,7 @@ const STAND_IN: char = '\u{FFFC}';
 /// of its id, and [`STAND_IN`] again.
 const MIN_MARK: usize = 2 * STAND_IN.len_utf8() + 1;
 
-/// The original limit for text imported into the composer.
+/// The limit for text imported into the composer from elsewhere (not a draft written here).
 const MAX_PASTE_FONT_PX: u8 = 32;
 
 /// Most text a cell of a data table holds, in bytes; a table with more in a cell is laying things out.
@@ -2300,9 +2300,10 @@ impl Builder {
         self.fresh = true;
     }
 
-    /// Keep the composer's original cap when no pictures are being decoded.
+    /// Keep the composer's original cap when no pictures are being decoded, but for the owner's own
+    /// HTML: a draft keeps every size the composer offers (#3532).
     fn max_font_px(&self) -> u8 {
-        if self.decode || self.count_only { crate::MAX_FONT_PX } else { MAX_PASTE_FONT_PX }
+        if self.decode || self.count_only || self.own_link.is_some() { crate::MAX_FONT_PX } else { MAX_PASTE_FONT_PX }
     }
 
     /// Close the node at `index` and what is open inside it. Formatting elements opened inside
