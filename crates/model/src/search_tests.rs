@@ -247,3 +247,21 @@ proptest::proptest! {
         }
     }
 }
+
+/// An accent written as a character of its own stays in its word: a server is asked for one word,
+/// not for the pieces round the accent (#3540).
+#[test]
+fn a_server_is_given_a_word_with_combining_accents_whole() {
+    for (typed, words) in [
+        ("Nguye\u{302}\u{303}n", vec!["Nguye\u{302}\u{303}n"]),
+        ("cafe\u{301}", vec!["cafe\u{301}"]),
+        ("\"cafe\u{301} noir\"", vec!["cafe\u{301}", "noir"]),
+        // An accent on nothing is no word.
+        ("\u{301}noir", vec!["noir"]),
+    ] {
+        let split = Query::parse(typed).for_server();
+        let words = words.into_iter().map(String::from).collect();
+        assert_eq!(split.terms, [ServerTerm::Words { field: None, words }], "{typed}");
+    }
+    assert!(Query::parse("\u{301}").for_server().terms.is_empty());
+}

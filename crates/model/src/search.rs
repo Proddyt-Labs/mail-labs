@@ -681,10 +681,14 @@ const MAX_SERVER_TERMS: usize = 16;
 /// The words of `text` as a server's search is to be given them: runs of letters, digits and
 /// `@._-'` (so that an address stays whole), each trimmed of what isn't a letter or a digit at
 /// its ends, in the case and with the accents they were typed in. A `+` parts words, except in a
-/// whole address (`ada+news@example.org`, #301), which is one word.
+/// whole address (`ada+news@example.org`, #301), which is one word. An accent written as a
+/// character of its own is part of its word (#3540).
 fn raw_words(text: &str) -> Vec<String> {
-    let trim = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
-    text.split(|c: char| !(c.is_alphanumeric() || SERVER_WORD.contains(c)))
+    let trim = |w: &str| {
+        let w = w.trim_start_matches(|c: char| !c.is_alphanumeric());
+        w.trim_end_matches(|c: char| !(c.is_alphanumeric() || words::is_mark(c))).to_string()
+    };
+    text.split(|c: char| !(c.is_alphanumeric() || SERVER_WORD.contains(c) || words::is_mark(c)))
         .map(trim)
         .flat_map(|run| match is_address(&run) {
             true => vec![run],
