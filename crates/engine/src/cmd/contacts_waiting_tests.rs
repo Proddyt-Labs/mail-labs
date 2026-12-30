@@ -710,6 +710,39 @@ fn a_refusal_in_a_folder_only_read_by_now_keeps_what_was_changed_since() {
     }
 }
 
+/// The owner undoes a removal while it is on its way, and the folder may only be read by now: what the
+/// undo brought back stays, and goes up once the folder may be changed again (#3564).
+#[test]
+fn an_undone_removal_in_a_folder_only_read_by_now_is_not_lost() {
+    use Step::{Full, HandOut, Read, Remove, Send, Shut, Undo};
+    let steps = [Remove(0), HandOut, Shut(true), Read(false), Undo, Send(ContactResult::Done), Read(false)];
+    for (ews, numbers) in [(false, false), (false, true), (true, false), (true, true)] {
+        play(ews, numbers, &steps);
+        // With no room for its note it can't be held, and that is said.
+        let full = [Remove(0), HandOut, Shut(true), Read(false), Undo, Full(true), Send(ContactResult::Done), Read(false)];
+        play(ews, numbers, &full);
+    }
+}
+
+/// So too the whole contact, whose deletion the server took, or had from elsewhere already.
+#[test]
+fn an_undone_deletion_in_a_folder_only_read_by_now_is_not_lost() {
+    for (ews, result) in [false, true].into_iter().flat_map(|ews| [(ews, ContactResult::Done), (ews, ContactResult::Gone)]) {
+        let mut rig = Rig::new(ews, &["a@example.org"], &[]);
+        rig.s.run("people.delete", &json!({"id": rig.bo})).unwrap();
+        let op = rig.op().unwrap();
+        rig.writable = false;
+        rig.read(false);
+        rig.s.run("edit.undo", &json!({})).unwrap();
+        rig.answer(&op, result);
+        let folder = Some(RemoteContactFolder { name: "Contacts".into(), writable: false, ..Default::default() });
+        let none = ContactsDownload { account: rig.account, email: EMAIL.into(), complete: true, read_at: NOW, folder, ..Default::default() };
+        rig.s.run("sync.applyContacts", &json!({"download": none})).unwrap();
+        assert_eq!(rig.emails_here(), ["a@example.org"], "ews {ews} {result:?}");
+        assert!(rig.op().is_none(), "held while the folder may only be read");
+    }
+}
+
 /// One kept here is put first as another is let go, and more are added.
 #[test]
 fn an_address_put_first_as_another_goes_is_kept() {
