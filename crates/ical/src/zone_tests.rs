@@ -70,6 +70,10 @@ fn a_length_in_days_ends_at_the_same_time_of_day() {
     let changed =
         "RECURRENCE-ID;TZID=America/New_York:20261031T090000\r\nDTSTART;TZID=America/New_York:20261031T090000\r\nDURATION:P1D\r\nRRULE:FREQ=WEEKLY";
     assert_eq!(event_in(changed, new_york).end, at(2026, 11, 1, 9, 0));
+    // Nor is an event whose rule can't be kept: it is here once.
+    let odd = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;TZID=America/New_York:20261031T090000\r\nDURATION:P1D\r\nRRULE:FREQ=HOURLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let odd = read_in(odd, new_york);
+    assert!(odd.events[0].recurrence.is_none() && odd.events[0].end == at(2026, 11, 1, 9, 0), "{:?}", odd.events[0].end);
     // A UTC day is 24 hours.
     assert_eq!(event_in("DTSTART:20261031T130000Z\r\nDURATION:P1D", new_york).end, at(2026, 11, 1, 8, 0));
 }
