@@ -308,9 +308,9 @@ impl Out {
     }
 
     /// Whether what is read is a list item's bullet drawn with a symbol font (`\fcharset2`), whose
-    /// characters mean nothing as text (Wingdings has a square for `§`).
-    fn bullet(&self, cur: &Group) -> bool {
-        cur.marker && cur.font.or(self.deff).and_then(|f| self.fonts.get(&f)) == Some(&2)
+    /// characters mean nothing as text (Wingdings has a square for `§`). A space is one in any font.
+    fn bullet(&self, cur: &Group, c: u16) -> bool {
+        cur.marker && c != 0x20 && cur.font.or(self.deff).and_then(|f| self.fonts.get(&f)) == Some(&2)
     }
 
     fn full(&self) -> bool {
@@ -527,7 +527,7 @@ fn read(rtf: &[u8], max: usize, html: bool) -> Result<(String, bool)> {
                         if let Some(v) = hex {
                             i = i.saturating_add(2);
                             if !cur.hidden() && !take(&mut skip_chars) {
-                                if out.bullet(&cur) {
+                                if out.bullet(&cur, v.into()) {
                                     out.char('\u{2022}');
                                 } else {
                                     let cp = out.code_page(cur.font);
@@ -603,7 +603,7 @@ fn read(rtf: &[u8], max: usize, html: bool) -> Result<(String, bool)> {
                 if cur.hidden() || take(&mut skip_chars) {
                     continue;
                 }
-                if b != b' ' && out.bullet(&cur) {
+                if out.bullet(&cur, b.into()) {
                     out.char('\u{2022}');
                 } else if b.is_ascii() {
                     out.char(char::from(b));
@@ -658,10 +658,11 @@ fn control(word: &str, num: Option<i64>, cur: &mut Group, out: &mut Out, skip_ch
             if let Some(n) = num {
                 // A negative number is the unit minus 65536; the fallback after it is skipped.
                 let unit = if n < 0 { n.saturating_add(65536) } else { n };
-                if out.bullet(cur) {
+                let unit = u16::try_from(unit & 0xFFFF).unwrap_or(0xFFFD);
+                if out.bullet(cur, unit) {
                     out.char('\u{2022}');
                 } else {
-                    out.unit(u16::try_from(unit & 0xFFFF).unwrap_or(0xFFFD));
+                    out.unit(unit);
                 }
                 *skip_chars = cur.uc;
             }

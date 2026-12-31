@@ -168,8 +168,10 @@ fn the_numbers_and_bullets_of_a_list_are_kept() {
     }
     assert_eq!(text(r"{\rtf1\ansi{\listtext\f1 o\tab}open}"), "o\topen");
     // By the document's own font when the marker names none; a space there is a space.
-    let own = format!(r"{{\rtf1\ansi\deff3{fonts}{{\listtext\pard\plain \'a7 \tab}}\f0 item}}");
-    assert_eq!(text(&own), "\u{2022} \titem");
+    for space in [" ", r"\'20", r"\u32 ?"] {
+        let own = format!(r"{{\rtf1\ansi\deff3{fonts}{{\listtext\pard\plain \'a7{space}\tab}}\f0 item}}");
+        assert_eq!(text(&own), "\u{2022} \titem", "{space}");
+    }
     // HTML has its own markers.
     for name in ["listtext", "pntext"] {
         let html = format!(r"{{\rtf1\ansi\fromhtml1{fonts}{{\{name}\f3 \'b7\tab}}{{\*\htmltag64 <p>}}X}}");
