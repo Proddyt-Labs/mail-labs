@@ -317,6 +317,7 @@ fn what_the_server_no_longer_has_goes_though_its_identities_could_not_be_read() 
         ended(vec!["Couldn't read the mail in 1 mailbox: the server failed".into()]),
         ended(vec![format!("Couldn't list the mailboxes: {}", line())]),
         ended(vec![String::new()]),
+        JmapMailResult { whole: true, ..ended(vec![String::new()]) },
         ended(vec![line(), String::new()]),
         JmapMailResult { stopped: true, ..ended(vec![line()]) },
         JmapMailResult { auth_refused: true, ..ended(vec![line()]) },
