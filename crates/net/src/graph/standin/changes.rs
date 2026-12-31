@@ -15,7 +15,8 @@
 //!   shows in the folder's next round of delta. Marking a flag complete without a completed date
 //!   gives it the stand-in's time; marking it not flagged takes its dates away. A delete is
 //!   answered 204: the message is gone from every folder (Graph keeps it among the recoverable
-//!   items, which no folder lists). Removing a message past them is not something the stand-in
+//!   items, which no folder lists); one a test has put in the recoverable items folder is refused
+//!   (403 `ErrorCannotDeleteObject`). Removing a message past them is not something the stand-in
 //!   does: that address is answered as one that names nothing.
 //! - `POST /v1.0/me/messages/{id}/move` and `/copy` with `{"destinationId"}` (a folder's id or a
 //!   well-known name) answer 201 with the message where it is now. A move keeps the message's
@@ -441,6 +442,11 @@ impl State {
                     return Err(not_found());
                 }
                 self.fault(&id)?;
+                // (As Microsoft 365 answers for one that was deleted before, #3700.)
+                let recoverable = self.well_known("recoverableitemsdeletions");
+                if self.mailbox.messages.get(&id).is_some_and(|m| m.folder == recoverable) {
+                    return Err(refuse(403, "ErrorCannotDeleteObject", "The object cannot be deleted."));
+                }
                 self.mailbox.delete(&id);
                 Ok((204, None))
             }

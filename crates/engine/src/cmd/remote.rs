@@ -1335,6 +1335,8 @@ fn unfit(mailbox: &Mailbox, change: &EventChange, here: &HashSet<(Id, &str)>) ->
             // that was deleted is; any other is here.
             match (change.response, here.contains(&(change.account, change.remote.as_str()))) {
                 (Response::None, _) => Some(NO_NAME),
+                // (A calendar server keeps a declined meeting, and so does the calendar here, #209.)
+                (Response::Declined, true) if mailbox.event(change.event).is_some_and(|e| super::dav_answers::on_calendar_server(mailbox, e)) => None,
                 (Response::Declined, true) => Some(STILL_HERE),
                 (Response::Declined, false) => None,
                 (_, true) => None,

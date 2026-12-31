@@ -27,6 +27,43 @@ fn find_items(items: &str) -> ItemsPage {
 }
 
 #[test]
+fn only_a_flag_that_says_yes_ends_a_folder_list_and_a_message_page_without_one_is_the_last() {
+    let folders = crate::folder::FindFolder::new(crate::folder::DistinguishedFolder::MessageRoot, true, 0, 100);
+    let items = crate::SyncFolderItems::new("folder", "old", 100, crate::Shape::Full);
+    for (flag, last) in [
+        (None, false),
+        (Some(""), false),
+        (Some("invalid"), false),
+        (Some("false"), false),
+        (Some("0"), false),
+        (Some("1"), true),
+        (Some(" true "), true),
+    ] {
+        let attr = flag.map_or_else(String::new, |v| format!(r#" IncludesLastItemInRange="{v}""#));
+        let root = format!("<m:RootFolder{attr}/>");
+        assert_eq!(folders.answer(&answer("FindFolder", &root)).unwrap().last, last, "FindFolder {flag:?}");
+
+        let element = flag.map_or_else(String::new, |v| format!("<m:IncludesLastItemInRange>{v}</m:IncludesLastItemInRange>"));
+        let changes = format!("<m:SyncState>new</m:SyncState>{element}<m:Changes/>");
+        // (Some servers never write the flag here: asking on would go on for ever.)
+        let last = last || flag.is_none();
+        assert_eq!(items.answer(&answer("SyncFolderItems", &changes)).unwrap().last, last, "SyncFolderItems {flag:?}");
+    }
+}
+
+#[test]
+fn an_empty_message_page_can_reuse_its_cursor_only_at_the_end() {
+    let items = crate::SyncFolderItems::new("folder", "cursor", 100, crate::Shape::Full);
+    for changes in ["", "<m:Changes/>"] {
+        let body = format!("<m:SyncState>cursor</m:SyncState>{changes}");
+        let more = format!("{body}<m:IncludesLastItemInRange>false</m:IncludesLastItemInRange>");
+        assert_eq!(items.answer(&answer("SyncFolderItems", &more)).unwrap_err(), crate::Error::Unexpected);
+        let done = format!("{body}<m:IncludesLastItemInRange>true</m:IncludesLastItemInRange>");
+        assert!(items.answer(&answer("SyncFolderItems", &done)).unwrap().last);
+    }
+}
+
+#[test]
 fn a_calendar_item_is_read_as_an_event() {
     let page = find_items(
         "<t:CalendarItem><t:ItemId Id=\"event-1\" ChangeKey=\"key-1\"/><t:Subject>Budget review</t:Subject>\

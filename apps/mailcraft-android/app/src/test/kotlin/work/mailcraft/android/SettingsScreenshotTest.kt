@@ -72,6 +72,9 @@ class SettingsScreenshotTest {
     fun mailOfflineDark200() = shoot("settings_offline_dark_200", true, 2f, OFFLINE_TALL) { SettingsShots.Page(SettingsPage.MailOffline) }
 
     @Test
+    fun reading() = four("settings_reading", tallAtTwice = true) { SettingsShots.Page(SettingsPage.Reading) }
+
+    @Test
     fun notifications() = four("settings_notifications", tallAtTwice = true) { SettingsShots.Page(SettingsPage.Notifications) }
 
     @Test

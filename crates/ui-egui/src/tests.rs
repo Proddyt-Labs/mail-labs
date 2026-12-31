@@ -310,12 +310,12 @@ fn saved_settings_come_back_and_bad_ones_are_tamed() {
     assert!(b.session.view.conversations);
     // How People and Tasks were arranged carries over too (#327).
     assert_eq!((b.session.view.people_sort, b.session.view.task_sort), (PeopleSort::Categories, TaskSort::Categories));
-    // A file from before they were kept starts them on Name and Due Date.
+    // A file from before they were kept starts them on First Name and Due Date.
     let mut older = fields.clone();
     older["view"].as_object_mut().unwrap().retain(|k, _| k != "peopleSort" && k != "taskSort");
     let mut c = app();
     c.apply_prefs(serde_json::from_value(older).unwrap());
-    assert_eq!((c.session.view.people_sort, c.session.view.task_sort), (PeopleSort::Name, TaskSort::DueDate));
+    assert_eq!((c.session.view.people_sort, c.session.view.task_sort), (PeopleSort::FirstName, TaskSort::DueDate));
     assert!(c.session.view.conversations);
     // A hand-edited file with nonsense in it still loads.
     let odd: UiState = serde_json::from_value(

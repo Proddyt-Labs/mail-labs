@@ -898,3 +898,13 @@ fn put_mail(
         "unchecked": unchecked,
     }))
 }
+
+/// Whether two paths name the same file, including a link or a different Windows spelling.
+/// Absolute spellings can also be compared when the file has not been created yet.
+pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => matches!((std::path::absolute(a), std::path::absolute(b)), (Ok(a), Ok(b)) if a == b),
+        }
+}

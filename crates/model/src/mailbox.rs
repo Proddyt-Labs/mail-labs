@@ -29,7 +29,7 @@ use crate::{
 #[cfg(test)]
 pub(crate) use bulk::{MOVE_EACH_CALLS, WAITING_SCANS};
 pub use followup::{FollowUp, FollowUpsSettled, MAX_FOLLOW_UP_AHEAD, PendingFollowUp};
-pub use snooze::{MAX_SNOOZE_AHEAD, MAX_SNOOZE_REFUSALS, Settled, Snooze};
+pub use snooze::{KeptSnooze, MAX_SNOOZE_AHEAD, MAX_SNOOZE_REFUSALS, Settled, Snooze};
 
 /// Deepest a folder tree may nest (a hostile file could otherwise chain folders without end).
 const MAX_DEPTH: usize = 32;
@@ -207,7 +207,9 @@ pub struct Folder {
     /// Its place among the folders that share its parent, where the owner put it (#1514): kept
     /// on this computer alone, never sent to a server. `None` until the owner first moves it or
     /// one beside it, and in a file from before there was an order; such a folder goes among
-    /// those with a place by its name ([`sort_as_listed`], #1960).
+    /// those with a place by its name ([`sort_as_listed`], #1960). Inbox, Drafts, Sent Items and
+    /// Deleted Items have none while they lead the account's top level as they do by default;
+    /// put elsewhere, theirs counts the folders before them (`LEAD_PLACE`).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
     pub place: Option<u32>,
     /// Its place among the Favorites kept in MailCraft (#1514), as [`Folder::place`] is among its
@@ -235,21 +237,22 @@ pub struct Folder {
 
 const LEAD: [FolderKind; 4] = [FolderKind::Inbox, FolderKind::Drafts, FolderKind::Sent, FolderKind::Deleted];
 
-/// The rank of the folders that lead an account's top level in the folder pane, in the order
-/// they lead it: Inbox, Drafts, Sent Items and Deleted Items, which stay there (#1514); every
-/// other folder ranks after them.
+/// The rank of the folders that lead an account's top level in the folder pane until the owner
+/// puts them elsewhere, in the order they lead it: Inbox, Drafts, Sent Items and Deleted Items
+/// (#1514); every other folder ranks after them.
 pub fn lead_rank(kind: FolderKind) -> usize {
     LEAD.iter().position(|k| *k == kind).unwrap_or(LEAD.len())
 }
 
-/// Whether a folder keeps its place at the head of its account's list whatever the owner does
-/// (#1514): one of [`lead_rank`]'s at the top level.
+/// Whether a folder is at the head of its account's list until the owner moves it or puts another
+/// folder before it (#1514): one of [`lead_rank`]'s at the top level.
 pub fn leads(f: &Folder) -> bool {
     f.parent.is_none() && lead_rank(f.kind) < LEAD.len()
 }
 
 /// Put folders that share a parent (`top`: none, they are an account's top level) in the order
-/// the folder pane lists them: at the top level Inbox, Drafts, Sent Items and Deleted Items lead;
+/// the folder pane lists them: at the top level Inbox, Drafts, Sent Items and Deleted Items lead,
+/// unless the owner put one of them elsewhere, or another folder among them ([`with_leads`]);
 /// every other folder, Archive, Junk Email and Outbox among them, follows in the order the owner
 /// put them in ([`Folder::place`], #1514). One without a place, such as a Gmail label made since
 /// the owner last moved a folder, goes among them by name without regard to case (#1960): before
@@ -257,27 +260,70 @@ pub fn leads(f: &Folder) -> bool {
 /// where the folder menus show it and not at the end of a long list. With no places at all the
 /// folders are by name alone. Subfolders are so too, with nothing leading.
 pub fn sort_as_listed(list: &mut [&Folder], top: bool) {
+    let rank = |f: &Folder| if top { lead_rank(f.kind) } else { LEAD.len() };
     // By name first, the id last: two folders of one name keep their places from frame to frame.
-    list.sort_by_cached_key(|f| (if top { lead_rank(f.kind) } else { 0 }, f.name.to_lowercase(), f.id));
+    list.sort_by_cached_key(|f| (rank(f), f.name.to_lowercase(), f.id));
     if list.iter().all(|f| f.place.is_none()) {
         return;
     }
-    let rank = |f: &Folder| if top { lead_rank(f.kind) } else { 0 };
-    let mut start = 0;
-    while start < list.len() {
-        let Some(first) = list.get(start) else { break };
-        let group = rank(first);
-        let end = list.iter().skip(start).position(|f| rank(f) != group).map_or(list.len(), |n| start.saturating_add(n));
-        if let Some(run) = list.get_mut(start..end) {
-            merge_places(run);
-        }
-        start = end;
+    let leading = list.partition_point(|f| rank(f) < LEAD.len());
+    let Some((head, others)) = list.split_at_mut_checked(leading) else { return };
+    // (Where the Inbox was put among the others: how many of them are above it.)
+    let above_inbox = head.iter().find(|f| f.kind == FolderKind::Inbox).and_then(|f| f.place).map_or(0, |place| place / LEAD_PLACE);
+    merge_places(others, above_inbox);
+    if head.iter().any(|f| f.place.is_some()) {
+        with_leads(list, leading, above_inbox);
     }
 }
 
-/// [`sort_as_listed`] for folders of one rank, already by name: those with a place in the owner's
-/// order, and each without one put before the first of them whose name comes after its own.
-fn merge_places(run: &mut [&Folder]) {
+/// What [`Folder::place`] of a folder that leads ([`leads`]) counts in: this many for each other
+/// folder before it, and one for each that leads between that folder and it. The others are
+/// numbered among themselves alone, wherever the ones that lead are put, so an older version,
+/// which keeps those at the head, reads and writes the same order of the others.
+const LEAD_PLACE: u32 = 256;
+
+/// A whole top level the owner has put in an order with Inbox, Drafts, Sent Items or Deleted
+/// Items somewhere else than at its head: each of them (the first `leading` of `list`) goes where
+/// its [`Folder::place`] says among the others, which are in order already ([`merge_places`]). An
+/// other folder without a place stays with the one its name put it before, or right after the
+/// last that has one and under the Inbox, so a folder made since never goes above the Inbox by
+/// its name alone. One of
+/// the four without a place (its kind learned from the server since) goes after the one that
+/// leads before it by default.
+fn with_leads(list: &mut [&Folder], leading: usize, above_inbox: u32) {
+    // The other folder each goes with, then the ones that lead before it (by their turn), the
+    // ones its name puts before it, itself, and what follows it at the end.
+    type Key = (u32, u8, u32);
+    let mut keyed: Vec<(Key, &Folder)> = Vec::with_capacity(list.len());
+    let mut after: Key = (0, 0, 0);
+    for f in list.iter().take(leading) {
+        if let Some(place) = f.place {
+            after = (place / LEAD_PLACE, 0, place % LEAD_PLACE);
+        }
+        keyed.push((after, *f));
+    }
+    let last = list.iter().skip(leading).filter_map(|f| f.place).max();
+    let mut others: Vec<(Key, &Folder)> = Vec::with_capacity(list.len());
+    let mut next: Key = (last.unwrap_or(0).max(above_inbox), 3, 0);
+    for f in list.iter().skip(leading).rev() {
+        if let Some(place) = f.place {
+            next = (place, 1, 0);
+            others.push(((place, 2, 0), *f));
+        } else {
+            others.push((next, *f));
+        }
+    }
+    keyed.extend(others.into_iter().rev());
+    keyed.sort_by_key(|(key, _)| *key);
+    for (slot, (_, f)) in list.iter_mut().zip(keyed) {
+        *slot = f;
+    }
+}
+
+/// [`sort_as_listed`] for folders already by name: those with a place in the owner's order, and
+/// each without one put before the first of them whose name comes after its own, leaving out
+/// those above the Inbox (a place under `above_inbox`).
+fn merge_places(run: &mut [&Folder], above_inbox: u32) {
     let key = |f: &Folder| (f.name.to_lowercase(), f.id);
     let mut placed: Vec<&Folder> = run.iter().copied().filter(|f| f.place.is_some()).collect();
     if placed.is_empty() {
@@ -290,7 +336,7 @@ fn merge_places(run: &mut [&Folder]) {
     loop {
         let next = match (p.peek(), u.peek()) {
             (Some(a), Some(b)) => {
-                if key(b) < key(a) {
+                if key(b) < key(a) && a.place.is_some_and(|place| place >= above_inbox) {
                     u.next()
                 } else {
                     p.next()
@@ -699,6 +745,20 @@ pub struct GoaAccount {
     pub provider: String,
 }
 
+/// The bytes a mailbox takes on its server and the most it may take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quota {
+    pub used: u64,
+    pub limit: u64,
+}
+
+impl Quota {
+    /// Whether at least nine tenths of the room are taken.
+    pub fn nearly_full(self) -> bool {
+        self.limit > 0 && u128::from(self.used) * 10 >= u128::from(self.limit) * 9
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Account {
@@ -747,6 +807,10 @@ pub struct Account {
     /// before there were two, which has [`Account::signature`] for both ([`Account::reply_signature`]).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
     pub reply_signature: Option<String>,
+    /// **Always Cc** (#1996): who is put on the Cc line of each new message, reply and forward from
+    /// this account. Empty in a file from before there was one.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::sync::lenient_list")]
+    pub always_cc: Vec<crate::Address>,
     /// Set when the owner signs in on the provider's own page (OAuth 2.0) instead of with a
     /// password. No token is ever stored here.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -825,6 +889,10 @@ pub struct Account {
     /// Empty when there is none yet, and in a file from before there was one.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sender_state: String,
+    /// How much of the mailbox's room on its server is taken, as the server said at the last
+    /// Send/Receive (#2089). `None` for a server that sets no limit or doesn't say.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
+    pub quota: Option<Quota>,
     /// For a [`AccountKind::Jmap`] account: where its server's session resource is and how the
     /// secret is sent ([`JmapServer`]). Plain settings: the secret is never kept here. `None` for
     /// every other account, and in a file from before there were any.
@@ -913,6 +981,9 @@ pub struct Account {
     /// or another language makes no second one. `None` until the first message is snoozed.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
     pub snoozed_folder: Option<Id>,
+    /// Snoozes of mail that comes down from the server afresh ([`Mailbox::keep_snoozes`], #949).
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::sync::lenient_or_default")]
+    pub snoozes_kept: Vec<KeptSnooze>,
     /// The account's server turned its sign-in down, or the sign-in ran out (#1556): its mail
     /// stops arriving until the owner signs in again, and the window says so (Account Problems,
     /// and beside the account in the folder pane) until a sign-in goes through. One mark for
@@ -1678,7 +1749,20 @@ impl MailIdentity {
 
     /// Whether `m` is the mail this was taken from (a mail with no date is never known again).
     pub fn fits(&self, m: &Message) -> bool {
-        self.date != 0 && *self == MailIdentity::of(m)
+        self.is_mail(m, None)
+    }
+
+    /// Whether `m` is the mail this was taken from: the one rule for handing on what only this
+    /// computer knows of a message, its Return time (#949). `same_id` is what the Message-IDs say:
+    /// the same, two different ones, or nothing (`None`: one of the two has none), when it takes a
+    /// date to tell. The same Message-ID alone is never enough: a sender chooses it.
+    pub fn is_mail(&self, m: &Message, same_id: Option<bool>) -> bool {
+        same_id.unwrap_or(self.date != 0) && *self == MailIdentity::of(m)
+    }
+
+    /// What two Message-IDs say, for [`MailIdentity::is_mail`].
+    pub fn same_id(a: &str, b: &str) -> Option<bool> {
+        (!a.is_empty() && !b.is_empty()).then_some(a == b)
     }
 }
 
@@ -2760,9 +2844,9 @@ impl Mailbox {
     }
 
     /// Top-level folders of an account (`parent` `None`) or a folder's subfolders, as the
-    /// folder pane lists them ([`sort_as_listed`], #1514): at the top level only Inbox, Drafts,
-    /// Sent Items and Deleted Items lead, in that order; every other folder follows in the
-    /// owner's places, those without one among them by name.
+    /// folder pane lists them ([`sort_as_listed`], #1514): at the top level Inbox, Drafts, Sent
+    /// Items and Deleted Items lead, in that order, until the owner puts them in another; every
+    /// other folder follows in the owner's places, those without one among them by name.
     pub fn children(&self, account: Id, parent: Option<Id>) -> Vec<&Folder> {
         let mut v: Vec<&Folder> = self.folders.iter().filter(|f| f.account == account && f.parent == parent).collect();
         sort_as_listed(&mut v, parent.is_none());
@@ -2770,25 +2854,21 @@ impl Mailbox {
     }
 
     /// The folders that [`Mailbox::reorder_folder`] moves `id` among (#1514), it among them, as
-    /// the folder pane lists them: those that share its parent but the ones that lead
-    /// ([`leads`]). Empty for a folder that leads, or isn't here.
+    /// the folder pane lists them: those that share its parent. Empty for one that isn't here.
     pub fn reorder_siblings(&self, id: Id) -> Vec<Id> {
-        let Some(f) = self.folder(id).filter(|f| !leads(f)) else { return Vec::new() };
-        let mut siblings: Vec<&Folder> = self.folders.iter().filter(|g| g.account == f.account && g.parent == f.parent && !leads(g)).collect();
-        sort_as_listed(&mut siblings, f.parent.is_none());
-        siblings.into_iter().map(|g| g.id).collect()
+        let Some(f) = self.folder(id) else { return Vec::new() };
+        self.children(f.account, f.parent).into_iter().map(|g| g.id).collect()
     }
 
     /// Put the folder `id` in another place among the folders that share its parent (#1514), as
-    /// dragging it there does: right before `before`, one of them, or last without one. Inbox,
-    /// Drafts, Sent Items and Deleted Items lead an account's top level and stay there
-    /// ([`leads`]): they aren't moved, nor named as `before`. Only [`Folder::place`] changes, of
-    /// each of the siblings, and nothing is sent to a server. Whether anything moved.
+    /// dragging it there does: right before `before`, one of them, or last without one, Inbox,
+    /// Drafts, Sent Items and Deleted Items among them. Only [`Folder::place`] changes, of each
+    /// of the siblings, and nothing is sent to a server. While those four are at the head of the
+    /// list in their own order ([`leads`]) they are kept without a place, as before they could be
+    /// moved: an older version, which puts them there whatever their places, shows the same list.
+    /// Whether anything moved.
     pub fn reorder_folder(&mut self, id: Id, before: Option<Id>) -> Result<bool, ModelError> {
         let f = self.folder(id).ok_or(not_found("folder", id))?;
-        if leads(f) {
-            return Err(invalid(format!("{} stays at the top of its account's folders", f.name)));
-        }
         let (account, parent) = (f.account, f.parent);
         if let Some(before) = before {
             if before == id {
@@ -2798,9 +2878,6 @@ impl Mailbox {
             if b.account != account || b.parent != parent {
                 return Err(invalid("a folder is put among the folders beside it: name one with the same parent"));
             }
-            if leads(b) {
-                return Err(invalid(format!("{} stays at the top of its account's folders", b.name)));
-            }
         }
         let was = self.reorder_siblings(id);
         let mut order: Vec<Id> = was.iter().copied().filter(|f| *f != id).collect();
@@ -2809,15 +2886,39 @@ impl Mailbox {
         if order == was {
             return Ok(false);
         }
-        let place: HashMap<Id, u32> = order.iter().enumerate().map(|(n, id)| (*id, u32::try_from(n).unwrap_or(u32::MAX))).collect();
-        for f in self.folders.iter_mut() {
-            if let Some(n) = place.get(&f.id) {
-                // (A move to this parent the server hasn't taken yet keeps the place it had
-                // before, for a refusal to put it back there: [`Folder::place_before_move`].)
-                f.place = Some(*n);
+        // (A move to this parent the server hasn't taken yet keeps the place it had before, for a
+        // refusal to put it back there: [`Folder::place_before_move`].)
+        self.keep_order(&order);
+        Ok(true)
+    }
+
+    /// Give each folder of `order`, folders that share a parent as the pane is to list them, the
+    /// [`Folder::place`] that has it listed so: the ones that lead none while they are at the
+    /// head in their own order.
+    fn keep_order(&mut self, order: &[Id]) {
+        // Those that lead, by what puts them in their own order.
+        let leading: HashMap<Id, (usize, String)> =
+            self.folders.iter().filter(|f| leads(f)).map(|f| (f.id, (lead_rank(f.kind), f.name.to_lowercase()))).collect();
+        let head: Vec<_> = order.iter().map_while(|id| leading.get(id).map(|key| (key, id))).collect();
+        let by_default = head.is_sorted() && head.len() == order.iter().filter(|id| leading.contains_key(id)).count();
+        let mut place: HashMap<Id, Option<u32>> = HashMap::with_capacity(order.len());
+        let (mut others, mut turn) = (0u32, 0u32);
+        for id in order {
+            if leading.contains_key(id) {
+                let at = others.saturating_mul(LEAD_PLACE).saturating_add(turn.min(LEAD_PLACE.saturating_sub(1)));
+                place.insert(*id, (!by_default).then_some(at));
+                turn = turn.saturating_add(1);
+            } else {
+                place.insert(*id, Some(others));
+                others = others.saturating_add(1);
+                turn = 0;
             }
         }
-        Ok(true)
+        for f in self.folders.iter_mut() {
+            if let Some(n) = place.get(&f.id) {
+                f.place = *n;
+            }
+        }
     }
 
     /// Put the folder `id`, back under the parent it had before a move that went no further, in
@@ -2833,9 +2934,10 @@ impl Mailbox {
         if siblings.is_empty() {
             return;
         }
-        // (The places beside it, looked up once.)
-        let places: HashMap<Id, Option<u32>> = self.folders.iter().map(|f| (f.id, f.place)).collect();
-        let place_of = |g: &Id| places.get(g).copied().flatten();
+        // (The places beside it, looked up once: of those that lead, which are numbered apart,
+        // that they do.)
+        let places: HashMap<Id, (bool, Option<u32>)> = self.folders.iter().map(|f| (f.id, (leads(f), f.place))).collect();
+        let place_of = |g: &Id| places.get(g).and_then(|(leads, place)| place.filter(|_| !leads));
         // Its own number again when none beside it has taken it: the others there keep theirs,
         // so folders whose moves are refused one after another go back in the old order (#1960).
         if !siblings.iter().any(|g| *g != id && place_of(g) == Some(saved)) {
@@ -2846,15 +2948,14 @@ impl Mailbox {
         }
         // Taken (the owner put them in another order meanwhile): at that rank among them.
         let Ok(n) = usize::try_from(saved) else { return };
-        // (Among those the owner placed: one never placed keeps going by its name.)
-        let mut order: Vec<Id> = siblings.into_iter().filter(|g| *g != id && place_of(g).is_some()).collect();
-        order.insert(n.min(order.len()), id);
-        let place: HashMap<Id, u32> = order.iter().enumerate().map(|(n, id)| (*id, u32::try_from(n).unwrap_or(u32::MAX))).collect();
-        for f in self.folders.iter_mut() {
-            if let Some(n) = place.get(&f.id) {
-                f.place = Some(*n);
-            }
-        }
+        // (Among those the owner placed: one never placed keeps going by its name. The ones that
+        // lead stay where they are between them.)
+        let leading = |g: &Id| places.get(g).is_some_and(|(leads, _)| *leads);
+        let mut order: Vec<Id> = siblings.into_iter().filter(|g| *g != id && (leading(g) || place_of(g).is_some())).collect();
+        let others: Vec<usize> = order.iter().enumerate().filter(|(_, g)| !leading(g)).map(|(at, _)| at).collect();
+        let at = others.get(n).copied().or_else(|| others.last().map(|at| at.saturating_add(1))).unwrap_or(order.len());
+        order.insert(at.min(order.len()), id);
+        self.keep_order(&order);
     }
 
     /// The folder is an Outbox or lies under one: mail put there is sent by the next Send/Receive.
@@ -3532,8 +3633,22 @@ impl Mailbox {
     }
 
     /// [`Mailbox::move_message_anyway`]; `waits`: what waited for `id` when the command that
-    /// moves it started ([`Mailbox::move_each`]).
+    /// moves it started ([`Mailbox::move_each`]). A move that is refused ends nothing that being
+    /// moved on ends: the mark of snoozed mail that came back (#949), the rules that wait.
     fn move_anyway(&mut self, id: Id, folder: Id, waits: Waits) -> Result<(), ModelError> {
+        let was = self.message(id).map(|m| (m.folder, m.snooze, m.returned, m.rules_waiting.clone()));
+        let moved = self.move_now(id, folder, waits);
+        if moved.is_err()
+            && let Some((was_in, snooze, returned, rules)) = was
+            && self.message(id).is_some_and(|m| m.folder == was_in && (m.snooze, m.returned, &m.rules_waiting) != (snooze, returned, &rules))
+        {
+            let m = self.message_mut(id)?;
+            (m.snooze, m.returned, m.rules_waiting) = (snooze, returned, rules);
+        }
+        moved
+    }
+
+    fn move_now(&mut self, id: Id, folder: Id, waits: Waits) -> Result<(), ModelError> {
         let (account, remote, holds_only) = {
             let f = self.folder(folder).ok_or(not_found("folder", folder))?;
             (f.account, f.remote.clone(), f.holds_only)
@@ -3563,11 +3678,11 @@ impl Mailbox {
         if self.is_imap_outbox(folder) && m.only_a_part_here() {
             return Err(invalid(not_downloaded_yet(&subject_said(m))));
         }
-        if m.snooze.is_some_and(|z| z.returning) {
-            // Moved by someone: the return the server was to make isn't in flight any more (#949).
-            if let Some(z) = self.message_mut(id)?.snooze.as_mut() {
-                z.returning = false;
-            }
+        if m.snooze.is_some_and(|z| !z.waiting()) {
+            // It came back and is moved on, or deleted: its owner has dealt with it, so its mark
+            // and its place on top end, and no return is in flight any more (#949). (The return
+            // itself is marked after its move.)
+            self.message_mut(id)?.snooze = None;
         }
         let m = self.message(id).ok_or(not_found("message", id))?;
         if m.returned > 0 {

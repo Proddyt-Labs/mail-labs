@@ -20,6 +20,9 @@ pub enum Column {
     Flag,
     Categories,
     Folder,
+    /// When a snoozed message comes back (#949): the Snoozed folder's own, which the window adds
+    /// there. Not chosen or saved.
+    Returns,
     #[serde(other)]
     Unknown,
 }
@@ -38,7 +41,7 @@ impl Column {
             Self::Attachments => Some(SortBy::Attachments),
             Self::Flag => Some(SortBy::Flag),
             Self::Categories => Some(SortBy::Categories),
-            Self::Folder | Self::Unknown => None,
+            Self::Folder | Self::Returns | Self::Unknown => None,
         }
     }
 
@@ -49,6 +52,7 @@ impl Column {
             Self::Date => 140,
             Self::Size => 90,
             Self::Categories | Self::Folder => 140,
+            Self::Returns => 140,
             _ => 48,
         }
     }
@@ -118,7 +122,7 @@ impl Columns {
         let mut seen = Vec::new();
         self.items.truncate(32);
         self.items.retain_mut(|item| {
-            if item.column == Column::Unknown || seen.contains(&item.column) {
+            if matches!(item.column, Column::Unknown | Column::Returns) || seen.contains(&item.column) {
                 return false;
             }
             seen.push(item.column);

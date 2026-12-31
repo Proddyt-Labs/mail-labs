@@ -251,7 +251,7 @@ fn people_list_follows_the_window_unless_it_names_an_account_and_says_where_each
 
     let other = run(&mut s, "people.list", json!({"account": home}));
     assert_eq!((other["contacts"].as_array().unwrap().len(), &other["contacts"][0]["id"]), (1, &json!(at_home)));
-    let every = run(&mut s, "people.list", json!({"account": "all", "query": "work"}));
+    let every = run(&mut s, "people.list", json!({"account": "all", "query": "wren"}));
     assert_eq!(every["contacts"][0]["name"], "Wren Work");
     let local = run(&mut s, "people.list", json!({"account": 0}));
     assert_eq!(

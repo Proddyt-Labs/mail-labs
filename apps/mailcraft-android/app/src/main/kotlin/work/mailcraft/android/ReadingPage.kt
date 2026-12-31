@@ -63,18 +63,21 @@ internal fun MessagePage(
     bodyWidth: androidx.compose.ui.unit.Dp,
     onLink: (LinkInfo) -> Unit,
     onLinkDetails: (LinkInfo) -> Unit,
+    onCopy: (String) -> Unit = {},
     onMenu: () -> Unit,
 ) {
     val opened = ui.opened ?: return
     val colors = if (light) LightColors else MaterialTheme.colorScheme
-    val env = remember(opened, ui.pictures, texts, colors) {
+    val removeCodes = tools.prefs.removeTrackingCodes
+    val env = remember(opened, ui.pictures, texts, colors, removeCodes) {
         BodyEnv(
             texts = texts,
-            links = opened.links,
+            links = linksFor(opened.links, removeCodes),
             pictures = ui.pictures,
             rule = colors.outlineVariant,
             onLink = onLink,
             onLinkDetails = onLinkDetails,
+            onCopy = onCopy,
         )
     }
     val page = if (light) colors.surfaceContainerLowest else colors.surface

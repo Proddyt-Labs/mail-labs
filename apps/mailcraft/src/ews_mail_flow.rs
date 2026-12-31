@@ -111,6 +111,11 @@ fn answer(mut stream: TcpStream, standin: &StandIn, url: &str) -> std::io::Resul
 
 /// A window with one Exchange server account on `server`, and the host's own runners.
 fn window(server: &Server) -> (MailApp, Id) {
+    window_with(server, crate::download_places::Places::new())
+}
+
+/// [`window`], its messages downloaded whole from `places`.
+fn window_with(server: &Server, places: crate::download_places::Places) -> (MailApp, Id) {
     let session = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
     let mut app = MailApp::new(session, Services::default());
     app.autosave = false;
@@ -118,7 +123,7 @@ fn window(server: &Server) -> (MailApp, Id) {
     let ctx = egui::Context::default();
     let (run_ctx, fetch_ctx) = (ctx.clone(), ctx);
     app.services.ews = Some(Box::new(move |job| crate::ews_runner::run_mail(job, &run_ctx)));
-    app.services.ews_fetch = Some(Box::new(move |job| crate::ews_runner::run_fetch(job, &fetch_ctx)));
+    app.services.ews_fetch = Some(Box::new(move |job| crate::ews_runner::run_fetch(job, &fetch_ctx, &places)));
     let added = app.execute("account.add", json!({"email": ME, "kind": "exchange", "ews": {"url": server.url, "username": USER}})).unwrap();
     (app, added["id"].as_u64().unwrap())
 }
@@ -431,3 +436,6 @@ Content-Disposition: attachment; filename=\"minutes.bin\"\r\nContent-Transfer-En
     assert!(app.session.driver.fetch.for_save.is_none(), "nothing of it is held once it is written");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[path = "ews_stop_tests.rs"]
+mod stop;

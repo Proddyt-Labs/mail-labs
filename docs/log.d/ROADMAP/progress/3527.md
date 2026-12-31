@@ -1,0 +1,1 @@
+| 2026-12-24 | An account's folders are put in any order, Inbox, Drafts, Sent Items and Deleted Items among them, by dragging a row or with Move Up and Move Down (`folder.reorder`); a list nobody has put in order, and an order saved before, stay as they are, and an older version keeps the four at the top |

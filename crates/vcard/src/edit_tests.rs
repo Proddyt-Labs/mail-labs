@@ -209,6 +209,19 @@ fn a_new_card_has_its_uid_and_neither_keys_nor_the_favourite_mark() {
     assert_eq!(new_card(&c, "u-1", false), Err(CannotEdit));
 }
 
+#[test]
+fn a_new_card_for_a_server_leaves_the_picture_here() {
+    let mut c = of(CARD);
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0".to_vec();
+    c.picture = Some(mailcraft_model::ContactPicture { mime: "image/png".into(), data: std::sync::Arc::new(png) });
+    for v4 in [false, true] {
+        let raw = new_card(&c, "u-1", v4).unwrap();
+        assert!(!raw.contains("PHOTO"), "{raw}");
+    }
+    // An export or a forwarded card still carries it.
+    assert!(crate::write(&[&c]).contains("PHOTO"));
+}
+
 fn all() -> BTreeSet<ContactField> {
     ContactField::ALL.into_iter().collect()
 }

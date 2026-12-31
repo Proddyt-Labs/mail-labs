@@ -16,11 +16,15 @@ use serde_json::json;
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Scratch {
-        let dir = std::env::temp_dir().join(format!("mailcraft-cli-copy-with-missing-{}", std::process::id()));
+    fn new(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("mailcraft-cli-copy-with-missing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
+    }
+
+    fn name(&self, n: &str) -> String {
+        self.0.join(n).to_string_lossy().into_owned()
     }
 }
 
@@ -36,6 +40,21 @@ fn says(args: &[&str]) -> (bool, String) {
     (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
+/// `file.saveAs` to `path`, as `run --cmd` takes it.
+fn save_as(path: &str) -> String {
+    format!("file.saveAs={}", json!({"path": path}))
+}
+
+/// A mailbox with one message, Plans, and its one attachment, kept at `home`; the message's id.
+fn mailbox_at(home: &str) -> u64 {
+    let mut mb = Mailbox::with_local_account("Avery Quinn", "avery@example.org");
+    let mut m = Message { folder: mb.inbox().unwrap(), subject: "Plans".into(), ..Default::default() };
+    m.attachments.push(Attachment::new("plans.bin", "application/octet-stream", vec![7; 100_000]));
+    let id = mb.add_message(m).unwrap();
+    Session::new(mb).run("file.save", &json!({"path": home})).unwrap();
+    id
+}
+
 fn remove_files(dir: &Path) {
     for e in std::fs::read_dir(dir).unwrap().flatten() {
         if e.file_type().unwrap().is_dir() {
@@ -48,21 +67,16 @@ fn remove_files(dir: &Path) {
 
 #[test]
 fn a_copy_without_a_file_says_so_and_fails_and_never_replaces_a_whole_one() {
-    let dir = Scratch::new();
-    let name = |n: &str| dir.0.join(n).to_string_lossy().into_owned();
+    let dir = Scratch::new("ways");
+    let name = |n: &str| dir.name(n);
     let (home, good) = (name("home.mailcraft"), name("good.mailcraft"));
-    let mut mb = Mailbox::with_local_account("Avery Quinn", "avery@example.org");
-    let mut m = Message { folder: mb.inbox().unwrap(), subject: "Plans".into(), ..Default::default() };
-    m.attachments.push(Attachment::new("plans.bin", "application/octet-stream", vec![7; 100_000]));
-    mb.add_message(m).unwrap();
-    Session::new(mb).run("file.save", &json!({"path": home})).unwrap();
+    mailbox_at(&home);
 
     let not_whole = "the copy is not complete: 1 file of the mailbox couldn't be read";
     let (fine, said) = says(&["export", &home, &good]);
     assert!(fine && !said.contains("not complete"), "{said}");
     remove_files(&dir.0.join("home.mailcraft.blobs"));
     let kept = std::fs::read(&good).unwrap();
-    let save_as = |path: &str| format!("file.saveAs={}", json!({"path": path}));
     for (i, way) in ["export", "convert", "--save", "--cmd"].into_iter().enumerate() {
         let run = |to: &str| match way {
             "--save" => says(&["run", "--file", &home, "--save", to]),
@@ -83,8 +97,46 @@ fn a_copy_without_a_file_says_so_and_fails_and_never_replaces_a_whole_one() {
     drop(reads);
     let out = Command::new(env!("CARGO_BIN_EXE_mailcraft-cli")).args(args).stdout(writes).output().unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(not_whole), "{out:?}");
-    // What comes after it is done all the same.
-    let (first, last) = (name("first.mailcraft"), name("last.mailcraft"));
-    let (fine, said) = says(&["run", "--file", &home, "--cmd", &save_as(&first), "--save", &last]);
-    assert!(!fine && said.contains(not_whole) && Path::new(&last).is_file(), "{said}");
+}
+
+/// A backup, then a permanent delete, then the mailbox saved: with a backup that isn't whole nothing
+/// after it is done, or the only copy left of the message would be the one without its file.
+#[test]
+fn nothing_after_a_copy_that_is_not_whole_is_run_or_saved() {
+    let dir = Scratch::new("batch");
+    let (home, out) = (dir.name("home.mailcraft"), dir.name("out.mailcraft"));
+    let id = mailbox_at(&home);
+    let delete = format!("mail.deletePermanently={}", json!({"id": id}));
+    let batch = |backup: &str, more: &[&str]| {
+        let backup = save_as(backup);
+        let args = ["run", "--file", &home, "--cmd", &backup, "--cmd", &delete, "--cmd", "file.save"];
+        says(&[&args[..], more].concat())
+    };
+    let subjects = |path: &str| {
+        let mut s = Session::new(Mailbox::default());
+        s.run("file.open", &json!({"path": path})).unwrap();
+        s.mailbox.messages.values().map(|m| m.subject.clone()).collect::<Vec<_>>()
+    };
+    let aside = dir.0.join("aside");
+    let blobs = dir.0.join("home.mailcraft.blobs");
+    std::fs::rename(&blobs, &aside).unwrap();
+    for (n, print) in [(0, false), (1, true)] {
+        let backup = dir.name(&format!("backup-{n}.mailcraft"));
+        let more = ["--save", &out, "--print"];
+        let (fine, said) = batch(&backup, if print { &more } else { &more[..2] });
+        assert!(!fine, "{said}");
+        assert!(said.contains("the copy is not complete: 1 file of the mailbox couldn't be read"), "{said}");
+        assert!(said.contains("the commands after it were not run, and the mailbox was not saved"), "{said}");
+        assert_eq!(subjects(&backup), ["Plans"], "the copy stays where it was written");
+        assert_eq!(subjects(&home), ["Plans"], "the message is still there");
+        assert!(!Path::new(&out).exists());
+    }
+    // With nothing after it, nothing is said of what comes after it.
+    let (fine, said) = says(&["run", "--file", &home, "--cmd", &save_as(&dir.name("last.mailcraft"))]);
+    assert!(!fine && said.contains("not complete") && !said.contains("not run") && !said.contains("not saved"), "{said}");
+    // A whole copy lets the rest run.
+    std::fs::rename(&aside, &blobs).unwrap();
+    let (fine, said) = batch(&dir.name("whole.mailcraft"), &["--save", &out]);
+    assert!(fine, "{said}");
+    assert_eq!((subjects(&home), subjects(&out)), (Vec::<String>::new(), Vec::new()));
 }

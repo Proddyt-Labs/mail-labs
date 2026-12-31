@@ -209,6 +209,8 @@ fn each_category_lists_its_part_of_the_inbox() {
     }
     s.run("folder.select", &json!({"id": inbox, "gmail": "forums"})).unwrap();
     assert!(listed(&s).is_empty());
+    // Asked for by its folder, the list is the whole Inbox (#3413).
+    assert_eq!(s.run("mail.list", &json!({"folder": inbox})).unwrap()["total"], 4);
     // Going to the Inbox itself lists all of it again.
     s.run("folder.select", &json!({"kind": "inbox"})).unwrap();
     assert_eq!((s.view.gmail, listed(&s).len()), (None, 4));

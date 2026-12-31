@@ -35,6 +35,23 @@ pub(super) fn check(t: &RichText) {
     assert!(t.len() <= MAX_CHARS && t.paragraphs().len() <= MAX_PARAGRAPHS);
 }
 
+/// Text that doesn't fit whole is refused, with nothing put in: never cut without a word.
+#[test]
+fn text_put_in_is_never_cut() {
+    for (text, fits) in [
+        (format!("{}TAIL", "line\n".repeat(MAX_PARAGRAPHS)), false),
+        (format!("{}TAIL", "line\n".repeat(MAX_PARAGRAPHS - 1)), true),
+        (format!("{}TAIL", "x".repeat(MAX_CHARS)), false),
+        (format!("{}\n", "x".repeat(MAX_CHARS)), false),
+        ("x".repeat(MAX_CHARS), true),
+    ] {
+        let mut t = RichText::new();
+        let end = t.insert(0, &text, &Style::default());
+        assert_eq!(end.is_ok(), fits, "{} characters, {} lines", text.len(), text.lines().count());
+        assert_eq!(t.text(), if fits { text } else { String::new() });
+    }
+}
+
 #[test]
 fn plain_text_is_one_paragraph_per_line() {
     let t = RichText::from_plain("Hello\r\nworld\rand\nmore\u{0}\u{7}\tend");

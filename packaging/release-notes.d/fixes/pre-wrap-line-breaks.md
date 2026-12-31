@@ -1,0 +1,1 @@
+- An HTML mail that keeps its lines with `white-space: pre-wrap`, `pre` or `pre-line` shows them, as the other mail programs do ([#3119](https://github.com/GITHUB_REPOSITORY/pull/3119)).

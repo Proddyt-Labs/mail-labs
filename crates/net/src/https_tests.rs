@@ -329,6 +329,9 @@ fn a_certificate_that_is_not_for_servers_is_refused_even_when_pinned() {
 #[path = "https_held_tests.rs"]
 mod held;
 
+#[path = "https_stop_tests.rs"]
+mod stop;
+
 #[test]
 fn a_calendar_server_s_dav_and_etag_headers_come_back_as_classes() {
     let answer =

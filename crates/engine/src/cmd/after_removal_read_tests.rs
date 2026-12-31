@@ -189,7 +189,9 @@ fn a_collapsed_groups_row_gone_to_marks_nothing_read() {
     assert!(head.members.iter().all(|id| !read(&s, *id)), "nothing of the collapsed group is read");
 }
 
-/// Reply and Delete leaves the next message as it is: the reading pane shows the reply being written.
+/// Reply and Delete leaves the next message unread while the reply is in the reading pane, and
+/// queues it for `mail.markShownRead` once the reading pane shows it (such as when the reply opens
+/// in a window of its own).
 #[test]
 fn reply_and_delete_leaves_the_next_message_unread() {
     let (mut s, rows) = inbox();
@@ -198,6 +200,9 @@ fn reply_and_delete_leaves_the_next_message_unread() {
     assert_eq!(r["deleted"], true);
     assert!(s.compose.is_some());
     assert!(!read(&s, rows[3]));
+    assert_eq!(s.read_waiting().map(|(id, _)| id), Some(rows[3]));
+    assert_eq!(run(&mut s, "mail.markShownRead", json!({})), json!({"marked": true}));
+    assert!(read(&s, rows[3]));
 }
 
 /// The mark is no part of the Delete, as a click's is no step: Undo brings the message deleted

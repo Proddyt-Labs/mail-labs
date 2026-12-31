@@ -383,6 +383,8 @@ fn remove_recipients(s: &mut Session, v: &Value) -> CmdResult {
             *line = format_list(&kept);
         }
     }
+    // (One of Always Cc among them is the owner's when they write it again, #1996.)
+    c.always_cc.retain(|a| !gone.contains(&a.email.trim().to_lowercase()));
     if removed > 0 {
         c.dirty = true;
     }

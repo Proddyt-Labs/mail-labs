@@ -126,7 +126,7 @@ crates/engine/src/sync_driver/offline.rs 1
 
 crates/engine/src/sync_driver/round.rs 1
 
-crates/engine/src/undo.rs 15  # an undo compares and changes every account at once (what servers said, the categories answer and sending to calendar servers stay)
+crates/engine/src/undo.rs 16  # an undo compares and changes every account at once (what servers said, how full they are, the categories answer and sending to calendar servers stay)
 
 crates/engine/src/unified.rs 1
 

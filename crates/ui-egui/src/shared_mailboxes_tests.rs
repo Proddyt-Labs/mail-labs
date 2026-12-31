@@ -1093,6 +1093,42 @@ fn a_change_made_during_a_long_graph_download_goes_out_without_waiting_for_it() 
     no_imap();
 }
 
+/// A change made while a run is under way that ends before the next look at it goes with a run at
+/// the next look (#3543), and once only: what that run left undone waits.
+#[test]
+fn a_change_made_just_before_a_graph_run_ends_goes_at_the_next_look() {
+    for address in [OWNER, SHARED] {
+        let (mut app, owner, _, _, _) = window();
+        by_itself_only_to_push(&mut app);
+        let (running, asked) = holding_graph(&mut app);
+        let whose = if address == OWNER {
+            owner
+        } else {
+            app.execute("account.addSharedMailbox", json!({"address": SHARED})).unwrap()["id"].as_u64().unwrap()
+        };
+        app.execute("ui.sync", json!({"account": whose, "quiet": true})).unwrap();
+        let pieces = running.lock().unwrap()[0].1.0.clone();
+        pieces.send(GraphMailResult { account: whose, partial: true, ..inbox_read(address) }).unwrap();
+        drop(pieces);
+        app.poll_graph();
+        let inbox = app.session.mailbox.folder_by_server(whose, "in").unwrap();
+        app.execute("folder.new", json!({"parent": inbox, "name": "Ours"})).unwrap();
+        for _ in 0..2 {
+            let (_, (pieces, answer)) = running.lock().unwrap().remove(0);
+            drop(pieces);
+            answer.send(GraphResult { account: whose, ..Default::default() }).unwrap();
+            app.poll_graph();
+            app.poll_graph();
+            assert!(app.graph_rx.is_none());
+            for _ in 0..3 {
+                look(&mut app);
+            }
+            assert_eq!(*asked.lock().unwrap(), [whose, whose], "{address}");
+        }
+    }
+    no_imap();
+}
+
 #[test]
 fn delete_on_a_shared_mailboxs_conversation_names_whose_folder_it_is() {
     let (mut app, _, shared, _) = with_shared_inbox();

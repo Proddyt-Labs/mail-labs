@@ -260,3 +260,14 @@ fn an_exchange_server_address_differing_in_its_paths_case_is_another_mailbox() {
     assert!(at("https://Mail.Lumen.Example").same_mailbox(&at("https://mail.lumen.example")));
     assert!(at("https://mail.lumen.example:443?x=Y").same_mailbox(&at("https://MAIL.lumen.example:443?x=Y")));
 }
+
+/// No port is the default one, so writing it out is the same server.
+#[test]
+fn a_port_left_out_is_the_default_one() {
+    use crate::{Account, Security, Server};
+    for (security, port) in [(Security::Tls, 993), (Security::StartTls, 143)] {
+        let at = |port| Account { incoming: Some(Server { host: "imap.example.org".into(), port, security }), ..Default::default() };
+        assert!(at(0).same_imap_mailbox(&at(port)), "{security:?}");
+        assert!(!at(0).same_imap_mailbox(&at(1993)), "{security:?}");
+    }
+}

@@ -251,12 +251,15 @@ pub(crate) fn selection_changed(ui: &Ui, slot: &'static str, selected: Option<(I
 }
 
 /// A scrolling list that paints its headings and only the rows in view. `reveal` is a row to
-/// scroll to (`(id, copy)`); `row` paints one row (its item and copy) in the rectangle it is given.
+/// scroll to (`(id, copy)`); `to_foot` is for a list that runs down to the line at its pane's foot
+/// and ends there without fading: the room free after its last row
+/// ([`crate::nav::rows_to_foot`]); `row` paints one row (its item and copy) in the rectangle it is given.
 pub(crate) fn show_rows<G: Copy + PartialEq>(
     ui: &mut Ui,
     layout: &Layout<G>,
     reveal: Option<(Id, u16)>,
     overlay_scroll_bars: bool,
+    to_foot: Option<f32>,
     label: impl Fn(G) -> String,
     mut row: impl FnMut(&mut Ui, Id, u16, Rect),
 ) {
@@ -265,9 +268,12 @@ pub(crate) fn show_rows<G: Copy + PartialEq>(
     if overlay_scroll_bars {
         crate::widgets::overlay_scroll_style(ui, &t);
     }
+    if to_foot.is_some() {
+        ui.spacing_mut().scroll.fade.strength = 0.0;
+    }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
         ui.set_style(plain.clone());
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), layout.height), Sense::hover());
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), layout.height + to_foot.unwrap_or(0.0)), Sense::hover());
         let (origin, width) = (area.min, area.width());
         if let Some(r) = reveal.and_then(|row| layout.position(row)).and_then(|i| layout.rows.get(i)) {
             let heading = if r.heading.is_some() { GROUP_H } else { 0.0 };
@@ -293,6 +299,8 @@ struct PeopleList {
     names: Vec<String>,
     /// How many contacts the account in view has, whatever the search.
     total: usize,
+    /// They are of more than one place (an account, this computer): each row says which.
+    labelled: bool,
 }
 
 impl std::ops::Deref for PeopleList {
@@ -335,8 +343,9 @@ fn list_layout(app: &MailApp, ctx: &egui::Context) -> Arc<PeopleList> {
             Layout::new(ROW_H, rows.into_iter().map(|(id, i)| (id, i.map_or(Group::NoCategory, Group::Categories))))
         }
     };
-    let total = s.mailbox.contacts.values().filter(|c| people::shows(s, c)).count();
-    let list = Arc::new(PeopleList { layout, names, total });
+    let of = || s.mailbox.contacts.values().filter(|c| people::shows(s, c));
+    let place = of().next().map(|c| c.origin.account);
+    let list = Arc::new(PeopleList { layout, names, total: of().count(), labelled: of().any(|c| Some(c.origin.account) != place) });
     ctx.data_mut(|d| d.insert_temp(slot, CachedLayout { key, list: list.clone() }));
     list
 }
@@ -366,6 +375,22 @@ pub(crate) fn clip_chars(s: &str, max: usize) -> String {
 pub(crate) fn shown_name(c: &Contact) -> String {
     let name = c.shown_name(200);
     if name.is_empty() { tl!("(no name)").to_string() } else { name }
+}
+
+/// The name a row shows: arranged by name, the surname comes first, as in the order they are in.
+fn row_name(c: &Contact, sort: PeopleSort) -> String {
+    if sort == PeopleSort::FirstName {
+        return shown_name(c);
+    }
+    // (As [`Contact::file_as`], with the middle name, which takes no part in the order. Each part as
+    // it is shown: one that shows nothing is as good as not there.)
+    let last = one_line(&c.last, 200);
+    let given = one_line(&mailcraft_model::full_name(&c.first, &c.middle, ""), 200);
+    match (last.is_empty(), given.is_empty()) {
+        (true, _) => shown_name(c),
+        (false, true) => last,
+        (false, false) => one_line(&format!("{last}, {given}"), 200),
+    }
 }
 
 /// Whether `text`, shown as the name is, says what the shown `name` already says (#454).
@@ -571,20 +596,18 @@ fn list(app: &mut MailApp, ui: &mut Ui, layout: &PeopleList) {
     let selected = app.session.sel.contact;
     let at = chosen_row(ui.ctx(), PEOPLE_ROW, &layout.layout, selected);
     let reveal = selection_changed(ui, "people_list_seen", at).then_some(at).flatten();
-    let labelled = labelled(app);
+    let labelled = layout.labelled;
+    let (rows, room) = crate::nav::rows_to_foot(app, ui);
     show_rows(
-        ui,
+        &mut ui.new_child(egui::UiBuilder::new().max_rect(rows)),
         layout,
         reveal,
         app.overlay_scroll_bars,
+        Some(room),
         |g| group_label(g, &layout.names),
         |ui, id, copy, rect| contact_row(app, ui, id, copy, rect, labelled),
     );
-}
-
-/// Whether each row says where its contact is: every account's contacts are in one list.
-fn labelled(app: &MailApp) -> bool {
-    people::shown_account(&app.session) == AccountChoice::All && people::has_contact_accounts(&app.session.mailbox)
+    crate::nav::round_foot(ui.painter(), rows, room, &t);
 }
 
 fn empty_list(app: &mut MailApp, ui: &mut Ui, searching: bool) {
@@ -636,7 +659,7 @@ fn contact_row(app: &mut MailApp, ui: &mut Ui, id: Id, copy: u16, rect: Rect, la
         p.rect_filled(rect, 0.0, t.hover_subtle);
     }
     p.line_segment([pos2(rect.min.x + 54.0, rect.max.y), pos2(rect.max.x, rect.max.y)], Stroke::new(1.0, t.border.linear_multiply(0.7)));
-    crate::sender_images::contact_avatar(app, ui, pos2(rect.min.x + 28.0, rect.center().y), 16.0, &avatar_address(&c));
+    crate::sender_images::contact_avatar(app, ui, pos2(rect.min.x + 28.0, rect.center().y), 16.0, c.id, &avatar_address(&c));
     let left = rect.min.x + 54.0;
     let mut right = rect.max.x - 12.0;
     if c.favorite {
@@ -657,7 +680,14 @@ fn contact_row(app: &mut MailApp, ui: &mut Ui, id: Id, copy: u16, rect: Rect, la
         let wide = p.layout_no_wrap(place.clone(), regular(11.5), t.text_dim).size().x.min(PLACE_W).min(width * 0.5);
         name_w = (width - paint_clipped(p, pos2(right - wide, name_y), wide, &place, regular(11.5), t.text_dim) - 8.0).max(0.0);
     }
-    paint_clipped(p, pos2(left, name_y), name_w, &shown_name(&c), if selected { semibold(13.0) } else { regular(13.0) }, t.text);
+    paint_clipped(
+        p,
+        pos2(left, name_y),
+        name_w,
+        &row_name(&c, app.session.view.people_sort),
+        if selected { semibold(13.0) } else { regular(13.0) },
+        t.text,
+    );
     paint_clipped(p, pos2(left, rect.min.y + 35.0), width, &second, regular(11.5), t.text_dim);
 
     // Ctrl-click (⌘ on a Mac) picks several contacts together, to merge (#506).
@@ -809,7 +839,7 @@ fn card_header(app: &mut MailApp, ui: &mut Ui, c: &Contact) {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(80.0, 80.0), Sense::hover());
-        crate::sender_images::contact_avatar(app, ui, r.center(), 40.0, &avatar_address(c));
+        crate::sender_images::contact_avatar(app, ui, r.center(), 40.0, c.id, &avatar_address(c));
         ui.add_space(12.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
@@ -884,6 +914,48 @@ pub(crate) fn section(ui: &mut Ui, title: &str) {
     paint_clipped(ui.painter(), pos2(r.min.x, r.center().y - 1.0), r.width(), title, semibold(11.5), t.accent_text);
     ui.painter().line_segment([pos2(r.min.x, r.max.y), pos2(r.max.x, r.max.y)], Stroke::new(1.0, t.border));
     ui.add_space(4.0);
+}
+
+/// The longest field, in bytes, that may be a number to call: 15 digits and the signs between them
+/// are far shorter, and a card from a file can hold a megabyte.
+const CALL_MAX: usize = 64;
+
+/// What a click on a phone row calls: the number as a `tel:` link, when the row holds nothing
+/// but a number (its digits and the signs a number is written with). A row that says more, such
+/// as an extension, that is written in other digits or that may hold two numbers, is no link: what
+/// would be called is not what the row shows (#2895).
+pub(crate) fn call_target(number: &str) -> Option<String> {
+    if number.len() > CALL_MAX {
+        return None;
+    }
+    let plain = number.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '\u{a0}' | '+' | '-' | '.' | '/' | '(' | ')'));
+    // (All the digits go into one call. `030/1234567` has its area code before the slash; a longer
+    // part there, or white space beside it, is a number of its own. No number has over 15 digits.)
+    let digits = |text: &str| text.chars().filter(char::is_ascii_digit).count();
+    let one = !number.trim().chars().skip(1).any(|c| c == '+')
+        && number.split_once('/').is_none_or(|(before, after)| {
+            digits(before) <= 6 && !before.ends_with(char::is_whitespace) && !after.starts_with(char::is_whitespace) && !after.contains('/')
+        })
+        && !two_numbers(number);
+    // (Counted as it is called: without the (0) of `+44 (0)20…`.)
+    if plain && one { mailcraft_model::signature::tel(number).filter(|link| digits(link) <= 15) } else { None }
+}
+
+/// Whether white space in `number` has seven digits or more on both sides, so that each could be a
+/// whole number (`555-0123 555-0124`). The `00` a number is called abroad with and a `(0)` that
+/// isn't called don't count: `0049 171 1234567` is one.
+fn two_numbers(number: &str) -> bool {
+    let number = number.trim().replace("(0)", "");
+    // The digits so far, and those before the first white space that has seven before it.
+    let (mut digits, mut before) = (0_usize, None);
+    for c in number.strip_prefix("00").unwrap_or(&number).chars() {
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else if c.is_whitespace() && digits >= 7 {
+            before.get_or_insert(digits);
+        }
+    }
+    before.is_some_and(|before| digits - before >= 7)
 }
 
 /// One line of a section: an icon, a value and its label. A `link` is a button.
@@ -1091,10 +1163,23 @@ fn card_contact(app: &mut MailApp, ui: &mut Ui, c: &Contact) {
             .binary_search(&at)
             .is_ok()
             .then(|| tl!("Microsoft keeps one mobile, two home and two business numbers for a contact; this one stays on this computer."));
-        let (label, tip) = marked(&label_text(&p.label), "", why);
-        let line = field_marked(ui, "phone", &one_line(&p.value, 200), &label, false, several_phones && n == 0);
-        if !tip.is_empty() {
-            line.on_hover_text(tip);
+        let shown = one_line(&p.value, 200);
+        // A number with enough digits to call is a link to the computer's phone program; what
+        // is called is the number as it is stored, not as it is shown.
+        match call_target(&p.value) {
+            Some(url) => {
+                let (label, tip) = marked(&label_text(&p.label), &crate::i18n::fmt(tl!("Call {number}"), &[("number", &shown)]), why);
+                if field_marked(ui, "phone", &shown, &label, true, several_phones && n == 0).on_hover_text(tip).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            None => {
+                let (label, tip) = marked(&label_text(&p.label), "", why);
+                let line = field_marked(ui, "phone", &shown, &label, false, several_phones && n == 0);
+                if !tip.is_empty() {
+                    line.on_hover_text(tip);
+                }
+            }
         }
     }
 }

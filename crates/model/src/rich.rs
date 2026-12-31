@@ -1701,14 +1701,20 @@ impl RichText {
     // ---- edits ----
 
     /// Put `text` at `at` in `style`; line breaks in it start paragraphs of the kind (and the
-    /// alignment) of the one it goes into. The position after it.
+    /// alignment) of the one it goes into. The position after it. Text that is over the caps by
+    /// itself is refused like text there is no room left for: never put in without its end.
     pub fn insert(&mut self, at: usize, text: &str, style: &Style) -> Result<usize, ModelError> {
         let (p, _) = self.locate(at)?;
         let (list, level, align) = self.paragraphs.get(p).map_or((ListKind::None, 0, Align::Left), |p| (p.list, p.level, p.align));
         let style = style.clone().clean();
+        let lines = lines(text);
+        let whole = lines.iter().map(|l| l.chars().count()).sum::<usize>().saturating_add(lines.len().saturating_sub(1));
         let fragment = RichText::from_paragraphs(
-            lines(text).into_iter().map(|l| Paragraph::new(vec![Run::new(l, style.clone())], list).at_level(level).aligned(align)).collect(),
+            lines.into_iter().map(|l| Paragraph::new(vec![Run::new(l, style.clone())], list).at_level(level).aligned(align)).collect(),
         );
+        if fragment.len() != whole {
+            return Err(ModelError::Invalid("the message can't hold that much text".into()));
+        }
         self.insert_rich(at, &fragment)
     }
 

@@ -127,8 +127,9 @@ class BodySemanticsTest {
         val text = styled(shown.spans, Paper.of(0xFFFFFF, 0x1B5E8C), opened.links)
         assertEquals(1, text.links.size)
         val labels = linkActionLabels(EnglishTexts, text.links)
-        assertEquals(listOf("Open link: https://evil.example/collect"), labels)
-        // The words say the bank; the label says where it goes.
+        val goes = "https://evil.example/collect"
+        assertEquals(listOf("Open link: $goes", "Copy Link: $goes"), labels)
+        // The words say the bank; the labels say where it goes.
         assertEquals("https://bank.example/login", text.text.text)
     }
 
@@ -155,6 +156,8 @@ class BodySemanticsTest {
     @Test
     fun everyDistinctLinkOfAMessageIsOfferedAsAnAction() {
         val many = (1..40).map { LinkRange(it, it + 1, LinkInfo(LinkGoes.Browser, "https://x$it.example/")) }
-        assertEquals(40, linkActionLabels(EnglishTexts, many).size)
+        // (31 actions are all a node may have: the last one opens the list of every link.)
+        assertEquals(31, linkActionLabels(EnglishTexts, many).size)
+        assertEquals(40, linkList(many).size)
     }
 }

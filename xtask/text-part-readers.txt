@@ -64,6 +64,7 @@ crates/ui-egui/src/links.rs 4  # only which addresses the original of the text b
 # Not a message's text part read: other things named body, bodies made here, tests (found by the forms around a field read).
 apps/mailcraft/src/alerts.rs 3  # an alert's own body (not a message's); an alert's own body
 crates/dav/src/standin.rs 6  # the DAV stand-in server's bodies (a test server); the fake DAV server's items
+crates/dav/src/standin_scheduling.rs 1  # the DAV stand-in server's stored document (a test server)
 crates/engine/src/cmd/calendar/share.rs 1  # a sharing message made here
 crates/engine/src/cmd/mail_source.rs 1  # View Source: the stored text only when there is no HTML
 crates/engine/src/cmd/react.rs 1  # a reaction made here
@@ -131,7 +132,7 @@ crates/net/src/graph/settings.rs 2  # a Graph request's or reply's body (JSON), 
 crates/net/src/graph/standin/todo.rs 1  # a stand-in server's own bodies (a test server)
 crates/net/src/graph/tasks.rs 3  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/http.rs 5  # an HTTP request's or reply's bytes, not a message's
-crates/net/src/https.rs 4  # an HTTP request's or reply's bytes, not a message's
+crates/net/src/https.rs 5  # an HTTP request's or reply's bytes, not a message's
 crates/net/src/oauth.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
 crates/net/src/oauth/google.rs 2  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
 crates/net/src/oauth/custom.rs 2  # an identity provider's reply (JSON), not a message's

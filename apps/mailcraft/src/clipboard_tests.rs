@@ -64,9 +64,18 @@ fn rows_handed_over_without_their_table_are_put_in_one() {
 fn fallback_html_is_reused_only_for_matching_text_and_cleared_on_mismatch() {
     let cached = FallbackHtml::default();
     cached.remember("A", "<b>A</b>");
-    assert_eq!(cached.matching("A").as_deref(), Some("<b>A</b>"));
-    assert_eq!(cached.matching("B"), None);
-    assert_eq!(cached.matching("A"), None);
+    assert_eq!(cached.matching("A", false).as_deref(), Some("<b>A</b>"));
+    assert_eq!(cached.matching("B", false), None);
+    assert_eq!(cached.matching("A", false), None);
+}
+
+/// The same words copied in another program are that program's: the old formatting is not theirs.
+#[test]
+fn text_another_program_copied_since_is_pasted_as_it_is() {
+    let cached = FallbackHtml::default();
+    cached.remember("hello", "<b>hello</b>");
+    assert_eq!(cached.matching("hello", true), None);
+    assert_eq!(cached.matching("hello", false), None, "gone for good");
 }
 
 #[test]
@@ -77,7 +86,7 @@ fn native_html_offer_clears_cached_fallback_before_the_next_plain_text_match() {
     // Model observing a native HTML offer: it must invalidate the fallback, not merely
     // return the newly read HTML while leaving the old fallback available afterward.
     cached.clear();
-    assert_eq!(cached.matching("A"), None);
+    assert_eq!(cached.matching("A", false), None);
 }
 
 #[test]
@@ -85,8 +94,8 @@ fn replacing_cached_fallback_html_replaces_the_old_offer() {
     let cached = FallbackHtml::default();
     cached.remember("A", "<b>A</b>");
     cached.remember("B", "<i>B</i>");
-    assert_eq!(cached.matching("B").as_deref(), Some("<i>B</i>"));
-    assert_eq!(cached.matching("A"), None);
+    assert_eq!(cached.matching("B", false).as_deref(), Some("<i>B</i>"));
+    assert_eq!(cached.matching("A", false), None);
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -130,6 +139,41 @@ fn wayland_text_fallback_does_not_replace_an_empty_clipboard_with_empty_text() {
     });
     assert_eq!(result, Err("rich clipboard unavailable".into()));
     assert!(!tried);
+}
+
+/// GNOME: `arboard` would succeed on XWayland's clipboard, so it must not be asked first (#2838).
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn without_data_control_the_copy_goes_to_the_wayland_device_and_not_to_x11() {
+    let written = RefCell::new(None);
+    let mut x11 = false;
+    let native = |text: &str| {
+        *written.borrow_mut() = Some(text.to_string());
+        Ok(())
+    };
+    let result = wayland_write(true, "selected text", native, || {
+        x11 = true;
+        Ok(())
+    });
+    assert_eq!(result, (Ok(()), true));
+    assert_eq!(written.borrow().as_deref(), Some("selected text"));
+    assert!(!x11);
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn without_data_control_x11_still_takes_what_the_wayland_device_cannot() {
+    assert_eq!(wayland_write(true, "text", |_| Err("no seat".into()), || Ok(())), (Ok(()), false));
+    assert_eq!(wayland_write(true, "text", |_| Err("no seat".into()), || Err("no X11".into())), (Err("no seat; no X11".into()), false));
+    // A picture's HTML has no text, and the device's writer takes text alone.
+    assert_eq!(wayland_write(true, "", |_| Err("must not run".into()), || Ok(())), (Ok(()), false));
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn with_data_control_the_rich_clipboard_goes_first() {
+    assert_eq!(wayland_write(false, "text", |_| Err("must not run".into()), || Ok(())), (Ok(()), false));
+    assert_eq!(wayland_write(false, "text", |_| Ok(()), || Err("busy".into())), (Ok(()), true));
 }
 
 /// The real clipboard of the machine the test runs on: HTML put there comes back, and its
@@ -242,4 +286,18 @@ fn one_cell_is_read_in_its_own_table_before_it_is_taken_out_of_it() {
             assert!(left_out.is_empty(), "{hidden} {cell}: {left_out:?}");
         }
     }
+}
+
+/// Only a clear answer is kept: one failed connection at the first copy left GNOME on the old way
+/// for as long as the window was open.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn a_probe_that_could_not_tell_is_no_answer() {
+    use wl_clipboard_rs::utils::PrimarySelectionCheckError as Failed;
+    let lost = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+    assert_eq!(data_control_of(Err(Failed::SocketOpenError(lost))), None);
+    assert_eq!(data_control_of(Err(Failed::NoSeats)), None);
+    assert_eq!(data_control_of(Err(Failed::MissingProtocol)), Some(false));
+    assert_eq!(data_control_of(Ok(false)), Some(true), "the protocol is there, with or without a primary selection");
+    assert_eq!(data_control_of(Ok(true)), Some(true));
 }

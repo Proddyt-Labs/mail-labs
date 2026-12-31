@@ -510,7 +510,7 @@ fn list(app: &mut MailApp, ui: &mut Ui, lists: &Lists) {
     // A flagged message says its folder, and its account where there are several.
     let accounts = app.session.mailbox.accounts.iter().filter(|a| !a.is_shared()).count();
     let mail = lists.mail.clone();
-    show_rows(ui, &lists.layout, reveal, app.overlay_scroll_bars, label, |ui, id, copy, rect| match mail.get(&id) {
+    show_rows(ui, &lists.layout, reveal, app.overlay_scroll_bars, None, label, |ui, id, copy, rect| match mail.get(&id) {
         Some(f) => message_row(app, ui, f, copy, rect, today, accounts > 1),
         None => task_row(app, ui, id, copy, rect, today, labelled),
     });
@@ -713,6 +713,9 @@ fn task_row(app: &mut MailApp, ui: &mut Ui, id: Id, copy: u16, rect: Rect, today
         Importance::High => marker("highImportance", t.icon),
         Importance::Low => marker("lowImportance", t.icon),
         Importance::Normal => {}
+    }
+    if task.repeat.is_some() {
+        marker("recurrence", t.text_dim);
     }
     if task.message.is_some() {
         marker("mail", t.text_dim);
@@ -949,7 +952,7 @@ fn details(app: &mut MailApp, ui: &mut Ui, task: &Task) {
             });
 
             section(ui, tl!("Details"));
-            let label_w = [tl!("Account"), tl!("Start"), tl!("Due"), tl!("Importance"), tl!("Reminder"), tl!("Categories")]
+            let label_w = [tl!("Account"), tl!("Start"), tl!("Due"), tl!("Importance"), tl!("Reminder"), tl!("Recurrence"), tl!("Categories")]
                 .into_iter()
                 .map(|label| ui.painter().layout_no_wrap(label.to_owned(), regular(12.0), t.text_dim).size().x + 30.0)
                 .fold(LABEL_W, f32::max)
@@ -993,6 +996,18 @@ fn details(app: &mut MailApp, ui: &mut Ui, task: &Task) {
                 reminder.as_deref().unwrap_or(none),
                 if reminder.is_some() { t.text } else { t.text_dim },
             );
+            if let Some(repeat) = &task.repeat {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(label_w, 26.0), Sense::hover());
+                    detail_label(ui, label_w, r, "recurrence", tl!("Recurrence"));
+                    ui.vertical(|ui| {
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(RichText::new(repeat.rule.describe(repeat.first)).font(regular(12.5)).color(t.text)).wrap());
+                        ui.add_space(4.0);
+                    });
+                });
+            }
             if task.categories.is_empty() {
                 detail(ui, label_w, "categorize", tl!("Categories"), none, t.text_dim);
             } else {

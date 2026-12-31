@@ -230,6 +230,7 @@ fn message() -> impl Strategy<Value = Message> {
             draft: true,
             draft_plain: true,
             agent_started: true,
+            always_cc: vec![a("", "not-carried@example.org")],
             pinned: true,
             snooze: Some(mailcraft_model::Snooze { until: 1_900_000_000, after_id: 5, from: 7, ..Default::default() }),
             warnings_dismissed: vec!["external".into()],

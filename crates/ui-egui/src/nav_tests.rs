@@ -769,7 +769,7 @@ fn three_folders(harness: &mut egui_kittest::Harness<'static, MailApp>) -> (Id, 
 }
 
 /// #1514: a folder is dragged among the folders beside it and stays where it was let go; its
-/// right-click menu moves it up and down; Inbox's has neither and doesn't drag.
+/// right-click menu moves it up and down; the Inbox moves like the others.
 #[test]
 fn a_folder_is_dragged_and_moved_with_its_menu() {
     let mut harness = window();
@@ -797,11 +797,18 @@ fn a_folder_is_dragged_and_moved_with_its_menu() {
     assert_eq!(order(&harness), [gamma, beta, alpha]);
     menu(&mut harness, gamma, "Move Down");
     assert_eq!(order(&harness), [beta, gamma, alpha]);
-    // Inbox leads: no Move Up in its menu.
-    let inbox = harness.state().session.mailbox.folder_of_kind(account, FolderKind::Inbox).unwrap();
-    let at = row(&harness, inbox).center();
-    right_click(&mut harness, at);
-    assert!(harness.query_by_label("Move Up").is_none());
+    // Deleted Items dragged under the last folder, and Sent Items moved up with its menu.
+    let of = |kind| harness.state().session.mailbox.folder_of_kind(account, kind).unwrap();
+    let (drafts, sent, deleted) = (of(FolderKind::Drafts), of(FolderKind::Sent), of(FolderKind::Deleted));
+    let from = row(&harness, deleted).center();
+    let to = pos2(from.x, row(&harness, alpha).max.y - 4.0);
+    press_and_move(&mut harness, from, to);
+    assert!(harness.state().hit.rect("folderGap", alpha).is_some(), "the line under Alpha");
+    let_go(&mut harness, to);
+    menu(&mut harness, sent, "Move Up");
+    let all = harness.state().session.mailbox.reorder_siblings(deleted);
+    let at = |id: Id| all.iter().position(|f| *f == id).unwrap();
+    assert_eq!((at(deleted), at(sent) + 1), (at(alpha) + 1, at(drafts)));
 }
 
 /// #1514: the Favorites kept in MailCraft move with their menu too.

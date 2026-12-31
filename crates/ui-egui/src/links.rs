@@ -11,71 +11,33 @@ use std::sync::Arc;
 
 use egui::{Key, Modifiers, OpenUrl, Popup, Response};
 use mailcraft_html::{Block, BlockKind};
-use mailcraft_link::{WebLink, without_tracking_codes};
+use mailcraft_link::WebLink;
 use mailcraft_model::{Body, Message};
 
 use crate::MailApp;
 use crate::reading::Place;
 
-/// The most of a message's `List-Unsubscribe` lines that are looked at.
-const MAX_HEADERS: usize = 8;
+pub(crate) use mailcraft_model::link_rules::Rules;
 
-/// What holds for the links of one thing that is shown.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Rules {
-    /// The owner's "Remove tracking codes from links I open or copy".
-    pub on: bool,
-    /// Addresses never touched: the sender's unsubscribe addresses, a meeting's link to join by.
-    pub keep: Vec<String>,
-    /// None of them is touched: they are the owner's own text, or an invitation's, whose way into
-    /// the meeting may be at a service the list doesn't know.
-    pub untouched: bool,
+/// The rules for the links of `message` as it is shown at `place`.
+pub(crate) fn shown(app: &MailApp, place: Place, message: &Message) -> Rules {
+    let on = app.ui.remove_tracking_codes;
+    let own = Rules { on, untouched: true, ..Rules::default() };
+    match place {
+        // A signature of the owner's.
+        Place::Preview => own,
+        // The original under a reply is a copy without its calendar: what holds is what holds
+        // for the original itself, and with the original gone there is no telling.
+        Place::Quote => app.session.mailbox.message(message.id).map_or(own, |original| Rules::of(on, original)),
+        Place::Pane | Place::Window(_) => Rules::of(on, message),
+    }
 }
 
-impl Rules {
-    pub fn new(on: bool) -> Rules {
-        Rules { on, ..Rules::default() }
-    }
-
-    /// The rules for the links of `message`.
-    pub fn of(on: bool, message: &Message) -> Rules {
-        let untouched = message.attachments.iter().any(|a| a.is_calendar() || a.kept_meeting.is_some());
-        let keep = message.header_values("List-Unsubscribe").take(MAX_HEADERS).flat_map(mailcraft_model::unsubscribe::addresses).collect();
-        Rules { on, keep, untouched }
-    }
-
-    /// The rules for the links of `message` as it is shown at `place`.
-    pub fn shown(app: &MailApp, place: Place, message: &Message) -> Rules {
-        let on = app.ui.remove_tracking_codes;
-        let own = Rules { on, untouched: true, ..Rules::default() };
-        match place {
-            // A signature of the owner's.
-            Place::Preview => own,
-            // The original under a reply is a copy without its calendar: what holds is what holds
-            // for the original itself, and with the original gone there is no telling.
-            Place::Quote => app.session.mailbox.message(message.id).map_or(own, |original| Rules::of(on, original)),
-            Place::Pane | Place::Window(_) => Rules::of(on, message),
-        }
-    }
-
-    /// The address `url` opens and copies as, when that isn't `url` itself.
-    pub fn clean(&self, url: &str) -> Option<String> {
-        if !self.on || self.untouched {
-            return None;
-        }
-        let link = WebLink::parse(url.trim())?;
-        if self.keep.iter().any(|kept| WebLink::parse(kept).as_ref() == Some(&link)) {
-            return None;
-        }
-        without_tracking_codes(&link).map(WebLink::into_string)
-    }
-
-    /// What a link's tip says: where the address that will open leads, and that codes came off.
-    pub fn tip(&self, url: &str) -> String {
-        match self.clean(url) {
-            Some(clean) => format!("{}\n{}", crate::reading::link_tip(&clean), removed()),
-            None => crate::reading::link_tip(url),
-        }
+/// What a link's tip says: where the address that will open leads, and that codes came off.
+pub(crate) fn tip(rules: &Rules, url: &str) -> String {
+    match rules.clean(url) {
+        Some(clean) => format!("{}\n{}", crate::reading::link_tip(&clean), removed()),
+        None => crate::reading::link_tip(url),
     }
 }
 

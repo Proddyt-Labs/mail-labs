@@ -63,9 +63,18 @@ fn mail(s: &mut Session, account: Id, method: &str) -> Id {
 const KINDS: [&str; 4] = ["IMAP", "Microsoft", "Exchange", "JMAP"];
 
 fn world(which: &str) -> World {
+    world_in(which, None).0
+}
+
+/// What [`world`] has, the events of `more` beside them, and the folder of its file. With
+/// `writes`, changes are sent to the calendar server, which tells organizers the answers.
+fn world_in(which: &str, writes: Option<&[(&str, &str)]>) -> (World, Option<Kept>) {
     let mut s = Session::at(mailcraft_model::Mailbox::with_local_account("", ""), NOW, 0);
-    s.switch_dav(Some("read"));
-    assert!(s.dav_enabled && !s.dav_may_send());
+    s.switch_dav(if writes.is_some() { None } else { Some("read") });
+    assert!(s.dav_enabled && s.dav_may_send() == writes.is_some());
+    // (The server's documents are kept beside the mailbox's file: changes are written into them.)
+    let kept = writes.map(|_| Kept::new());
+    s.path = kept.as_ref().map(|kept| kept.0.join("mailbox.mailcraft"));
     let incoming = json!({"host": "imap.example.org"});
     let added = s.run("account.add", &json!({"email": "ada@example.org", "name": "Ada", "incoming": incoming})).unwrap();
     let account = added["id"].as_u64().unwrap();
@@ -86,8 +95,11 @@ fn world(which: &str) -> World {
     s.run("category.set", &json!({"name": "Travel", "color": "#2E8B57"})).unwrap();
     let local = s.run("calendar.new", &json!({"title": "Lunch", "start": "2026-10-20T12:00", "end": "2026-10-20T13:00"})).unwrap()["id"].as_u64();
     let documents = [("m.ics", MEETING), ("o.ics", OWN), ("s.ics", SERIES)];
-    let changes = documents.iter().map(|(name, event)| change(name, "\"1\"", &ics("", event))).collect();
-    apply(&mut s, account, Some(listing()), vec![read(changes, true, true, "token")]);
+    let documents = documents.iter().chain(writes.unwrap_or_default());
+    let changes = documents.map(|(name, event)| change(name, "\"1\"", &ics("", event))).collect();
+    let mut listing = listing();
+    listing.calendars[0].schedules = writes.map(|_| true);
+    apply(&mut s, account, Some(listing), vec![read(changes, true, true, "token")]);
     let find = |uid: &str| s.mailbox.events.values().find(|e| e.uid == uid).map(|e| e.id).unwrap();
     let (meeting, own, series) = (find("meeting"), find("own"), find("series"));
     let calendar = s.mailbox.event(meeting).unwrap().calendar;
@@ -96,7 +108,27 @@ fn world(which: &str) -> World {
     let here = s.mailbox.event(local).unwrap().calendar;
     assert_ne!(here, calendar);
     let (request, cancel) = (mail(&mut s, account, "REQUEST"), mail(&mut s, account, "CANCEL"));
-    World { s, account, calendar, here, meeting, own, series, local, request, cancel }
+    (World { s, account, calendar, here, meeting, own, series, local, request, cancel }, kept)
+}
+
+/// A folder of the test's own, gone with it.
+struct Kept(std::path::PathBuf);
+
+impl Kept {
+    fn new() -> Kept {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mc-dav-commands-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Kept(dir)
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn servers(s: &Session, calendar: Id) -> Vec<Event> {
@@ -772,4 +804,122 @@ fn forgetting_a_calendar_leaves_the_word_about_other_changes() {
     w.s.mailbox.event_changes.push(EventChange { event: event.id, ..moved });
     crate::cmd::remote::forget_calendars(&mut w.s.mailbox, &[event.calendar]);
     assert_eq!(w.s.mailbox.event_changes.iter().map(|c| c.kind).collect::<Vec<_>>(), [EventChangeKind::Delete]);
+}
+
+/// An appointment and a series of the owner's own on the server, with nobody invited: what may be
+/// changed there.
+const PLAIN: &str = "UID:plain\r\nSUMMARY:Dentist\r\nDTSTART:20261017T140000Z\r\nDTEND:20261017T150000Z\r\nCATEGORIES:Travel\r\n";
+const REPEATS: &str = "UID:repeats\r\nSUMMARY:Gym\r\nDTSTART:20261015T180000Z\r\nDTEND:20261015T190000Z\r\nRRULE:FREQ=WEEKLY;COUNT=8\r\n";
+
+/// The same with changes sent to the calendar server (the account's yes): what a command leaves
+/// waiting is what the next run sends, all of it; a change of the server's events here always waits
+/// to be sent; and nobody is written to by mail about what the server is told.
+#[test]
+fn with_changes_sent_every_command_that_changes_the_servers_events_is_sent_whole() {
+    let more = [("p.ics", PLAIN), ("r.ics", REPEATS)];
+    let mut wrong: Vec<String> = Vec::new();
+    let mut what: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> = Default::default();
+    for which in KINDS {
+        let registry = Session::at(mailcraft_model::Mailbox::default(), NOW, 0).registry;
+        let ids: Vec<&str> = registry.all().iter().map(|spec| spec.id).collect();
+        for id in ids.into_iter().filter(|id| id.starts_with("calendar.") || id.starts_with("category.")) {
+            let first = world_in(which, Some(&more)).0;
+            let find = |uid: &str| first.s.mailbox.events.values().find(|e| e.uid == uid).map(|e| e.id).unwrap();
+            let names = [(first.meeting, "meeting"), (first.own, "own"), (first.series, "series"), (first.local, "local")];
+            let names: Vec<(Id, &str)> = names.into_iter().chain([(find("plain"), "plain"), (find("repeats"), "repeats")]).collect();
+            // What is run without them, and the same of the events that may be changed.
+            let mut all: Vec<(usize, Value)> = cases(id, &first, which).into_iter().map(|(params, _)| params).enumerate().collect();
+            for (nth, params) in all.clone() {
+                let swaps = |from: Id, to: &str| {
+                    let mut v = params.clone();
+                    let at = if v["items"].is_array() { v.pointer_mut("/items/0/id") } else { v.get_mut("id") };
+                    at.filter(|at| at.as_u64() == Some(from)).map(|at| *at = find(to).into()).map(|()| (nth, v))
+                };
+                all.extend([swaps(first.meeting, "plain"), swaps(first.series, "repeats")].into_iter().flatten());
+            }
+            for (nth, params) in all {
+                let (mut w, _kept) = world_in(which, Some(&more));
+                let as_listed = params == cases(id, &w, which).swap_remove(nth).0;
+                let then = cases(id, &w, which).swap_remove(nth).1;
+                let (calendar, account) = (w.calendar, w.account);
+                let before = servers(&w.s, calendar);
+                let said = w.s.run(id, &params);
+                let mut after = servers(&w.s, calendar);
+                if matches!(id, "category.rename" | "category.remove") {
+                    for (now, was) in after.iter_mut().zip(&before) {
+                        // (As above, where the server's copy can't be changed.)
+                        if !was.attendees.is_empty() {
+                            now.categories.clone_from(&was.categories);
+                        }
+                    }
+                }
+                let mailed = outbox(&w.s).len();
+                let waiting = w.s.mailbox.event_changes.clone();
+                let asked = w.s.run("sync.davRequest", &json!({"account": account})).unwrap()["ask"].clone();
+                let count = |key: &str| asked[key].as_array().map_or(0, Vec::len);
+                let goes: Vec<&str> = ["creates", "updates", "deletes", "answers"].into_iter().flat_map(|key| vec![key; count(key)]).collect();
+                let name = params["id"].as_u64().or(params["items"][0]["id"].as_u64()).and_then(|id| names.iter().find(|(have, _)| *have == id));
+                let did = match (&said, goes.as_slice()) {
+                    (Err(_), _) => "refused".to_string(),
+                    (Ok(_), []) if mailed > 0 => "mailed".into(),
+                    (Ok(_), []) => "here".into(),
+                    (Ok(_), goes) => goes.join("+"),
+                };
+                if !goes.is_empty() {
+                    // Nobody is invited by what is made there, and taken back nothing of it waits.
+                    if asked["creates"].as_array().unwrap().iter().any(|c| c.to_string().contains("ATTENDEE") || c.to_string().contains("ORGANIZER"))
+                    {
+                        wrong.push(format!("{which}: {id} {params}: made there with people: {asked}"));
+                    }
+                    let (mut back, _kept) = world_in(which, Some(&more));
+                    back.s.run(id, &params).unwrap();
+                    back.s.run("edit.undo", &json!({})).unwrap();
+                    if !back.s.mailbox.event_changes.is_empty() || servers(&back.s, calendar) != before {
+                        wrong.push(format!("{which}: {id} {params}: undone, and not all of it"));
+                    }
+                }
+                let part = if params["scope"] == "occurrence" { ", one day" } else { "" };
+                what.entry(id).or_default().insert(format!("{}{part}: {did}", name.map_or("-", |(_, name)| name)));
+                let mut says = |what: &str| wrong.push(format!("{which}: {id} {params}: {what}: {said:?} {waiting:?}"));
+                if waiting.len() != goes.len() || waiting.iter().any(|c| c.account != account) {
+                    says("a change waits that the next run doesn't send");
+                }
+                if said.is_err() && (!waiting.is_empty() || mailed > 0 || after != before) {
+                    says("refused, and something came of it");
+                }
+                if after != before && waiting.is_empty() {
+                    says("the server's events changed here alone");
+                }
+                if mailed > usize::from(waiting.is_empty()) {
+                    says("mailed as well");
+                }
+                // What is done here by design is what it is with nothing sent (but for what these two
+                // say of the calendar: that it can be changed, and that it takes the answer).
+                let looks = as_listed && !matches!(id, "calendar.calendars" | "calendar.invitation");
+                if looks && said.is_ok() && did == "here" && !matches!(&then, Then::Did(done) if done(&w.s, said.as_ref().unwrap())) {
+                    says("nothing came of it");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // And which do send something, of which events.
+    let sent = |did: &&String| ["creates", "updates", "deletes", "answers"].iter().any(|key| did.ends_with(key));
+    let sent = what.iter().map(|(id, did)| (*id, did.iter().filter(sent).map(String::as_str).collect::<Vec<_>>().join(", ")));
+    let sent: Vec<(&str, String)> = sent.filter(|(_, did)| !did.is_empty()).collect();
+    let want = [
+        ("calendar.categorize", "plain: updates, repeats, one day: updates, repeats: updates"),
+        ("calendar.copy", "local: creates, meeting: creates, plain: creates"),
+        ("calendar.delete", "plain: deletes, repeats, one day: updates, repeats: deletes"),
+        ("calendar.edit", "local: creates, plain: updates, repeats: updates"),
+        ("calendar.move", "plain: updates, repeats: updates"),
+        ("calendar.new", "-: creates"),
+        ("calendar.paste", "local: creates, meeting: creates+creates, plain: creates+creates"),
+        ("calendar.private", "plain: updates, repeats, one day: updates, repeats: updates"),
+        ("calendar.reminder", "plain: updates, repeats, one day: updates, repeats: updates"),
+        ("calendar.respond", "-: answers, meeting: answers, series: answers"),
+        ("category.remove", "-: updates"),
+        ("category.rename", "-: updates"),
+    ];
+    assert_eq!(sent, want.map(|(id, did)| (id, did.to_string())));
 }

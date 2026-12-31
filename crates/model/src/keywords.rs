@@ -291,8 +291,19 @@ fn unescaped(word: &str) -> Option<String> {
 /// Of a message's flags as its server lists them, the keywords that are a category's or the
 /// forwarded mark's, each once.
 pub fn known(flags: &[String]) -> Vec<String> {
+    known_up_to(flags, MAX_KEYWORDS)
+}
+
+/// A new arrival can carry the union of two bounded lists when a fresh but incomplete
+/// listing follows its download. Keep both parts so a newly seen mark is not sent back.
+pub fn known_on_arrival(keywords: &ServerKeywords) -> Vec<String> {
+    let limit = if keywords.cut { 2 * MAX_KEYWORDS } else { MAX_KEYWORDS };
+    known_up_to(&keywords.words, limit)
+}
+
+fn known_up_to(flags: &[String], limit: usize) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
-    for flag in flags.iter().take(MAX_KEYWORDS) {
+    for flag in flags.iter().take(limit) {
         if flag.len() <= MAX_KEYWORD && meaning(flag).is_some() && !has(&words, flag) {
             words.push(flag.clone());
         }
@@ -423,6 +434,24 @@ pub fn as_known(m: &Message, words: &[String]) -> bool {
         && there.unseen.is_empty()
         && there.words.len() == words.len()
         && (there.words == words || spelled_small(&there.words) == spelled_small(words))
+}
+
+/// A second listing of a message still on its way to the mailbox. Apply changes such as a
+/// removed forwarded mark against the first listing. The header categories stay for [`arrived`]
+/// to tell from server categories using the mailbox's own spellings, but one whose keyword went
+/// goes with it, as it would had the message arrived between the two listings.
+pub(crate) fn refresh_arrival(m: &mut Message, words: &[String], cut: bool) {
+    if m.keywords.words != words {
+        let mut header = std::mem::take(&mut m.categories);
+        if !cut {
+            let listed = named(words);
+            let gone: HashSet<String> = named(&m.keywords.words).into_iter().filter(|name| !listed.contains(name)).collect();
+            header.retain(|name| !gone.contains(&key(name)));
+        }
+        take_in(m, words, cut, |_| None);
+        m.categories = header;
+    }
+    m.keywords.cut = cut;
 }
 
 /// A message just come down with the keywords `words`: it has their categories too, and what else

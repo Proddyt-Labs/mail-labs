@@ -356,6 +356,48 @@ fn a_quiet_renewal_turned_down_marks_the_account_and_opens_nothing() {
     assert!(!needed(&a, id));
 }
 
+/// A renewal that came to nothing, with something waiting to go, isn't tried again at every look:
+/// it waits a few minutes, as after a run that failed (#3543 review). Also when the access token
+/// was refused by a run the message was sent during, which would go at the next look.
+#[test]
+fn a_renewal_that_fails_with_something_waiting_isnt_tried_at_every_look() {
+    for during in [false, true] {
+        let mut a = app();
+        let runs = imap_host(&mut a);
+        let (_, asked) = sign_in_host(&mut a);
+        let id = add_google(&mut a);
+        a.session.prefs.sync_minutes = 0;
+        a.session.driver.set_auto_sync(true);
+        a.tokens.insert(id, tokens("refresh-1"));
+        if during {
+            runs.lock().unwrap().push_back(turned_down(TOKEN_REFUSED));
+            a.execute("ui.sync", json!({"account": id, "quiet": true})).unwrap();
+        } else {
+            a.tokens.get_mut(&id).unwrap().access.clear();
+        }
+        a.execute("mail.new", json!({"account": id, "to": "bo@example.org", "subject": "Plan"})).unwrap();
+        a.execute("compose.send", json!({})).unwrap();
+        if !during {
+            // (A run that never went, for want of a save, had noted that nothing waited.)
+            a.session.driver.round.run_had.insert(id, Default::default());
+        }
+        for _ in 0..5 {
+            settle(&mut a);
+            a.session.driver.round.push_checked = 0.0;
+            a.auto_sync();
+            a.auto_sync();
+        }
+        assert_eq!(*asked.lock().unwrap(), [(false, true)], "during a run: {during}");
+        assert_eq!(a.waiting_to_go(id), 1);
+        // (Later it is tried again.)
+        a.session.driver.round.push_seen.get_mut(&id).unwrap().1 -= mailcraft_engine::sync_driver::PUSH_RETRY_MS + 1.0;
+        a.session.driver.round.push_checked = 0.0;
+        a.auto_sync();
+        a.auto_sync();
+        assert_eq!(asked.lock().unwrap().len(), 2, "during a run: {during}");
+    }
+}
+
 /// A sign-in the owner asked for whose refresh token the provider turned down, and whose page then
 /// failed in some other way, still leaves the account to be signed in again: the host says the
 /// token was turned down, whatever the page's words. One that never got as far as an answer to the

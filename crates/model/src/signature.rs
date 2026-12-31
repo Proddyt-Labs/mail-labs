@@ -197,7 +197,7 @@ impl Details {
 
 /// A telephone number as a `tel:` link: its digits, and a `+` in front when it has one; none
 /// when there are too few digits to call.
-fn tel(number: &str) -> Option<String> {
+pub fn tel(number: &str) -> Option<String> {
     let international = number.trim_start().starts_with('+');
     // `+44 (0)20…`: the (0) is dialled only from inside the country.
     let number = if international { number.replace("(0)", "") } else { number.to_string() };

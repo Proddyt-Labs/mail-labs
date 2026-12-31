@@ -108,8 +108,19 @@ impl MailApp {
 
     /// Whether Stop has something to stop: a Send/Receive under way, or a run beside the first,
     /// also one that only goes up and outlives the reads ([`MailApp::syncing`] is for what the round
-    /// waits for, and does not count it).
+    /// waits for, and does not count it), or a message being downloaded because it was opened or for
+    /// a command.
     pub(crate) fn stoppable(&self) -> bool {
+        self.stoppable_run() || self.fetching.for_owner()
+    }
+
+    /// What Stop's tip says: of a download alone nothing stays, as half a message is thrown away.
+    pub(crate) fn stop_tip(&self) -> &'static str {
+        if self.stoppable_run() { tl!("Stop this Send/Receive; what has arrived stays") } else { tl!("Stop this download") }
+    }
+
+    /// Whether a Send/Receive is under way, or a run beside the first.
+    pub(crate) fn stoppable_run(&self) -> bool {
         self.syncing() || !self.ews_extra.is_empty()
     }
 

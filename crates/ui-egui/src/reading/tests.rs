@@ -924,6 +924,30 @@ fn html_that_shows_nothing_falls_back_to_the_text() {
     assert!(Doc::of(&Message::default()).blocks.is_empty());
 }
 
+/// An HTML mail that keeps its lines with `white-space: pre-wrap` shows them as it writes them,
+/// the way the mail programs that read the property do: every newline of the text is a line of
+/// its own, and the blank lines between the entries are blank lines.
+#[test]
+fn a_pre_wrap_html_mail_keeps_its_lines() {
+    let html = "<div style=\"white-space: pre-wrap\">Nome: Ada\nCognome: Rossi\n\nEmail: a@x.example</div>";
+    in_frame(false, |ctx| {
+        let m = message(0, ("A", "a@example.org"), "x", Some(html.into()), String::new());
+        let laid = lay_out(ctx, &m, 600.0);
+        // The div is one paragraph whose galley breaks at each `\n`: four rows, not one.
+        let item = find(&laid, "Nome: Ada");
+        let ItemKind::Text(text) = &item.kind else { panic!() };
+        let galley = ctx.fonts_mut(|f| f.layout_job((*text.job).clone()));
+        assert_eq!(galley.rows.len(), 4, "every line break is a row: {:?}", galley.rows.len());
+        assert!(text_of(item).contains("Cognome: Rossi"), "the second line is in the same paragraph");
+        assert!(text_of(item).contains("Email: a@x.example"), "the last line is in the same paragraph");
+    });
+    // `pre-line` keeps the breaks and collapses the white space around them.
+    let m = message(0, ("A", "a@example.org"), "x", Some("<p style='white-space: pre-line'>a   \n b</p>".into()), String::new());
+    let doc = Doc::of(&m);
+    let joined: String = doc.blocks.first().expect("a paragraph").spans.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(joined, "a\nb");
+}
+
 #[test]
 fn a_body_is_parsed_once_and_again_when_it_changes() {
     in_frame(false, |ctx| {

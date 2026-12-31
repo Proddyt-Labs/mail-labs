@@ -40,12 +40,19 @@ pub struct MoveItems {
     error: String,
     /// The messages moved, when they are pinned ([`MoveItems::only`]); else the selection.
     ids: Option<Vec<Id>>,
+    /// What the selection stood for when the dialog opened: nothing else goes on its OK.
+    shown: Vec<Id>,
 }
 
 /// What the dialog did in a frame.
 pub enum Outcome {
     Open,
     Close,
+}
+
+/// The messages a Move or a Copy that names none takes.
+fn selected(app: &MailApp) -> Vec<Id> {
+    app.session.acting_on_in(&crate::dialogs::list_rows(&app.session))
 }
 
 impl MoveItems {
@@ -66,6 +73,7 @@ impl MoveItems {
             tree: Box::new(FolderTree::new(rows, Opened::Down(Some(app.session.view.folder)), None, fixed)),
             error: String::new(),
             ids: None,
+            shown: selected(app),
         })
     }
 
@@ -129,6 +137,10 @@ impl MoveItems {
     /// it isn't.
     pub fn go(&mut self, app: &mut MailApp) -> Outcome {
         let Some((id, params)) = self.command() else { return Outcome::Open };
+        if self.ids.is_none() && selected(app).iter().any(|id| !self.shown.contains(id)) {
+            self.error = tl!("Nothing was done: what you were asked about has changed since. Ask again.").to_string();
+            return Outcome::Open;
+        }
         match app.run(id, params) {
             Ok(_) => Outcome::Close,
             Err(e) => {

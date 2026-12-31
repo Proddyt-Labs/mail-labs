@@ -25,7 +25,7 @@ use mailcraft_i18n::{Text, said};
 /// How long connecting may take, over all of a server's addresses.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long one read or write may take, so a dead server can't hang the thread.
-const IO_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a command and its answer may take when nothing much moves...
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 /// ...and how many bytes have to move for it to be given another second: a large message over a
@@ -223,6 +223,31 @@ impl<'a> Stream<'a> {
                 }
             },
         }
+    }
+
+    /// The next command begins now, however long the connection has stood ready for it.
+    pub(crate) fn begin(&mut self) {
+        (self.since, self.moved) = (Instant::now(), 0);
+    }
+
+    /// Have a read give up after `poll` of silence from now on, for an answer read with
+    /// [`Stream::read_heard`]: writes, and the time a command has, are as they were.
+    /// ([`Stream::wait_for`] puts the reads back.)
+    pub(crate) fn look_every(&mut self, poll: Duration) -> std::io::Result<()> {
+        let tcp = match &self.io {
+            Io::Plain(tcp) => tcp,
+            Io::Tls(tls) => &tls.sock,
+        };
+        tcp.set_read_timeout(Some(poll.max(Duration::from_millis(1))))
+    }
+
+    /// [`Stream::read_watched`] for the answer of an ordinary command: like any other read of one it
+    /// has the time the command has, and what it brings is counted in.
+    pub(crate) fn read_heard(&mut self, buf: &mut [u8], go_on: &mut dyn FnMut() -> bool) -> std::io::Result<usize> {
+        self.before(false)?;
+        let n = self.read_watched(buf, go_on)?;
+        self.moved = self.moved.saturating_add(n as u64);
+        Ok(n)
     }
 
     /// The DER of the certificate the server showed first (its end-entity certificate), on an

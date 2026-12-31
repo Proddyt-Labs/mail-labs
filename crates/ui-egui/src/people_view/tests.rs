@@ -559,3 +559,66 @@ fn the_panes_line_is_drawn_over_the_headings() {
     assert!(!fills.is_empty(), "no heading in the list");
     assert!(edge.is_some_and(|edge| fills.iter().all(|i| *i < edge)), "{edge:?} {fills:?}");
 }
+
+/// #2895: a contact's phone row calls the number as it is stored, and a row that is no plain
+/// number is no link.
+#[test]
+fn a_phone_row_calls_the_stored_number() {
+    assert_eq!(call_target("(555) 555-0123").as_deref(), Some("tel:5555550123"));
+    assert_eq!(call_target(" +44 (0)20 7946 0018 ").as_deref(), Some("tel:+442079460018"));
+    assert_eq!(call_target("555.555.0123").as_deref(), Some("tel:5555550123"));
+    assert_eq!(call_target("911").as_deref(), Some("tel:911"));
+    assert_eq!(call_target("030/1234567").as_deref(), Some("tel:0301234567"));
+    // The (0) that isn't called doesn't count: these are one number of 15 digits.
+    for same in ["+49 (0)30 12345678901", "+49 30 12345678901"] {
+        assert_eq!(call_target(same).as_deref(), Some("tel:+493012345678901"), "{same}");
+    }
+    // White space between the parts of one number: no two of them could each be a whole one.
+    for (one, link) in [
+        ("020 7946 0018", "tel:02079460018"),
+        ("+44 20 7946 0018", "tel:+442079460018"),
+        ("+49 (0)1511 2345678", "tel:+4915112345678"),
+        ("0049 171 1234567", "tel:00491711234567"),
+        ("+86 138 0013 8000", "tel:+8613800138000"),
+        ("1 800 555 0123", "tel:18005550123"),
+    ] {
+        assert_eq!(call_target(one).as_deref(), Some(link), "{one}");
+    }
+    // An extension, other words or digits of another script: calling the digits alone would
+    // call another number than the row shows.
+    for none in [
+        "",
+        "ask at the desk",
+        "12",
+        "x",
+        "(555) 555-0123 ext 4567",
+        "555-555-0123 x12",
+        "555-555-0123;ext=12",
+        "\u{660}\u{662}\u{660} 7946 0018",
+        "555-0123 (home)",
+        // Two numbers in one row, or a `+` that would be lost.
+        "555-0123 / 555-0124",
+        "555-0123/ 555-0124",
+        "555-0123/555-0124",
+        "030/1234567/89",
+        "555-0123 555-0124",
+        "555 0123 555 0124",
+        "555-0123\u{a0}555-0124",
+        "555-0123 - 555-0124",
+        "030/1234567 7654321",
+        "(555) 555-0123 (555) 555-0124",
+        "+1 555 555 0123 +1 555 555 0124",
+        "(+44) 20 7946 0018",
+        "+49 (0)30 123456789012",
+        "+49 30 123456789012",
+    ] {
+        assert_eq!(call_target(none), None, "{none:?}");
+    }
+    // A number is short: no more than that is looked at, however long a field a card brings (this
+    // is asked at each frame).
+    let spaced = |spaces: usize| format!("123{}4567", " ".repeat(spaces));
+    assert_eq!(call_target(&spaced(CALL_MAX - 7)).as_deref(), Some("tel:1234567"));
+    for spaces in [CALL_MAX - 6, 64_000] {
+        assert_eq!(call_target(&spaced(spaces)), None, "{spaces}");
+    }
+}

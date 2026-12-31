@@ -3,6 +3,7 @@
 //! Backstage (File): accounts and the mailbox, opening and exporting, options, About.
 
 use egui::{Rect, Sense, Stroke, Ui, pos2, vec2};
+use mailcraft_engine::date_format::{DATE_FORMAT_MAX, DateFormat, DateFormatError};
 use mailcraft_model::{AccountKind, Security};
 use mailcraft_time::Weekday;
 use serde_json::json;
@@ -410,6 +411,32 @@ fn info(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
                 });
                 ui.add_space(4.0);
             }
+        }
+        // How much of its room on the server is left, where the server says it (#2089).
+        if let Some(quota) = a.quota.filter(|quota| quota.limit > 0) {
+            let size = |bytes| mailcraft_model::size_label_in(crate::i18n::current(), bytes);
+            let left = crate::i18n::fmt(
+                tl!("{free} free of {limit} on the server"),
+                &[("free", &size(quota.limit.saturating_sub(quota.used))), ("limit", &size(quota.limit))],
+            );
+            let share = (quota.used as f64 / quota.limit as f64).clamp(0.0, 1.0) as f32;
+            let full = quota.nearly_full();
+            let row = crate::rtl::line(ui, |ui| {
+                ui.add_space(36.0);
+                // (Drawn here: a `ProgressBar`'s empty part can't be told from the page.)
+                let (bar, _) = ui.allocate_exact_size(vec2(140.0, 6.0), Sense::hover());
+                let mut taken = bar;
+                if crate::rtl::is_rtl() {
+                    taken.min.x = bar.max.x - bar.width() * share;
+                } else {
+                    taken.max.x = bar.min.x + bar.width() * share;
+                }
+                ui.painter().rect_filled(bar, 3.0, t.border);
+                ui.painter().rect_filled(taken, 3.0, if full { t.orange } else { t.accent });
+                ui.label(egui::RichText::new(left).font(regular(11.5)).color(if full { t.orange } else { t.text_dim }));
+            });
+            app.hit.add("accountQuota", a.id, row.response.rect);
+            ui.add_space(4.0);
         }
         // Whether the owner's permission for a shared mailbox's calendars was given (#70); Ask
         // again is on the line of the account it is opened through.
@@ -870,6 +897,71 @@ fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// The field for the format of one's own dates in the message list (#2868), with how a sample
+/// message's date looks, what is wrong with a format that can't be used (the last one that can
+/// stays), and the letters.
+fn date_format_field(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
+    let stored = app.session.prefs.list_date_format.clone();
+    // What is typed and not yet taken; one typed over a format since changed from elsewhere
+    // shows anew.
+    let mut draft = app.date_format_draft.take().filter(|(_, over)| *over == stored).map_or_else(|| stored.clone(), |(draft, _)| draft);
+    row(ui, tl!("Date format"), |ui| {
+        let width = ui.available_width().clamp(120.0, 280.0);
+        let edit = ui.add(egui::TextEdit::singleline(&mut draft).desired_width(width).char_limit(200));
+        edit.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, true, tl!("Date format"));
+            info.current_text_value = Some(draft.clone());
+            info
+        });
+        // Escape in a field with something typed brings the kept format back, and File stays
+        // open; with nothing typed it closes File, as anywhere.
+        let typed = draft != stored;
+        ui.memory_mut(|m| {
+            let keys = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: typed };
+            m.set_focus_lock_filter(edit.id, keys);
+        });
+        if typed && edit.has_focus() && crate::keys::take_escape_in(ui.ctx(), ui.layer_id(), edit.id) {
+            draft.clone_from(&stored);
+        }
+        // Taken when the field is left (Enter leaves it too), so that a half-typed format is never
+        // the one kept. File going from under the field takes it too (`keep_date_format`).
+        if edit.lost_focus() && draft != stored && DateFormat::parse(&draft).is_ok() {
+            let _ = app.run("file.options", json!({"listDateFormat": draft}));
+        }
+    });
+    let now = app.session.prefs.list_date_format.clone();
+    app.date_format_draft = Some((draft.clone(), now));
+    match DateFormat::parse(&draft) {
+        Ok(format) => {
+            // A day and a month of one digit and an afternoon, so the letters differ.
+            if let Some(sample) = mailcraft_time::Date::new(2026, 9, 5).and_then(|day| mailcraft_time::DateTime::new(day, 15, 7, 0)) {
+                let said = format.write(&crate::i18n::dated(), sample);
+                ui.add(egui::Label::new(crate::i18n::fmt(tl!("Looks like: {example}"), &[("example", &said)])).wrap());
+            }
+        }
+        Err(e) => {
+            let said = match e {
+                DateFormatError::Empty => tl!("Type a format.").to_string(),
+                DateFormatError::TooLong => {
+                    crate::i18n::fmt(tl!("The format is longer than {n} characters."), &[("n", &DATE_FORMAT_MAX.to_string())])
+                }
+                DateFormatError::Character => tl!("The format can't have control or direction characters.").to_string(),
+                DateFormatError::Letters(run) => {
+                    crate::i18n::fmt(tl!("“{letters}” isn't one of the letters below. Put other text in quotes."), &[("letters", &run)])
+                }
+                DateFormatError::Quote => tl!("A quote is opened and not closed.").to_string(),
+                DateFormatError::NoDayMonth => tl!("The format needs the day (d) and the month (M).").to_string(),
+            };
+            let shown = ui.add(egui::Label::new(egui::RichText::new(said).color(t.red)).wrap());
+            ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+    }
+    let letters = tl!(
+        "d, dd: day · ddd, dddd: the day's name · M, MM: month · MMM, MMMM: the month's name · yy, yyyy: year · h, hh: hour (1–12) · H, HH: hour (0–23) · mm: minutes · tt: AM or PM"
+    );
+    ui.add(egui::Label::new(egui::RichText::new(letters).font(regular(11.5)).color(t.text_dim)).wrap());
+}
+
 /// The accent choices: five swatches — four named and one of the owner's own colour, which opens a
 /// picker under it — the one in use marked with a ring and a tick, each reachable and pressable
 /// from the keyboard.
@@ -1123,9 +1215,12 @@ fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
             ListDates::Auto => tl!("Automatic (as short as possible)").to_string(),
             ListDates::Date => example(tl!("Whole date ({example})"), day.clone()),
             ListDates::DateTime => example(tl!("Whole date and time ({example})"), format!("{day} {time}")),
+            // (Its sample is under the field.)
+            ListDates::Custom => tl!("Custom").to_string(),
         };
         let combo = egui::ComboBox::from_id_salt("opt_list_dates").selected_text(name(cur)).show_ui(ui, |ui| {
-            for (d, code) in [(ListDates::Auto, "auto"), (ListDates::Date, "date"), (ListDates::DateTime, "dateTime")] {
+            for (d, code) in [(ListDates::Auto, "auto"), (ListDates::Date, "date"), (ListDates::DateTime, "dateTime"), (ListDates::Custom, "custom")]
+            {
                 if ui.selectable_label(d == cur, name(d)).clicked() {
                     let _ = app.run("file.options", json!({"listDates": code}));
                 }
@@ -1138,6 +1233,9 @@ fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
             info
         });
     });
+    if app.session.prefs.list_dates == mailcraft_engine::ListDates::Custom {
+        date_format_field(app, ui, t);
+    }
     row(ui, tl!("Interface theme"), |ui| {
         let cur = app.ui.theme;
         egui::ComboBox::from_id_salt("opt_theme").selected_text(tl!(cur.label())).show_ui(ui, |ui| {

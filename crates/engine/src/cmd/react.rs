@@ -155,12 +155,29 @@ fn automated(m: &Message) -> bool {
 }
 
 /// The address a `List-Post` line names (`<mailto:list@example.org>`), lower case.
-fn list_post_address(value: &str) -> Option<String> {
-    let rest = value.to_ascii_lowercase();
-    let at = rest.find("mailto:")?;
-    let address = rest.get(at + "mailto:".len()..)?;
-    let end = address.find(['>', '?', ' ', ',']).unwrap_or(address.len());
-    address.get(..end).map(|a| a.trim().to_string()).filter(|a| !a.is_empty())
+pub(crate) fn list_post_address(value: &str) -> Option<String> {
+    list_post_addresses(value).into_iter().next()
+}
+
+/// All the addresses a `List-Post` line names, lower case: it may give several links to choose from,
+/// each between `<` and `>` (RFC 2369), with several addresses, in the query too and with names,
+/// written as in any link (RFC 6068). A line without the brackets is one link.
+pub(crate) fn list_post_addresses(value: &str) -> Vec<String> {
+    let links = match value.split_once('<') {
+        Some((_, rest)) => rest.split('<').filter_map(|link| link.split('>').next()).collect(),
+        None => vec![value],
+    };
+    let mut out = Vec::new();
+    for link in links {
+        // (A folded line leaves white space inside a link.)
+        let link: String = link.chars().filter(|c| !c.is_whitespace()).collect();
+        let Some(link) = mailcraft_mime::parse_mailto(&link) else { continue };
+        for named in link.to.iter().chain(&link.cc).chain(&link.bcc) {
+            let listed = mailcraft_model::Address::parse_list(named);
+            out.extend(listed.into_iter().map(|a| a.email.trim().to_lowercase()).filter(|a| !a.is_empty()));
+        }
+    }
+    out
 }
 
 /// Whether the part of `address` before the `@` is one of the names programs send from.

@@ -218,6 +218,7 @@ const SAFE: &[&str] = &[
     "mail.resend",
     // Writing (sending is not).
     "compose.set",
+    "compose.prependText",
     "compose.replyTo",
     "compose.readReceipt",
     "compose.deliveryReceipt",
@@ -449,6 +450,7 @@ const SAFE: &[&str] = &[
     "tasks.statusReport",
     "tasks.new",
     "tasks.edit",
+    "tasks.recurrence",
     "tasks.complete",
     "tasks.select",
     "tasks.get",
@@ -1140,7 +1142,7 @@ fn new_task_onto(s: &Session, id: &str, params: &Value) -> Option<Id> {
 /// found as the command finds it (`id`, else the selected one); one that isn't there is left to
 /// the command, which changes nothing and says so.
 fn shared_task<'a>(s: &'a Session, id: &str, params: &Value) -> Option<&'a mailcraft_model::Task> {
-    if !matches!(id, "tasks.edit" | "tasks.complete" | "tasks.categorize" | "tasks.delete") {
+    if !matches!(id, "tasks.edit" | "tasks.recurrence" | "tasks.complete" | "tasks.categorize" | "tasks.delete") {
         return None;
     }
     p::id_strict(params, "id").ok().and_then(|t| t.or(s.sel.task)).and_then(|t| s.mailbox.task(t)).filter(|t| s.mailbox.in_shared_task_list(t))
@@ -2491,6 +2493,18 @@ fn clip(s: &str, n: usize) -> String {
     if clean.chars().count() > n { format!("{}…", clean.chars().take(n).collect::<String>()) } else { clean.to_string() }
 }
 
+/// Who the account copies on all its mail from now on (#1996), every address whole: a copy of the
+/// owner's mail goes to each.
+fn always_cc_said(new: &mailcraft_model::Account) -> String {
+    match new.always_cc.as_slice() {
+        [] => "; its mail is no longer sent as Cc to anybody by itself".to_string(),
+        list => {
+            let to: Vec<String> = list.iter().map(|a| format!("\u{201c}{}\u{201d}", clip(&a.email, mailcraft_model::MAX_ADDRESS))).collect();
+            format!("; every message written from it is sent as Cc to {} too", to.join(", "))
+        }
+    }
+}
+
 /// How an account signs in, as what an agent asks to allow says it: where the owner's sign-in and
 /// tokens go (the sign-in page, the token and revocation addresses, the client), which identity
 /// provider it names and the permissions it asks for, and how it is checked. For a change
@@ -3470,7 +3484,15 @@ fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
         }
         "calendar.forward" => format!("forward {} to {}", event_title(s, id, params), some(&addresses(params.get("to")), 12)),
         "calendar.propose" => format!("propose another time for {} to its organizer", event_title(s, id, params)),
-        "calendar.respond" => format!("answer {} ({}) and tell its organizer", event_title(s, id, params), clip(st("response"), 20)),
+        "calendar.respond" => {
+            // (Through a calendar server it is for all of a series, as the window's own question says.)
+            let series = match crate::cmd::dav_answers::series_asked_about(s, params) {
+                Some((true, false)) => ", for the entire series",
+                Some((true, true)) => ", for the series but not for the days of it that were changed on their own (they are answered separately)",
+                _ => "",
+            };
+            format!("answer {} ({}) and tell its organizer{series}", event_title(s, id, params), clip(st("response"), 20))
+        }
         "mail.unsubscribe" | "ui.unsubscribe" => {
             // Each by the key its command reads: what is approved is what is done.
             let key = if id == "ui.unsubscribe" { "message" } else { "id" };
@@ -3573,7 +3595,7 @@ fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
             let shared = if shared_task(s, id, params).is_some() { SHARED_TASK } else { "" };
             format!("permanently delete the task {}{shared}", t.map(|t| quoted(&t.title)).unwrap_or_else(|| "(none selected)".to_string()))
         }
-        "tasks.edit" | "tasks.complete" | "tasks.categorize" if shared_task(s, id, params).is_some() => {
+        "tasks.edit" | "tasks.recurrence" | "tasks.complete" | "tasks.categorize" if shared_task(s, id, params).is_some() => {
             let t = shared_task(s, id, params).map(|t| quoted(&t.title)).unwrap_or_default();
             // (A name new on a list kept in step with Outlook is made there too, #661.)
             // (For `tasks.edit`, said after it as for any to-do it changes.)
@@ -4022,7 +4044,8 @@ fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
             // (And where its sign-in goes, when it signs in on a provider's page: an own identity
             // provider's addresses are where the owner's sign-in and tokens go, #1844 review.)
             let signs_in = new.as_ref().map(|new| sign_in_said(None, new)).unwrap_or_default();
-            format!("add the account {}, which connects to {to}{signs_in}", clip(st("email"), 80))
+            let always_cc = new.as_ref().filter(|new| !new.always_cc.is_empty()).map(always_cc_said).unwrap_or_default();
+            format!("add the account {}, which connects to {to}{signs_in}{always_cc}", clip(st("email"), 80))
         }
         "file.open" => format!("open the mailbox {} as the mailbox in view; its {}", clip(st("path"), 160), crate::cmd::file::servers_in(params)),
         "ui.confirmServers" => {
@@ -4202,6 +4225,9 @@ fn what_it_does(s: &Session, id: &str, params: &Value) -> String {
                 }
                 if let Some(new) = &new {
                     text.push_str(&sign_in_said(Some(account), new));
+                    if new.always_cc != account.always_cc {
+                        text.push_str(&always_cc_said(new));
+                    }
                 }
                 text.push_str(&rules);
                 text.push_str(&reads);
@@ -4439,6 +4465,18 @@ fn value_text(v: &Value) -> String {
     }
 }
 
+/// Whether `after` has a change to an event that makes a server write to people and that `before`
+/// hasn't: also an answer to a meeting in place of another one, or with another note or time.
+pub(crate) fn sends_events(before: &Mailbox, after: &Mailbox) -> bool {
+    after.event_changes.iter().filter(|c| c.send).any(|c| {
+        !before.event_changes.iter().any(|b| {
+            (b.send, b.account, b.kind, b.event, &b.token) == (true, c.account, c.kind, c.event, &c.token)
+                && (&b.series, b.occurrence) == (&c.series, c.occurrence)
+                && (b.response, &b.comment, &b.proposed) == (c.response, &c.comment, &c.proposed)
+        })
+    })
+}
+
 /// What a command did that its grant didn't cover: mail put into an Outbox (it would be sent),
 /// or messages gone for good. Checked by [`Session::run`](crate::Session::run) for agents.
 pub(crate) fn overstep(before: &Mailbox, after: &Mailbox, allow: &[Class]) -> Option<Class> {
@@ -4462,11 +4500,7 @@ pub(crate) fn overstep(before: &Mailbox, after: &Mailbox, allow: &[Class]) -> Op
         }
     }
     if !allow.contains(&Class::Send) {
-        // A change that makes the server write to people, which the mailbox didn't have.
-        let new = after.event_changes.iter().filter(|c| c.send).any(|c| {
-            !before.event_changes.iter().any(|b| b.send && b.account == c.account && b.kind == c.kind && b.event == c.event && b.token == c.token)
-        });
-        if new {
+        if sends_events(before, after) {
             return Some(Class::Send);
         }
         // A to-do in a list shared with other people, changed by whatever path.

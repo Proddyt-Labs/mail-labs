@@ -419,6 +419,8 @@ fn keep_local(fresh: &mut Contact, old: &Contact, categories: bool) {
     fresh.id = old.id;
     fresh.favorite = old.favorite;
     fresh.keys.clone_from(&old.keys);
+    // A server is neither asked for a contact's picture nor sent it yet: the one here stays.
+    fresh.picture.clone_from(&old.picture);
     fresh.uid.clone_from(&old.uid);
     fresh.imported.clone_from(&old.imported);
     fresh.imported_from.clone_from(&old.imported_from);

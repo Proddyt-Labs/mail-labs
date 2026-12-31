@@ -10,6 +10,7 @@
 //! `mailcraft_time::time_short`, which `mailcraft_time::parse_time` reads back.
 
 use mailcraft_engine::ListDates;
+use mailcraft_engine::date_format::DateFormat;
 use mailcraft_i18n::date::{self, Day};
 use mailcraft_time::{Date, DateTime, Timestamp, Weekday};
 
@@ -36,7 +37,9 @@ fn lang() -> &'static Lang {
         Lang::Hebrew => &Lang::Hebrew,
         Lang::PortugueseBrazil => &Lang::PortugueseBrazil,
         Lang::PortuguesePortugal => &Lang::PortuguesePortugal,
+        Lang::Korean => &Lang::Korean,
         Lang::Turkish => &Lang::Turkish,
+        Lang::Finnish => &Lang::Finnish,
         Lang::Pseudo => &Lang::Pseudo,
     }
 }
@@ -165,7 +168,15 @@ pub fn list_date_split(s: &mailcraft_engine::Session, account: mailcraft_model::
         ListDates::Auto => (mail_label(s, account, ts), None),
         ListDates::Date => (numeric(at.date), None),
         ListDates::DateTime => (numeric(at.date), Some(clock(at, s.prefs.twelve_hour))),
+        // (One line, as the owner wrote it: the time isn't moved under the date.)
+        ListDates::Custom => (custom(&s.prefs.list_date_format, at), None),
     }
+}
+
+/// `at` in the owner's own format, names in the window's language; the numeric date for one that
+/// can't be used.
+pub fn custom(format: &str, at: DateTime) -> String {
+    DateFormat::parse(format).map_or_else(|_| numeric(at.date), |f| f.write(&dated(), at))
 }
 
 /// The date line of an open message: `Sun 10/11/2026 9:30 AM`.

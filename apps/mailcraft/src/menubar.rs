@@ -113,7 +113,7 @@ impl MenuBar {
                 ctx.request_repaint();
             }
         }
-        for (id, chord) in menubar::shared_key(app, ctx).into_iter().flatten() {
+        for (id, chord) in menubar::shared_keys(app, ctx).into_iter().flatten() {
             for shown in self.items.iter_mut().filter(|n| matches!(&n.action, Action::Command { id: i, .. } if *i == id)) {
                 shown.rekey(chord.clone());
             }

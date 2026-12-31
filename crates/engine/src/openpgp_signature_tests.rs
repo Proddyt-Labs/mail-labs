@@ -325,6 +325,17 @@ fn a_revocation_outlasts_a_check_that_no_longer_counts() {
     s.mailbox.messages.remove(&ids[0]);
     s.finish_signature_check(ids[0], token, Some(checked));
     assert_eq!(is_revoked(&s), [true]);
+    // Something else is trusted, or shown, since.
+    type Change = fn(&mut Session, mailcraft_model::Id);
+    let changes: [Change; 3] =
+        [|s, _| s.set_trust_anchors(Vec::<Vec<u8>>::new()), |s, _| s.set_gnupg_valid(Vec::new()), |s, id| s.forget_signatures(&[id])];
+    for change in changes {
+        let (mut s, ids, token, checked) = begun();
+        change(&mut s, ids[0]);
+        s.finish_signature_check(ids[0], token, Some(checked));
+        assert!(s.digital_signature_waits(ids[0]));
+        assert_eq!(is_revoked(&s), [true]);
+    }
     // The key is no longer kept for the sender, only for another address.
     let (mut s, ids, token, checked) = begun();
     let kept = s.mailbox.public_keys.of(ALICE)[0].clone();

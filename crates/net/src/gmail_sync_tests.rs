@@ -682,3 +682,239 @@ fn a_batch_gmail_refuses_waits_and_a_busy_gmail_holds_the_rest() {
     assert!(result.gmail_moved.is_empty());
     assert!(!delta(&result, "INBOX").gmail.is_empty());
 }
+
+/// The flags listing alone can take tens of seconds (#3528). Record what the window
+/// was waiting for, without making the test depend on network or wall-clock time.
+fn inbox_listings(imap: &FakeImap) -> Vec<String> {
+    imap.world().log.iter().filter(|line| line.contains("X-GM-MSGID")).filter_map(|line| line.split_whitespace().nth(3).map(str::to_owned)).collect()
+}
+
+#[test]
+fn gmail_delivers_new_mail_before_listing_old_flags_and_still_reconciles_the_inbox() {
+    let imap = Fake::imap(gmail_world());
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    let mut folders = applied(&local_folders(), &first);
+    // A message left out for good is no pending retry and must not hold up new mail.
+    let state = folders.iter_mut().find(|f| f.remote == "INBOX").unwrap();
+    state.known_uids.retain(|uid| *uid != 5);
+    state.failing.insert(5, mailcraft_model::sync::MAX_TRIES);
+    {
+        let mut world = imap.world();
+        let mailbox = inbox(&mut world);
+        mailbox.messages.retain(|m| m.uid != 1);
+        mailbox.messages.iter_mut().find(|m| m.uid == 2).unwrap().flags = "\\Seen".into();
+        mailbox.messages.push(message(9, "", "New"));
+        world.gmail_labels.extend([("INBOX".into(), 2, "Work".into()), ("INBOX".into(), 9, "News".into())]);
+        world.gmail_categories.push(("INBOX".into(), 9, "updates".into()));
+        world.log.clear();
+    }
+    let mut result = SyncResult::default();
+    sync_as(&request(account(Some(&imap), None), folders), Limits::in_pieces(), gmail(), &AtomicBool::new(false), &mut |piece| {
+        for d in piece.folders.iter().filter(|d| d.remote == "INBOX" && !d.new.is_empty()) {
+            assert_eq!(inbox_listings(&imap), ["7:9"]);
+            assert!(!d.complete && d.removed.is_empty() && d.flags.is_empty() && d.uid_gaps.is_none());
+            assert_eq!((d.new[0].gmail_category, d.new[0].gmail_id), (Some(GmailCategory::Updates), GMAIL_IDS + 9));
+            assert_eq!(d.new[0].gmail_labels, ["News"]);
+        }
+        result.absorb(piece);
+    });
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(inbox_listings(&imap), ["7:9", "1:6"]);
+    let news = delta(&result, "INBOX");
+    assert_eq!((uids(&news.new), downloads(&imap)), (vec![9], 1));
+    assert_eq!(news.removed, [1]);
+    assert!(!news.flags.iter().any(|f| f.uid == 9));
+    assert!(news.flags.iter().any(|f| f.uid == 2 && f.read && !f.flagged));
+    assert!(news.gmail_labels.iter().any(|m| m.uid == 2 && m.labels == ["Work"]));
+    assert!(news.complete && news.uid_seen == 9);
+}
+
+#[test]
+fn stopping_gmail_before_old_flags_keeps_the_cursor_and_resumes_without_a_duplicate() {
+    let imap = Fake::imap(gmail_world());
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    let folders = applied(&local_folders(), &first);
+    inbox(&mut imap.world()).messages.extend((7..=10).map(|uid| message(uid, "", "New")));
+    imap.world().log.clear();
+    let cancel = AtomicBool::new(false);
+    let mut cut = SyncResult::default();
+    sync_as(&request(account(Some(&imap), None), folders.clone()), batches_of(1), gmail(), &cancel, &mut |piece| {
+        if piece.folders.iter().any(|d| !d.new.is_empty()) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        cut.absorb(piece);
+    });
+    assert_eq!(inbox_listings(&imap), ["7:10"]);
+    let partial = delta(&cut, "INBOX");
+    assert_eq!(uids(&partial.new), [10]);
+    assert!(!partial.complete && partial.removed.is_empty() && partial.uid_seen <= 6);
+    let resume = whole(&request(account(Some(&imap), None), applied(&folders, &cut)), Limits::in_pieces(), gmail());
+    let done = delta(&resume, "INBOX");
+    assert_eq!((uids(&done.new), downloads(&imap)), (vec![7, 8, 9], 4));
+    assert!(done.complete && done.uid_seen == 10);
+}
+
+#[test]
+fn gmail_checks_the_whole_listing_when_the_inbox_shrinks_between_ranges() {
+    let imap = Fake::imap(gmail_world());
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    let folders = applied(&local_folders(), &first);
+    inbox(&mut imap.world()).messages.push(message(7, "", "New"));
+    imap.world().log.clear();
+    let mut result = SyncResult::default();
+    sync_as(&request(account(Some(&imap), None), folders), Limits::in_pieces(), gmail(), &AtomicBool::new(false), &mut |piece| {
+        if piece.folders.iter().any(|d| !d.new.is_empty()) {
+            inbox(&mut imap.world()).messages.retain(|m| m.uid != 1);
+        }
+        result.absorb(piece);
+    });
+    assert_eq!(inbox_listings(&imap), ["7:7", "1:6", "1:*"]);
+    assert_eq!(delta(&result, "INBOX").removed, [1]);
+    assert_eq!(downloads(&imap), 1);
+}
+
+#[test]
+fn gmail_can_check_two_broken_downloads_against_old_mail_after_the_new_range() {
+    let imap = Fake::imap(gmail_world());
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    let folders = applied(&local_folders(), &first);
+    {
+        let mut world = imap.world();
+        inbox(&mut world).messages.extend([message(7, "", "Cut"), message(8, "", "Hang up")]);
+        world.cut_at_uids.push(7);
+        world.hang_up_at_uid = Some(8);
+        world.log.clear();
+    }
+    let result = whole(&request(account(Some(&imap), None), folders), Limits::in_pieces(), gmail());
+    assert_eq!(inbox_listings(&imap), ["7:8", "1:6"]);
+    let news = delta(&result, "INBOX");
+    assert_eq!(news.failed, [7, 8]);
+    assert!(!news.complete && news.uid_seen == 6);
+}
+
+#[test]
+fn gmail_delivers_the_newest_window_first_and_fills_the_gap_when_the_limit_grows() {
+    let imap = Fake::imap(gmail_world());
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    let folders = applied(&local_folders(), &first);
+    inbox(&mut imap.world()).messages.extend((7..=10).map(|uid| message(uid, "", "New")));
+    imap.world().log.clear();
+    let limited = SyncRequest { max_per_folder: 2, ..request(account(Some(&imap), None), folders.clone()) };
+    let mut result = SyncResult::default();
+    sync_as(&limited, Limits::in_pieces(), gmail(), &AtomicBool::new(false), &mut |piece| {
+        if let Some(d) = piece.folders.iter().find(|d| d.remote == "INBOX" && !d.new.is_empty()) {
+            assert_eq!(inbox_listings(&imap), ["7:10"]);
+            assert_eq!(uids(&d.new), [9, 10]);
+        }
+        result.absorb(piece);
+    });
+    let news = delta(&result, "INBOX");
+    assert_eq!(news.uid_gaps, Some(vec![(7, 8)]));
+    assert!(news.left_out && news.uid_seen == 10);
+    let next = whole(&request(account(Some(&imap), None), applied(&folders, &result)), Limits::in_pieces(), gmail());
+    assert_eq!(uids(&delta(&next, "INBOX").new), [7, 8]);
+    assert_eq!(downloads(&imap), 4);
+}
+
+#[test]
+fn gmail_fallback_keeps_the_first_missed_uid_even_when_a_higher_uid_is_wanted() {
+    // UID 7 won't fit this run. UID 9 becomes visible on the fallback listing and
+    // either comes down or hits the message limit itself.
+    for room_for_nine in [true, false] {
+        let imap = Fake::imap(gmail_world());
+        let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+        let folders = applied(&local_folders(), &first);
+        {
+            let mut world = imap.world();
+            let mut large = message(7, "", "Large");
+            large.claimed_size = Some(8_000);
+            inbox(&mut world).messages.extend([large, message(8, "", "First"), message(9, "\\Deleted", "Restored")]);
+            world.log.clear();
+        }
+        let limits = Limits { bytes: 4_000, messages: if room_for_nine { 2 } else { 1 }, ..Limits::in_pieces() };
+        let mut result = SyncResult::default();
+        sync_as(&request(account(Some(&imap), None), folders.clone()), limits, gmail(), &AtomicBool::new(false), &mut |piece| {
+            if piece.folders.iter().any(|d| d.remote == "INBOX" && d.new.iter().any(|m| m.uid == 8)) {
+                let mut world = imap.world();
+                let messages = &mut inbox(&mut world).messages;
+                messages.retain(|m| m.uid != 1);
+                messages.iter_mut().find(|m| m.uid == 9).unwrap().flags.clear();
+            }
+            result.absorb(piece);
+        });
+        assert_eq!(inbox_listings(&imap), ["7:9", "1:6", "1:*"]);
+        let news = delta(&result, "INBOX");
+        assert_eq!(uids(&news.new), if room_for_nine { vec![8, 9] } else { vec![8] });
+        assert_eq!(news.uid_seen, 6);
+        assert!(!news.complete && news.failed.is_empty());
+        let next = whole(&request(account(Some(&imap), None), applied(&folders, &result)), Limits::in_pieces(), gmail());
+        let done = delta(&next, "INBOX");
+        assert_eq!(uids(&done.new), if room_for_nine { vec![7] } else { vec![7, 9] });
+        assert!(done.complete && done.uid_seen == 9);
+        assert_eq!(downloads(&imap), 3);
+    }
+}
+
+#[test]
+fn gmail_fallback_retracts_early_mail_in_separate_and_combined_pieces() {
+    let imap = Fake::imap(gmail_world());
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    let folders = applied(&local_folders(), &first);
+    inbox(&mut imap.world()).messages.extend([message(7, "", "Gone"), message(8, "", "Stays")]);
+    imap.world().log.clear();
+    let mut streamed = folders.clone();
+    let mut result = SyncResult::default();
+    sync_as(&request(account(Some(&imap), None), folders.clone()), Limits::in_pieces(), gmail(), &AtomicBool::new(false), &mut |piece| {
+        if piece.folders.iter().any(|d| d.remote == "INBOX" && d.new.iter().any(|m| m.uid == 7)) {
+            inbox(&mut imap.world()).messages.retain(|m| m.uid != 1 && m.uid != 7);
+        }
+        streamed = applied(&streamed, &piece);
+        result.absorb(piece);
+    });
+    assert_eq!(inbox_listings(&imap), ["7:8", "1:6", "1:*"]);
+    let news = delta(&result, "INBOX");
+    assert_eq!(news.removed, [1, 7]);
+    assert_eq!(uids(&news.new), [8]);
+    assert!(news.complete && news.uid_seen == 8);
+    for states in [streamed, applied(&folders, &result)] {
+        assert_eq!(states.iter().find(|s| s.remote == "INBOX").unwrap().known_uids, [2, 5, 8]);
+    }
+}
+
+#[test]
+fn gmail_fallback_refreshes_flags_and_labels_of_early_mail_in_separate_and_combined_pieces() {
+    let imap = Fake::imap(gmail_world());
+    let first = whole(&request(account(Some(&imap), None), local_folders()), Limits::in_pieces(), gmail());
+    let folders = applied(&local_folders(), &first);
+    inbox(&mut imap.world()).messages.push(message(7, "$Forwarded", "Stays"));
+    imap.world().log.clear();
+    let mut result = SyncResult::default();
+    let mut refreshed = false;
+    sync_as(&request(account(Some(&imap), None), folders), Limits::in_pieces(), gmail(), &AtomicBool::new(false), &mut |piece| {
+        for d in piece.folders.iter().filter(|d| d.remote == "INBOX") {
+            if let Some(m) = d.new.iter().find(|m| m.uid == 7) {
+                assert!(!m.read && m.forwarded && m.gmail_labels.is_empty());
+                let mut world = imap.world();
+                let mailbox = inbox(&mut world);
+                mailbox.messages.retain(|m| m.uid != 1);
+                mailbox.messages.iter_mut().find(|m| m.uid == 7).unwrap().flags = "\\Seen \\Flagged Work".into();
+                world.gmail_labels.push(("INBOX".into(), 7, "News".into()));
+            }
+            if d.flags.iter().any(|f| f.uid == 7 && f.read && f.flagged) {
+                assert!(d.gmail_labels.iter().any(|g| g.uid == 7 && g.labels == ["News"]));
+                refreshed = true;
+            }
+        }
+        result.absorb(piece);
+    });
+    assert_eq!(inbox_listings(&imap), ["7:7", "1:6", "1:*"]);
+    assert!(refreshed);
+    let news = delta(&result, "INBOX");
+    assert_eq!(uids(&news.new), [7]);
+    let m = &news.new[0];
+    assert!(m.read && m.flag == mailcraft_model::FlagStatus::Flagged);
+    assert!(!m.forwarded);
+    assert_eq!(m.keywords.words, ["Work"]);
+    assert!(m.categories.is_empty());
+    assert_eq!(m.gmail_labels, ["News"]);
+}

@@ -18,6 +18,7 @@ import uniffi.mailcraft_mobile.LineHeightView
 import uniffi.mailcraft_mobile.LineStyleView
 import uniffi.mailcraft_mobile.LineView
 import uniffi.mailcraft_mobile.MarkerView
+import uniffi.mailcraft_mobile.LinkRules
 import uniffi.mailcraft_mobile.MessageView
 import uniffi.mailcraft_mobile.RowView
 import uniffi.mailcraft_mobile.SidesView
@@ -108,6 +109,7 @@ internal object Corpus {
         MessageView(
             1uL, id, 1uL, 1uL, ada, listOf(me), emptyList(), subject, 1_730_000_000L, false, false, emptyList(),
             attachments, blocks, false, remote, true,
+            linkRules = LinkRules(emptyList(), false),
         )
 
     val plain = Entry(

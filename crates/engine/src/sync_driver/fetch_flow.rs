@@ -284,6 +284,38 @@ impl Session {
         }
     }
 
+    /// Whether the owner's fetch of `now` gives way to another message opened: it is of one message,
+    /// which was itself only opened. One a command waits for (a reply, a save, a forward of several)
+    /// is waited for.
+    pub fn fetch_gives_way(&self, now: &[Id]) -> bool {
+        now.len() == 1 && self.driver.fetch.then.as_ref().is_none_or(|then| then.opening != self.openings())
+    }
+
+    /// The owner stopped the fetch of `now`: what waited for it is called off. Whether anything did.
+    /// None of them was refused, so each is still to fetch. The message the reading pane shows is
+    /// stopped too when it only waited for these: one Stop is enough.
+    pub fn fetch_stopped(&mut self, now: &[Id]) -> bool {
+        let waits = self
+            .shown_alone()
+            .filter(|m| self.driver.fetch.opened != Some(*m) && self.mailbox.message(*m).is_some_and(|m| self.mailbox.fetchable(m)));
+        let fetch = &mut self.driver.fetch;
+        if waits.is_some() {
+            fetch.opened = waits;
+        }
+        fetch.stopped |= waits.is_some() || fetch.opened.is_some_and(|m| now.contains(&m));
+        fetch.for_save.take_if(|save| now.contains(&save.message) && save.copy == super::as_received::ServerCopy::Asked);
+        let opening = self.openings();
+        self.driver.fetch.then.take().is_some_and(|then| then.opening == opening)
+    }
+
+    /// A Send/Receive lets the downloads go on: a message that is still open, whose download the
+    /// owner had stopped, is asked for again.
+    pub fn fetch_resumed(&mut self) {
+        if std::mem::take(&mut self.driver.fetch.stopped) {
+            self.driver.fetch.opened = None;
+        }
+    }
+
     /// A command that has its messages goes on at once, or waits for a form to be closed: the
     /// host says which (`hold`). A command held goes on, in the mailbox it was asked of, when
     /// [`Session::fetch_take_held`] gives it. With `tried` for a forward of several to run again.
@@ -309,19 +341,25 @@ impl Session {
     }
 
     /// Whether `message`, the one the reading pane shows, is fetched once the batch under way
-    /// (`batch`: a fetch for the owner) has come: one at a time, and a forward's can take a while.
+    /// (`batch`: a fetch for the owner that doesn't give way to it, [`Session::fetch_gives_way`]) has
+    /// come: a forward's can take a while.
     pub fn fetch_after_batch(&self, message: Id, batch: bool) -> bool {
         batch && self.driver.fetch.opened != Some(message) && self.sel.messages == [message]
     }
 
-    /// The message the reading pane shows, when it is to be fetched at once: its account and the
-    /// message. `batch`: a fetch for the owner is under way. Remembers what was looked at.
-    pub fn fetch_shown(&mut self, batch: bool) -> Option<(Id, Id)> {
-        // (Not a collapsed group's row, which shows no message, #929.)
-        let shown = match self.sel.messages.as_slice() {
+    /// The one message the reading pane shows. (Not a collapsed group's row, which shows none, #929.)
+    fn shown_alone(&self) -> Option<Id> {
+        match self.sel.messages.as_slice() {
             [one] if self.reading().is_some() => Some(*one),
             _ => None,
-        };
+        }
+    }
+
+    /// The message the reading pane shows, when it is to be fetched at once: its account and the
+    /// message. `batch`: a fetch for the owner that doesn't give way to it is under way. Remembers what
+    /// was looked at.
+    pub fn fetch_shown(&mut self, batch: bool) -> Option<(Id, Id)> {
+        let shown = self.shown_alone();
         if shown == self.driver.fetch.opened {
             return None;
         }
@@ -334,10 +372,12 @@ impl Session {
             Some((_, m)) if self.fetch_after_batch(m, batch) => None,
             Some((account, m)) => {
                 self.driver.fetch.opened = shown;
+                self.driver.fetch.stopped = false;
                 Some((account, m))
             }
             None => {
                 self.driver.fetch.opened = shown;
+                self.driver.fetch.stopped = false;
                 None
             }
         }

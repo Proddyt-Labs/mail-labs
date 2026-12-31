@@ -78,7 +78,9 @@ fn a_jmap_account_whose_calendars_are_read_answers_by_mail() {
     let request = mail(&mut s, account, "REQUEST", "uid-shown", "SEQUENCE:1\r\n");
     run(&mut s, "calendar.respond", json!({"message": request, "response": "decline", "send": true}));
     assert_eq!(s.mailbox.event(shown.id), Some(&shown));
-    assert_eq!(outbox(&s, account).len(), 3);
+    // (In place of the answer before it, which still lay in the Outbox: the organizer hears one.)
+    let waiting: Vec<String> = outbox(&s, account).into_iter().map(|(subject, _)| subject).collect();
+    assert!(waiting.len() == 2 && !waiting.iter().any(|subject| subject.starts_with("Tentative:")), "{waiting:?}");
 }
 
 /// A JMAP calendar shows a series as its occurrences, each an event of its own with the series'

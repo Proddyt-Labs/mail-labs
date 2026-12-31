@@ -125,3 +125,35 @@ fn closing_move_menu_leaves_message_and_window_untouched() {
     assert!(harness.state().windows.of_message(target).is_some());
     assert_eq!(harness.state().session.sel.messages, [selected]);
 }
+
+/// The keys of a message's window, when it is one of the system's and has the keyboard to itself,
+/// are those of the key set in force (#2833).
+#[test]
+fn a_message_windows_keys_are_those_of_the_set() {
+    use egui::{Event, Key, Modifiers};
+    use mailcraft_engine::keys::KeySet;
+
+    use crate::windows::{What, contents};
+
+    const MESSAGE: Id = 13;
+    const OTHER: KeySet = KeySet::new(&[("mail.reply", "Mod+J")]);
+    for (set, replies, doesnt) in [(KeySet::OUTLOOK, Key::R, Key::J), (OTHER, Key::J, Key::R)] {
+        let mailbox = mailcraft_engine::sample::mailbox(NOW, 0);
+        let what = What::Message { message: MESSAGE, seen: mailbox.messages.get(&MESSAGE).unwrap().clone() };
+        let mut app = MailApp::new(Session::at(mailbox, NOW, 0), Services::default());
+        app.session.use_key_set(set);
+        let mut h = Harness::builder().with_size(vec2(1000.0, 700.0)).allow_missing_glyphs().build_ui_state(
+            |ui, (app, what)| {
+                app.hit.clear();
+                let _ = contents(app, ui, 1, what, true, None);
+            },
+            (app, what),
+        );
+        h.run_steps(5);
+        for (key, written) in [(doesnt, 0), (replies, 1)] {
+            h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+            h.run_steps(2);
+            assert_eq!(h.state().0.session.all_composing().count(), written, "{set:?}: {key:?}");
+        }
+    }
+}

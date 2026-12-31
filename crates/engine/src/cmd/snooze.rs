@@ -22,16 +22,68 @@ use mailcraft_model::{FolderKind, Id, MAX_SNOOZE_AHEAD, Mailbox, Message};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-use super::{bad, fail, needs_message, select_after_removal, targets, targets_whole};
+use super::{bad, fail, needs_message, select_after_removal, targets_whole};
 
 /// The years a Return time given as a date and time may be in, as an automatic reply's are.
 const FIRST_YEAR: i32 = 1990;
 const LAST_YEAR: i32 = 2200;
 use crate::{CmdResult, CommandSpec, Session};
 
-/// Enabled only with messages selected that may be snoozed: none that a JMAP account's server has, for now.
+/// Enabled only with messages selected that may be snoozed ([`Mailbox::snooze_refusal`]).
 fn needs_snoozable(s: &Session) -> Option<&'static str> {
     needs_message(s).or_else(|| s.mailbox.snooze_refusal(&s.sel.messages))
+}
+
+/// "Later today" is this long from now.
+const LATER_TODAY: i64 = 3 * 3600;
+
+/// One of the ready-made Return times of Home › Tags › Snooze.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// In three hours.
+    LaterToday,
+    Tomorrow,
+    /// The coming Saturday.
+    Weekend,
+    /// The coming Monday.
+    NextWeek,
+}
+
+/// The ready-made Return times as of now, each day's at the start of working hours (Calendar
+/// options) in the zone the calendar is shown in. "This weekend" isn't offered on a Saturday or a
+/// Sunday, when the coming Saturday is next week's.
+pub fn choices(s: &Session) -> Vec<(Choice, i64)> {
+    let now = s.now();
+    let today = s.wall_at(now).date;
+    let morning =
+        |days: i64| s.instant_of(mailcraft_time::DateTime { date: today.add_days(days), hour: s.prefs.work_start.min(23), minute: 0, second: 0 });
+    // 0 is Monday.
+    let weekday = i64::from(today.weekday().index());
+    let mut out = vec![(Choice::LaterToday, now.saturating_add(LATER_TODAY)), (Choice::Tomorrow, morning(1))];
+    if weekday < 5 {
+        out.push((Choice::Weekend, morning(5 - weekday)));
+    }
+    out.push((Choice::NextWeek, morning(7 - weekday)));
+    out
+}
+
+/// The Return time `days`, `hours` and `minutes` from now: the days are calendar days (the same
+/// time of day, also across a change of the clocks), the hours and minutes are elapsed time.
+/// `None` when that isn't later than now or is beyond what a snooze takes.
+pub fn time_from_now(s: &Session, days: u32, hours: u32, minutes: u32) -> Option<i64> {
+    let now = s.now();
+    let ahead = i64::from(days);
+    if ahead.saturating_mul(86_400) > MAX_SNOOZE_AHEAD {
+        return None;
+    }
+    let from = if days == 0 {
+        now
+    } else {
+        let wall = s.wall_at(now);
+        s.instant_of(mailcraft_time::DateTime { date: wall.date.add_days(ahead), ..wall })
+    };
+    let at = from.saturating_add(i64::from(hours) * 3600).saturating_add(i64::from(minutes) * 60);
+    (at > now && at <= now.saturating_add(MAX_SNOOZE_AHEAD)).then_some(at)
 }
 
 /// The most messages one `mail.returnDue` brings back; the rest come at the next one, a minute on.
@@ -80,8 +132,12 @@ fn until(s: &Session, v: &Value) -> Result<i64, crate::CmdError> {
 }
 
 fn snooze(s: &mut Session, v: &Value) -> CmdResult {
-    let at = until(s, v)?;
     let ids = targets_whole(s, v)?;
+    // (Before the time: the window runs this without one for the refusal, when it can't ask.)
+    if let Some(why) = s.mailbox.snooze_refusal(&ids) {
+        return Err(mailcraft_model::ModelError::Invalid(why.into()).into());
+    }
+    let at = until(s, v)?;
     let before = s.rows();
     let name = s.interface_language.t("Snoozed").to_string();
     // Taken whole: a refusal leaves the mailbox as it was.
@@ -92,7 +148,8 @@ fn snooze(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn unsnooze(s: &mut Session, v: &Value) -> CmdResult {
-    let ids = targets(s, v)?;
+    // (A closed conversation's row stands for its messages: they were snoozed together.)
+    let ids = targets_whole(s, v)?;
     let before = s.rows();
     let now = s.now();
     let back = s.mailbox.return_snoozed(&ids, now);
@@ -143,7 +200,15 @@ pub(crate) fn tell(answer: &mut CmdResult, said: Vec<String>) {
 /// there was then ([`mailcraft_model::Snooze::after_id`]), whatever date its server gave it.
 /// Nothing is remembered between runs: mail that got its conversation id in a later piece of a
 /// run is found then.
+///
+/// What came down to fill a folder ([`crate::Session::filled`]) was there all along: it is no news.
+// lean: nor is a reply in a folder read for the first time; its message comes back at its time.
 pub(crate) fn after(s: &mut Session) -> Vec<String> {
+    let filled = std::mem::take(&mut s.filled);
+    let now = s.now();
+    if s.mailbox.forget_old_snoozes(now) {
+        s.mailbox_changed();
+    }
     // (Only the chunks of the map changed since the last look: this is asked at every page of a
     // download, and a walk through every message of a large mailbox at each one adds up.)
     s.due_rules.update(&s.mailbox.messages);
@@ -168,21 +233,24 @@ pub(crate) fn after(s: &mut Session) -> Vec<String> {
     let mb = &s.mailbox;
     let waiting: Vec<&Message> = mb.messages.values().map(|m| m.as_ref()).filter(|m| m.snooze.is_some_and(|z| z.waiting())).collect();
     let back = match waiting.iter().filter_map(|m| m.snooze.map(|z| z.after_id)).min() {
-        Some(oldest) => arrived_for(mb, &waiting, oldest),
+        Some(oldest) => arrived_for(mb, &waiting, oldest, &filled),
         None => Vec::new(),
     };
     if !back.is_empty() {
         let now = s.now();
         changed |= !s.mailbox.return_snoozed(&back, now).is_empty();
     }
+    let accounts: HashSet<Id> = filled.iter().filter_map(|id| s.mailbox.message(*id).map(|m| m.account)).collect();
+    changed |= !accounts.is_empty() && s.mailbox.no_news_for_snoozes(&accounts);
     if changed {
         s.mailbox_changed();
     }
     problems
 }
 
-/// The waiting messages that mail with an id above `oldest` is of the conversation of.
-fn arrived_for(mb: &Mailbox, waiting: &[&Message], oldest: Id) -> Vec<Id> {
+/// The waiting messages that mail with an id above `oldest`, but for `filled`, is of the
+/// conversation of.
+fn arrived_for(mb: &Mailbox, waiting: &[&Message], oldest: Id, filled: &[Id]) -> Vec<Id> {
     let Some(from) = oldest.checked_add(1) else { return Vec::new() };
     let mut by_id: HashMap<(Id, &str), Vec<Id>> = HashMap::new();
     let mut by_thread: HashMap<(Id, &str), Vec<Id>> = HashMap::new();
@@ -198,9 +266,10 @@ fn arrived_for(mb: &Mailbox, waiting: &[&Message], oldest: Id) -> Vec<Id> {
     let kinds: HashMap<Id, FolderKind> = mb.folders.iter().map(|f| (f.id, f.kind)).collect();
     let snoozed: HashMap<Id, Option<Id>> = mb.accounts.iter().map(|a| (a.id, mb.snoozed_folder(a.id))).collect();
     let emails: HashMap<Id, &str> = mb.accounts.iter().map(|a| (a.id, a.email.trim())).collect();
+    let filled: HashSet<Id> = filled.iter().copied().collect();
     let after_id = |id: Id| mb.message(id).and_then(|m| m.snooze).map_or(Id::MAX, |z| z.after_id);
     let mut back: HashSet<Id> = HashSet::new();
-    for m in mb.messages.range(from..).map(|(_, m)| m).filter(|m| !m.draft) {
+    for m in mb.messages.range(from..).map(|(_, m)| m).filter(|m| !m.draft && !filled.contains(&m.id)) {
         let Some(kind) = kinds.get(&m.folder) else { continue };
         let own = matches!(kind, FolderKind::Sent | FolderKind::Drafts | FolderKind::Outbox | FolderKind::Deleted | FolderKind::Junk);
         if own || snoozed.get(&m.account).copied().flatten() == Some(m.folder) {

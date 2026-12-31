@@ -288,6 +288,7 @@ pub(crate) const NAMING_PARAMS: &[&str] = &[
     // The account's separate outgoing-server login: `account.list` returns it and `account.edit`
     // takes it back, so it must unframe on the way in.
     "outgoingUsername",
+    "alwaysCc",
     "first",
     "last",
     "nickname",
@@ -432,7 +433,7 @@ pub fn tool_definitions() -> Value {
         tool(
             "list_messages",
             "List messages",
-            "The message list of a folder, newest first, optionally narrowed by a search (from:, subject:, has:attachment, is:unread, before:/after:YYYY-MM-DD…). The folder is an id, a standard folder's kind (inbox, sent, drafts, deleted, junk, archive, outbox), which works whatever the mailbox's language calls it, or a path of the folders' names as list_folders shows them (framed or not), such as \"Inbox/Projects\". A kind is of the account that account names, else of the account the window shows, and comes before a folder of the owner's own called that, which is still reached by its id or by its full path. `unsearched` counts the messages a search had no time to read the text of (a body that is costly to work out, or kept on disk and not brought in in time): they are not listed, and are not known not to match; a narrower search (one folder, a date range) reads them.",
+            "The message list of a folder, pinned messages first, then newest first, optionally narrowed by a search (from:, subject:, has:attachment, is:unread, before:/after:YYYY-MM-DD…). The window's own filter, order and collapsed groups don't change it. While the window shows conversations, one is a single row, its messages' ids in `conversation`. The folder is an id, a standard folder's kind (inbox, sent, drafts, deleted, junk, archive, outbox), which works whatever the mailbox's language calls it, or a path of the folders' names as list_folders shows them (framed or not), such as \"Inbox/Projects\". A kind is of the account that account names, else of the account the window shows, and comes before a folder of the owner's own called that, which is still reached by its id or by its full path. `unsearched` counts the messages a search had no time to read the text of (a body that is costly to work out, or kept on disk and not brought in in time): they are not listed, and are not known not to match; a narrower search (one folder, a date range) reads them.",
             obj(
                 json!({"folder": s("Folder id, kind (inbox, sent, drafts, deleted, junk, archive, outbox) or path (default: the folder in view)"), "account": n("Whose folder `folder` means, and only with it: an account that is there, and the folder has to be that account's. Without it, a kind is of the account in view, and a path is looked for there before any other account. list_folders says each account's id"), "query": s("Search"), "limit": n("Most messages to return (default 50)")}),
                 &[]

@@ -171,4 +171,5 @@ pub(crate) fn tick_at(app: &mut MailApp, ctx: &egui::Context, now: f64, wait: f6
 fn let_go_of_caches(app: &mut MailApp, ctx: &egui::Context) {
     crate::reading::let_go(app, ctx);
     app.sender_images.let_go_of_pictures();
+    app.contact_pictures.let_go_of_pictures();
 }

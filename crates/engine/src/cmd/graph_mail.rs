@@ -505,7 +505,11 @@ fn apply_graph_news(s: &mut Session, result: GraphMailResult) -> CmdResult {
     // The changes of messages (R3.3): a refusal is said once per kind of change and reason, and
     // the status says it at the end of the run.
     let mut refusals = Refusals::default();
+    let deleted = graph_up::deletes_done(&mut s.mailbox, account, &result.messages);
     for done in &result.messages {
+        if graph_up::delete_is_done(done) {
+            continue;
+        }
         if graph_up::message_done(&mut s.mailbox, account, done, &mut refusals) {
             match done.outcome {
                 MessageOutcome::Done { .. } => taken.pushed += 1,
@@ -515,6 +519,10 @@ fn apply_graph_news(s: &mut Session, result: GraphMailResult) -> CmdResult {
             // looked at afresh, as for an Exchange server account (#566).
             s.graph_index = Default::default();
         }
+    }
+    if deleted > 0 {
+        taken.pushed += deleted;
+        s.graph_index = Default::default();
     }
     // What was made here from another mailbox of the same owner's (#70).
     for done in &result.placed {
@@ -574,6 +582,7 @@ fn apply_graph_news(s: &mut Session, result: GraphMailResult) -> CmdResult {
         graph_down::take_page(&mut s.mailbox, &mut index, account, page, &mut down);
     }
     s.graph_index = index;
+    s.filled.append(&mut down.filled);
     // (The Inbox pass is a download of its own for what the account had.)
     down.end_piece(s, account, result.partial && !result.inbox_pass_end);
     // The conversations of mail listed before they were asked for (#795).
@@ -873,26 +882,29 @@ fn change_done(
             // and said once (#1069). Only one the server says is its own (`OwnFolder`, its own
             // code for it) is marked so, and isn't offered for renaming, moving or deleting
             // again: a bare refusal (a 403 may pass) leaves it the owner's.
-            let server = mb.folder(*folder).filter(|f| f.account == account)?.server.clone()?;
+            let own = matches!(outcome, ChangeOutcome::OwnFolder { .. });
+            let here = mb.folder(*folder).filter(|f| f.account == account)?;
+            let server = here.server.clone()?;
+            // What the owner did to it after this was asked for isn't what was refused: it stays,
+            // and the next run asks for it (#3530). (Not for the server's own: it refuses that too.)
+            let (FolderChange::Rename { name, .. } | FolderChange::Move { name, .. }) = change else { return None };
+            let renamed_since = !own && !name.is_empty() && here.name != *name;
+            let elsewhere = |parent: &String| moved_here(mb, here) && parent_on_server(mb, here).as_ref() != Some(parent);
+            let moved_since = !own && matches!(change, FolderChange::Move { parent, .. } if elsewhere(parent));
             let back = if server.parent.is_empty() { None } else { mb.folder_by_server(account, &server.parent) };
             let f = mb.folder_mut(*folder).ok()?;
-            if matches!(outcome, ChangeOutcome::OwnFolder { .. })
-                && let Some(kept) = f.server.as_mut()
-            {
+            if own && let Some(kept) = f.server.as_mut() {
                 kept.well_known = true;
             }
-            // (A refused rename is said by the name asked for; a refused move by the folder's own.)
-            let asked = shown(&f.name);
-            if f.kind == FolderKind::Custom {
+            // (One moved again keeps its name too: a rename beside the move has an answer of its own.)
+            if !(renamed_since || moved_since) && (f.kind == FolderKind::Custom || matches!(change, FolderChange::Rename { .. })) {
                 f.name = server.name.clone();
             }
-            let was = if matches!(change, FolderChange::Rename { .. }) { asked } else { shown(&f.name) };
             let mut put_back = None;
+            // (A refused rename is said by the name asked for; a refused move by the folder's own.)
             let said = match change {
-                FolderChange::Rename { .. } => {
-                    f.name = server.name.clone();
-                    format!("Couldn't rename the folder \"{was}\" on the server: {why}")
-                }
+                FolderChange::Rename { .. } => format!("Couldn't rename the folder \"{}\" on the server: {why}", shown(name)),
+                _ if moved_since => format!("Couldn't move the folder \"{}\" on the server: {why}", shown(&f.name)),
                 _ => {
                     // (Back in its old place too, #1514, as it was before the first move: the
                     // place it has now is its new siblings', #1960.)
@@ -910,7 +922,7 @@ fn change_done(
                     {
                         kept.parent.clear();
                     }
-                    format!("Couldn't move the folder \"{was}\" on the server: {why}")
+                    format!("Couldn't move the folder \"{}\" on the server: {why}", shown(&f.name))
                 }
             };
             if let Some(saved) = put_back {
@@ -983,6 +995,7 @@ impl Going {
 /// Take in every folder the server listed, by server id (a JMAP server's too: its mailboxes are
 /// known by their ids as Graph's folders are).
 pub(super) fn take_listing(mb: &mut Mailbox, account: Id, listing: &FolderListing, taken: &mut Taken) {
+    let snoozed = snoozed_goes(mb, account, listing);
     release_outbox(mb, account, listing, taken);
     // A deletion an earlier version queued of a folder that is the server's own: the server
     // keeps it, and would be asked every run (#756).
@@ -1080,7 +1093,25 @@ pub(super) fn take_listing(mb: &mut Mailbox, account: Id, listing: &FolderListin
         mb.remove_folders(&gone);
         taken.removed += super::graph_switch::sweep_unlisted(mb, account);
     }
+    if let Some(name) = snoozed {
+        mb.follow_snoozed_folder(account, &name);
+    }
     taken.came_back |= keep_what_came_back(mb, account);
+}
+
+/// Before `listing` takes the Snoozed folder of `account` away, because the server doesn't have it
+/// by the id it had: the snoozes in it are kept, for should the server have given its folders and
+/// messages new ids they come down again (#949). The folder's name, to know it by then.
+pub(super) fn snoozed_goes(mb: &mut Mailbox, account: Id, listing: &FolderListing) -> Option<String> {
+    let folder = mb.snoozed_folder(account).and_then(|id| mb.folder(id))?;
+    let listed = folder.server.as_ref().is_some_and(|s| listing.folders.iter().any(|l| l.id == s.id));
+    // (One waiting for its first listing since the switch from IMAP may go too: `sweep_unlisted`.)
+    if !listing.complete || listed || (folder.server.is_none() && !folder.awaiting_listing) {
+        return None;
+    }
+    let name = folder.name.clone();
+    mb.keep_snoozes(account);
+    Some(name)
 }
 
 /// A folder that is here again, moved out of one whose deletion waits by another program, no longer

@@ -16,7 +16,7 @@ use crate::entities::unescape;
 use crate::look::{Holder, Look, is_box};
 use crate::media::Env;
 use crate::sheet;
-use crate::style::{self, BASE_FONT_PX, Css, MsoList, RAISED_SCALE, Rise, Size, TableDisplay, Weight};
+use crate::style::{self, BASE_FONT_PX, Css, MsoList, RAISED_SCALE, Rise, Size, TableDisplay, Weight, WhiteSpace};
 use crate::tokenizer::{Tag, Token, Tokenizer};
 use crate::{
     Align, BgPicture, Block, BlockKind, Cell, Insets, Length, Line, LineHeight, MAX_BLOCKS, MAX_BOX_PX, MAX_CELLS, MAX_INLINE_BOXES, MAX_INPUT,
@@ -704,6 +704,8 @@ struct Style {
     align_from: AlignFrom,
     /// The direction asked for (`dir`, `direction`), inherited as in a browser.
     dir: Dir,
+    /// How the text keeps its white space (`white-space`), inherited as in a browser.
+    white_space: WhiteSpace,
     /// The alignment in force comes from the `align` of a cell, a row, a `<div>` or a `<p>`, or
     /// from a `<center>`, not from a style: a table inside starts again at the left, as in a
     /// browser (its `-webkit-` alignments).
@@ -808,6 +810,8 @@ struct Delta {
     /// Whether that alignment names a side or follows the direction.
     align_from: AlignFrom,
     dir: Option<Dir>,
+    /// `white-space`: how the text keeps its white space.
+    white_space: Option<WhiteSpace>,
     /// That alignment is one a table inside starts again from ([`Style::align_attr`]).
     align_attr: bool,
     /// A table: the `align` of a cell, a row, a `<div>` or a `<p>`, or a `<center>`, outside does
@@ -844,6 +848,7 @@ impl Delta {
             align: css.align,
             align_from: css.align_from,
             dir: css.direction,
+            white_space: css.white_space,
             line_height: css.line_height,
             ..Delta::default()
         }
@@ -919,6 +924,9 @@ impl Delta {
         }
         if let Some(dir) = self.dir {
             style.dir = dir;
+        }
+        if let Some(white_space) = self.white_space {
+            style.white_space = white_space;
         }
         if let Some(line_height) = self.line_height {
             style.line_height = line_height;
@@ -1263,6 +1271,13 @@ struct Builder {
     /// The last thing added was a picture, and the line it is in goes on: what comes next in
     /// that line, before a line break or a block of its own, stands beside it.
     after_picture: bool,
+    /// What was written in `spans` since they were empty: anything but spaces and tabs, and
+    /// anything that shows ([`is_blank`]). Noted as it comes: white space kept by `white-space`
+    /// can be as long as the message, and is not to be read again at each newline or element.
+    written: bool,
+    inked: bool,
+    /// The last character of `spans` is white space its style keeps.
+    kept_space: bool,
     /// Boxes on a line made so far ([`MAX_INLINE_BOXES`]).
     inline_boxes: usize,
     /// Where the start tag being read ended, and the number of the next one.
@@ -1357,6 +1372,9 @@ impl Builder {
             pre_start: false,
             template: 0,
             after_picture: false,
+            written: false,
+            inked: false,
+            kept_space: false,
             inline_boxes: 0,
             at: (0, 0),
             boxed: None,
@@ -1597,7 +1615,13 @@ impl Builder {
             // White space between two boxes is the gap between them.
             self.frame().box_space = true;
         }
-        if self.pre > 0 {
+        let white_space = self.style().white_space;
+        if white_space != WhiteSpace::Normal && self.pre == 0 && self.only_layout(&text) {
+            return;
+        }
+        if self.pre > 0 || white_space == WhiteSpace::Keep {
+            // (The one newline a `<pre>` element's start tag is written before is the element's
+            // own and is dropped; a `white-space` asks for none of that.)
             let mut chars = text.chars().peekable();
             while let Some(c) = chars.next() {
                 let c = match c {
@@ -1608,8 +1632,31 @@ impl Builder {
                 if std::mem::take(&mut self.pre_start) && c == '\n' {
                     continue;
                 }
+                if c == '\n' && self.pre == 0 && self.end_picture_line() {
+                    continue;
+                }
                 if c == '\n' || c == '\t' || !c.is_control() {
                     self.push(c);
+                }
+            }
+            return;
+        }
+        if white_space == WhiteSpace::Breaks {
+            // (`pre-line`: the white space collapses, but a newline in the text breaks the line.)
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                let c = match c {
+                    '\r' if chars.peek() == Some(&'\n') => continue,
+                    '\r' => '\n',
+                    c => c,
+                };
+                match c {
+                    // (Room above the first block is none, but this line is of the text.)
+                    '\n' if self.spans.is_empty() && self.frame().blocks.is_empty() => self.push(c),
+                    '\n' => self.line_break(),
+                    ' ' | '\t' | '\x0C' => self.space(),
+                    c if !c.is_control() => self.push(c),
+                    _ => {}
                 }
             }
             return;
@@ -1621,6 +1668,21 @@ impl Builder {
                 self.push(c);
             }
         }
+    }
+
+    /// Whether `text` is the white space the source is laid out with, though the style keeps white
+    /// space: between a table's own tags, where a browser draws none, or before the first text of
+    /// a list item, whose marker would go to an empty line.
+    fn only_layout(&self, text: &str) -> bool {
+        self.spans.is_empty()
+            && text.chars().all(|c| c.is_ascii_whitespace())
+            && (self.item.is_some()
+                || self.nodes.iter().rev().find_map(|n| match &n.kind {
+                    Kind::Table(_) | Kind::Row(_) => Some(true),
+                    Kind::Cell(_) | Kind::InlineBox(..) => Some(false),
+                    Kind::Block(block) if block.boxed.is_some() => Some(false),
+                    _ => None,
+                }) == Some(true))
     }
 
     /// Collapsible white space: at most one space, and none at the start of a block or line.
@@ -1673,6 +1735,12 @@ impl Builder {
             Some(node) => &node.style,
             None => &self.base,
         };
+        if self.spans.is_empty() {
+            (self.written, self.inked) = (false, false);
+        }
+        self.written |= !matches!(c, ' ' | '\t');
+        self.inked |= !is_blank(c);
+        self.kept_space = c == ' ' && style.white_space == WhiteSpace::Keep;
         if let Some((index, start)) = self.inline_line_height
             && !is_blank(c)
             && (self.nodes.get(index).is_none_or(|node| node.at.1 != start) || self.line_height != style.line_height)
@@ -1734,13 +1802,16 @@ impl Builder {
         }
         // A break with no text before it is an empty line; right after a picture, it only ends
         // the picture's line.
-        if self.spans.is_empty() {
-            if !std::mem::take(&mut self.after_picture) {
-                self.add_space();
-            }
+        if self.end_picture_line() {
             return;
         }
-        if let Some(last) = self.spans.last_mut() {
+        if self.spans.is_empty() {
+            self.add_space();
+            return;
+        }
+        if !self.kept_space
+            && let Some(last) = self.spans.last_mut()
+        {
             let kept = last.text.trim_end_matches(' ').len();
             last.text.truncate(kept);
             if last.text.is_empty() {
@@ -1752,6 +1823,21 @@ impl Builder {
         if !self.spans.is_empty() {
             self.append('\n');
         }
+    }
+
+    /// Whether a line break here only ends the line of the picture before it: nothing but spaces
+    /// (kept by `white-space`) was written beside it. They go.
+    fn end_picture_line(&mut self) -> bool {
+        if !self.after_picture || (!self.spans.is_empty() && self.written) {
+            return false;
+        }
+        if !self.spans.is_empty() {
+            self.spans.clear();
+            self.forget_looks();
+            self.fresh = true;
+        }
+        self.after_picture = false;
+        true
     }
 
     /// Drop white space at the end of the block being built; the number of line breaks dropped.
@@ -2111,8 +2197,7 @@ impl Builder {
             Some((src, data)) => {
                 // Text in the line before it, or a picture with nothing but spaces since: the
                 // picture stands in that line.
-                let blank = self.spans.iter().all(|s| s.text.chars().all(is_blank));
-                let beside = !blank || self.after_picture;
+                let beside = !self.line_is_blank() || self.after_picture;
                 self.flush();
                 self.settle();
                 let style = self.style().clone();
@@ -2474,7 +2559,7 @@ impl Builder {
     /// Whether what is written in this line so far is nothing (white space): a box may stand here
     /// as one of its own. In the middle of a sentence it stays in the sentence.
     fn line_is_blank(&self) -> bool {
-        self.spans.iter().all(|s| s.text.chars().all(is_blank))
+        self.spans.is_empty() || !self.inked
     }
 
     /// Start collecting blocks apart, for a cell or a block with a background.
@@ -3426,6 +3511,7 @@ impl Builder {
         delta.rise = css.rise.or(delta.rise);
         delta.font = own.font.or(delta.font);
         delta.line_height = own.line_height.or(delta.line_height);
+        delta.white_space = own.white_space.or(delta.white_space);
         delta.background = css.background.or(delta.background);
         delta.hooked = hooked(tag);
         // (What is in a box takes the box's own `text-align`, a button's words in its middle.)

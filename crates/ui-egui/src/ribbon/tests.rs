@@ -175,7 +175,7 @@ fn the_mail_row_is_in_order() {
     let buttons = row(&tab);
     let keys: Vec<&str> = buttons.iter().map(|b| b.item.key).collect();
     assert_eq!(
-        keys.iter().take(12).copied().collect::<Vec<_>>(),
+        keys.iter().take(13).copied().collect::<Vec<_>>(),
         [
             "mail.new",
             "mail.delete",
@@ -187,12 +187,13 @@ fn the_mail_row_is_in_order() {
             "mail.toggleRead",
             "categorize",
             "followUp",
+            "snooze",
             "rules",
             "filter"
         ]
     );
-    let sections: Vec<u8> = buttons.iter().take(12).map(|b| b.item.section).collect();
-    assert_eq!(sections, [0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]);
+    let sections: Vec<u8> = buttons.iter().take(13).map(|b| b.item.section).collect();
+    assert_eq!(sections, [0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4]);
     let button = |key: &str| buttons.iter().find(|b| b.item.key == key).unwrap();
     // New Email and Delete run their command and open a menu; Move only opens one; Archive only runs.
     assert!(button("mail.new").is_split() && button("mail.new").drops.iter().map(|d| d.key).eq(["newItems"]));
@@ -415,7 +416,8 @@ fn the_simplified_row_fits_at_every_width() {
         harness.run_steps(3);
         let more = check_row(&harness, "mail home");
         match width as u32 {
-            1200 => assert!(more.is_empty(), "{more:?}"),
+            // (All but the two Find Related buttons, which Snooze takes the room of.)
+            1200 => assert_eq!(more, ["mail.findRelated", "mail.findFromSender"]),
             800 => assert!(
                 more.contains(&"mail.findRelated") && more.contains(&"mail.findFromSender") && !more.contains(&"mail.delete") && most >= more.len(),
                 "{more:?}"
@@ -674,7 +676,7 @@ fn the_classic_layout_sets_every_control_in_its_group() {
                 vec!["Reply", "Reply\nAll", "Forward", "Forward as Attachment", "Reply and Delete", "View Source", "Meeting", "Add Sender", "Print"]
             ),
             ("Move", vec!["Move", "Rules", "Resend Message"]),
-            ("Tags", vec!["Unread/\nRead", "Categorize", "Follow\nUp", "Pin"]),
+            ("Tags", vec!["Unread/\nRead", "Categorize", "Follow\nUp", "Snooze", "Pin"]),
             ("Find", vec!["Filter\nEmail", "Related", "From Sender"]),
             ("Send/Receive", vec!["Send/Receive\nAll Folders"]),
         ]

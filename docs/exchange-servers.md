@@ -218,6 +218,47 @@ server, with the numbers published on #964; the stand-in's tests reproduce what 
 | First download | Worked | Its pages were light enough to read |
 | Every run after the first | Stalled (fixed in #1783) | The next page outweighed the 16 MiB any answer is read at, was dropped, and the folder's state could never move past it: one problem every send/receive and no new mail, ever. Such pages are now asked for fewer changes at a time until the server's answers fit (#1783) |
 
+## Servers whose TLS offers only CBC cipher suites (#977)
+
+**Reported:** an organisation's own Exchange Server 2013 (build 15.0.1497.48) on premises, by a
+tester with release 0.17.0. Exchange Web Services, IMAP and SMTP answer over TLS 1.2 with CBC
+suites alone: no AES-GCM suite, no ChaCha20, no TLS 1.3. The certificate was sound (a public
+certification authority, the server's own name, in date) and no fingerprint was needed — the
+handshake ends before any certificate is checked, because no suite is one both sides speak.
+
+| What the server offers | 443 (EWS) | 993 (IMAP) | 587 (SMTP) |
+|---|---|---|---|
+| `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` | no | no | no |
+| `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` | no | no | no |
+| `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256` | no | no | no |
+| `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384` | **yes** | no | **yes** |
+| `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256` | **yes** | **yes** | **yes** |
+| `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA` | **yes** | **yes** | **yes** |
+| `TLS_RSA_WITH_AES_256_CBC_SHA` | **yes** | **yes** | **yes** |
+| TLS 1.3 | no | no | no |
+
+rustls implements no CBC suite ([why](https://github.com/rustls/rustls/blob/main/rustls/src/manual/tlsvulns.rs)),
+so no connection of any kind can be made to such a server: not IMAP, not SMTP, not Exchange Web
+Services. Nothing in the account's settings changes that, and no certificate is at fault.
+
+What it reads as:
+
+| Path | Before |
+|---|---|
+| IMAP, SMTP | "the server offers only older encryption (CBC suites) that MailCraft doesn't use; its administrator can turn on the AES-GCM suites" (#977) |
+| Exchange Web Services | "Couldn't set up a secure connection with the server" — the words kept for a certificate nobody may trust, so the cause had to be measured by hand (fixed in #2724: the transport's reason takes that line's place) |
+
+### What the owner can do
+
+**The server's own settings are the cure.** Windows' SCHANNEL cipher suite order on the
+Client Access servers, with `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` and
+`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` enabled (and TLS 1.3, where the version of Windows has
+it). The same order serves IIS, IMAP and SMTP. It also lets the RSA key-exchange suites
+(`TLS_RSA_WITH_AES_256_CBC_SHA`, without forward secrecy) be turned off.
+
+**Not tried:** any other server of this shape (an Exchange Server 2010 or 2013 hardened by an old
+SCHANNEL guide, or a Windows Server 2008 R2 default).
+
 ## Not yet tried
 
 Exchange Server Subscription Edition, SmarterMail, changes sent up, sending and the calendar against Exchange Server itself, NTLM against a real server, Kerberos

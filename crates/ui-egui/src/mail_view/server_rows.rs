@@ -195,7 +195,7 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
     let rule = t.rule;
     p.line_segment([pos2(body.min.x, rect.max.y - 0.5), pos2(rect.max.x, rect.max.y - 0.5)], Stroke::new(1.0, rule));
     if in_columns {
-        super::columns::paint(app, ui, &m, rect, unread, 1, false, true, under);
+        super::columns::paint(app, ui, &m, u16::try_from(index).unwrap_or(u16::MAX), rect, unread, 1, false, true, under, None);
     } else {
         let left = rect.min.x + TEXT_LEFT;
         // The time ends where a message row's does, in from a floating scroll bar as that is, so
@@ -225,7 +225,10 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
             (crate::dates::list_date(&app.session, m.account, when), None)
         };
         let (font, color) = if unread { (semibold(LIST_TEXT), t.text_ink_on(t.accent_text, under)) } else { (regular(LIST_TEXT), t.text) };
-        let mut at = p.text(pos2(time_end, if compact { line1 } else { line2 }), Align2::RIGHT_CENTER, &date, font.clone(), color);
+        let room = (app.session.prefs.list_dates == mailcraft_engine::ListDates::Custom)
+            .then_some((time_end - left) * if compact { super::CUSTOM_DATE_SHARE_COMPACT } else { super::CUSTOM_DATE_SHARE });
+        let id = ui.scope_id().with(("server_date", index));
+        let mut at = super::paint_date(ui, pos2(time_end, if compact { line1 } else { line2 }), room, &date, font.clone(), color, id);
         // What the time takes of the end of the sender's line, or of the subject's.
         let time_room = at.width() + TIME_GAP;
         let mut under_date = 0.0;
@@ -284,7 +287,12 @@ fn result_row(app: &mut MailApp, ui: &mut Ui, index: usize, rect: Rect, shade: b
     // Read out as the row shows it, in columns or not: "(no subject)" for a message without one.
     let subject = if m.subject.trim().is_empty() { tl!("(no subject)") } else { m.subject.as_str() };
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}, {subject}", m.from.shown_name(mailcraft_engine::columns::SHOWN_NAME)))
+        let mut said = format!("{}, {subject}", m.from.shown_name(mailcraft_engine::columns::SHOWN_NAME));
+        // (A format of one's own can be cut in the row: said whole here, #2868.)
+        if app.session.prefs.list_dates == mailcraft_engine::ListDates::Custom {
+            said = format!("{said}, {}", crate::dates::list_date(&app.session, m.account, mailcraft_engine::list::when(&m)));
+        }
+        egui::WidgetInfo::labeled(egui::Role::Button, true, said)
     });
     if resp.clicked() {
         app.open_server_result(index);

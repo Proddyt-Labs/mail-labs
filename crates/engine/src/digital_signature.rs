@@ -59,8 +59,9 @@ pub(crate) struct SignatureChecks {
     /// What was found of each message, with what it was worked out from ([`Basis`]).
     kept: HashMap<Id, (Basis, Found)>,
     /// The checks under way on a thread of the front end's ([`Session::begin_signature_check`]),
-    /// each with what it rests on and its token, and the last token given.
-    pending: HashMap<Id, (Basis, u64)>,
+    /// each with what it rests on (`None`: something else is trusted, or shown, since, so that its
+    /// result won't count) and its token, and the last token given.
+    pending: HashMap<Id, (Option<Basis>, u64)>,
     tokens: u64,
     /// Whether the host has handed in its authorities yet (`None`: not yet).
     anchors_read: Option<bool>,
@@ -442,6 +443,15 @@ fn is_signature_file(a: &mailcraft_model::Attachment) -> bool {
 }
 
 impl SignatureChecks {
+    /// Something else is trusted now: every result is worked out again. One of a check still under
+    /// way won't count, but the revocations it finds do ([`Session::finish_signature_check`]).
+    fn work_out_again(&mut self) {
+        self.kept.clear();
+        for (rests_on, _) in self.pending.values_mut() {
+            *rests_on = None;
+        }
+    }
+
     /// Another mailbox took the place of the one these were worked out for.
     pub(crate) fn forget_messages(&mut self) {
         self.kept.clear();
@@ -473,8 +483,7 @@ impl Session {
     {
         self.signatures.anchors = Arc::new(mailcraft_smime::Anchors::new(ders));
         self.signatures.anchors_read = Some(!self.signatures.anchors.is_empty());
-        self.signatures.kept.clear();
-        self.signatures.pending.clear();
+        self.signatures.work_out_again();
     }
 
     /// Whether the host has handed in its authorities yet, and whether any could be read.
@@ -520,7 +529,9 @@ impl Session {
     pub(crate) fn forget_signatures<'a>(&mut self, ids: impl IntoIterator<Item = &'a Id>) {
         for id in ids {
             self.signatures.kept.remove(id);
-            self.signatures.pending.remove(id);
+            if let Some((rests_on, _)) = self.signatures.pending.get_mut(id) {
+                *rests_on = None;
+            }
         }
     }
 
@@ -586,8 +597,7 @@ impl Session {
         }
         self.signatures.gnupg = valid;
         self.signatures.gnupg_revision = self.signatures.gnupg_revision.wrapping_add(1);
-        self.signatures.kept.clear();
-        self.signatures.pending.clear();
+        self.signatures.work_out_again();
     }
 
     /// Say that the key `fingerprint` of `format` kept for `address` is the one to encrypt to when

@@ -230,6 +230,13 @@ private fun ReadingPage(texts: Texts, prefs: ReadingPrefs, onPrefs: (ReadingEdit
         ),
         prefs.lightMessages,
     ) { onPrefs { p -> p.copy(lightMessages = it) } }
+    SwitchRow(
+        texts.t("Remove tracking codes from links I open or copy"),
+        texts.t(
+            "Takes the known codes, such as utm_source, fbclid and gclid, off a link. A tracking link that goes through the sender's own server, or a security service's, still tells them of your click.",
+        ),
+        prefs.removeTrackingCodes,
+    ) { onPrefs { p -> p.copy(removeTrackingCodes = it) } }
     Text(
         texts.t("Attachments"),
         style = MaterialTheme.typography.labelLarge,

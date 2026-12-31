@@ -49,6 +49,7 @@ internal class BodyEnv(
     val rule: Color,
     val onLink: (LinkInfo) -> Unit,
     val onLinkDetails: (LinkInfo) -> Unit,
+    val onCopy: (String) -> Unit = {},
 )
 
 /**

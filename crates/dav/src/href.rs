@@ -289,6 +289,18 @@ fn unhex(b: u8) -> Option<u8> {
     }
 }
 
+/// Whether two normalised addresses are spellings of one resource: with or without the slash at the end, and
+/// with punctuation that may stand bare escaped or not (`%40` and `@`), which normalising keeps as written.
+/// Not so in a query, where an escaped `&` is no `&`.
+pub fn same_resource(a: &str, b: &str) -> bool {
+    let plain = |url: &str| {
+        let (path, query) = url.split_once('?').map_or((url, None), |(path, query)| (path, Some(query.to_string())));
+        let bare = path.trim_end_matches('/').to_string();
+        ("!$&'()*+,;=:@".chars().fold(bare, |url, c| url.replace(&format!("%{:02X}", u32::from(c)), c.encode_utf8(&mut [0; 4]))), query)
+    };
+    plain(a) == plain(b)
+}
+
 /// Escapes one path segment (or a query when `query`): an escape of an unreserved character is
 /// undone, any other escape is kept upper-case, and what may not stand bare is escaped.
 fn escape(text: &str, query: bool) -> Result<String, HrefError> {

@@ -565,7 +565,10 @@ pub fn show(app: &mut MailApp, ui: &mut Ui, message: &Arc<Message>, place: Place
         app.session.read_at(message.id, here, env, entry.doc.from_text && message.body.html.is_some());
     }
     if entry.doc.blocks.is_empty() {
-        ui.label(egui::RichText::new(tl!("This message has no text.")).color(t.text_dim));
+        // Not of one whose body isn't here: the line above it says so, and why (`unfetched_said`).
+        if !(message.unfetched && matches!(place, Place::Pane | Place::Window(_))) {
+            ui.label(egui::RichText::new(tl!("This message has no text.")).color(t.text_dim));
+        }
         if let Some(state) = app.text_selection.state(place) {
             state.no_body();
         }
@@ -642,7 +645,7 @@ pub fn show(app: &mut MailApp, ui: &mut Ui, message: &Arc<Message>, place: Place
     let can_open_with = app.services.open_file_with.is_some();
     // The words of the search in view, tinted in the message being read from its list (#2086).
     let found = (place == Place::Pane).then(|| crate::search_marks::Found::in_view(app, &ctx, mailcraft_model::words::BODY)).flatten();
-    let rules = crate::links::Rules::shown(app, place, &entry.message);
+    let rules = crate::links::shown(app, place, &entry.message);
     let mut state = app.text_selection.state(place);
     if let Some(state) = state.as_deref_mut() {
         state.set_can_open_with(can_open_with);
@@ -1020,7 +1023,7 @@ pub fn paint(
                 if hover.flagged {
                     ui.label(egui::RichText::new(tl!("This link goes somewhere other than its text says.")).color(t.orange).strong());
                 }
-                ui.label(rules.tip(url));
+                ui.label(crate::links::tip(rules, url));
             }
         });
     }

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mailcraft_model::shown::{ShownIds, shown_ids};
-use mailcraft_model::{AccountChoice, Attachment, Category, ContentRef, Id, Importance, Mailbox, Message, RichBody};
+use mailcraft_model::{AccountChoice, Address, Attachment, Category, ContentRef, Id, Importance, Mailbox, Message, RichBody};
 use mailcraft_time::{Date, DateTime, Timestamp, Weekday, Zone};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -161,10 +161,10 @@ impl SortBy {
 #[serde(rename_all = "camelCase")]
 pub enum PeopleSort {
     /// A to Z by the name each is filed as, favourites first, under their first letters.
-    #[default]
     Name,
     /// A to Z by first name, as the names are shown ("Aisha Rahman" under A), favourites first,
     /// under their first letters (#1702).
+    #[default]
     FirstName,
     /// A to Z by the categories each carries, those with none first, then by name.
     Categories,
@@ -528,7 +528,7 @@ impl Default for ViewState {
             overlay: Vec::new(),
             overlay_front: 0,
             people_search: String::new(),
-            people_sort: PeopleSort::Name,
+            people_sort: PeopleSort::default(),
             task_filter: TaskFilter::Active,
             task_sort: TaskSort::DueDate,
             task_account: AccountChoice::All,
@@ -942,6 +942,10 @@ pub struct Compose {
     pub to: String,
     pub cc: String,
     pub bcc: String,
+    /// Those of `cc` that its account's Always Cc put there (#1996), so that a change of From
+    /// takes them away again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub always_cc: Vec<Address>,
     /// Direct Replies To: where replies go (the `Reply-To` line), as typed; empty for the sender.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reply_to: String,
@@ -1009,6 +1013,21 @@ pub struct Compose {
     /// out its first picture, and the pictures it carries. `None` when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<InsertedSignature>,
+    /// The message has no signature because the account it is from has none, from the start or
+    /// since its From changed: a change of From to an account with one puts that one in.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub signature_left_out: bool,
+    /// A reply or forward with its original in the text (started so with a plain-text original,
+    /// while the owner's setting said to quote it, or made so by Edit Original): the From line written under that original's
+    /// opening line, which tells that opening line from one the owner wrote or pasted (an
+    /// original quoted inside it comes after it). A signature put in later goes above it. In any
+    /// other message, such a line is the owner's text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_in_text: Option<String>,
+    /// The lines of that original as they went in, which tell it from a copy of its first lines in
+    /// the owner's text. (Not written anywhere: without it, the first such lines are taken.)
+    #[serde(skip)]
+    pub(crate) original_lines: Option<std::sync::Arc<[String]>>,
     /// The pictures put in the text with Insert › Pictures (#547): the text has a picture run for
     /// each it shows (ids from `mailcraft_model::pictures::FIRST_ID`). Those the text no longer
     /// shows stay until a cap needs the room, so that undo can bring one back; none is sent then.
@@ -1201,6 +1220,19 @@ pub enum ListDates {
     Date,
     /// The whole date and the time, always.
     DateTime,
+    /// The owner's own format ([`Prefs::list_date_format`]), always.
+    Custom,
+}
+
+fn lenient_list_dates<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ListDates, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(ListDates::deserialize(value).unwrap_or_default())
+}
+
+fn lenient_date_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let usable = value.as_str().filter(|f| crate::date_format::DateFormat::parse(f).is_ok());
+    Ok(usable.unwrap_or(crate::date_format::DATE_FORMAT_DEFAULT).to_string())
 }
 
 /// Preferences the engine acts on (File › Options); the front end saves them between runs.
@@ -1216,8 +1248,14 @@ pub struct Prefs {
     /// ([`Prefs::follow_conventions`]). `None`: settings saved before this was kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clock_chosen: Option<bool>,
-    /// How the message list says when each message came (#2868).
+    /// How the message list says when each message came (#2868). One this program doesn't know
+    /// reads as [`ListDates::Auto`], so that no other setting is lost with it.
+    #[serde(deserialize_with = "lenient_list_dates")]
     pub list_dates: ListDates,
+    /// The format of [`ListDates::Custom`] ([`crate::date_format`]). One that can't be used
+    /// reads as the default.
+    #[serde(deserialize_with = "lenient_date_format")]
+    pub list_date_format: String,
     /// The same for the first day of the week.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub week_start_chosen: Option<bool>,
@@ -1367,6 +1405,7 @@ impl Default for Prefs {
             week_start: Weekday::Sun,
             clock_chosen: None,
             list_dates: ListDates::Auto,
+            list_date_format: crate::date_format::DATE_FORMAT_DEFAULT.into(),
             week_start_chosen: None,
             work_days: vec![Weekday::Mon, Weekday::Tue, Weekday::Wed, Weekday::Thu, Weekday::Fri],
             work_start: 8,
@@ -1757,6 +1796,8 @@ pub struct Session {
     pub signature_edit: Option<SignatureEdit>,
     pub prefs: Prefs,
     pub registry: Arc<Registry>,
+    /// The keys the commands have ([`Session::key_set`]).
+    key_set: crate::keys::KeySet,
     /// The mailbox file, once opened from or saved to one.
     pub path: Option<PathBuf>,
     /// The path above and its one spelling ([`crate::dav_raw::place`]), worked out once for each
@@ -1801,6 +1842,10 @@ pub struct Session {
     /// as new as the first (#566). Let go of with the run's last piece (an Inbox pass's: its own),
     /// a run that ends without it ([`Session::end_run_unfinished`]), an undo, or another mailbox.
     pub(crate) run_had: std::collections::HashMap<Id, std::collections::HashSet<String>>,
+    /// Messages the answer being taken in brought that are new here but no new mail (a folder's
+    /// first download, one read afresh): what is snoozed doesn't come back for them
+    /// ([`crate::cmd::snooze::after`], #949).
+    pub(crate) filled: Vec<Id>,
     /// Messages of Microsoft and JMAP accounts the server wouldn't give whole this session (or, for
     /// JMAP, said it no longer has), by account and server id: the background passes them over
     /// (opening one still asks). Never saved.
@@ -1903,6 +1948,9 @@ pub struct Session {
     pub(crate) redo: Vec<Undo>,
     /// Counts every change to the steps to undo and redo ([`Session::undo_steps_moved`]).
     steps_moved: u64,
+    /// The command under way gave an answer to a meeting that no step may bring another one back beside
+    /// ([`crate::cmd::dav_answers::only_answer`]): nothing before it can be undone. Never saved.
+    pub(crate) ends_steps: bool,
     /// The steps, and the message Undo Send waits on, of the mailbox the command under way has put
     /// another in place of: they come back with it should the command fail (#3417). Never saved.
     steps_aside: Option<Box<StepsAside>>,
@@ -2093,6 +2141,9 @@ pub struct Session {
     /// D6): one changed or taken back while the request was out is settled once the answer comes. Never
     /// saved: a request out when the program ends brings no answer.
     pub dav_sent: std::collections::HashMap<Id, mailcraft_model::Event>,
+    /// When each account's calendar server was last asked which addresses are the owner's (Unix
+    /// seconds). Never saved.
+    pub dav_own_asked: std::collections::HashMap<Id, i64>,
     /// The events of [`Session::dav_sent`] that had gone before without an answer (#209 D6): a
     /// server that says they changed there may mean that earlier try. Never saved.
     pub dav_again: std::collections::HashSet<Id>,
@@ -2118,6 +2169,10 @@ pub struct Session {
     /// is kept in a file ([`crate::words`]).
     #[cfg(not(target_arch = "wasm32"))]
     words: Option<crate::words::Words>,
+    /// A cancelled index whose worker can still be finishing an operation. Wait for it to
+    /// finish before opening another, in case the owner switches back to the same file.
+    #[cfg(not(target_arch = "wasm32"))]
+    words_retiring: Option<crate::words::Words>,
     /// Set by [`Session::let_go_of_words`] so the index stays unloaded while the window is out of
     /// sight: holds the mailbox path, the account ids present when it was parked and the search in
     /// the box then. Cleared on a new search, account removal, path change, or
@@ -2278,6 +2333,7 @@ impl Session {
             signature_edit: None,
             prefs: Prefs::default(),
             registry: Arc::new(crate::cmd::registry()),
+            key_set: crate::keys::KeySet::OUTLOOK,
             path: None,
             place: None,
             dirty: false,
@@ -2292,6 +2348,7 @@ impl Session {
             ews_run_cut: Default::default(),
             ews_run_read: Default::default(),
             run_had: Default::default(),
+            filled: Default::default(),
             graph_unfetchable: Default::default(),
             kept_for_now: Default::default(),
             openings: 0,
@@ -2327,6 +2384,7 @@ impl Session {
             history: Vec::new(),
             redo: Vec::new(),
             steps_moved: 0,
+            ends_steps: false,
             steps_aside: None,
             undo_said: Vec::new(),
             rev: 0,
@@ -2386,6 +2444,7 @@ impl Session {
             dav_generation: Default::default(),
             dav_sent: Default::default(),
             dav_again: Default::default(),
+            dav_own_asked: Default::default(),
             dav_asked_from: Default::default(),
             dav_aside: Default::default(),
             read_at: HashMap::new(),
@@ -2393,6 +2452,8 @@ impl Session {
             read_count: 0,
             #[cfg(not(target_arch = "wasm32"))]
             words: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            words_retiring: None,
             #[cfg(not(target_arch = "wasm32"))]
             words_parked: None,
         };
@@ -2887,6 +2948,8 @@ impl Session {
     /// as [`Session::search_time`] allows; what it didn't get to is counted in
     /// [`Session::unsearched`].
     pub fn rows(&mut self) -> Arc<Vec<Row>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retire_previous_words();
         let key = |s: &Session| s.list_key();
         let list = self.list_of();
         Stays::follow(&mut self.sel.stays, &self.sel.messages, &list);
@@ -3080,6 +3143,13 @@ impl Session {
         self.due_rules.checked()
     }
 
+    /// The earliest Return time later than `after` that a snoozed message waits for (#949), if one
+    /// does: for the window to wake by. Cheap at every frame, as the rules' turn is.
+    pub fn next_return(&mut self, after: Timestamp) -> Option<Timestamp> {
+        self.due_rules.update(&self.mailbox.messages);
+        self.due_rules.next_return(after)
+    }
+
     /// After a command changed the mailbox, before the revision moves on: when nothing the list
     /// is built from changed with the messages it changed (at most `MOST` of them; the same
     /// messages, in the same folders, with the same dates, subjects, senders, pins, importance,
@@ -3127,6 +3197,10 @@ impl Session {
                 || (was.flag != now.flag && self.sorts_by(SortBy::Flag))
                 || (self.sorts_by(SortBy::Attachments) && crate::columns::sorts_with_files(was) != crate::columns::sorts_with_files(now))
             {
+                return None;
+            }
+            // On top of a list by date while it has come back and isn't read (#949).
+            if self.view.sort == SortBy::Date && was.came_back() != now.came_back() {
                 return None;
             }
             if was.read != now.read {
@@ -3182,6 +3256,8 @@ impl Session {
             && mailcraft_model::search::Query::parse(&self.view.search).is_empty()
             // Arranged by Read, the opened message belongs elsewhere in the rows now (#2828).
             && !self.sorts_by(SortBy::Read)
+            // So does snoozed mail that came back, on top of a date-sorted list until read (#949).
+            && !(self.view.sort == SortBy::Date && old.came_back())
             && self.list_cache.as_ref().is_some_and(|c| c.key == self.list_key());
         let Ok(m) = self.mailbox.message_mut(id) else { return };
         m.read = true;
@@ -3394,6 +3470,34 @@ impl Session {
         format!("{}|{}:{:x}", self.list_state(), self.view.open.len(), open.finish())
     }
 
+    /// Cancel an index for a mailbox that is no longer open. Its worker may still be in
+    /// a disk operation, so leave the join for a later tick and search without the index.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retire_previous_words(&mut self) -> bool {
+        if self.words.as_ref().is_some_and(|words| !self.index_words || self.path.as_deref() != Some(words.mailbox()))
+            && let Some(words) = self.words.take()
+        {
+            words.cancel();
+            self.words_retiring = Some(words);
+            self.list_cache = None;
+        }
+        if self.words_retiring.as_ref().is_some_and(crate::words::Words::worker_running) {
+            return false;
+        }
+        if self.words_retiring.take().is_some() {
+            self.list_cache = None;
+        }
+        true
+    }
+
+    /// The old mailbox whose index worker has not exited yet. The desktop keeps its lock
+    /// until this returns no path, so another process cannot write the same index.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn retiring_word_index_mailbox(&mut self) -> Option<&std::path::Path> {
+        self.retire_previous_words();
+        self.words_retiring.as_ref().map(crate::words::Words::worker_mailbox)
+    }
+
     /// Keep the word index of the mailbox file ([`crate::words`]) while [`Session::index_words`]
     /// is on and the mailbox is kept in a file: the one beside the file it is kept in now (read,
     /// and built where it lacks messages, in the background), brought in step with the mailbox
@@ -3401,8 +3505,10 @@ impl Session {
     /// done.
     #[cfg(not(target_arch = "wasm32"))]
     fn words_in_step(&mut self, search: bool) {
+        if !self.retire_previous_words() {
+            return;
+        }
         let Some(path) = self.path.clone().filter(|_| self.index_words) else {
-            self.words = None;
             self.words_parked = None;
             return;
         };
@@ -3416,13 +3522,9 @@ impl Session {
             }
             self.words_parked = None;
         }
-        let mut words = match self.words.take() {
-            Some(words) if words.mailbox() == path => words,
-            _ => crate::words::Words::open(
-                &path,
-                self.mailbox.messages.values().filter(|m| crate::words::on_disk(&self.mailbox, m)).cloned().collect(),
-            ),
-        };
+        let mut words = self.words.take().unwrap_or_else(|| {
+            crate::words::Words::open(&path, self.mailbox.messages.values().filter(|m| crate::words::on_disk(&self.mailbox, m)).cloned().collect())
+        });
         // Also once the background is done: what came while it read is looked at then.
         if search || words.account_gone(&self.mailbox) || (!words.building() && !words.complete()) {
             words.in_step(&self.mailbox, &|m, budget| self.kept_text_within(m, budget));
@@ -3542,6 +3644,10 @@ impl Session {
                 None => WordIndex::Building { done: 0, total: 0 },
             };
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.words_retiring.is_some() && self.index_words && self.path.is_some() {
+            return WordIndex::Building { done: 0, total: 0 };
+        }
         WordIndex::Off
     }
 
@@ -3553,6 +3659,10 @@ impl Session {
             self.words_parked = None;
             for _ in 0..8 {
                 self.words_in_step(false);
+                if let Some(words) = &mut self.words_retiring {
+                    words.wait();
+                    self.words_in_step(false);
+                }
                 let Some(words) = &mut self.words else { return };
                 words.wait();
                 self.words_in_step(true);
@@ -3573,7 +3683,7 @@ impl Session {
         {
             // (Not held back by a search's `search_pass`: that is kept until the list changes,
             // and the index reads no message into memory; #2883 review.)
-            if self.swaps.is_some() {
+            if self.swaps.is_some() || !self.retire_previous_words() {
                 return false;
             }
             // If already parked for this mailbox, preserve account-removal evidence across
@@ -3596,19 +3706,17 @@ impl Session {
                     return true;
                 }
             }
-            // The index of a mailbox open before (another opened by a command since) is dropped
-            // as it is: nothing of this mailbox goes into its file (#2883 review).
-            if let Some(mut words) = self.words.take().filter(|w| self.path.as_deref() == Some(w.mailbox())) {
-                if words.building() {
+            // The current mailbox's index can still be reading. Park it on a later tick.
+            if self.words.as_ref().is_some_and(crate::words::Words::building) {
+                return false;
+            }
+            if let Some(mut words) = self.words.take()
+                && (!words.complete() || words.account_gone(&self.mailbox))
+            {
+                words.in_step(&self.mailbox, &|m, budget| self.kept_text_within(m, budget));
+                if words.building() || !words.complete() || words.account_gone(&self.mailbox) {
                     self.words = Some(words);
                     return false;
-                }
-                if !words.complete() || words.account_gone(&self.mailbox) {
-                    words.in_step(&self.mailbox, &|m, budget| self.kept_text_within(m, budget));
-                    if words.building() || !words.complete() || words.account_gone(&self.mailbox) {
-                        self.words = Some(words);
-                        return false;
-                    }
                 }
             }
             self.words_parked = self
@@ -3808,11 +3916,16 @@ impl Session {
     /// writes a message out (MIME to send or export, a forward).
     pub fn loaded_message_where(&self, id: Id, pick: impl Fn(&Attachment) -> bool) -> Result<Arc<Message>, CmdError> {
         let m = self.mailbox.messages.get(&id).ok_or_else(|| failed!("no message with id {id}", id))?;
+        self.loaded_where(m, pick)
+    }
+
+    /// The same of `m`, a message of the mailbox or of a step of Undo.
+    pub(crate) fn loaded_where(&self, m: &Arc<Message>, pick: impl Fn(&Attachment) -> bool) -> Result<Arc<Message>, CmdError> {
         if !m.body_is_kept() && m.attachments.iter().all(|a| a.is_loaded() || !pick(a)) {
             return Ok(m.clone());
         }
         let mut copy = Message::clone(m);
-        loaded_into(&mut copy, |part| self.content(id, part), &pick)?;
+        loaded_into(&mut copy, |part| self.content(m.id, part), &pick)?;
         Ok(Arc::new(copy))
     }
 
@@ -5333,9 +5446,12 @@ impl Session {
             self.sel.todo_message = None;
         }
         let fallback = mb.default_account().map_or(0, |a| a.id);
-        for c in self.compose.iter_mut().chain(self.composing.iter_mut()) {
-            if mb.account(c.account).is_none() {
+        let gone = |c: &Compose| mb.account(c.account).is_none();
+        if self.compose.iter().chain(&self.composing).any(gone) {
+            let always = crate::cmd::compose::always_cc_of(self, fallback);
+            for c in self.compose.iter_mut().chain(self.composing.iter_mut()).filter(|c| gone(c)) {
                 c.account = fallback;
+                crate::cmd::compose::swap_always_cc(c, &always);
             }
         }
         // And its times are by the clock of the zone the calendar is shown in.
@@ -5620,6 +5736,7 @@ impl Session {
         self.dav_seen.clear();
         self.dav_sent.clear();
         self.dav_again.clear();
+        self.dav_own_asked.clear();
         self.dav_asked_from.clear();
         self.dav_contacts = Default::default();
         // The background fetch's waits and offline flag were the old mailbox's.
@@ -6283,10 +6400,7 @@ impl Session {
         let Some(step) = (if redo { self.redo.last() } else { self.history.last() }) else { return false };
         let (to, now) = (&step.mailbox, &self.mailbox);
         // A send-bearing change to an event that the mailbox hasn't got: the step brings it back.
-        let same = |a: &mailcraft_model::remote::EventChange, b: &mailcraft_model::remote::EventChange| {
-            b.send && a.account == b.account && a.kind == b.kind && a.event == b.event && a.token == b.token
-        };
-        to.event_changes.iter().any(|c| c.send && !now.event_changes.iter().any(|n| same(c, n)))
+        crate::agent::sends_events(now, to)
             // A to-do in a list shared with other people that the step changes, brings back or
             // removes.
             || crate::agent::changes_shared_tasks(now, to)
@@ -6529,6 +6643,17 @@ impl Session {
     /// Whether a command is running: one it runs itself is run inside it.
     pub(crate) fn in_command(&self) -> bool {
         self.swaps.is_some()
+    }
+
+    /// The keys the commands have now: what shows a key or acts on one asks it (#2833).
+    pub fn key_set(&self) -> crate::keys::KeySet {
+        self.key_set
+    }
+
+    /// Give the commands the keys of `set`. Nothing in MailCraft asks for another set than
+    /// Outlook's yet.
+    pub fn use_key_set(&mut self, set: crate::keys::KeySet) {
+        self.key_set = set;
     }
 
     /// Whether a command exists and is enabled now.
@@ -6810,6 +6935,7 @@ impl Session {
                 Err(failed!("{command} failed unexpectedly; nothing was changed", command = mailcraft_i18n::Arg::words(spec.label)))
             }
         };
+        let ends_steps = std::mem::take(&mut self.ends_steps);
         // The message a selection opened is marked read now that the command is done; one that
         // failed marks nothing.
         let opened = self.opened.take().filter(|_| result.is_ok());
@@ -6933,10 +7059,11 @@ impl Session {
                         drop(counts_before);
                     }
                     self.counts_through(&changes, (rev_before, messages_at_run), stood, counts_aside);
-                    if history && (wipes_history(id) || dav_changed(&before.mailbox, &self.mailbox)) {
+                    if history && (wipes_history(id) || ends_steps || dav_changed(&before.mailbox, &self.mailbox)) {
                         // The mail is gone from this computer (#177): no step brings it back,
                         // and none holds its content on disk. (Or a server's calendars and
-                        // contacts came or went, [`dav_changed`].)
+                        // contacts came or went, [`dav_changed`], or an answer to a meeting took the
+                        // place of another.)
                         self.dirty = true;
                         self.history.clear();
                         self.redo.clear();

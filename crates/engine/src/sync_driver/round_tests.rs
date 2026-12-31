@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use mailcraft_model::Id;
+use serde_json::json;
+
 use super::round::*;
+use crate::Session;
 
 fn w(account: u64, count: usize) -> Waiting {
     Waiting { account, count }
@@ -130,4 +134,38 @@ fn junk_times_do_not_panic() {
     for t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
         let _ = (r.push_look_due(true, t), r.run_look_due(true, t), r.round_due(true, 5.0, t), r.pushes_due(&[w(1, 1)], t));
     }
+}
+
+/// Of what waits as a run ends, what was done while it was under way goes at the next look
+/// (#3543). What waited as it began doesn't, nor does anything after a run the owner stopped; and
+/// a run called off to go on at once takes up what called it off.
+#[test]
+fn what_was_done_during_a_run_goes_soon_and_what_the_run_left_waits() {
+    let mut s = Session::empty();
+    let added = s.run("account.add", &json!({"email": "ada@example.org", "incoming": {"host": "imap.example.org"}})).unwrap();
+    let account = added["id"].as_u64().unwrap();
+    let send = |s: &mut Session| {
+        s.run("mail.new", &json!({"account": account, "to": "bo@example.org", "subject": "Plan"})).unwrap();
+        s.run("compose.send", &json!({})).unwrap();
+    };
+    let due = |s: &Session| -> Vec<Id> { s.driver.round.pushes_due(&[w(account, waiting_to_go(s, account))], 200.0) };
+    send(&mut s);
+    run_began(&mut s, account);
+    run_ended(&mut s, account, 100.0);
+    assert!(due(&s).is_empty(), "the run left it");
+    run_began(&mut s, account);
+    send(&mut s);
+    run_ended(&mut s, account, 100.0);
+    assert_eq!(due(&s), [account], "sent while the run was under way");
+    run_began(&mut s, account);
+    send(&mut s);
+    s.driver.round.put_back(account, true);
+    run_ended(&mut s, account, 100.0);
+    assert!(due(&s).is_empty(), "the run that goes on takes it");
+    s.driver.round.queue.clear();
+    run_began(&mut s, account);
+    send(&mut s);
+    s.driver.round.run_had.clear();
+    run_ended(&mut s, account, 100.0);
+    assert!(due(&s).is_empty(), "the owner stopped it");
 }

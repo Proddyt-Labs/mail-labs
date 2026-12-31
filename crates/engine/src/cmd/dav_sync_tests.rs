@@ -4425,3 +4425,21 @@ fn the_documents_thread_says_it_is_busy_while_a_job_is_held() {
 
 #[path = "dav_series_tests.rs"]
 mod series;
+
+#[test]
+fn a_deletion_undone_that_found_nothing_there_makes_no_second_appointment() {
+    // (404: gone, or a server out of order. The whole read that follows says which.)
+    for still_there in [true, false] {
+        let (mut s, id, e, _kept) = theirs();
+        s.run("calendar.delete", &json!({"id": e})).unwrap();
+        assert_eq!(deletes(&mut s, id).len(), 1);
+        assert!(s.undo());
+        gone_answer(&mut s, id, mailcraft_model::DavGone::Missing);
+        assert!(creates(&mut s, id).is_empty() && updates(&mut s, id).is_empty(), "{still_there}: nothing before the read");
+        let there = if still_there { vec![change("a.ics", "\"7\"", &event("a", 22, "Vom Server"))] } else { vec![] };
+        apply(&mut s, id, None, vec![read(there, true, true, "t2")]);
+        assert_eq!(titles(&s), ["Vom Server"], "{still_there}");
+        assert_eq!(creates(&mut s, id).len(), usize::from(!still_there), "{still_there}");
+        assert_eq!(s.mailbox.event_changes.len(), usize::from(!still_there), "{still_there}");
+    }
+}

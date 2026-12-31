@@ -1043,6 +1043,12 @@ pub struct SyncResult {
     /// that happens to have the id (in a mailbox opened while the run was under way).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub email: String,
+    /// The incoming server and sign-in name the run began with ([`Account::sign_in_server`]):
+    /// what it says of the mailbox's room is not taken for another's (#2089).
+    ///
+    /// [`Account::sign_in_server`]: crate::Account::sign_in_server
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server: String,
     pub folders: Vec<FolderDelta>,
     /// Every folder of mail the server has, parents and children, said once near the start of a
     /// run: the tree is there to see before its mail is.
@@ -1057,6 +1063,12 @@ pub struct SyncResult {
     /// them all in plain ASCII (#2208): whose a folder the listing leaves out is.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub namespaces: Option<ServerNamespaces>,
+    /// How full the mailbox is on its server (#2089). The piece with the listing carries the
+    /// figure the run began with, so that taking it in doesn't drop it; the new one comes once the
+    /// folders are read, or once what was deleted is gone in a run that only tells the server. A
+    /// limit of 0: the server no longer says.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub quota: Option<crate::Quota>,
     /// The run went through every folder it lists, reading each or finding it unchanged (#2208):
     /// not one that only told the server what changed here, nor one called off.
     #[serde(skip_serializing_if = "is_false")]
@@ -1272,6 +1284,7 @@ impl SyncResult {
     pub fn has_news(&self) -> bool {
         !(self.folders.is_empty()
             && self.listed.is_empty()
+            && self.quota.is_none()
             && self.sent.is_empty()
             && self.filed.is_empty()
             && self.unfiled.is_empty()
@@ -1299,10 +1312,12 @@ impl SyncResult {
         let SyncResult {
             account: _,
             email: _,
+            server: _,
             folders: _,
             listed: _,
             listed_all: _,
             namespaces: _,
+            quota: _,
             read_through: _,
             sent: _,
             filed: _,
@@ -1359,9 +1374,12 @@ impl SyncResult {
         self.not_opened.extend(later.not_opened);
         self.not_read.extend(later.not_read);
         self.smtp_sign_in_unclear = later.smtp_sign_in_unclear.or(self.smtp_sign_in_unclear.take());
-        (self.account, self.email) = (later.account, later.email);
+        (self.account, self.email, self.server) = (later.account, later.email, later.server);
         (self.partial, self.progress, self.step, self.stopped) = (later.partial, later.progress, later.step, later.stopped);
         self.timings.absorb(&later.timings);
+        if !later.listed.is_empty() || later.quota.is_some() {
+            self.quota = later.quota;
+        }
         if !later.listed.is_empty() {
             (self.listed, self.listed_all, self.namespaces) = (later.listed, later.listed_all, later.namespaces);
         }
@@ -1435,6 +1453,39 @@ impl SyncResult {
                     // Each piece says what is left out after it: the latest is the one.
                     if uid_gaps.is_some() {
                         folder.uid_gaps = uid_gaps;
+                    }
+                    // A later Inbox listing can retract mail from an earlier piece (#3528).
+                    // Applying a combined answer removes first, then adds what is new.
+                    if !removed.is_empty() && !folder.new.is_empty() {
+                        let gone: std::collections::HashSet<_> = removed.iter().copied().collect();
+                        folder.new.retain(|message| !gone.contains(&message.uid));
+                    }
+                    // A combined answer applies flags before adding new messages. Fold a fresh
+                    // listing into earlier deliveries too, as separate pieces would do (#3528).
+                    if !folder.new.is_empty() && !flags.is_empty() {
+                        let mut early: std::collections::HashMap<_, _> = folder.new.iter_mut().map(|m| (m.uid, (m, None))).collect();
+                        for k in keywords.iter().flatten() {
+                            if let Some((_, listed)) = early.get_mut(&k.uid) {
+                                *listed = Some(k);
+                            }
+                        }
+                        for f in &flags {
+                            if let Some((m, listed)) = early.get_mut(&f.uid) {
+                                m.read = f.read;
+                                m.flag = if f.flagged { FlagStatus::Flagged } else { FlagStatus::None };
+                                m.answered = f.answered;
+                                m.draft = f.draft;
+                                if keywords.is_some() {
+                                    let (words, cut) = listed.map_or((&[][..], false), |k| (k.words.as_slice(), k.cut));
+                                    crate::keywords::refresh_arrival(m, words, cut);
+                                }
+                            }
+                        }
+                        for g in &gmail_labels {
+                            if let Some((m, _)) = early.get_mut(&g.uid) {
+                                m.gmail_labels.clone_from(&g.labels);
+                            }
+                        }
                     }
                     folder.new.extend(new);
                     folder.flags.extend(flags);

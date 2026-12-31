@@ -588,6 +588,12 @@ fn blind_copies_may_go(mb: &Mailbox, m: &mailcraft_model::Message) -> bool {
     (encrypted && !m.bcc.is_empty()) || !m.blind_sent.is_empty()
 }
 
+/// Whether `m` is held because it may have been sent, and not because it surely wasn't: every reason of that
+/// kind begins so.
+pub fn may_have_gone(m: &mailcraft_model::Message) -> bool {
+    m.held.starts_with("It may have been sent")
+}
+
 /// [`MAY_HAVE_GONE`] for a message whose Bcc recipients may have had messages of their own.
 pub const MAY_HAVE_GONE_BLIND: &str = "It may have been sent: it was handed to the server, and the answer never came back (another mailbox was opened, or MailCraft stopped). Copies for Bcc recipients aren't kept in Sent Items; check with them before you send it again.";
 

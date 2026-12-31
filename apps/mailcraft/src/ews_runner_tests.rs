@@ -27,7 +27,7 @@ fn last() -> EwsMailResult {
 #[test]
 fn a_certificate_the_owner_may_be_asked_about_ends_the_run_with_the_question() {
     for problem in [CertificateProblem::NotTrusted(info()), CertificateProblem::Changed(info())] {
-        let piece = settled(last(), Some(&problem), None);
+        let piece = settled(last(), Some(&problem), None, None);
         assert_eq!(piece.untrusted, "ab".repeat(32));
         assert!(piece.errors.is_empty(), "the line of a failed secure connection gives way to the question");
         assert!(!piece.whole && !piece.auth_refused && !piece.partial);
@@ -38,7 +38,7 @@ fn a_certificate_the_owner_may_be_asked_about_ends_the_run_with_the_question() {
 fn a_certificate_nobody_may_trust_is_told_in_words_and_never_offered() {
     for fault in [CertificateFault::Expired, CertificateFault::NotYetValid, CertificateFault::WrongName] {
         let problem = CertificateProblem::Unacceptable(fault, info());
-        let piece = settled(last(), Some(&problem), None);
+        let piece = settled(last(), Some(&problem), None, None);
         assert!(piece.untrusted.is_empty());
         assert_eq!(piece.errors.len(), 1);
         assert!(piece.errors[0].starts_with("the server's certificate"), "{:?}", piece.errors);
@@ -50,10 +50,10 @@ fn a_certificate_nobody_may_trust_is_told_in_words_and_never_offered() {
 #[test]
 fn a_run_without_a_certificate_problem_is_left_as_it_was_and_a_piece_under_way_is_never_touched() {
     let piece = EwsMailResult { whole: true, partial: false, ..Default::default() };
-    assert_eq!(settled(piece.clone(), None, None), piece);
+    assert_eq!(settled(piece.clone(), None, None, None), piece);
     let under_way = EwsMailResult { partial: true, ..Default::default() };
-    assert_eq!(settled(under_way.clone(), Some(&CertificateProblem::NotTrusted(info())), None), under_way);
-    let fetched = settled_fetch(GraphFetchResult::default(), Some(&CertificateProblem::NotTrusted(info())), None);
+    assert_eq!(settled(under_way.clone(), Some(&CertificateProblem::NotTrusted(info())), None, None), under_way);
+    let fetched = settled_fetch(GraphFetchResult::default(), Some(&CertificateProblem::NotTrusted(info())), None, None);
     assert_eq!(fetched.errors.len(), 1);
     assert!(fetched.errors[0].contains("not one this computer trusts"));
 }
@@ -63,14 +63,14 @@ fn a_run_without_a_certificate_problem_is_left_as_it_was_and_a_piece_under_way_i
 #[test]
 fn a_calendar_read_has_the_certificate_question_as_a_run_has_it() {
     let failed = || EwsDirectoryResult { errors: vec![NO_SECURE_LINE.into()], ..Default::default() };
-    let asked = settled_directory(failed(), Some(&CertificateProblem::NotTrusted(info())), None);
+    let asked = settled_directory(failed(), Some(&CertificateProblem::NotTrusted(info())), None, None);
     assert_eq!(asked.untrusted, "ab".repeat(32));
     assert!(asked.errors.is_empty());
-    let told = settled_directory(failed(), Some(&CertificateProblem::Unacceptable(CertificateFault::Expired, info())), None);
+    let told = settled_directory(failed(), Some(&CertificateProblem::Unacceptable(CertificateFault::Expired, info())), None, None);
     assert!(told.untrusted.is_empty());
     assert_eq!(told.errors.len(), 1);
     assert!(!told.errors[0].contains("mail.example.org"));
-    assert_eq!(settled_directory(EwsDirectoryResult::default(), None, None), EwsDirectoryResult::default());
+    assert_eq!(settled_directory(EwsDirectoryResult::default(), None, None, None), EwsDirectoryResult::default());
 }
 
 /// A read that can't begin says why, and goes nowhere: a Microsoft host is never signed in to.
@@ -238,11 +238,68 @@ fn a_pieces_time_goes_to_what_it_brings_and_its_requests_are_those_since_the_pie
 #[test]
 fn a_calendar_read_full_of_problems_stays_within_the_cap() {
     let full = || EwsDirectoryResult { errors: vec!["e".into(); mailcraft_model::sync::MAX_EWS_ERRORS], ..Default::default() };
-    let told = settled_directory(full(), Some(&CertificateProblem::Unacceptable(CertificateFault::Expired, info())), None);
+    let told = settled_directory(full(), Some(&CertificateProblem::Unacceptable(CertificateFault::Expired, info())), None, None);
     assert_eq!(told.errors.len(), mailcraft_model::sync::MAX_EWS_ERRORS);
     assert!(!told.errors[0].starts_with('e'), "the certificate's line is kept: {:?}", told.errors[0]);
     assert_eq!(told.check(), Ok(()));
-    let signed = settled_directory(full(), None, Some(AuthProblem::NtlmFailed));
+    let signed = settled_directory(full(), None, None, Some(AuthProblem::NtlmFailed));
     assert_eq!(signed.errors.len(), mailcraft_model::sync::MAX_EWS_ERRORS);
     assert_eq!(signed.check(), Ok(()));
 }
+
+/// #977: a server whose suites are all ones MailCraft doesn't use (an old Exchange offering only
+/// CBC, say) was told as "Couldn't set up a secure connection with the server", which reads as a
+/// certificate nobody trusts. The transport's own reason takes that line's place, in every run.
+#[test]
+fn a_secure_connection_with_no_suite_in_common_is_told_in_the_transport_s_own_words() {
+    const CBC: &str = "the server offers only older encryption (CBC suites) that MailCraft doesn't use; \
+                       its administrator can turn on the AES-GCM suites";
+    let transport = Transport::new(" ");
+    let failed = NetError::Tls { host: "mail.example.org".into(), reason: CBC.into() };
+    assert_eq!(transport.judged(failed), TransportError::Tls);
+    assert_eq!(transport.tls_problem().as_deref(), Some(CBC), "the reason is kept, not dropped");
+    assert_eq!(transport.problem(), None, "no suite in common is no certificate question");
+
+    // The run's last piece: the reason replaces the line that only names the certificate.
+    let piece = settled(EwsMailResult { whole: false, ..last() }, None, transport.tls_problem().as_deref(), None);
+    assert_eq!(piece.errors, vec![CBC.to_owned()]);
+    assert!(!piece.whole && !piece.partial && !piece.auth_refused);
+
+    // A read of the calendar alone says it the same way.
+    let read = settled_directory(EwsDirectoryResult { errors: vec![NO_SECURE_LINE.into()], ..Default::default() }, None, Some(CBC), None);
+    assert_eq!(read.errors, vec![CBC.to_owned()]);
+
+    // A message download too.
+    let line = format!("Couldn't download the messages from the server: {NO_SECURE_LINE}");
+    let fetched = settled_fetch(GraphFetchResult { errors: vec![line], ..Default::default() }, None, Some(CBC), None);
+    assert_eq!(fetched.errors, vec![format!("Couldn't download the messages from the server: {CBC}")]);
+}
+
+/// A request the run can do without (a signature, the look for an archive) may fail its handshake
+/// while all the rest is read: the run is as good as it was, or mail removed on the server would
+/// not be looked for.
+#[test]
+fn a_failed_handshake_the_run_went_on_from_leaves_a_good_run_as_it_is() {
+    let good = EwsMailResult { whole: true, partial: false, ..Default::default() };
+    assert_eq!(settled(good.clone(), None, Some("timed out"), None), good);
+    assert_eq!(settled_directory(EwsDirectoryResult::default(), None, Some("timed out"), None), EwsDirectoryResult::default());
+    assert_eq!(settled_fetch(GraphFetchResult::default(), None, Some("timed out"), None), GraphFetchResult::default());
+    let other = EwsMailResult { errors: vec!["Couldn't reach the server".into()], ..Default::default() };
+    assert_eq!(settled(other.clone(), None, Some("timed out"), None), other);
+}
+
+/// A certificate question is still the one thing said, when both a certificate and a reason for a
+/// failed secure connection are there, and a piece under way is never touched.
+#[test]
+fn a_certificate_question_wins_over_a_tls_reason_and_a_piece_under_way_is_left_alone() {
+    const CBC: &str = "the server offers only older encryption (CBC suites) that MailCraft doesn't use";
+    let piece = settled(last(), Some(&CertificateProblem::NotTrusted(info())), Some(CBC), None);
+    assert_eq!(piece.untrusted, "ab".repeat(32));
+    assert!(piece.errors.is_empty(), "{:?}", piece.errors);
+
+    let under_way = EwsMailResult { errors: vec![NO_SECURE_LINE.into()], partial: true, ..Default::default() };
+    assert_eq!(settled(under_way.clone(), None, Some(CBC), None), under_way);
+}
+
+#[path = "ews_called_off_tests.rs"]
+mod called_off;

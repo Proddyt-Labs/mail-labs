@@ -59,6 +59,23 @@ fn the_lock_goes_once_the_session_leaves_the_file() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// An agent can't have a copy of the mailbox written, whole or not, so none of its batches goes on
+/// from a copy with something missing: the batch ends at the copy, with what comes after it not done.
+#[test]
+fn a_batch_ends_at_a_copy_an_agent_asks_for() {
+    let d = temp("batch-copy");
+    let mut b = Headless::new(sample(), Class::ALL.to_vec());
+    let pol = Policy { files: Some(FilesDir::new(&d).unwrap()), allow: Class::ALL.to_vec() };
+    let id = *b.session.mailbox.messages.keys().next().unwrap();
+    for copy in [json!({"path": "backup.mailcraft"}), json!({})] {
+        let commands = json!([{"command": "file.saveAs", "params": copy}, {"command": "mail.deletePermanently", "params": {"id": id}}]);
+        assert!(err(&mut b, &pol, "batch", json!({"commands": commands})).is_some(), "{copy}");
+        assert!(b.session.mailbox.message(id).is_some(), "{copy}");
+    }
+    assert!(std::fs::read_dir(&d).unwrap().next().is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A mailbox an agent opens by name is read in as bytes: saving it then writes no file, that one
 /// included, and a save to it by name is refused. (So the session holds no file but the one it
 /// was started on.)

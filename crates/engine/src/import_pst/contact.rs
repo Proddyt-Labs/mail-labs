@@ -11,16 +11,17 @@
 //! 2.2.5.1) say, from the list's stream (2.2.2.2.4) when it has one; the model has no groups
 //! yet.
 //!
-//! The model's contact has no picture, so a contact's picture is left out and named; what
-//! Outlook keeps that the model has no place for (office, profession, spouse, anniversary,
-//! instant messaging address) is named as well. What the file holds is hostile: every text is
+//! A contact's picture is the attachment marked as it ([MS-OXOCNTC] 2.2.1.8,
+//! PidTagAttachmentContactPhoto): kept when its bytes are a PNG, JPEG or GIF within the cap
+//! ([`ContactPicture`]), else left out and named. What Outlook keeps that the model has no place
+//! for (office, profession, spouse, anniversary, instant messaging address) is named as well. What the file holds is hostile: every text is
 //! cut, every list capped.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
-use mailcraft_model::{Contact, Labeled, PostalAddress};
-use mailcraft_pst::{Error as PstError, NamedMap, PropName, PropValue, Properties, Pst};
+use mailcraft_model::{Contact, ContactPicture, Labeled, PostalAddress};
+use mailcraft_pst::{AttachmentContent, Error as PstError, NamedMap, PropName, PropValue, Properties, Pst};
 use mailcraft_time::Date;
 
 use super::item::{Named, Text, ends_import};
@@ -364,14 +365,13 @@ pub fn build<R: Read + Seek>(pst: &mut Pst<R>, m: &mailcraft_pst::Message, named
 
     // What the model has no place for, named.
     let anniversary = r.lid_time(ANNIVERSARY_LOCAL).or_else(|| r.p.time(0x3A41)).and_then(day).is_some();
-    let picture = m.attachments.iter().any(|a| a.properties.bool(0x7FFF).unwrap_or(false));
+    c.picture = picture(pst, m, &mut notes)?;
     let lost: Vec<&str> = [
         (r.tag(0x3A19).is_some(), "office"),
         (r.tag(0x3A46).is_some(), "profession"),
         (r.tag(0x3A48).is_some(), "spouse"),
         (anniversary, "anniversary"),
         (r.lid(INSTANT_MESSAGING).is_some(), "instant messaging address"),
-        (picture, "picture"),
     ]
     .into_iter()
     .filter_map(|(has, name)| has.then_some(name))
@@ -397,6 +397,38 @@ pub fn build<R: Read + Seek>(pst: &mut Pst<R>, m: &mailcraft_pst::Message, named
         c.display_name = c.phones.first().map(|p| p.value.clone()).or_else(|| c.websites.first().cloned()).unwrap_or_else(|| "(no name)".to_string());
     }
     Ok(Built { contact: c, notes, members })
+}
+
+/// The contact's picture: the first attachment marked as it (PidTagAttachmentContactPhoto),
+/// when its bytes are a picture kept ([`ContactPicture::new`]). One that isn't is named in
+/// `notes`; the import goes on.
+fn picture<R: Read + Seek>(pst: &mut Pst<R>, m: &mailcraft_pst::Message, notes: &mut Vec<String>) -> Result<Option<ContactPicture>, PstError> {
+    let Some(a) = m.attachments.iter().find(|a| a.properties.bool(0x7FFF).unwrap_or(false)) else { return Ok(None) };
+    let max = u64::try_from(ContactPicture::MAX_BYTES).unwrap_or(u64::MAX);
+    let size = match a.content {
+        AttachmentContent::Data { size } => size,
+        _ => {
+            notes.push("its picture isn't kept as a file's bytes and is left out".to_string());
+            return Ok(None);
+        }
+    };
+    if size > max {
+        notes.push(format!("its picture ({}) is larger than a contact's picture can be and is left out", mailcraft_model::size_label(size)));
+        return Ok(None);
+    }
+    let bytes = match pst.attachment_bytes(&a.id) {
+        Ok(bytes) => bytes,
+        Err(e) if ends_import(&e) => return Err(e),
+        Err(e) => {
+            notes.push(format!("its picture could not be read: {e}"));
+            return Ok(None);
+        }
+    };
+    let picture = ContactPicture::new(bytes);
+    if picture.is_none() {
+        notes.push("its picture is not a PNG, JPEG or GIF picture of a size kept and is left out".to_string());
+    }
+    Ok(picture)
 }
 
 /// The notes of a distribution list: its members, one to a line (`Name <address>`), and how

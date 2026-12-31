@@ -4,7 +4,7 @@
 //! results found on the server.
 
 use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
-use mailcraft_engine::columns::{Column, Columns};
+use mailcraft_engine::columns::{Column, ColumnSpec, Columns};
 use mailcraft_model::{FlagStatus, Importance, Message};
 use serde_json::json;
 
@@ -29,6 +29,7 @@ fn label(column: Column, outgoing: bool) -> &'static str {
         Column::Flag => tl!("Flag"),
         Column::Categories => tl!("Categories"),
         Column::Folder => tl!("Folder"),
+        Column::Returns => tl!("Returns"),
         Column::Unknown => "",
     }
 }
@@ -40,7 +41,18 @@ fn outgoing(app: &MailApp) -> bool {
 
 /// The width the columns take with what goes round them, `lane` being the scroll bar's.
 fn width(columns: &Columns, lane: f32) -> f32 {
-    LEFT + columns.items.iter().take(Column::ALL.len()).map(|c| f32::from(c.width.clamp(36, 800))).sum::<f32>() + ACTIONS + lane
+    LEFT + columns.items.iter().take(Column::ALL.len() + 1).map(|c| f32::from(c.width.clamp(36, 800))).sum::<f32>() + ACTIONS + lane
+}
+
+/// The columns in view: those saved, and in a Snoozed folder a Returns column after the date
+/// (#949), which isn't one of the saved ones.
+pub(super) fn shown(app: &MailApp) -> Columns {
+    let mut columns = app.session.prefs.columns.clone();
+    if crate::snooze::in_snoozed_folder(app) {
+        let at = columns.items.iter().position(|c| c.column == Column::Date).map_or(columns.items.len(), |i| i + 1);
+        columns.items.insert(at, ColumnSpec::new(Column::Returns));
+    }
+    columns
 }
 
 /// Whether all the columns fit in a list `room` wide.
@@ -54,7 +66,7 @@ fn cells(columns: &Columns, rect: Rect) -> Vec<(Column, Rect)> {
     columns
         .items
         .iter()
-        .take(Column::ALL.len())
+        .take(Column::ALL.len() + 1)
         .map(|spec| {
             let cell = Rect::from_min_size(pos2(x, rect.min.y), vec2(f32::from(spec.width.clamp(36, 800)), rect.height()));
             x = cell.max.x;
@@ -77,33 +89,37 @@ pub(super) fn header(app: &mut MailApp, ui: &mut Ui, room: f32, lane: f32) {
     ui.painter().rect_filled(rect, 0.0, t.panel);
     response.context_menu(|ui| heading_menu(app, ui));
     let config = app.session.prefs.columns.clone();
+    let shown = shown(app);
     let outgoing = outgoing(app);
-    let cells = cells(&config, rect);
-    for (i, &(column, cell)) in cells.iter().enumerate() {
-        // The resize handle gets its own non-overlapping hit area; dragging it never sorts.
-        let handle = Rect::from_min_max(pos2(cell.max.x - 4.0, cell.min.y), pos2(cell.max.x + 4.0, cell.max.y));
-        let resize =
-            ui.interact(handle, ui.scope_id().with(("column_resize", column)), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-        app.hit.add("columnResize", column as u64, handle);
-        if resize.dragged() {
-            let mut next = config.clone();
-            if let Some(spec) = next.items.get_mut(i) {
-                // From the width the drag started at, so that a slow drag adds up instead of
-                // rounding back to where it was every frame.
-                let from = resize.id.with("from");
-                if resize.drag_started() {
-                    ui.data_mut(|d| d.insert_temp(from, spec.width));
-                }
-                let start = ui.data(|d| d.get_temp::<u16>(from)).unwrap_or(spec.width);
-                let moved = resize.total_drag_delta().unwrap_or_default().x;
-                // No wider than the list has room for: past that the columns would give way to
-                // rows under the pointer. In whole points, rounded down, so that it still fits.
-                let most = (room - width(&config, lane) + f32::from(spec.width.clamp(36, 800))).floor().clamp(36.0, 800.0);
-                let width = (f32::from(start) + moved).round().clamp(36.0, most) as u16;
-                // Only when the width changes: a held, still pointer changes nothing.
-                if width != spec.width {
-                    spec.width = width;
-                    let _ = app.run("view.columns", json!(next));
+    let cells = cells(&shown, rect);
+    for &(column, cell) in &cells {
+        // (Not for Returns, whose width isn't one of the saved ones.)
+        if column != Column::Returns {
+            // The resize handle gets its own non-overlapping hit area; dragging it never sorts.
+            let handle = Rect::from_min_max(pos2(cell.max.x - 4.0, cell.min.y), pos2(cell.max.x + 4.0, cell.max.y));
+            let resize =
+                ui.interact(handle, ui.scope_id().with(("column_resize", column)), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            app.hit.add("columnResize", column as u64, handle);
+            if resize.dragged() {
+                let mut next = config.clone();
+                if let Some(spec) = next.items.iter_mut().find(|c| c.column == column) {
+                    // From the width the drag started at, so that a slow drag adds up instead of
+                    // rounding back to where it was every frame.
+                    let from = resize.id.with("from");
+                    if resize.drag_started() {
+                        ui.data_mut(|d| d.insert_temp(from, spec.width));
+                    }
+                    let start = ui.data(|d| d.get_temp::<u16>(from)).unwrap_or(spec.width);
+                    let moved = resize.total_drag_delta().unwrap_or_default().x;
+                    // No wider than the list has room for: past that the columns would give way to
+                    // rows under the pointer. In whole points, rounded down, so that it still fits.
+                    let most = (room - width(&shown, lane) + f32::from(spec.width.clamp(36, 800))).floor().clamp(36.0, 800.0);
+                    let width = (f32::from(start) + moved).round().clamp(36.0, most) as u16;
+                    // Only when the width changes: a held, still pointer changes nothing.
+                    if width != spec.width {
+                        spec.width = width;
+                        let _ = app.run("view.columns", json!(next));
+                    }
                 }
             }
         }
@@ -150,17 +166,21 @@ fn sort_mark_x(cell: Rect, written: f32) -> Option<f32> {
 
 /// Metadata only: no body or attachment is loaded to paint a column, but for the seal, whose check
 /// reads the bytes a signed message came as, one row a frame, a large one's on a thread ([`crate::reading::signature_seal`]).
+/// `copy` tells a message's rows apart where it has several ([`mailcraft_engine::list::Row::copy`]),
+/// and the server's results, whose messages have no id, from one another.
 /// `background` is what the row's layers make under its text ([`crate::theme::RowLayers::under`]).
 pub(super) fn paint(
     app: &mut MailApp,
     ui: &Ui,
     m: &Message,
+    copy: u16,
     rect: Rect,
     unread: bool,
     members: usize,
     under: bool,
     server: bool,
     background: Color32,
+    snoozed: Option<&str>,
 ) {
     let t = Tokens::get(ui.ctx());
     let font = if unread { semibold(12.0) } else { regular(12.0) };
@@ -174,7 +194,7 @@ pub(super) fn paint(
     let mut indent = if under { super::UNDER_INDENT } else { 0.0 };
     // The words of the search in view, tinted in the subject (#2086).
     let found = crate::search_marks::Found::in_view(app, ui.ctx(), mailcraft_model::words::SUBJECT);
-    for (i, (column, cell)) in cells(&app.session.prefs.columns, rect).into_iter().enumerate() {
+    for (i, (column, cell)) in cells(&shown(app), rect).into_iter().enumerate() {
         let p = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
         let arrow_end = if i == 0 && members > 1 { rect.min.x + super::TEXT_LEFT } else { cell.min.x };
         let mut left = (cell.min.x + 7.0).max(arrow_end);
@@ -197,6 +217,7 @@ pub(super) fn paint(
                 subject_at = own.then(|| start..start.saturating_add(subject.len()));
                 text
             }
+            Column::Returns => crate::snooze::returns(app, m),
             Column::Date => crate::dates::list_date(&app.session, m.account, mailcraft_engine::list::when(m)),
             // As the row says it (#273): the server's size for what isn't here, nothing when not known.
             Column::Size => m.list_size().map(|bytes| mailcraft_model::size_label_in(crate::i18n::current(), bytes.max(1024))).unwrap_or_default(),
@@ -272,7 +293,30 @@ pub(super) fn paint(
                 left += 16.0;
             }
         }
+        // The snooze's mark (#949), in half of what is left at most: the subject keeps the rest.
+        if column == Column::Subject
+            && let Some(mark) = snoozed
+        {
+            let said = format!("[{mark}]");
+            let room = ((cell.max.x - left - 7.0) / 2.0).max(0.0);
+            let cut = p.layout_no_wrap(said.clone(), font.clone(), ink).size().x > room;
+            let w = paint_clipped(&p, pos2(left, cell.center().y), room, &said, font.clone(), ink);
+            if !server {
+                app.hit.add("messageSnoozed", m.id, Rect::from_min_max(pos2(left, cell.center().y - 7.0), pos2(left + w, cell.center().y + 7.0)));
+            }
+            if cut {
+                crate::snooze::whole(ui, cell, (m.id, copy), mark);
+            }
+            left += w + 5.0;
+        }
         let ink = if highlight && matches!(column, Column::Subject | Column::Date) { t.text_ink_on(t.accent_text, background) } else { ink };
+        // A format of the owner's own that the column cuts is said whole under the pointer (#2868).
+        if column == Column::Date
+            && app.session.prefs.list_dates == mailcraft_engine::ListDates::Custom
+            && p.layout_no_wrap(text.clone(), font.clone(), ink).size().x > cell.max.x - left - 7.0
+        {
+            ui.interact(cell, ui.scope_id().with(("date_cell", m.id, copy, server)), Sense::hover()).on_hover_text(&text);
+        }
         let marks = match (&found, subject_at) {
             (Some(found), Some(part)) => found.in_part(&text, part),
             _ => Vec::new(),
@@ -288,6 +332,9 @@ pub(super) fn paint(
             &marks,
             t.find_highlight,
         );
+        if column == Column::Returns && ui.painter().layout_no_wrap(text.clone(), font.clone(), ink).size().x > cell.max.x - left - 7.0 {
+            crate::snooze::whole(ui, cell, (m.id, copy, "returns"), &text);
+        }
         // Cell bounds for deterministic UI tests; row interactions retain (id, copy).
         if !server {
             app.hit.add("messageColumn", (m.id.saturating_mul(16)).saturating_add(column as u64), cell);

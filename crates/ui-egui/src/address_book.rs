@@ -843,7 +843,10 @@ fn list(app: &mut MailApp, ui: &mut Ui) {
     let mut clicked = None;
     let mut write = None;
     // Only the rows on screen are drawn: a whole address list may hold many thousands.
-    egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("address_list").show_rows(ui, ROW_H, count, |ui, rows| {
+    let (area, room) = crate::nav::rows_to_foot(app, ui);
+    let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    pane.spacing_mut().scroll.fade.strength = 0.0;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("address_list").show_rows(&mut pane, ROW_H, count, |ui, rows| {
         let shown: Vec<(usize, Arc<DirectoryPerson>)> =
             app.address_book.as_ref().map(|b| rows.clone().filter_map(|i| b.people.get(i).cloned().map(|p| (i, p))).collect()).unwrap_or_default();
         for (index, person) in &shown {
@@ -882,7 +885,11 @@ fn list(app: &mut MailApp, ui: &mut Ui) {
                 );
             });
         }
+        if rows.end >= count {
+            ui.add_space(room);
+        }
     });
+    crate::nav::round_foot(ui.painter(), area, room, &t);
     if let (Some(index), Some(book)) = (clicked, &mut app.address_book) {
         book.selected = Some(index);
     }

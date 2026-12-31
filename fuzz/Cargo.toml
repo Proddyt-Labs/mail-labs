@@ -326,6 +326,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "share"
+path = "fuzz_targets/share.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "spell"
 path = "fuzz_targets/spell.rs"
 test = false

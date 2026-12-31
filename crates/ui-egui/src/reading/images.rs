@@ -94,6 +94,13 @@ const ICON_KINDS: &[image::ImageFormat] =
 
 /// The reader of a picture's bytes, when they are one of `kinds` and within the caps.
 fn reader<'a>(data: &'a [u8], kinds: &[image::ImageFormat]) -> Option<image::ImageReader<std::io::Cursor<&'a [u8]>>> {
+    reader_within(data, kinds, MAX_PICTURE_SIDE, MAX_DECODE_BYTES)
+}
+
+/// [`reader`] with caps of the caller's: no side over `side`, and the decoder may take no more
+/// than `room` bytes for all it allocates. The second is what holds for a picture whose header
+/// says less than it holds (a GIF's frame may be far larger than the screen its header names).
+fn reader_within<'a>(data: &'a [u8], kinds: &[image::ImageFormat], side: u32, room: u64) -> Option<image::ImageReader<std::io::Cursor<&'a [u8]>>> {
     if data.len() > MAX_PICTURE_BYTES {
         return None;
     }
@@ -103,9 +110,9 @@ fn reader<'a>(data: &'a [u8], kinds: &[image::ImageFormat]) -> Option<image::Ima
         return None;
     }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_PICTURE_SIDE);
-    limits.max_image_height = Some(MAX_PICTURE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_image_width = Some(side.min(MAX_PICTURE_SIDE));
+    limits.max_image_height = Some(side.min(MAX_PICTURE_SIDE));
+    limits.max_alloc = Some(room.min(MAX_DECODE_BYTES));
     reader.limits(limits);
     Some(reader)
 }
@@ -140,8 +147,14 @@ pub fn probe_icon(data: &[u8]) -> Option<[u32; 2]> {
 }
 
 fn probe_as(data: &[u8], kinds: &[image::ImageFormat]) -> Option<[u32; 2]> {
+    probe_within(data, kinds, MAX_PICTURE_SIDE, MAX_DECODE_BYTES)
+}
+
+/// [`probe_as`] with the caps of [`reader_within`]: what comes before a picture's pixels (a PNG's
+/// colour profile) may be large unpacked, and is read for its size already.
+fn probe_within(data: &[u8], kinds: &[image::ImageFormat], side: u32, room: u64) -> Option<[u32; 2]> {
     // A decoder is somebody else's code reading hostile bytes: should it panic, that is a damaged picture.
-    let size = std::panic::catch_unwind(|| reader(data, kinds).and_then(|r| r.into_dimensions().ok())).ok().flatten()?;
+    let size = std::panic::catch_unwind(|| reader_within(data, kinds, side, room).and_then(|r| r.into_dimensions().ok())).ok().flatten()?;
     let (w, h) = size;
     let within = w >= 1 && h >= 1 && w <= MAX_PICTURE_SIDE && h <= MAX_PICTURE_SIDE && u64::from(w) * u64::from(h) <= MAX_PICTURE_PIXELS;
     within.then_some([w, h])
@@ -175,9 +188,23 @@ pub fn decode_icon(data: &[u8], max_side: u32) -> Option<egui::ColorImage> {
     decode_as(data, max_side, max_side, ICON_KINDS)
 }
 
+/// [`decode_raster`] for a small picture decoded on the window's thread (a contact's): `None`
+/// for one with a side over `source_side`, by its header **and by what decoding it takes**. The
+/// decoder gets room for two pictures of that size and no more, so a GIF with a small screen and
+/// a huge frame is left out instead of being decoded whole.
+pub fn decode_raster_within(data: &[u8], source_side: u32, max_side: u32, max_width: u32) -> Option<egui::ColorImage> {
+    let side = u64::from(source_side);
+    let room = side.saturating_mul(side).saturating_mul(8);
+    decode_within(data, max_side, max_width, KINDS, source_side, room)
+}
+
 fn decode_as(data: &[u8], max_side: u32, max_width: u32, kinds: &[image::ImageFormat]) -> Option<egui::ColorImage> {
-    let size = probe_as(data, kinds)?;
-    let decoded = std::panic::catch_unwind(|| reader(data, kinds).and_then(|r| r.decode().ok())).ok().flatten()?;
+    decode_within(data, max_side, max_width, kinds, MAX_PICTURE_SIDE, MAX_DECODE_BYTES)
+}
+
+fn decode_within(data: &[u8], max_side: u32, max_width: u32, kinds: &[image::ImageFormat], side: u32, room: u64) -> Option<egui::ColorImage> {
+    let size = probe_within(data, kinds, side, room).filter(|[w, h]| *w <= side && *h <= side)?;
+    let decoded = std::panic::catch_unwind(|| reader_within(data, kinds, side, room).and_then(|r| r.decode().ok())).ok().flatten()?;
     let rgba = decoded.into_rgba8();
     let [w, h] = kept_size(size, max_side, max_width);
     let rgba = if [w, h] == [rgba.width(), rgba.height()] { rgba } else { image::imageops::thumbnail(&rgba, w, h) };

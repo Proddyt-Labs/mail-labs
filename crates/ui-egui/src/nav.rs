@@ -671,8 +671,8 @@ pub(crate) struct FolderDrag {
 }
 
 /// What a folder's row moves among (#1514), top to bottom, it among them: under Favorites
-/// (`favorite`) the favourites kept in MailCraft, in its account's list the folders beside it
-/// but Inbox, Drafts, Sent Items and Deleted Items, which lead. Empty where it doesn't move.
+/// (`favorite`) the favourites kept in MailCraft, in its account's list the folders beside it.
+/// Empty where it doesn't move.
 fn reorder_peers(app: &MailApp, id: Id, favorite: bool) -> Vec<Id> {
     if favorite {
         let own = mailcraft_engine::cmd::folder::own_favorites(&app.session);
@@ -881,7 +881,7 @@ fn folder_row(app: &mut MailApp, ui: &mut Ui, f: &Folder, depth: usize, has_chil
     let from_outlook = mailcraft_engine::cmd::folder::favorites_from_server(&app.session, f.account);
     // Dragged up or down among the folders beside it, or among the Favorites kept here (#1514).
     let favorite_row = key == "fav";
-    let movable = if favorite_row { f.favorite && !from_outlook } else { !mailcraft_model::leads(f) };
+    let movable = !favorite_row || (f.favorite && !from_outlook);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let resp = ui.interact(r, ui.scope_id().with((key, f.id)), if movable { Sense::click_and_drag() } else { Sense::click() });
     app.hit.add("folder", f.id, r);
@@ -913,7 +913,8 @@ fn folder_row(app: &mut MailApp, ui: &mut Ui, f: &Folder, depth: usize, has_chil
     // In the Folders view (#2727), an icon of its kind before its name.
     let name_x = if app.session.view.folder_list {
         let ink = if selected { t.accent_soft_text } else { t.text_dim };
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(x + NAME_LEFT + 7.0, y), vec2(14.0, 14.0)), kind_icon(f.kind), ink, t.accent);
+        let icon = if app.session.mailbox.snoozed_folder(f.account) == Some(f.id) { "snooze" } else { kind_icon(f.kind) };
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(x + NAME_LEFT + 7.0, y), vec2(14.0, 14.0)), icon, ink, t.accent);
         x + NAME_LEFT + ICON_ROOM
     } else {
         x + NAME_LEFT
@@ -1516,6 +1517,40 @@ pub(crate) fn left_sheet(app: &mut MailApp, ui: &mut Ui, t: &Tokens, fill: Color
     }
     sheet_foot(ui.painter(), whole, t, if foot { FOOT_H } else { 0.0 });
     whole
+}
+
+/// Where the rows of a list that fills the rest of a pane at the window's left go ([`left_sheet`]):
+/// at the foot right down to the line there, through the room of the corner; [`round_foot`] rounds
+/// them off, and [`sheet_line`] draws the line at the left over them. With how much of that room there is: what
+/// the list leaves free after its last row, which then ends inside the curve.
+pub(crate) fn rows_to_foot(app: &MailApp, ui: &Ui) -> (Rect, f32) {
+    let mut rows = ui.available_rect_before_wrap();
+    let room = if foot_in_use(&app.session) { 0.0 } else { f32::from(SHEET_CORNER) - 1.0 };
+    rows.max.y += room;
+    (rows, room)
+}
+
+/// The corner at the foot of the pane at the window's left again, after rows that went through its
+/// `room` ([`rows_to_foot`]): the window's colour outside the curve, and the line.
+pub(crate) fn round_foot(painter: &Painter, rows: Rect, room: f32, t: &Tokens) {
+    if room <= 0.0 {
+        return;
+    }
+    let radius = f32::from(SHEET_CORNER);
+    let whole = Rect::from_min_max(rows.min, pos2(rows.max.x, rows.max.y + 1.0));
+    let corner = whole.left_bottom();
+    // (A mesh, not polygons: those are smoothed at their edges, and one this narrow far past them.)
+    let mut outside = egui::Mesh::default();
+    outside.colored_vertex(corner, t.canvas);
+    for i in 0..=8u32 {
+        let a = (90.0 + 90.0 * i as f32 / 8.0).to_radians();
+        outside.colored_vertex(pos2(corner.x + radius + radius * a.cos(), corner.y - radius + radius * a.sin()), t.canvas);
+        if i > 0 {
+            outside.add_triangle(0, i, i + 1);
+        }
+    }
+    painter.add(Shape::mesh(outside));
+    sheet_foot(painter, whole, t, 0.0);
 }
 
 /// The pane at the window's left, at its foot: the line along the bottom, rounded where it meets

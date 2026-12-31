@@ -140,3 +140,27 @@ fn a_series_that_counts_as_a_calendar_document_does_is_the_same_from_anywhere() 
         }
     }
 }
+
+/// Every day, but only on some days of the week, a number of times: also far from its start, further
+/// than the periods are walked.
+#[test]
+fn a_counted_daily_rule_on_some_days_goes_on_however_far_its_start_is() {
+    let start = d(1960, 1, 4);
+    let mondays = Recurrence { by_day: vec![Weekday::Mon], count: Some(3_495), ..Recurrence::every(Freq::Daily) };
+    assert_eq!(mondays.dates(start, d(2026, 12, 16), d(9999, 12, 31), &[]), [d(2026, 12, 21)]);
+    assert!(mondays.dates(start, d(2026, 12, 22), d(9999, 12, 31), &[]).is_empty());
+    for interval in [1, 2, 3, 7] {
+        for start in [d(2020, 1, 6), d(2020, 1, 8)] {
+            for start_counts in [false, true] {
+                let days = vec![Weekday::Mon, Weekday::Thu];
+                let rule = Recurrence { interval, by_day: days, count: Some(150), start_counts, ..Recurrence::every(Freq::Daily) };
+                let all = rule.dates(start, start, d(2040, 1, 1), &[]);
+                for late in (0..900).step_by(37) {
+                    let from = start.add_days(late);
+                    let expected: Vec<Date> = all.iter().copied().filter(|day| *day >= from).collect();
+                    assert_eq!(rule.dates(start, from, d(2040, 1, 1), &[]), expected, "{rule:?} from {from:?}");
+                }
+            }
+        }
+    }
+}

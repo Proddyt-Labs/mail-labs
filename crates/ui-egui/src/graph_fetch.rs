@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Messages of a Microsoft account fetched whole (R3.2; R3 spec S12, S14, S15): in the
 //! background, newest first, within the account's "Download messages in full"; at once, ahead of
-//! that, for the message the owner opens (after the batch under way, when there is one: one at
-//! a time); and before Reply, Reply All, Forward, Save Message As
+//! that, for the message the owner opens (in place of another only opened that is still coming;
+//! after what a command waits for, when that is under way); and before Reply, Reply All, Forward, Save Message As
 //! and Save Attachment, which then go on. Only while a Graph token from this session is good:
 //! each Send/Receive renews it. Cancel (Stop) stops it all until the next Send/Receive starts,
 //! the owner's or one by itself; Send/Receive Progress says how far it has got, account by account
@@ -69,6 +69,11 @@ pub struct Fetching {
     /// The owner's messages under way: which ones (one, or of a forward of several, #360), under
     /// which opening, what calls it off, and the answer to come.
     now: Option<(Vec<Id>, u64, Arc<AtomicBool>, Receiver<GraphFetchResult>)>,
+    /// When `now` was handed over (milliseconds, [`now_ms`]).
+    since: f64,
+    /// The owner's fetches that were called off (another took their place, or Stop), until each has
+    /// ended: its answer is nobody's.
+    leaving: Vec<Receiver<GraphFetchResult>>,
     pub(crate) cancel: Arc<AtomicBool>,
     /// For the status bar: how many are fetched of how many, while some aren't.
     pub(crate) progress: String,
@@ -85,9 +90,20 @@ impl Fetching {
         self.background.is_some() || self.now.is_some() || self.leftover.is_some()
     }
 
+    /// Whether a message is being fetched for the owner: one opened, or for a command.
+    pub(crate) fn for_owner(&self) -> bool {
+        self.now.is_some()
+    }
+
     /// Whether `message` is being fetched for the owner now.
     pub fn fetching(&self, message: Id) -> bool {
         self.now.as_ref().is_some_and(|(m, ..)| m.contains(&message))
+    }
+
+    /// Whether the owner has been waiting for a download long enough to be offered a way to stop it
+    /// in the status bar.
+    pub(crate) fn long(&self) -> bool {
+        self.now.is_some() && now_ms() - self.since >= LONG_MS
     }
 
     /// Another mailbox took the place of the one these were for: what is under way is called off,
@@ -104,6 +120,9 @@ impl Fetching {
         self.progress.clear();
     }
 }
+
+/// How long the owner waits for a download before the status bar offers to stop it.
+const LONG_MS: f64 = 2_000.0;
 
 /// Messages of what the background brought that are taken in together.
 const FETCH_PART: usize = 10;
@@ -262,9 +281,22 @@ impl MailApp {
     }
 
     /// Whether `message`, the one the reading pane shows, is fetched once the batch under way has
-    /// come: one at a time, and a forward's can take a while.
+    /// come: a forward's can take a while.
     pub(crate) fn opened_after_batch(&self, message: Id) -> bool {
-        self.session.fetch_after_batch(message, self.fetching.now.is_some())
+        self.session.fetch_after_batch(message, self.opened_message_waits())
+    }
+
+    /// Whether a message opened now waits for the owner's fetch under way. One that was itself only
+    /// opened gives way to it, as it does to a reply, but not while it is open in a window of its own
+    /// (it is still being looked at, and nothing would ask for it again), nor while one called off
+    /// before hasn't ended yet: going down the list with the arrow keys must not leave a connection
+    /// behind for every message on the way.
+    fn opened_message_waits(&self) -> bool {
+        self.fetching.now.as_ref().is_some_and(|(messages, ..)| {
+            !self.session.fetch_gives_way(messages)
+                || !self.fetching.leaving.is_empty()
+                || messages.iter().any(|m| self.windows.of_message(*m).is_some())
+        })
     }
 
     /// The engine's refusal `e`, kept to be said in the interface language ([`MailApp::run`]).
@@ -290,8 +322,10 @@ impl MailApp {
         self.fetch_begins(account, SignInFor::Owner, with);
         // What these take the place of is called off: nobody waits for it now. The message open
         // in the reading pane, if it was of it, is asked for again once these are here.
-        if let Some((before, _, called_off, _)) = self.fetching.now.replace((messages.to_vec(), self.session.openings(), cancel, answer)) {
+        self.fetching.since = now_ms();
+        if let Some((before, _, called_off, answer)) = self.fetching.now.replace((messages.to_vec(), self.session.openings(), cancel, answer)) {
             called_off.store(true, Ordering::Relaxed);
+            self.fetching.leaving.push(answer);
             self.session.fetch_replaced(&before, messages);
         }
         true
@@ -349,13 +383,14 @@ impl MailApp {
         self.run_held();
         self.poll_fetch_now();
         self.poll_fetch_background();
+        self.fetching.leaving.retain(|answer| matches!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         let host_fetches = |kind| self.fetched_kind(kind);
         if self.session.fetch_accounts(host_fetches).is_empty() {
             return;
         }
         // The message the reading pane shows, at once. (Moving through the list isn't the owner asking
         // for a sign-in: while that waits, the message says why it isn't here, and comes after.)
-        if let Some((account, m)) = self.session.fetch_shown(self.fetching.now.is_some()) {
+        if let Some((account, m)) = self.session.fetch_shown(self.opened_message_waits()) {
             if self.shown_waits_for_sign_in(account) {
                 self.session.driver.fetch.opened = None;
             } else {
@@ -575,10 +610,21 @@ impl MailApp {
     }
 
     /// Cancel: the background stops after the message in hand (at once where the host calls the
-    /// exchange under way off, as the browser's does), until the next Send/Receive.
+    /// exchange under way off, as the browser's does, and the desktop's for an Exchange server's
+    /// message), until the next Send/Receive. A message being downloaded because it was opened, or
+    /// for a command, is given up on too, and the command that waits for it is called off.
     pub(crate) fn pause_fetch(&mut self) {
         self.session.sync_progress.full_paused = true;
         self.fetching.cancel.store(true, Ordering::Relaxed);
+        if let Some((messages, _, cancel, answer)) = self.fetching.now.take() {
+            cancel.store(true, Ordering::Relaxed);
+            self.fetching.leaving.push(answer);
+            // (What it signed in with isn't kept: nobody hears of it any more.)
+            self.fetching.with.remove(&SignInFor::Owner);
+            if self.session.fetch_stopped(&messages) {
+                self.status(tl!("The download was stopped, and what was waiting for it was called off."));
+            }
+        }
         // (Send/Receive Progress says how far they had got.)
         self.session.sync_progress.count_all_full(&self.session.mailbox, self.session.now());
     }
@@ -587,6 +633,7 @@ impl MailApp {
     pub(crate) fn resume_fetch(&mut self) {
         self.session.sync_progress.full_paused = false;
         self.session.driver.fetch.resume();
+        self.session.fetch_resumed();
     }
 }
 

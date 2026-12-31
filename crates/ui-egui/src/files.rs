@@ -828,6 +828,9 @@ pub(crate) fn from_system(app: &mut MailApp, what: &str) {
         return subscribe_from_link(app, what);
     }
     let path = local_path(what);
+    if crate::shared_in::is_share(&path) {
+        return crate::shared_in::open(app, &path);
+    }
     match Format::from_extension(&path) {
         Some(Format::Eml) => {
             // Read in a window of its own and filed nowhere (#515): the owner keeps it with Move

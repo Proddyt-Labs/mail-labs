@@ -539,6 +539,9 @@ impl MailApp {
                     if !self.ews_run_marks.0 {
                         self.archive_run_ended(account, false, &[]);
                     }
+                    // (As at a run's end, before [`Self::folder_look_ended`]: what called a light
+                    // look off goes at the next look.)
+                    self.note_pushed(account);
                     let then = self.folder_look_ended(account);
                     self.sync_rx = None;
                     // A piece said the password was turned down before it stopped (#1556): it goes

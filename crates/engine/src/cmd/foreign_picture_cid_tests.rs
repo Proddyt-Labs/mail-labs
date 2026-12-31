@@ -697,3 +697,29 @@ fn plain_text_sends_keep_pictures_from_other_clients_as_files() {
         assert_eq!(back.body.text.trim_end(), "See the chart");
     }
 }
+
+/// Another mail program may write a Content-ID starting with `pic-` and a small number below
+/// `FIRST_ID` (such as `pic-1.png@example.org`). It belongs to that program, so the picture stays
+/// inline in the text and goes out under a Content-ID of MailCraft's own.
+#[test]
+fn a_picture_from_another_program_with_a_pic_id_below_first_id_stays_in_the_text() {
+    let mut s = session();
+    let cid = "pic-1.png@example.org";
+    let picture = png(40, 7);
+    let html = format!("<p>See the chart<img src=\"cid:{cid}\" alt=\"Chart\" width=\"120\"></p>");
+    let id = written_elsewhere(&mut s, FolderKind::Drafts, &html, vec![inline(cid, "pic-1.png", picture.clone())]);
+    run(&mut s, "mail.editDraft", json!({"id": id}));
+    let c = compose(&s);
+    assert_eq!(c.pictures.len(), 1, "{:?}", c.attachments);
+    assert!(c.pictures[0].id >= FIRST_ID, "{}", c.pictures[0].id);
+    assert_eq!(c.pictures[0].data.as_slice(), picture.as_slice());
+    assert_eq!(c.body.text().pictures(), vec![c.pictures[0].id]);
+    assert!(c.attachments.is_empty(), "{:?}", c.attachments);
+
+    let saved = saved(&mut s);
+    let parts: Vec<&Attachment> = saved.attachments.iter().collect();
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert!(parts[0].content_id.starts_with("pic-") && parts[0].content_id != cid, "{parts:?}");
+    let html = saved.body.html.as_deref().unwrap_or_default();
+    assert!(html.contains(&format!("cid:{}", parts[0].content_id)) && !html.contains(cid), "{html}");
+}

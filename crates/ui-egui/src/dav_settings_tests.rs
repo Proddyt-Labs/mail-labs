@@ -1167,7 +1167,8 @@ fn changes_lost_with_the_server_before_are_named() {
         let (mut a, id) = waiting(n);
         let mut d = DavSettings::open(&a, id).unwrap();
         d.username = "grace".into();
-        assert!(d.save(&mut a, true));
+        assert_eq!(d.save(&mut a, false), n == 0);
+        assert!(n == 0 || d.save(&mut a, true));
         let said = a.status_msg.clone().map(|(text, _)| text).unwrap_or_default();
         assert!(said.contains(named) && said.contains("deleted on the previous") == (n > 0), "{n}: {said}");
     }
@@ -1554,4 +1555,18 @@ fn a_yes_in_a_file_from_elsewhere_is_not_the_owners() {
     a.judge_mailbox();
     assert!(a.unconfirmed);
     assert_eq!(sends(&a), None);
+}
+
+/// The yes to letting changes go is for the settings it was asked about: changed since, it is asked
+/// again.
+#[test]
+fn a_yes_to_letting_changes_go_is_not_for_settings_changed_since() {
+    let (mut a, id) = waiting(1);
+    let mut d = DavSettings::open(&a, id).unwrap();
+    d.calendars = format!("{ELSEWHERE}/calendars/ada/");
+    assert!(!d.save(&mut a, false));
+    d.username = "grace".into();
+    assert!(!d.save(&mut a, true), "asked about another server alone");
+    assert_eq!(d.waits, Some(1));
+    assert!(d.save(&mut a, true));
 }

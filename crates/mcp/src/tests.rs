@@ -298,3 +298,63 @@ fn list_events_refuses_an_explicit_null_list_of_calendars() {
     assert_eq!(r["result"]["isError"], true, "{r}");
     tool(&mut s, "list_events", json!({"from": "2030-01-07", "to": "2030-01-07"}));
 }
+
+#[test]
+fn the_advertised_reply_flow_keeps_the_signature_and_original() {
+    let text = "Thanks, Tuesday works.\nI'll bring the notes.";
+    for (id, separately_quoted, original) in [(13, false, "Round three is attached"), (15, true, "Amount due: 84.00")] {
+        let allow = vec![mailcraft_engine::agent::Class::Mailbox, mailcraft_engine::agent::Class::Send];
+        let mut s = Server::new(Box::new(Headless::new(mailcraft_engine::Session::empty(), allow)));
+        tool(&mut s, "open_mailbox", json!({"sample": true}));
+        let init = call(&mut s, 1, "initialize", json!({"protocolVersion": "2025-06-18"}));
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        let reply_edit = instructions.split_once("execute mail.reply {id} → ").unwrap().1.split_once(" → execute compose.send").unwrap().0;
+        let reply = tool(&mut s, "execute", json!({"command": "mail.reply", "params": {"id": id}}));
+        let compose = reply["compose"].as_u64().unwrap();
+        let before = tool(&mut s, "execute", json!({"command": "view.inspect"}));
+        let original_body = plain(&before["composing"]["body"]);
+        assert!(original_body.contains("Lumen Studio"), "{original_body}");
+        assert_eq!(before["composing"]["quoted"], separately_quoted);
+
+        assert_eq!(reply_edit, r#"execute compose.prependText {compose, text: "..."}"#);
+        tool(&mut s, "execute", json!({"command": "compose.prependText", "params": {"compose": compose, "text": text}}));
+
+        let after = tool(&mut s, "execute", json!({"command": "view.inspect"}));
+        assert_eq!(plain(&after["composing"]["body"]), format!("{text}{original_body}"), "reply to {id}");
+        assert_eq!(after["composing"]["quoted"], separately_quoted);
+        let sent = tool(&mut s, "execute", json!({"command": "compose.send", "params": {"compose": compose}}));
+        let message = tool(&mut s, "read_message", json!({"id": sent["id"]}));
+        let body = plain(&message["body"]);
+        // The reader separates rendered HTML paragraphs with blank lines.
+        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let answer = text.replace('\n', " ");
+        assert!(body.starts_with(&answer), "{body}");
+        let signature = body.find("Avery Quinn Lumen Studio").expect("sent signature");
+        let quote = body.find(original).expect("sent original");
+        assert!(answer.len() < signature && signature < quote, "{body}");
+    }
+}
+
+#[test]
+fn prepend_text_edits_the_named_reply_independently_of_the_active_editor_and_selection() {
+    let mailbox = mailcraft_engine::sample::mailbox(1_791_993_600, 0);
+    let mut session = mailcraft_engine::Session::new(mailbox);
+    let reply = session.run("mail.reply", &json!({"id": 13})).unwrap()["compose"].as_u64().unwrap();
+    let draft = session.composing_by_id_mut(reply).unwrap();
+    let original = draft.body.plain().to_string();
+    draft.body.select(0, draft.body.text().len()).unwrap();
+    let other = session.run("mail.new", &json!({"body": "Other draft"})).unwrap()["compose"].as_u64().unwrap();
+    let other_body = session.composing_by_id(other).unwrap().body.clone();
+    session.run("signature.open", &json!({"name": "Standard"})).unwrap();
+    let signature = session.signature_edit.as_ref().unwrap().body.clone();
+
+    let mut backend = Headless::new(session, Vec::new());
+    backend.run("compose.prependText", &json!({"compose": reply, "text": "Thanks!"})).unwrap();
+
+    let session = &backend.session;
+    assert_eq!(session.composing_by_id(reply).unwrap().body.plain(), format!("Thanks!{original}"));
+    assert_eq!(session.composing_by_id(other).unwrap().body, other_body);
+    let editor = session.signature_edit.as_ref().unwrap();
+    assert_eq!(editor.body, signature);
+    assert!(!editor.dirty);
+}

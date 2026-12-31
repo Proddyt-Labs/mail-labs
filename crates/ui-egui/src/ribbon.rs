@@ -160,6 +160,8 @@ pub(crate) enum Menu {
     Rules,
     CategorizeMail,
     FollowUp,
+    /// Home › Tags › Snooze (#949).
+    Snooze,
     /// Follow Up in the message being written (#948).
     ComposeFollowUp,
     FilterMail,
@@ -204,6 +206,7 @@ impl Menu {
             Menu::FontColor => Some("format.color"),
             Menu::Highlight => Some("format.highlight"),
             Menu::RecentAttachments => Some("ui.attach"),
+            Menu::Snooze => Some("mail.snooze"),
             _ => None,
         }
     }
@@ -230,7 +233,10 @@ pub(crate) fn usable(app: &MailApp, ctx: &egui::Context, item: &Item) -> bool {
 
 /// Whether a menu can be opened now: the command it stands for can run, or it stands for none.
 fn menu_usable(app: &MailApp, menu: Menu) -> bool {
-    (menu != Menu::RecentAttachments || crate::recent_attachments::available(app)) && menu.command().is_none_or(|command| app.enabled(command))
+    // (Return Now is in Snooze's, also where nothing selected can be snoozed again.)
+    let other = menu == Menu::Snooze && crate::snooze::selected_waits(app);
+    (menu != Menu::RecentAttachments || crate::recent_attachments::available(app))
+        && (other || menu.command().is_none_or(|command| app.enabled(command)))
 }
 
 /// Whether a menu holds a text field the owner clicks in and types into: the font menu's search
@@ -259,6 +265,7 @@ pub(crate) fn holds_a_field(menu: Menu) -> bool {
         | Menu::Highlight
         | Menu::CategorizeMail
         | Menu::FollowUp
+        | Menu::Snooze
         | Menu::ComposeFollowUp
         | Menu::FilterMail
         | Menu::ShowAs
@@ -649,6 +656,7 @@ fn home_mail(app: &MailApp) -> Tab {
                 Item::big("toggleRead", "Unread/\nRead", "mail.toggleRead", no()).at(3, 3),
                 Item::big_menu("categorize", "categorize", "Categorize", "Categorize", Menu::CategorizeMail).at(3, 3).plain(),
                 Item::big_menu("followUp", "flag", "Follow\nUp", "Follow Up", Menu::FollowUp).at(3, 3).plain(),
+                Item::big_menu("snooze", "snooze", "Snooze", "Snooze", Menu::Snooze).at(3, 4).plain(),
                 Item::small("pin", "Pin", "Pin to the top of the list", "mail.pin", no()).checked(pinned).at(5, 5),
             ],
         ),
@@ -850,6 +858,7 @@ pub(crate) fn move_params(app: &MailApp) -> Value {
 fn home_tasks(app: &MailApp) -> Tab {
     let task = app.session.sel.task.and_then(|id| app.session.mailbox.task(id));
     let done = task.is_some_and(|x| x.is_complete());
+    let repeats = task.is_some_and(|x| x.repeat.is_some());
     let importance = task.map(|x| x.importance);
     let today = app.session.today();
     let to_friday = (4 - i64::from(today.weekday().index())).max(0);
@@ -872,6 +881,8 @@ fn home_tasks(app: &MailApp) -> Tab {
             vec![
                 Item::big("complete", "Mark\nComplete", "tasks.complete", no()).checked(done).at(2, 2),
                 Item::big("edit", "Edit\nTask", "tasks.edit", no()).at(2, 3),
+                // (It opens a dialog, so it is a button, though it looks on.)
+                Item { checked: repeats, ..Item::big("recurrence", "Recurrence", "tasks.recurrence", no()).at(2, 5) },
                 Item::big("mail", "Send Status\nReport", "tasks.statusReport", no()).at(2, 4),
             ],
         ),
@@ -2044,6 +2055,12 @@ pub(crate) fn menu_contents(ui: &mut Ui, app: &mut MailApp, menu: Menu) {
                 |app, name| !ids.is_empty() && ids.iter().all(|id| app.session.mailbox.message(*id).is_some_and(|m| m.has_category(name))),
                 Some("mail.clearCategories"),
             );
+        }
+        Menu::Snooze => {
+            crate::snooze::items(ui, app);
+            if crate::snooze::any_waiting(app) {
+                mi(ui, app, "Return Now", "mail.unsnooze", json!({}));
+            }
         }
         Menu::FollowUp => {
             let today = app.session.today();

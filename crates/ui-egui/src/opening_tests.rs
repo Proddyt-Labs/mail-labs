@@ -111,7 +111,7 @@ fn ask(control: &Sender<ControlRequest>, method: &str, params: Value) -> std::sy
 #[test]
 fn snoozed_mail_is_not_looked_at_until_the_mailbox_has_opened() {
     let (mut app, _tx, _progress, _built, _control) = waiting();
-    app.snooze_tick();
+    app.snooze_tick(&egui::Context::default());
     // The first look is still to come, so it happens once the mailbox is in (#949).
     assert_eq!(app.snooze_last, 0);
 }
@@ -172,6 +172,24 @@ fn files_and_links_handed_over_while_opening_wait_then_open() {
     assert_eq!(built.borrow().as_ref().map(|b| b.0), Some(3));
     let compose = app.session.compose.as_ref().expect("the link opened a message once the mailbox was there");
     assert_eq!(compose.subject, "Lunch");
+}
+
+/// What another program shared (#3374) can be what starts MailCraft, or come while it starts.
+#[test]
+fn what_was_shared_while_opening_waits_then_starts_a_message() {
+    let tmp = Temp::new("shared");
+    let share = tmp.0.join("one.mailcraftshare");
+    std::fs::write(&share, b"MailCraft share 1\n{\"subject\":\"Plans\",\"files\":[{\"name\":\"a.txt\",\"size\":2}]}\nhi").unwrap();
+    let (app, tx, _progress, _built, _control) = waiting();
+    let mut h = harness(app);
+    h.state_mut().open_from_system(&share.to_string_lossy());
+    h.run_steps(2);
+    assert!(h.state().session.compose.is_none(), "nothing starts before the mailbox is there");
+    tx.send(Arrival::opened(mailbox(3), None)).unwrap();
+    h.run_steps(3);
+    let app = h.state();
+    let compose = app.session.compose.as_ref().expect("the message started once the mailbox was there");
+    assert_eq!((compose.subject.as_str(), compose.attachments.len()), ("Plans", 1));
 }
 
 #[test]
@@ -1427,4 +1445,30 @@ fn going_on_without_the_key_keeps_the_empty_mailbox_nowhere() {
     h.get_by_label("Continue Without It").click();
     h.run_steps(4);
     assert_eq!(*built.borrow(), Some((0, None, false)));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn an_alias_of_the_mailbox_opened_at_startup_skips_read_ahead_and_claim() {
+    let tmp = Temp::new("startup-mailbox-alias");
+    let file = tmp.0.join("mailbox.mailcraft");
+    mailcraft_engine::store::save(&file, &mailbox(4)).unwrap();
+    #[cfg(unix)]
+    let alias = {
+        let alias = tmp.0.join("recent.mailcraft");
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        alias
+    };
+    #[cfg(windows)]
+    let alias = file.clone();
+
+    let (services, asked) = locking_host(false);
+    let mut app = sample_app(services);
+    // The path the window has open is another spelling than the one asked for, by a link or by
+    // what the system writes in front of a whole path on Windows.
+    app.session.path = Some(file.canonicalize().unwrap());
+    let params = json!({"path": alias.to_string_lossy()});
+    assert!(!reads_ahead(&app, &params), "Recent points to the mailbox already open");
+    assert_eq!(claim_refused(&app, "file.open", &params), None);
+    assert!(asked.lock().unwrap().is_empty());
 }

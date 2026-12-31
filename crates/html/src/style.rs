@@ -18,6 +18,7 @@
 //! | underline, strike | `text-decoration`, `text-decoration-line` |
 //! | alignment | `text-align`; `start`, `end` and `justify` follow the paragraph's direction, the sides don't |
 //! | direction | `direction` (`ltr`, `rtl`) and the `dir` attribute (`ltr`, `rtl`, `auto`): a paragraph that reads from the right stands at the right; one with none reads left to right, as in a browser, and only `dir=auto` takes it from its first letter that has a direction (`bidi.rs`) |
+//! | how the text keeps its white space | `white-space`: `pre` and `pre-wrap` keep the white space as it is written and a newline in the text breaks the line, `pre-line` collapses the white space but keeps those newlines, `normal` and `nowrap` collapse as ever (the pane wraps every text at its width); what the property gives is inherited, as in a browser |
 //! | font size | `font-size`, the size in `font` |
 //! | font family | `font-family`, `<font face>`, the families after the size in `font`: the list of names (at most [`MAX_FAMILIES`]), for the reading pane to draw in the first that is installed on this computer and for pasting into the composer; a font is never fetched (`@font-face` is ignored) |
 //! | hidden | `display:none`, `visibility:hidden`, `opacity:0`, `max-height:0`, `max-width:0` (except on unclipped native table cells), a zero `height` or `width` with `overflow:hidden` |
@@ -189,6 +190,20 @@ pub(crate) enum TableDisplay {
     Cell,
 }
 
+/// How an element's text keeps its white space (`white-space`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WhiteSpace {
+    /// The white space collapses and a line breaks only where the text or a `<br>` says: the
+    /// default, and what `nowrap` asks for here too, for the pane wraps every text at its width.
+    #[default]
+    Normal,
+    /// `pre` or `pre-wrap`: the white space is kept as it is written and a newline in the text
+    /// breaks the line. (A browser does not wrap `pre`; the pane wraps it as every text.)
+    Keep,
+    /// `pre-line`: the white space collapses, but a newline in the text still breaks the line.
+    Breaks,
+}
+
 /// The whitelisted facts of one `style` attribute.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Css {
@@ -205,6 +220,8 @@ pub(crate) struct Css {
     pub align_from: AlignFrom,
     /// `direction`, and the `dir` attribute where it gives none ([`crate::blocks::css_of`]).
     pub direction: Option<Dir>,
+    /// `white-space`: how the text keeps its white space.
+    pub white_space: Option<WhiteSpace>,
     pub size: Option<Size>,
     /// The families of `font-family`, as [`family`] gives them.
     pub font: Option<String>,
@@ -364,6 +381,7 @@ impl Css {
                     }
                 }
                 "direction" => css.direction = Dir::css(value).or(css.direction),
+                "white-space" => css.white_space = white_space(value).or(css.white_space),
                 "font-size" => css.size = font_size(value).or(css.size),
                 "font-family" => css.font = family(value).or(css.font.take()),
                 "display" => {
@@ -1087,6 +1105,16 @@ fn align(value: &str) -> Option<Align> {
         "left" | "start" | "justify" => Some(Align::Left),
         "center" | "-webkit-center" | "-moz-center" => Some(Align::Center),
         "right" | "end" => Some(Align::Right),
+        _ => None,
+    }
+}
+
+/// A `white-space` value. `break-spaces` and anything unreadable is left to what is around.
+fn white_space(value: &str) -> Option<WhiteSpace> {
+    match value {
+        "normal" | "nowrap" => Some(WhiteSpace::Normal),
+        "pre" | "pre-wrap" => Some(WhiteSpace::Keep),
+        "pre-line" => Some(WhiteSpace::Breaks),
         _ => None,
     }
 }

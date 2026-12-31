@@ -174,3 +174,27 @@ fn the_late_line_says_why_where_it_is_known() {
     app.session.prefs.offline = true;
     assert_eq!(why(app, Some(account)).as_deref(), Some("working offline"));
 }
+
+/// Send Later sends the message it was opened for: not another one that came to the front while it was open.
+#[test]
+fn send_later_sends_only_the_message_it_was_opened_for() {
+    let (mut h, account) = window();
+    write(&mut h, account);
+    let first = h.state().session.compose_id();
+    h.state_mut().execute("mail.new", json!({"to": "eve@lumen.example", "subject": "Other", "body": "Hi", "account": account})).unwrap();
+    let second = h.state().session.compose_id();
+    assert!(first.is_some() && first != second);
+    assert!(h.state_mut().session.show_compose(first.unwrap()));
+    let app = h.state_mut();
+    for (mode, sends) in [(crate::send_later::Mode::Send, true), (crate::send_later::Mode::Delay, false)] {
+        let mut ask = crate::send_later::Ask::open(app, mode).unwrap();
+        assert!(app.session.show_compose(second.unwrap()));
+        assert!(matches!(ask.go(app), crate::send_later::Outcome::Open), "{sends}");
+        assert!(app.session.compose.as_ref().unwrap().send_at.is_none(), "{sends}");
+        assert!(app.session.show_compose(first.unwrap()));
+        if !sends {
+            assert!(matches!(ask.go(app), crate::send_later::Outcome::Close));
+            assert!(app.session.compose.as_ref().unwrap().send_at.is_some());
+        }
+    }
+}

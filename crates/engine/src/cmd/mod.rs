@@ -22,6 +22,8 @@ mod agent_leaves_compose_tests;
 #[cfg(test)]
 mod agent_owners_message_tests;
 #[cfg(test)]
+mod always_cc_tests;
+#[cfg(test)]
 mod answered_tests;
 #[cfg(test)]
 mod auto_link_tests;
@@ -66,6 +68,9 @@ mod conversation_thread_tests;
 pub mod dav_account;
 #[cfg(test)]
 mod dav_account_tests;
+pub mod dav_answers;
+#[cfg(test)]
+mod dav_answers_tests;
 #[cfg(test)]
 mod dav_aside_tests;
 #[cfg(test)]
@@ -218,6 +223,8 @@ pub mod organisation;
 #[cfg(test)]
 mod outgoing_own_sign_in_tests;
 #[cfg(test)]
+mod own_addresses_tests;
+#[cfg(test)]
 mod parts_cut_tests;
 #[cfg(test)]
 mod pasted_look_tests;
@@ -233,6 +240,8 @@ mod picture_link_tests;
 mod picture_tests;
 #[cfg(test)]
 mod protected_moves_tests;
+#[cfg(test)]
+mod quota_tests;
 pub mod quote_edit;
 #[cfg(test)]
 mod quote_edit_tests;
@@ -302,6 +311,8 @@ pub mod signing;
 mod signing_tests;
 pub mod snooze;
 #[cfg(test)]
+mod snooze_resets_tests;
+#[cfg(test)]
 mod snooze_review_tests;
 #[cfg(test)]
 mod snooze_servers_tests;
@@ -312,6 +323,8 @@ pub mod tasks;
 pub mod tasks_remote;
 #[cfg(test)]
 mod tasks_remote_tests;
+#[cfg(test)]
+mod tasks_repeat_tests;
 #[cfg(test)]
 mod tasks_tests;
 mod thread_ids;
@@ -679,9 +692,8 @@ pub(crate) fn select_after_removal(s: &mut Session, before: &[Row], removed: &[I
     }
 }
 
-/// [`select_after_removal`], what it selects left as it is, not marked read: for Reply and
-/// Delete, whose reply is usually written in the reading pane. Whether the selection changed (a
-/// message of it was removed).
+/// [`select_after_removal`], what it selects left as it is, not marked read. Whether the
+/// selection changed (a message of it was removed).
 pub(crate) fn select_after_removal_unopened(s: &mut Session, before: &[Row], removed: &[Id]) -> bool {
     let gone: HashSet<Id> = removed.iter().copied().collect();
     if !s.sel.messages.iter().any(|id| gone.contains(id)) {

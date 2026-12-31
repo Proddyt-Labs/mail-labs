@@ -642,6 +642,25 @@ pub fn combo(m: Modifiers, key: &str) -> String {
     s
 }
 
+/// The key a shortcut of the registry names, with its modifiers ([`combo`] the other way round);
+/// `None` for one that names no key.
+pub(crate) fn parse(shortcut: &str) -> Option<(Modifiers, Key)> {
+    let mut parts: Vec<&str> = shortcut.split('+').collect();
+    let name = parts.pop()?;
+    let key = Key::ALL.iter().copied().find(|k| key_name(*k) == Some(name))?;
+    let mut held = Modifiers::NONE;
+    for part in parts {
+        held |= match part {
+            "Mod" => Modifiers::COMMAND,
+            "Ctrl" => Modifiers::CTRL,
+            "Alt" => Modifiers::ALT,
+            "Shift" => Modifiers::SHIFT,
+            _ => return None,
+        };
+    }
+    Some((held, key))
+}
+
 /// Whether the key press `events[at]` made a letter, not a command (#2697): on a Mac, Option+S
 /// on a Polish keyboard types "ś", and the system hands that over as the text event right after
 /// the key. An Option chord with text is typing, and is nobody's shortcut. (On Windows and Linux
@@ -752,7 +771,8 @@ pub fn resolve(app: &MailApp, key: &str) -> Option<&'static str> {
     // Calendar isn't about a message that isn't there.)
     let composing = app.session.view.module == Module::Mail
         && crate::windows::compose_window::pane_compose(app).is_some_and(|c| app.session.compose_id() == Some(c));
-    let bound = |c: &&mailcraft_engine::CommandSpec| !c.shortcut.is_empty() && c.shortcut.split(" / ").any(|k| k.eq_ignore_ascii_case(key));
+    let keys = app.session.key_set();
+    let bound = |c: &&mailcraft_engine::CommandSpec| keys.has(c, key);
     let fits = |c: &&mailcraft_engine::CommandSpec| window_command(app, c.id).is_some() && (composing || !c.writing);
     let mut hits: Vec<&mailcraft_engine::CommandSpec> = app.session.registry.all().iter().filter(bound).filter(fits).collect();
     // While writing, the commands on the message being written win (Mod+S saves the draft, Mod+F
@@ -947,8 +967,8 @@ mod tests {
     fn every_shortcut_in_the_registry_names_a_real_key() {
         let s = mailcraft_engine::Session::empty();
         let names: Vec<&str> = Key::ALL.iter().filter_map(|k| key_name(*k)).collect();
-        for c in s.registry.all().iter().filter(|c| !c.shortcut.is_empty()) {
-            for k in c.shortcut.split(" / ") {
+        for (c, set) in s.registry.all().iter().flat_map(|c| mailcraft_engine::keys::KeySet::ALL.iter().map(move |set| (c, set))) {
+            for k in set.each(c) {
                 let key = k.rsplit('+').next().unwrap();
                 assert!(names.contains(&key), "{}: \"{k}\" has no key named {key}", c.id);
                 for part in k.split('+').rev().skip(1) {

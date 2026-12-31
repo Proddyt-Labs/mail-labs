@@ -24,6 +24,11 @@ fn from_server(w: &mut Harness<'_, MailApp>, account: Id, email: &str, name: &st
     w.state().session.mailbox.contacts.values().find(|c| c.display_name == name).unwrap().id
 }
 
+/// Whether each row says where its contact is.
+fn says_where(w: &Harness<'_, MailApp>) -> bool {
+    list_layout(w.state(), &w.ctx).labelled
+}
+
 fn show(w: &mut Harness<'_, MailApp>, value: serde_json::Value) {
     w.state_mut().execute("view.peopleAccount", json!({"value": value})).unwrap();
     w.state_mut().execute("ui.dismissReminder", json!({"all": true})).unwrap();
@@ -66,15 +71,30 @@ fn with_every_account_each_contact_says_where_it_is() {
     let theirs = from_server(&mut w, work, "work@example.org", "Wren Work");
     let ours = w.state().session.mailbox.contacts.values().find(|c| c.origin.is_local()).unwrap().id;
     show(&mut w, json!("all"));
-    assert!(labelled(w.state()));
+    assert!(says_where(&w));
     show(&mut w, json!(work));
-    assert!(!labelled(w.state()), "one account's list needs no label");
+    assert!(!says_where(&w), "one account's list needs no label");
     show(&mut w, json!("here"));
-    assert!(!labelled(w.state()));
+    assert!(!says_where(&w));
     // The card says where it is, whatever the list shows.
     let kept = |w: &Harness<'_, MailApp>, id: Id| kept_in(w.state(), w.state().session.mailbox.contact(id).unwrap());
     assert_eq!(kept(&w, ours).as_deref(), Some("On this computer"));
     assert_eq!(kept(&w, theirs).as_deref(), Some("Contacts (work@example.org)"));
+}
+
+/// One place says nothing: an account's contacts alone, with none on this computer.
+#[test]
+fn contacts_all_of_one_account_dont_each_say_so() {
+    let mut w = testing::window_on(mailcraft_model::Mailbox::default(), "view.people");
+    let work = add(&mut w, "work@example.org");
+    from_server(&mut w, work, "work@example.org", "Wren Work");
+    show(&mut w, json!("all"));
+    assert_eq!(shown_total(w.state(), &w.ctx), 1);
+    assert!(!says_where(&w));
+    w.state_mut().execute("people.new", json!({"first": "Ada", "last": "Here", "folder": 0})).unwrap();
+    // (The list went to where the new contact is.)
+    show(&mut w, json!("all"));
+    assert!(says_where(&w));
 }
 
 #[test]
@@ -122,7 +142,7 @@ fn without_an_account_that_keeps_contacts_nothing_changes() {
     w.state_mut().execute("people.select", json!({"id": ours})).unwrap();
     w.run();
     assert_eq!(w.query_all_by_role(Role::ComboBox).count(), 0);
-    assert!(!labelled(w.state()));
+    assert!(!says_where(&w));
     assert_eq!(kept_in(w.state(), w.state().session.mailbox.contact(ours).unwrap()), None);
 }
 

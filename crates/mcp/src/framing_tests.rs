@@ -444,6 +444,91 @@ fn a_signers_certificate_is_framed() {
     assert!(bare.is_empty(), "{bare:?}");
 }
 
+/// The titles of meetings whose answers are given up with a calendar server's settings are an
+/// organizer's words.
+#[test]
+fn the_meetings_a_server_change_leaves_unanswered_are_framed() {
+    use mailcraft_engine::model::{self, remote};
+    let elsewhere = Some("https://other.example.org/cal/");
+    // (One that waits here never went; one that is out may be on the server.)
+    for (command, homes, out, key) in [
+        ("account.davOff", None, None, "unsent"),
+        ("account.davSet", elsewhere, None, "unsent"),
+        ("account.davOff", None, Some(model::DavPutOver::NotNow), "unanswered"),
+        ("account.davSet", elsewhere, Some(model::DavPutOver::NotNow), "unanswered"),
+        ("account.edit", None, None, "unsent"),
+    ] {
+        let mut f = fixture();
+        let home = "https://dav.example.org/cal/ada/";
+        f.session.switch_dav(Some("1"));
+        let account = f.session.mailbox.account_mut(f.account).unwrap();
+        account.kind = model::AccountKind::Imap;
+        account.dav = Some(model::DavServer {
+            calendar_homes: vec![home.into()],
+            collections: vec![model::DavCollectionState { href: format!("{home}work/"), ..Default::default() }],
+            ..Default::default()
+        });
+        f.session.mailbox.event_changes.push(remote::EventChange {
+            account: f.account,
+            kind: remote::EventChangeKind::Respond,
+            remote: format!("{home}work/m.ics"),
+            base: Some(Box::new(model::Event { title: marked("title"), ..Default::default() })),
+            out,
+            ..Default::default()
+        });
+        let mut params = json!({"id": f.account});
+        if let Some(home) = homes {
+            params["calendarHomes"] = json!([home]);
+        }
+        if command == "account.edit" {
+            params["kind"] = json!("microsoft");
+        }
+        let mut h = Headless::new(f.session, mailcraft_engine::agent::Class::ALL.to_vec());
+        let r = call_tool(&mut h, &Policy::default(), "execute", &json!({"command": command, "params": params}));
+        let text = r.content[0]["text"].as_str().unwrap();
+        assert!(!r.is_error, "{command}: {text}");
+        let said: Value = serde_json::from_str(text).unwrap();
+        let title = said[key][0].as_str().unwrap();
+        assert!(title.starts_with(UNTRUSTED_OPEN) && title.ends_with(UNTRUSTED_CLOSE), "{command}: {title}");
+        let mut bare = Vec::new();
+        bare_marks(&said, "", &mut bare);
+        assert!(bare.is_empty() && said["untrusted"] == json!(true), "{command}: {bare:?}");
+    }
+}
+
+/// So is the title of the meeting whose earlier answer is taken back from the Outbox.
+#[test]
+fn the_meeting_of_an_answer_taken_back_is_framed() {
+    use mailcraft_engine::model::{Address, Attachment, FolderKind, Message};
+    let mut f = fixture();
+    f.session.mailbox.account_mut(f.account).unwrap().kind = mailcraft_engine::model::AccountKind::Imap;
+    let inbox = f.session.mailbox.folder_of_kind(f.account, FolderKind::Inbox).unwrap();
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:taken\r\nDTSTART:20991120T100000Z\r\nDURATION:PT1H\r\nSUMMARY:{}\r\n\
+ORGANIZER:mailto:bo@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        marked("title")
+    );
+    let invitation = Message {
+        folder: inbox,
+        from: Address::new("Bo", "bo@example.org"),
+        attachments: vec![Attachment::new("invite.ics", "text/calendar", ics.into_bytes())],
+        ..Default::default()
+    };
+    let message = f.session.mailbox.add_message(invitation).unwrap();
+    f.session.run("calendar.respond", &json!({"message": message, "response": "decline", "send": true})).unwrap();
+    let mut h = Headless::new(f.session, mailcraft_engine::agent::Class::ALL.to_vec());
+    let params = json!({"message": message, "response": "accept", "send": true});
+    let r = call_tool(&mut h, &Policy::default(), "execute", &json!({"command": "calendar.respond", "params": params}));
+    let text = r.content[0]["text"].as_str().unwrap();
+    assert!(!r.is_error, "{text}");
+    let said: Value = serde_json::from_str(text).unwrap();
+    let title = said["takenBack"][0].as_str().unwrap();
+    assert!(title.starts_with(UNTRUSTED_OPEN) && title.ends_with(UNTRUSTED_CLOSE), "{title}");
+    let mut bare = Vec::new();
+    bare_marks(&said, "", &mut bare);
+    assert!(bare.is_empty() && said["untrusted"] == json!(true), "{bare:?}");
+}
+
 /// A host that answers every method with `answer`, a window and all.
 struct Answering(Value);
 
@@ -965,9 +1050,14 @@ const WRITTEN_PARAMS: &[&str] = &[
     "removed",
     "unknown",
     "copies",
+    // (`account.senderAddresses`: framed as every such answer is.)
+    "told",
     // `compose.sign`'s answer: the label of the key the account signs with (#30). The key itself
     // is chosen only in the window (`account.setSigning` is never an agent's).
     "key",
+    // The titles of meetings whose answers go with a calendar server's settings (`account.davSet`,
+    // `account.davOff`): an organizer wrote them, so they are framed, and nothing takes them back.
+    "unanswered",
 ];
 
 #[test]

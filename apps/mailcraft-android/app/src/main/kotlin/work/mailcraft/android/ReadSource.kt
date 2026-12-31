@@ -17,7 +17,13 @@ import uniffi.mailcraft_mobile.NetworkKind
 internal enum class LinkGoes { Browser, Composer, Dialer, Part }
 
 /** A link of a message that may be followed: where it goes, and its address as it is shown and launched. */
-internal data class LinkInfo(val goes: LinkGoes, val shown: String)
+internal data class LinkInfo(
+    val goes: LinkGoes,
+    /** What opens, and what the owner is told it goes to. */
+    val shown: String,
+    /** The address as written, when tracking codes came off it. */
+    val original: String? = null,
+)
 
 /** A message as the reading pane gets it: its view, what the rules need of its sender, and its links. */
 internal class OpenedMessage(
@@ -122,7 +128,7 @@ internal class CoreReadSource(
             } catch (_: CoreException) {
                 MessageFacts(view.from.address, junk = true, vouched = false, known = false)
             }
-            OpenedMessage(view, facts, linksOf(view.blocks), listedAttachments(view.attachments))
+            OpenedMessage(view, facts, linksOf(view), listedAttachments(view.attachments))
         } catch (_: CoreException) {
             null
         }
@@ -172,8 +178,8 @@ internal class CoreReadSource(
         (core.network() as? NetworkKind.Online)?.dataSaving == true
     }
 
-    private fun linksOf(blocks: List<BlockView>): Map<String, LinkInfo> = linkIndex(blocks) { url ->
-        uniffi.mailcraft_mobile.linkTarget(url)?.let { LinkInfo(it.kind.goes(), it.shown) }
+    private fun linksOf(view: MessageView): Map<String, LinkInfo> = linkIndex(view.blocks) { url ->
+        uniffi.mailcraft_mobile.linkTarget(url, view.linkRules)?.let { LinkInfo(it.kind.goes(), it.shown, it.original) }
     }
 
     private companion object {

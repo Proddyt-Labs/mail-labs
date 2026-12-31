@@ -294,6 +294,7 @@ const ROWS: &[(&str, &str, Setup)] = &[
     ("ui.dialog", r#"{"name": "accountSettings", "page": "certificate"}"#, Setup::None),
     // To Do that a Microsoft account keeps, and a list of it shared with other people.
     ("tasks.edit", r#"{"title": "x"}"#, Setup::Shared),
+    ("tasks.recurrence", r#"{"recurrence": null}"#, Setup::Shared),
     ("tasks.complete", "{}", Setup::Shared),
     ("tasks.categorize", r#"{"category": "Red category"}"#, Setup::Shared),
     ("tasks.new", r#"{"title": "x", "account": $account}"#, Setup::Shared),

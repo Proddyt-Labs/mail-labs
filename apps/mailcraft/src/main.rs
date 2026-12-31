@@ -54,6 +54,7 @@ mod diagnostics;
 mod diagnostics_problem_tests;
 #[cfg(any(target_os = "macos", test))]
 mod dock_badge;
+mod download_places;
 #[cfg(target_os = "windows")]
 mod drag_out;
 #[cfg(test)]
@@ -256,7 +257,7 @@ impl eframe::App for App {
         if let Some(guard) = &self.4
             && !self.0.is_opening()
         {
-            guard.follow(self.0.session.path.as_deref());
+            guard.follow_mailbox(&mut self.0.session, ctx);
         }
         save_prefs_when_changed(&self.0, ctx);
         self.3.show(frame);
@@ -320,6 +321,7 @@ impl eframe::App for App {
         mailcraft_ui_egui::drag_out::sweep();
         // A window closed while its mailbox was still opening has nothing to save (#519).
         if !self.0.is_opening() {
+            self.0.keep_date_format();
             save_prefs(&self.0);
             // The last changes, if the timer hadn't got to them yet, and whatever the background
             // saver is still writing.
@@ -1505,7 +1507,10 @@ fn services(
         })),
         // An Exchange server account (#252): read through Exchange Web Services, and its messages fetched whole.
         ews: Some(Box::new(move |job| ews_runner::run_mail(job, &ews_ctx))),
-        ews_fetch: Some(Box::new(move |job| ews_runner::run_fetch(job, &ews_fetch_ctx))),
+        ews_fetch: Some(Box::new({
+            let places = download_places::Places::new();
+            move |job| ews_runner::run_fetch(job, &ews_fetch_ctx, &places)
+        })),
         // Its calendar alone, for the days the owner went to (#1274).
         ews_calendar: Some(Box::new(move |job| ews_runner::run_calendar(job, &ews_calendar_ctx))),
         ews_setup: Some(Box::new(move |job| ews_setup::run_setup(job, &ews_setup_ctx))),
@@ -1994,7 +1999,11 @@ fn main() -> eframe::Result {
     let kept = if sample { None } else { mailbox_path.clone().or_else(|| default_mailbox_path().filter(|_| prefs_enabled())) };
     let guard = match kept {
         Some(path) => match single_instance::start(&path, &files) {
-            single_instance::Start::First(guard) => Some(guard),
+            single_instance::Start::First(guard, given) => {
+                // Open and save under the same path so the store can reuse what it read.
+                mailbox_path = Some(given);
+                Some(guard)
+            }
             single_instance::Start::Handed => return Ok(()),
             single_instance::Start::Unreachable(why) => {
                 log::error!("MailCraft already has {} open and can't be reached: {why}", path.display());

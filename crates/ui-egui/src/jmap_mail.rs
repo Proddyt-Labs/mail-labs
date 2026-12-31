@@ -262,6 +262,7 @@ impl MailApp {
                         self.jmap_secret_refused(account, used.as_deref());
                     }
                     self.sync_sign_in_over();
+                    self.note_pushed(account);
                     self.session.sync_status = tl!("Send/Receive stopped unexpectedly").to_string();
                     return;
                 }

@@ -48,6 +48,9 @@ pub(crate) use help::Help;
 pub const WIDTH: f32 = 520.0;
 /// The most characters an address, a name or a user name takes.
 const LINE: usize = 254;
+/// Longest Always Cc line: the addresses it takes, each as long as it may be with a name as long as
+/// it is kept (escaped, a letter of it takes two), and `"" <>; ` round them.
+const ALWAYS_CC: usize = mailcraft_engine::cmd::account::MAX_ALWAYS_CC * (LINE + 2 * mailcraft_model::MAX_NAME + 7);
 /// The most characters a host name takes.
 const HOST: usize = 253;
 /// The most characters a password takes.
@@ -467,6 +470,8 @@ pub struct AccountSetup {
     /// For the settings of an account: the name the folder pane calls it by, empty while that is
     /// its address (#1017).
     account_name: String,
+    /// **Always Cc** (#1996), as typed; `account.edit` checks it.
+    always_cc: String,
     /// Advanced options are shown.
     advanced: bool,
     /// Skip detection and ask for the kind of account.
@@ -684,6 +689,7 @@ impl AccountSetup {
             email: String::new(),
             name: String::new(),
             account_name: String::new(),
+            always_cc: String::new(),
             advanced: false,
             manual: false,
             picked: false,
@@ -808,6 +814,7 @@ impl AccountSetup {
         if !a.named_by_address() {
             w.account_name = line(&a.name, LINE);
         }
+        w.always_cc = line(&mailcraft_model::format_list(&a.always_cc), ALWAYS_CC);
         w.username = line(&a.username, LINE);
         w.incoming = ServerFields::of(a.incoming.as_ref());
         w.outgoing = ServerFields::of(a.outgoing.as_ref());
@@ -1014,6 +1021,7 @@ impl AccountSetup {
         let mut m = object(json!({
             "name": self.account_name.trim(),
             "displayName": self.name.trim(),
+            "alwaysCc": self.always_cc.trim(),
             "username": self.username.trim(),
             "incoming": self.incoming.value(),
             "outgoing": self.outgoing.value(),
@@ -2842,6 +2850,7 @@ impl AccountSetup {
             field(ui, pass, "accountName", tl!("Account name"), &mut self.account_name, &address, LINE);
             note(ui, tl!("Shown in the folder pane, such as Work or Home. Leave it empty to show the address."), t.text_dim);
             field(ui, pass, "name", tl!("Your name"), &mut self.name, tl!("The name people you write to will see"), LINE);
+            self.always_cc_field(ui, pass);
             if let Some(account) = managed_account {
                 caption(ui, tl!("Signatures"), &t);
                 let fields = [(tl!("New messages"), account.signature.as_str()), (tl!("Replies and forwards"), account.reply_signature())];
@@ -2973,6 +2982,16 @@ impl AccountSetup {
         }
     }
 
+    /// Always Cc (#1996): who is put on the Cc line of what is written from the account.
+    fn always_cc_field(&mut self, ui: &mut Ui, pass: &mut Pass) {
+        field(ui, pass, "alwaysCc", tl!("Always Cc"), &mut self.always_cc, tl!("(none)"), ALWAYS_CC);
+        note(
+            ui,
+            tl!("Put on the Cc line of each new message, reply and forward from this account. You can take them out before sending."),
+            pass.t.text_dim,
+        );
+    }
+
     /// The time zone the times of the account's mail are shown in (#1903): ticked, the one picked
     /// here; unticked, the one in File › Options, this computer's unless another is chosen there.
     fn zone_row(&mut self, ui: &mut Ui, session: &mailcraft_engine::Session, t: &Tokens) {
@@ -2991,8 +3010,8 @@ impl AccountSetup {
         note(ui, tl!("For the times of this account's mail in the list and the reading pane. Without one, they follow File › Options."), t.text_dim);
     }
 
-    /// The settings of a shared mailbox (#1385): what the folder pane calls it and its colour,
-    /// kept on this computer. Its sign-in, servers and mail to keep offline are the account's it
+    /// The settings of a shared mailbox (#1385): what the folder pane calls it, its Always Cc
+    /// and its colour, kept on this computer. Its sign-in, servers and mail to keep offline are the account's it
     /// is opened through (`owner`).
     fn shared_page(&mut self, app: &MailApp, ui: &mut Ui, pass: &mut Pass, owner: &str) -> Option<Action> {
         let t = pass.t;
@@ -3011,6 +3030,7 @@ impl AccountSetup {
                 tl!("Shown in the folder pane, such as Team or Support. Leave it empty to show the address. Kept on this computer only."),
                 t.text_dim,
             );
+            self.always_cc_field(ui, pass);
             if let Some((_, color)) = self.color.as_mut() {
                 caption(ui, tl!("Colour"), &t);
                 if let Some(picked) = crate::widgets::color_swatch(ui, 24.0, *color, Some(tl!("No colour"))) {
@@ -3480,6 +3500,8 @@ mod tests {
 
     /// The account's name in the folder pane (#1017).
     mod account_name;
+    /// Always Cc, for an account and a shared mailbox (#1996).
+    mod always_cc;
     /// The per-provider app-password table, steps and refusal.
     mod app_password_pages_tests;
     /// An Exchange server found from the domain's Autodiscover records.
@@ -4722,6 +4744,8 @@ mod tests {
         // session's Send/Receive, and neither into the other's place.
         wizard_mut(&mut h).name = "Noor Haddad".into();
         assert_eq!(wizard(&h).unwrap().skip_sent_append, Some(false));
+        h.get_by_role_and_label(Role::CheckBox, "Skip uploading sent copies").scroll_to_me();
+        h.run_steps(3);
         h.get_by_role_and_label(Role::CheckBox, "Skip uploading sent copies").click();
         h.run_steps(3);
         type_password(&mut h);

@@ -734,8 +734,8 @@ impl Recurrence {
         let behind = match self.freq {
             Freq::Daily => start.days_until(from) / self.step(),
             Freq::Weekly => start.days_until(from) / (7 * self.step()),
-            Freq::Monthly => (i64::from(from.year - start.year) * 12 + i64::from(from.month) - i64::from(start.month)) / self.step(),
-            Freq::Yearly => i64::from(from.year - start.year) / self.step(),
+            Freq::Monthly => ((i64::from(from.year) - i64::from(start.year)) * 12 + i64::from(from.month) - i64::from(start.month)) / self.step(),
+            Freq::Yearly => (i64::from(from.year) - i64::from(start.year)) / self.step(),
         };
         let skip = (behind - 1).max(0);
         // The start that the rule doesn't name comes before all its days.
@@ -753,6 +753,17 @@ impl Recurrence {
                 }
                 produced = u32::try_from(before).unwrap_or(u32::MAX);
                 skip
+            }
+            // (Any day, but only on some days of the week: every seven periods give as many.)
+            (Some(count), None) if self.freq == Freq::Daily => {
+                let weeks = (skip / 7).max(0);
+                let each = (0..7).map(|p| self.period(start, p).len()).sum::<usize>() as u64;
+                let before = each.saturating_mul(weeks as u64).saturating_add(u64::from(apart));
+                if before >= u64::from(count) && weeks > 0 {
+                    return out;
+                }
+                produced = u32::try_from(before).unwrap_or(u32::MAX);
+                weeks * 7
             }
             (Some(_), _) => 0,
         };

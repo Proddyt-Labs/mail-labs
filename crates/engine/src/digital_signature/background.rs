@@ -85,7 +85,7 @@ impl Session {
             return None;
         }
         let m = self.mailbox.messages.get(&id).cloned()?;
-        if self.signatures.pending.get(&id).is_some_and(|(at, _)| *at == basis(self, &m)) {
+        if self.signatures.pending.get(&id).is_some_and(|(at, _)| *at == Some(basis(self, &m))) {
             return None;
         }
         // (Keys other checks found are kept first, so that this one rests on them, a revoked one
@@ -101,7 +101,7 @@ impl Session {
         mailbox.contacts =
             self.mailbox.contacts.iter().filter(|(_, c)| !c.keys.is_empty() && c.has_email(&rests_on.from)).map(|(id, c)| (*id, c.clone())).collect();
         mailbox.messages.insert(id, m);
-        self.signatures.pending.insert(id, (rests_on, token));
+        self.signatures.pending.insert(id, (Some(rests_on), token));
         Some(SignatureJob {
             id,
             token,
@@ -126,7 +126,7 @@ impl Session {
         }
         let Some((rested_on, _)) = self.signatures.pending.remove(&id) else { return };
         // (Another mailbox in this one's place leaves no check waited for.)
-        let Some(m) = self.mailbox.messages.get(&id).cloned().filter(|m| basis(self, m) == rested_on) else {
+        let Some(m) = self.mailbox.messages.get(&id).cloned().filter(|m| rested_on == Some(basis(self, m))) else {
             self.keep_copies_of_kept_keys(checked.map(|c| c.keys).unwrap_or_default());
             return;
         };

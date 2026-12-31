@@ -1169,7 +1169,9 @@ fn step_n(harness: &mut egui_kittest::Harness<'_, MailApp>, n: usize) {
 
 /// A stand-in calendar server for the first account ("dav"): one calendar with two events today.
 fn dav_server(app: &mut MailApp, refuses: bool) {
-    use mailcraft_model::{DavCalendar, DavChange, DavDeleted, DavDownload, DavGone, DavListing, DavPutOver, DavRead, DavReadState, DavUpdated};
+    use mailcraft_model::{
+        DavCalendar, DavChange, DavCreated, DavDeleted, DavDownload, DavGone, DavListing, DavPut, DavPutOver, DavRead, DavReadState, DavUpdated,
+    };
     const HOME: &str = "https://dav.example.org/calendars/";
     if app.session.path.is_none() {
         // (The server's documents are kept beside a mailbox's file.)
@@ -1204,7 +1206,8 @@ fn dav_server(app: &mut MailApp, refuses: bool) {
             gone: false,
         };
         let first = !ask.contacts && ask.collections.is_empty();
-        let (put, gone) = if refuses { (DavPutOver::Refused, DavGone::Refused) } else { (DavPutOver::NotNow, DavGone::NotNow) };
+        let (made, put, gone) =
+            if refuses { (DavPut::Refused, DavPutOver::Refused, DavGone::Refused) } else { (DavPut::NotNow, DavPutOver::NotNow, DavGone::NotNow) };
         let read = |changes| DavRead {
             href: work.clone(),
             state: DavReadState::Read,
@@ -1226,6 +1229,7 @@ fn dav_server(app: &mut MailApp, refuses: bool) {
                     capped: false,
                 }),
                 collections: if first { vec![read(vec![event("dentist", "Dentist", 16), event("piano", "Piano lesson", 18)])] } else { Vec::new() },
+                created: ask.creates.iter().map(|c| DavCreated { event: c.event, outcome: made, ..Default::default() }).collect(),
                 updated: ask.updates.iter().map(|u| DavUpdated { href: u.href.clone(), outcome: put }).collect(),
                 deleted: ask.deletes.iter().map(|d| DavDeleted { href: d.href.clone(), outcome: gone }).collect(),
                 ..Default::default()

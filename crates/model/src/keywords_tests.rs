@@ -6,7 +6,7 @@ use proptest::prelude::*;
 
 use crate::Message;
 use crate::keywords::*;
-use crate::sync::RemoteFlags;
+use crate::sync::{FolderDelta, MessageKeywords, RemoteFlags, SyncResult};
 
 fn words(list: &[&str]) -> Vec<String> {
     list.iter().map(|w| w.to_string()).collect()
@@ -112,6 +112,53 @@ fn the_forwarded_mark_goes_both_ways() {
     m.forwarded = true;
     assert!(!take_in(&mut m, &[], false, unlisted), "marked here: it waits");
     assert_eq!(changes(&m, |_| true).0, words(&["$Forwarded"]));
+}
+
+#[test]
+fn a_fresh_listing_can_clear_the_forwarded_mark_before_arrival() {
+    for cut in [false, true] {
+        let mut m = Message { uid: 7, forwarded: true, categories: vec!["Header".into()], ..Default::default() };
+        m.keywords.words = vec![FORWARDED.into()];
+        let mut whole = SyncResult { folders: vec![FolderDelta { new: vec![m], ..Default::default() }], ..Default::default() };
+        let listed = if cut { vec![MessageKeywords { uid: 7, words: vec![], cut }] } else { vec![] };
+        let later = FolderDelta { flags: vec![RemoteFlags { uid: 7, ..Default::default() }], keywords: Some(listed), ..Default::default() };
+        whole.absorb(SyncResult { folders: vec![later], ..Default::default() });
+
+        let m = &mut whole.folders[0].new[0];
+        let words = known_on_arrival(&m.keywords);
+        arrived(m, &words, |_| None);
+        assert_eq!(m.forwarded, cut);
+        assert_eq!(forwarded_change(m), (vec![], vec![]));
+        assert_eq!(m.categories, ["Header"]);
+    }
+}
+
+#[test]
+fn a_keyword_taken_off_before_arrival_takes_the_header_category_too() {
+    let mut m = Message { categories: words(&["Work", "Header"]), ..Default::default() };
+    m.keywords.words = words(&["work"]);
+    refresh_arrival(&mut m, &[], false);
+
+    let listed = known_on_arrival(&m.keywords);
+    arrived(&mut m, &listed, unlisted);
+
+    assert_eq!(m.categories, ["Header"]);
+}
+
+#[test]
+fn the_forwarded_mark_after_a_full_list_is_not_sent_back_on_arrival() {
+    let mut m = Message::default();
+    m.keywords.words = (0..MAX_KEYWORDS).map(|n| format!("k{n}")).collect();
+    let mut listed = m.keywords.words.clone();
+    listed[MAX_KEYWORDS - 1] = FORWARDED.into();
+    refresh_arrival(&mut m, &listed, true);
+
+    let words = known_on_arrival(&m.keywords);
+    arrived(&mut m, &words, unlisted);
+
+    assert!(m.forwarded);
+    assert_eq!(m.categories.len(), MAX_KEYWORDS);
+    assert_eq!(forwarded_change(&m), (vec![], vec![]));
 }
 
 #[test]

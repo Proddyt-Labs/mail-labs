@@ -16,6 +16,7 @@ mod hostile_tests;
 mod invitation;
 #[cfg(test)]
 mod invitation_tests;
+pub(in crate::cmd) use invitation::{answered_on, answers_event, other_copies};
 pub(crate) use invitation::{merge_answered_copies, same_organizer, tidy_imported};
 mod meeting;
 #[cfg(test)]
@@ -62,7 +63,7 @@ fn own_specs() -> Vec<CommandSpec> {
             .pure()
             .params(r#"{"from"?: "YYYY-MM-DD", "to"?: "YYYY-MM-DD", "calendars"?: [id, …]} (default range: the one in view; "calendars" are 1 to 64 ids from calendar.calendars, listed shown or not; left out, the calendars shown; null, an id as text, zero, a fraction, an unknown calendar or more than 64 is refused). Each event says "calendar", "uid" (from the invitation: untrusted text), "private", "cancelled" and "response" (the owner's own answer when among the people invited, else null)"#),
         CommandSpec::new("calendar.respond", "Respond", "Meeting › Respond", respond)
-            .params(r#"{"response": "accept"|"tentative"|"decline", "id"?: number, "send"?: bool (tell the organizer by mail; default false: the answer is kept in the calendar and nobody is written to), "comment"?: string (goes with the answer when it is sent), "scope"?: "series" | "occurrence", "occurrence"?: "YYYY-MM-DD"} — a declined meeting is taken out of the calendar; the answer says {"id", "response", "sent": bool}"#)
+            .params(r#"{"response": "accept"|"tentative"|"decline", "id"?: number, "send"?: bool (tell the organizer by mail; default false: the answer is kept in the calendar and nobody is written to), "comment"?: string (goes with the answer when it is sent), "scope"?: "series" | "occurrence", "occurrence"?: "YYYY-MM-DD"} — a declined meeting is taken out of the calendar; the answer says {"id", "response", "sent": bool}. A meeting on a calendar server (CalDAV) is answered there and its server tells the organizer by itself: `send` must be true, `comment` and one day of a series are refused, a declined meeting stays in the calendar, and "sent" is false, with "already": true, when the server has that answer already (refused when it also says that it couldn't tell the organizer, unless another answer still waited here: that one is taken back, and "undelivered" names the meeting). At most one answer to a meeting waits or is on its way: one by mail that still lies in the Outbox goes to Deleted Items and "takenBack": [title] names it ("mayHaveGone": [title] instead when it was held because it may have been sent, so that the organizer may have it), refused while it is being sent; nothing before that can be undone"#)
             .selection(needs_event),
         CommandSpec::new("calendar.showAs", "Show As", "Appointment › Options", show_as)
             .params(r#"{"value": "free"|"tentative"|"busy"|"outOfOffice"|"workingElsewhere", "id"?: number}"#)
@@ -374,7 +375,7 @@ pub(crate) fn resolve_target(s: &Session, e: &Event, v: &Value) -> Result<Target
 }
 
 /// What of an event a command is about, as the command reads it.
-fn part(s: &Session, e: &Event, v: &Value) -> Result<Part, CmdError> {
+pub(super) fn part(s: &Session, e: &Event, v: &Value) -> Result<Part, CmdError> {
     resolve_target(s, e, v).map(|resolved| resolved.part)
 }
 
@@ -435,7 +436,7 @@ fn may_send(v: &Value, people: usize, doing: &str) -> Result<bool, CmdError> {
 }
 
 /// The note that goes with a cancellation or an answer: lines of text, not too long.
-fn comment(v: &Value) -> String {
+pub(super) fn comment(v: &Value) -> String {
     let words = p::str(v, "comment").unwrap_or("");
     words.chars().filter(|c| *c == '\n' || !c.is_control()).take(mailcraft_model::remote::MAX_COMMENT).collect::<String>().trim().to_string()
 }
@@ -501,7 +502,7 @@ pub(crate) fn next_color(mailbox: &mailcraft_model::Mailbox) -> Rgb {
 
 /// The rule `v` says. How the rule that was there (`before`) counts its days, which most callers
 /// know nothing of and don't say, stays as it was while the event repeats as often.
-fn parse_recurrence(v: &Value, before: Option<&Recurrence>) -> Result<Recurrence, CmdError> {
+pub(super) fn parse_recurrence(v: &Value, before: Option<&Recurrence>) -> Result<Recurrence, CmdError> {
     let freq = Freq::parse(p::req_str(v, "freq")?).ok_or_else(|| bad("`freq` is daily, weekly, monthly or yearly"))?;
     let mut by_day = Vec::new();
     for d in p::strings(v, "byDay").unwrap_or_default() {
@@ -1267,6 +1268,10 @@ fn respond(s: &mut Session, v: &Value) -> CmdResult {
     // (Named wrongly, it is refused there, never taken for the selected appointment, #553.)
     if v.get("message").is_some() {
         return invitation::respond(s, v);
+    }
+    // One on a calendar server is answered in its document there, and its server tells the organizer.
+    if let Some(theirs) = super::dav_answers::meeting(s, target(s, v)?) {
+        return super::dav_answers::respond(s, v, &theirs);
     }
     let before = changing(s, v)?;
     let id = before.id;

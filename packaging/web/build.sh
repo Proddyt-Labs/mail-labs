@@ -26,7 +26,7 @@ pinned wasm-opt version_123
 read -ra flags <<<"${RUSTFLAGS:-}"
 flags+=("--remap-path-prefix=$ROOT=/mailcraft" "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" "--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup")
 # A target folder outside the checkout (CARGO_TARGET_DIR) is written into build-script paths too.
-if [ -n "${CARGO_TARGET_DIR:-}" ]; then flags+=("--remap-path-prefix=$CARGO_TARGET_DIR=/target"); fi
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then flags+=("--remap-path-prefix=$CARGO_TARGET_DIR=/target"); fi
 encoded="$(IFS=$'\x1f'; printf '%s' "${flags[*]}")"
 rm -rf "$ROOT/dist/web"
 (cd "$ROOT/apps/mailcraft-web" && CARGO_ENCODED_RUSTFLAGS="$encoded" trunk build --release --locked)

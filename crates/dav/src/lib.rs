@@ -14,6 +14,7 @@ pub mod document;
 pub mod href;
 pub mod http;
 pub mod login;
+pub mod own;
 #[cfg(test)]
 #[path = "property_tests.rs"]
 mod property_tests;

@@ -1170,6 +1170,12 @@ pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32, accent: Color32) {
                 pen.circle(10.0, 8.0, 2.0, c);
             }
         }
+        // Snooze (#949): a clock with a Z over its corner.
+        "snooze" => {
+            pen.circle(8.0, 12.0, 6.0, c);
+            pen.line(&[(8.0, 8.5), (8.0, 12.0), (10.5, 13.5)]);
+            pen.line_c(&[(13.0, 2.5), (18.0, 2.5), (13.0, 8.0), (18.0, 8.0)], a);
+        }
         "clock" | "time" => {
             pen.circle(10.0, 10.0, 7.5, c);
             pen.line(&[(10.0, 5.5), (10.0, 10.0), (13.0, 12.0)]);
@@ -1572,6 +1578,7 @@ pub const NAMES: &[&str] = &[
     "address",
     "location",
     "clock",
+    "snooze",
     "time",
     "dateTime",
     "spelling",

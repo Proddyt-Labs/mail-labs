@@ -53,3 +53,18 @@ fn no_address_is_tried_once_the_callers_time_is_over() {
     assert!(matches!(made, Err(NetError::Connect { .. })));
     assert!(untouched());
 }
+
+#[test]
+fn the_next_address_is_not_tried_when_the_callers_time_ends_at_the_one_before() {
+    let (here, untouched) = untouched();
+    // (Nobody listens there any more: refused. After the other, so that it isn't given this port.)
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    // Looked at for the time all of it may take, then before each address.
+    let looks = std::cell::Cell::new(0);
+    let left = || {
+        looks.set(looks.get() + 1);
+        if looks.get() <= 2 { Duration::MAX } else { Duration::ZERO }
+    };
+    assert!(connect_first(&[gone, here], Duration::from_secs(4), &left).is_err());
+    assert!(untouched());
+}

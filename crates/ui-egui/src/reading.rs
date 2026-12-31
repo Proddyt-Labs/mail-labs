@@ -228,22 +228,26 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
     show_message(app, ui, &m, Place::Pane);
 }
 
-/// The bar over a draft in the reading pane: it hasn't been sent, and the way to open it in the
-/// composer (the command `mail.editDraft`, as a double click runs it).
-fn draft_bar(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>) {
-    let t = Tokens::get(ui.ctx());
-    let id = m.id;
-    let r = egui::Frame::NONE.fill(t.ribbon).inner_margin(egui::Margin { left: 20, right: 20, top: 6, bottom: 6 }).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(egui::RichText::new(tl!("This message hasn't been sent.")).font(crate::theme::regular(12.0)).color(t.text));
-            if ui.button(tl!("Continue editing")).clicked() {
-                let _ = app.run("mail.editDraft", serde_json::json!({"id": id}));
-            }
-        });
-    });
-    app.hit.add("draftBar", 0, r.response.rect);
+/// Whether `m` is shown as the draft it is (#651): in the reading pane, where it isn't received
+/// mail and the thing to do with it is to go on writing it.
+fn as_draft(m: &Message, place: Place) -> bool {
+    place == Place::Pane && m.draft
+}
+
+/// Draft, before the subject of one: it hasn't been sent.
+fn draft_tag(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
+    let tag = egui::Frame::NONE
+        .stroke(Stroke::new(1.0, t.orange))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin { left: 7, right: 7, top: 2, bottom: 2 })
+        .show(ui, |ui| ui.add(egui::Label::new(egui::RichText::new(tl!("Draft")).font(semibold(12.0)).color(t.orange)).selectable(false)))
+        .response
+        .on_hover_text(tl!("This message hasn't been sent."));
+    app.hit.add("draftTag", 0, tag.rect);
+}
+
+fn draft_tag_width(ui: &Ui, t: &Tokens) -> f32 {
+    ui.painter().layout_no_wrap(tl!("Draft").to_string(), semibold(12.0), t.orange).size().x + 16.0
 }
 
 /// Said over a draft whose text written here was lost with its content file, and which has the text
@@ -278,10 +282,6 @@ pub fn show_message(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Pla
     let access = if doc.remote.is_empty() { Access::Blocked } else { remote::access(app, m) };
     // Asked for: what has not come yet is sent for, while the message is on screen.
     let progress = if access == Access::Allowed { remote::want(app, &ctx, m, &doc) } else { remote::Progress::default() };
-    // A draft in the reading pane is not received mail: say so, and offer to go on writing it (#651).
-    if place == Place::Pane && m.draft {
-        draft_bar(app, ui, m);
-    }
     // One waiting in the Outbox for its Send time: when it goes, and the way to change or cancel that (#950).
     if place == Place::Pane {
         crate::send_later::queued_bar(app, ui, m);
@@ -581,6 +581,9 @@ pub(crate) const ACTIONS: [(&str, &str, &str); 4] = [
     ("delete", "Delete", "mail.delete"),
 ];
 
+/// The room between Draft and the subject.
+const DRAFT_TAG_GAP: f32 = 10.0;
+
 /// Whether the date goes on a line of its own: the pane is too narrow to give the sender a
 /// useful row beside it.
 pub(crate) fn header_date_on_own_line(row: f32, date: f32) -> bool {
@@ -666,6 +669,7 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
         // What checking its Digital signature found (#30).
         signature::bar(app, ui, m, place, &t);
         let subject = if m.subject.trim().is_empty() { tl!("(no subject)") } else { m.subject.as_str() };
+        let draft = as_draft(m, place);
         let mut show_subject = |ui: &mut Ui| {
             // A number or a Latin word in an Arabic or Hebrew subject keeps its order (#2909).
             let (shown, written) = ui.ctx().fonts_mut(|f| crate::upright::text(f, subject, semibold(17.0)));
@@ -680,10 +684,31 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
             let spacing = 4.0;
             let buttons = ACTIONS.iter().map(|(_, label, _)| crate::widgets::icon_text_width(ui, tl!(label))).sum::<f32>()
                 + if m.id == 0 { 3.0 * spacing } else { crate::widgets::icon_text_width(ui, react::label()) + 4.0 * spacing };
-            let show_actions = |ui: &mut Ui| {
+            // A draft is gone on with (the command `mail.editDraft`, as a double click runs it) or
+            // deleted: there is nobody to answer yet.
+            let (buttons, tag) = if draft {
+                let edit = crate::widgets::primary_button_width(ui, tl!("Continue editing"));
+                (edit + spacing + crate::widgets::icon_text_width(ui, tl!("Delete")), draft_tag_width(ui, &t) + DRAFT_TAG_GAP)
+            } else {
+                (buttons, 0.0)
+            };
+            let show_actions = |app: &mut MailApp, ui: &mut Ui| {
                 ui.spacing_mut().item_spacing.x = spacing;
+                if draft {
+                    let edit = crate::widgets::primary_button(ui, tl!("Continue editing"), true);
+                    if edit.has_focus() {
+                        // (Round it: on the button's own colour it wouldn't be seen.)
+                        ui.painter().rect_stroke(edit.rect.expand(1.0), 7.0, Stroke::new(2.0, t.focus_ring), egui::StrokeKind::Outside);
+                    }
+                    if edit.clicked() {
+                        let _ = app.run("mail.editDraft", json!({"id": m.id}));
+                    }
+                }
                 for (icon, label, id) in ACTIONS {
-                    if id == "mail.delete" && m.id != 0 {
+                    if draft && id != "mail.delete" {
+                        continue;
+                    }
+                    if id == "mail.delete" && m.id != 0 && !draft {
                         // Reserve the whole button before its ID scope, so a wrapped row moves it together.
                         let size = vec2(crate::widgets::icon_text_width(ui, react::label()), 24.0);
                         ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -702,18 +727,30 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
             };
             let subject_fits = subject.len() <= 512 && {
                 let subject_width = ui.painter().layout_no_wrap(subject.to_owned(), semibold(17.0), t.text).size().x;
-                ui.available_width() >= buttons + ui.spacing().item_spacing.x + subject_width
+                ui.available_width() >= tag + buttons + ui.spacing().item_spacing.x + subject_width
             };
             if subject_fits {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        ui.allocate_ui_with_layout(vec2(buttons, 24.0), egui::Layout::left_to_right(egui::Align::Center), show_actions);
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), &mut show_subject);
+                        let height = if draft { 26.0 } else { 24.0 };
+                        ui.allocate_ui_with_layout(vec2(buttons, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            show_actions(app, ui)
+                        });
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                            if draft {
+                                draft_tag(app, ui, &t);
+                                ui.add_space(DRAFT_TAG_GAP - ui.spacing().item_spacing.x);
+                            }
+                            show_subject(ui);
+                        });
                     })
                 });
             } else {
+                if draft {
+                    draft_tag(app, ui, &t);
+                }
                 show_subject(ui);
-                ui.horizontal_wrapped(show_actions);
+                ui.horizontal_wrapped(|ui| show_actions(app, ui));
             }
         } else {
             show_subject(ui);
@@ -721,12 +758,15 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
         ui.add_space(4.0);
         // Who and when.
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-            if m.id == 0 {
-                // (Not in the mailbox: nothing is asked of the web for its sender.)
-                crate::widgets::avatar(ui, r.center(), 17.0, &m.from);
-            } else {
-                crate::sender_images::avatar(app, ui, r.center(), 17.0, m, &m.from);
+            // (Whom a draft is from is said in words, as its To and Cc: it is always the owner.)
+            if !draft {
+                let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                if m.id == 0 {
+                    // (Not in the mailbox: nothing is asked of the web for its sender.)
+                    crate::widgets::avatar(ui, r.center(), 17.0, &m.from);
+                } else {
+                    crate::sender_images::avatar(app, ui, r.center(), 17.0, m, &m.from, crate::contact_pictures::Role::Sender);
+                }
             }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
@@ -742,7 +782,16 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                 let sender = |app: &mut MailApp, fields: &mut select::Fields, ui: &mut Ui| {
                     const ADDRESS_GAP: f32 = 4.0;
                     const TAG_GAP: f32 = 6.0;
-                    let room = ui.available_width();
+                    let from = tl!("From:");
+                    let from_width =
+                        if draft { ui.painter().layout_no_wrap(from.to_string(), regular(11.5), t.text_dim).size().x + ADDRESS_GAP } else { 0.0 };
+                    let from_label = |ui: &mut Ui| {
+                        if draft {
+                            ui.add(egui::Label::new(egui::RichText::new(from).font(regular(11.5)).color(t.text_dim)).selectable(false));
+                            ui.add_space(ADDRESS_GAP);
+                        }
+                    };
+                    let room = (ui.available_width() - from_width).max(0.0);
                     let external = warnings::external(app, m);
                     let tag_room = if external { warnings::external_tag_width(ui, &t) + TAG_GAP } else { 0.0 };
                     // The name as names are shown (#454): the address beside it, or in its place
@@ -784,10 +833,14 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                     };
 
                     if address_on_own_line {
-                        name_label(fields, ui, room);
+                        ui.horizontal(|ui| {
+                            from_label(ui);
+                            name_label(fields, ui, room);
+                        });
                         ui.horizontal(|ui| address_and_tag(fields, ui));
                     } else {
                         ui.horizontal(|ui| {
+                            from_label(ui);
                             name_label(fields, ui, if has_address { name_width } else { room - tag_room });
                             if has_address {
                                 ui.add_space(ADDRESS_GAP);
@@ -887,7 +940,7 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                 line(app, ui, select::Field::Bcc, tl!("Bcc: {names}"), &m.bcc);
             });
         });
-        notes(app, ui, m, &t, pictures);
+        notes(app, ui, m, draft, &t, pictures);
         attachments(app, ui, m, place, &t);
     });
     select::header(app, ui, place, fields, around.response.rect);
@@ -897,7 +950,7 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
 
 /// Info lines under the header: the flag, importance, what was done with the message, its
 /// pictures on the web (`pictures` lays that line out), categories.
-fn notes(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, t: &Tokens, pictures: impl FnOnce(&mut MailApp, &mut Ui, &Tokens)) {
+fn notes(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, draft: bool, t: &Tokens, pictures: impl FnOnce(&mut MailApp, &mut Ui, &Tokens)) {
     let mut lines: Vec<(&str, String)> = Vec::new();
     match m.flag {
         FlagStatus::Flagged => {
@@ -947,17 +1000,19 @@ fn notes(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, t: &Tokens, pictures:
     // The rest of the conversation, to jump to.
     // (Worked out once per change to the mailbox, not at every frame.)
     let thread = app.session.conversation(m.id);
+    // (Of a draft, what came before it: it is no message of the conversation yet.)
+    let count = thread.len().saturating_sub(usize::from(draft));
     if thread.len() > 1 {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             ui.spacing_mut().button_padding = vec2(10.0, 4.0);
             ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, t.border);
             ui.label(
-                egui::RichText::new(tln!(thread.len(), "{n} message in this conversation:", "{n} messages in this conversation:"))
+                egui::RichText::new(tln!(count, "{n} message in this conversation:", "{n} messages in this conversation:"))
                     .font(regular(11.5))
                     .color(t.text_dim),
             );
-            for id in thread.iter().rev().take(12) {
+            for id in thread.iter().rev().filter(|id| !draft || **id != m.id).take(12) {
                 let Some(other) = app.session.mailbox.message(*id) else { continue };
                 let label = format!("{} · {}", other.from.shown_name(SHOWN_NAME), crate::dates::mail_label(&app.session, other.account, other.date));
                 let button = ui.add_enabled(
@@ -1128,7 +1183,13 @@ fn file_item(
     let filed = m.id != 0 && !opened;
     // Its files work where the message is filed, and in the window that holds a message file.
     let live = filed || held.is_some();
-    let resp = ui.interact(main_rect, ui.make_persistent_id(("attachment", m.id, index)), Sense::click());
+    // A filed one can be dragged out of the window too, to be let go as its file (#626).
+    // The browser build has no drag out.
+    #[cfg(not(target_arch = "wasm32"))]
+    let sense = if filed && crate::drag_out::HANDED_OVER { Sense::click_and_drag() } else { Sense::click() };
+    #[cfg(target_arch = "wasm32")]
+    let sense = Sense::click();
+    let resp = ui.interact(main_rect, ui.make_persistent_id(("attachment", m.id, index)), sense);
     let drop_sense = if live { Sense::click() } else { Sense::hover() };
     let drop = ui.interact(drop_rect, ui.make_persistent_id(("attachmentMenu", m.id, index)), drop_sense);
     app.hit.add("attachment", attachment_key(m.id, index), main_rect);
@@ -1183,6 +1244,10 @@ fn file_item(
         }
         resp.context_menu(|ui| held_menu(ui, app, window, index));
     } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        if resp.drag_started() {
+            egui::DragAndDrop::set_payload(ui.ctx(), crate::drag_out::AttachmentDrag::new(app, m.id, index));
+        }
         let hint = tl!("Click to select {name}; double-click to open it");
         let resp = resp.on_hover_text(crate::i18n::fmt(hint, &[("name", shown)]));
         if resp.double_clicked() {
