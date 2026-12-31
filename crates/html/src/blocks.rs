@@ -326,7 +326,8 @@ pub fn parse_text_with_tables(html: &str, own_link: Option<fn(&str) -> Option<St
 }
 
 /// [`parse_text_with_tables`], each `<img>` tag of `in_place` read as its text, in its place, as
-/// [`parse_text_in_place`] reads it (in both reads).
+/// [`parse_text_in_place`] reads it (in both reads). `own_link` is given only for a draft written
+/// here: it also keeps that draft's marked tables and its sizes up to [`crate::MAX_FONT_PX`].
 pub fn parse_text_with_tables_in_place(html: &str, own_link: Option<fn(&str) -> Option<String>>, in_place: &[InPlace]) -> Vec<Block> {
     let tables = if own_link.is_some() { ComposeTables::Marked } else { ComposeTables::All };
     let read = |tables| build_in_place(html, false, &Env::default(), false, own_link, tables, Record::Looks, in_place);
@@ -1246,7 +1247,8 @@ struct Builder {
     hidden: usize,
     /// The text of what is hidden, when it is wanted: only the owner's search and agents read it.
     unseen: Option<String>,
-    /// How a link's address is judged, when the HTML is the owner's own ([`parse_text_own`]).
+    /// How a link's address is judged, when the HTML is the owner's own ([`parse_text_own`]); such
+    /// HTML also keeps its large sizes ([`Self::max_font_px`]). Never set for received mail.
     own_link: Option<fn(&str) -> Option<String>>,
     compose_tables: ComposeTables,
     /// A space is due before the next hidden word.
