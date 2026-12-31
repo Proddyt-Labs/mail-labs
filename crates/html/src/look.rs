@@ -334,5 +334,5 @@ fn ends_holder(holder: &str, name: &str) -> bool {
 
 /// Whether an end tag that closes nothing opened inside ends the holder.
 fn closes_holder(holder: &str, name: &str) -> bool {
-    name == holder || matches!(name, "body" | "html") || (matches!(holder, "td" | "th") && matches!(name, "td" | "th" | "tr" | "table" | "tbody"))
+    name == holder || matches!(name, "body" | "html") || (matches!(holder, "td" | "th") && matches!(name, "tr" | "table" | "tbody"))
 }

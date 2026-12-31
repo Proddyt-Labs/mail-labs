@@ -1095,6 +1095,28 @@ fn stray_table_parts() {
         ["p|stray", "p|text", "data[(p|a)(p|b)][(p|c)(p|d)]"]
     );
     assert_eq!(dump("<table><tr><td>a</td></tr></table></td></tr>b"), ["p|a", "p|b"]);
+    // The end tag of the other kind of cell ends none, as in a browser.
+    for (stray, meant) in [
+        ("<table><tr><td>a</th>b</td><th>c</td>d</th></tr></table>", "<table><tr><td>ab</td><th>cd</th></tr></table>"),
+        ("<table><tr><td>a</th><td>b</th></tr></table>c", "<table><tr><td>a</td><td>b</td></tr></table>c"),
+        ("<td>a</th>b</td><td>c</td>", "<td>ab</td><td>c</td>"),
+        // Nor does it end a box in the line, a styled cell, or a cell outside the table it is in.
+        (
+            "<table><tr><td><a style=\"display:inline-block;background:#00f;padding:4px\">Go</a></th> now</td></tr></table>",
+            "<table><tr><td><a style=\"display:inline-block;background:#00f;padding:4px\">Go</a> now</td></tr></table>",
+        ),
+        (
+            "<table><tr><td><div><div style=\"display:table-cell\">x</th>y</div></div>z</td></tr></table>",
+            "<table><tr><td><div><div style=\"display:table-cell\">xy</div></div>z</td></tr></table>",
+        ),
+        ("<div><div style=\"display:table-cell\">x</td>y</div></div>", "<div><div style=\"display:table-cell\">xy</div></div>"),
+        (
+            "<style>th p{font-weight:bold}</style><table><tr><th><table><tr><td>a</th><p>b</p></td></tr></table></th></tr></table>",
+            "<style>th p{font-weight:bold}</style><table><tr><th><table><tr><td>a<p>b</p></td></tr></table></th></tr></table>",
+        ),
+    ] {
+        assert_eq!(crate::parse(stray), crate::parse(meant), "{stray}");
+    }
 }
 
 #[test]

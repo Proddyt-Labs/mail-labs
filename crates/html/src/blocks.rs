@@ -3347,12 +3347,13 @@ impl Builder {
         self.table_part(data);
     }
 
-    fn end_cell_tag(&mut self) {
+    /// End a cell. One begun as the other kind stays open, as in a browser (`<td>A</th>`).
+    fn end_cell_tag(&mut self, name: &str) {
         if self.overflow > 0 {
             self.overflow -= 1;
             return;
         }
-        let Some(cell) = self.find(|n| matches!(n.kind, Kind::Cell(_)), |n| matches!(n.kind, Kind::Table(_))) else { return };
+        let Some(cell) = self.find(|n| matches!(n.kind, Kind::Cell(_)) && n.name == name, |n| matches!(n.kind, Kind::Table(_))) else { return };
         // A cell that takes what is left of a capped row or table stays open.
         let stays = self.nodes.iter().take(cell).rev().find_map(|n| match &n.kind {
             Kind::Row(row) => Some(row.full),
@@ -3449,7 +3450,7 @@ impl Builder {
                         if row {
                             self.end_row_tag();
                         } else {
-                            self.end_cell_tag();
+                            self.end_cell_tag("");
                         }
                     }
                     Kind::CssTableOverflow => self.close_at(index, true),
@@ -3468,14 +3469,18 @@ impl Builder {
     }
 
     /// A native end tag belongs to the native table outside an anonymous CSS grid unless
-    /// the grid itself contains the matching native row or cell.
+    /// the grid itself contains the matching native row or cell. One that ends no cell there
+    /// ends no grid either.
     fn close_css_grids_before_native_end(&mut self, name: &str) {
+        let native_table = |n: &Node| matches!(&n.kind, Kind::Table(table) if !table.css_implied);
+        if matches!(name, "td" | "th") && self.find(|n| n.name == name, native_table).is_none() {
+            return;
+        }
         while let Some(index) = self.table_index()
             && self.table_at(index).is_some_and(|table| table.css_implied)
         {
             let matching = |node: &Node| match name {
-                "td" | "th" => matches!(node.name, "td" | "th"),
-                "tr" => node.name == "tr",
+                "td" | "th" | "tr" => node.name == name,
                 _ => false,
             };
             if self.nodes.iter().skip(index + 1).any(matching) {
@@ -4094,7 +4099,7 @@ impl Builder {
             "pre" => self.end_structure(|k| matches!(k, Kind::Pre), false),
             "table" => self.end_table_tag(),
             "tr" => self.end_row_tag(),
-            "td" | "th" => self.end_cell_tag(),
+            "td" | "th" => self.end_cell_tag(name),
             // The message's own style lasts to its end, whatever follows `</body>`.
             "thead" | "tbody" | "tfoot" => self.table_row_group(false, false),
             "caption" | "html" | "head" | "body" | "option" | "optgroup" => self.flush(),
