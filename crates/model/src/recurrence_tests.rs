@@ -65,6 +65,43 @@ fn many_excluded_days_are_cheap() {
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
 
+/// The last occurrence stays the last, by its number: however many there are, and however far apart.
+#[test]
+fn the_end_of_a_moved_series_is_found_by_counting() {
+    let ends = |rule: &Recurrence, from, until, to| Recurrence { until: Some(until), ..rule.clone() }.until_moved(from, rule, to);
+    let monthly = Recurrence::every(Freq::Monthly);
+    // More than one answer of `dates` holds.
+    assert_eq!(ends(&monthly, d(2026, 1, 1), d(2200, 1, 1), d(2026, 1, 2)), Some(d(2200, 1, 2)));
+    // Every other month that has a fifth Friday.
+    let fifth = Recurrence { interval: 2, by_day: vec![Weekday::Fri], nth: Some(5), ..monthly.clone() };
+    assert_eq!(ends(&fifth, d(2026, 1, 30), d(2026, 7, 29), d(2025, 10, 31)), Some(d(2026, 10, 30)));
+    // No end, as some programs write it.
+    assert_eq!(ends(&monthly, d(2026, 1, 2), d(9999, 12, 31), d(2026, 1, 1)), Some(d(9999, 12, 30)));
+    // Named weekdays are not evenly apart; one that goes by others now has no such end.
+    let named = |days: &[Weekday]| Recurrence { by_day: days.to_vec(), ..Recurrence::every(Freq::Weekly) };
+    let both = named(&[Weekday::Mon, Weekday::Wed]);
+    assert_eq!(ends(&both, d(2026, 11, 2), d(2026, 11, 30), d(2026, 11, 4)), Some(d(2026, 12, 2)));
+    assert_eq!(ends(&both, d(2026, 11, 4), d(2026, 12, 2), d(2026, 11, 2)), Some(d(2026, 11, 30)));
+    // (Ten of them, not as many days later.)
+    assert_eq!(ends(&both, d(2026, 11, 2), d(2026, 12, 2), d(2026, 11, 4)), Some(d(2026, 12, 7)));
+    let until = Recurrence { until: Some(d(2026, 11, 30)), ..both };
+    assert_eq!(until.until_moved(d(2026, 11, 2), &named(&[Weekday::Tue, Weekday::Fri]), d(2026, 11, 3)), None);
+    // Before its own start there is nothing to count.
+    assert_eq!(ends(&monthly, d(2026, 1, 2), d(2025, 12, 1), d(2026, 1, 3)), Some(d(2025, 12, 2)));
+}
+
+/// Every day of a series is what `dates` answers, as far as that goes.
+#[test]
+fn every_day_of_a_series_is_a_day_dates_answers() {
+    for rule in rules() {
+        let endless = Recurrence { count: None, ..rule };
+        let start = d(2026, 1, 31);
+        let known = endless.dates(start, start, d(2060, 1, 1), &[]);
+        assert_eq!(endless.days(start).take(known.len()).collect::<Vec<_>>(), known, "{endless:?}");
+        assert!(endless.days(d(9998, 5, 1)).all(|day| day >= d(9998, 5, 1)), "{endless:?}");
+    }
+}
+
 /// A mailbox written before a rule could say how it counts its days has them as it did, and a rule
 /// that has nothing to say of it is written as it was then.
 #[test]
@@ -98,6 +135,30 @@ fn a_series_that_counts_as_a_calendar_document_does_is_the_same_from_anywhere() 
                     let to = from.add_days(400);
                     let expected: Vec<Date> = all.iter().copied().filter(|day| *day >= from && *day <= to).collect();
                     assert_eq!(rule.dates(start, from, to, &[]), expected, "{rule:?} from {from:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Every day, but only on some days of the week, a number of times: also far from its start, further
+/// than the periods are walked.
+#[test]
+fn a_counted_daily_rule_on_some_days_goes_on_however_far_its_start_is() {
+    let start = d(1960, 1, 4);
+    let mondays = Recurrence { by_day: vec![Weekday::Mon], count: Some(3_495), ..Recurrence::every(Freq::Daily) };
+    assert_eq!(mondays.dates(start, d(2026, 12, 16), d(9999, 12, 31), &[]), [d(2026, 12, 21)]);
+    assert!(mondays.dates(start, d(2026, 12, 22), d(9999, 12, 31), &[]).is_empty());
+    for interval in [1, 2, 3, 7] {
+        for start in [d(2020, 1, 6), d(2020, 1, 8)] {
+            for start_counts in [false, true] {
+                let days = vec![Weekday::Mon, Weekday::Thu];
+                let rule = Recurrence { interval, by_day: days, count: Some(150), start_counts, ..Recurrence::every(Freq::Daily) };
+                let all = rule.dates(start, start, d(2040, 1, 1), &[]);
+                for late in (0..900).step_by(37) {
+                    let from = start.add_days(late);
+                    let expected: Vec<Date> = all.iter().copied().filter(|day| *day >= from).collect();
+                    assert_eq!(rule.dates(start, from, d(2040, 1, 1), &[]), expected, "{rule:?} from {from:?}");
                 }
             }
         }

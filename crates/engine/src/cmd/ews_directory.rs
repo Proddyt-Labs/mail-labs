@@ -12,7 +12,7 @@
 //! (`EwsDirectoryResult::check`), and every download is merged through
 //! [`super::remote::take_in_events`], which tidies each item first.
 
-use mailcraft_model::contact_sync::{ContactFolder, FolderOwner};
+use mailcraft_model::contact_sync::{ContactFolder, ContactResult, FolderOwner};
 use mailcraft_model::sync::{EwsDirectoryRequest, EwsDirectoryResult, EwsFolderState};
 use mailcraft_model::{Account, AccountKind, EwsServer, Id, Mailbox};
 use serde_json::{Value, json};
@@ -108,6 +108,64 @@ pub fn send_receive_stretch(s: &Session) -> (i64, i64) {
     if both.1.saturating_sub(both.0) <= MAX_SPAN { both } else { wide }
 }
 
+/// Which requests an account's address books were last taken in from ([`EwsDirectoryRequest::turn`]).
+#[derive(Default)]
+pub(crate) struct BooksRead {
+    /// Of each book, by whose it is and its id.
+    read: std::collections::HashMap<(FolderOwner, String), u64>,
+    /// Of each book, the newest request number already given out when something was last taken
+    /// in for it: a read asked for before that number knows nothing of what that taking in
+    /// brought, and may not sweep it away (CodeRabbit on #3093).
+    said: std::collections::HashMap<(FolderOwner, String), u64>,
+    /// Of the list of them, and that list.
+    pub(super) listed: (u64, Vec<mailcraft_model::sync::JmapContactPlace>),
+}
+
+impl BooksRead {
+    /// Whether a later request than `turn` said something of the book already: it was read, or the
+    /// list has it no more.
+    fn is_past(&self, book: &(FolderOwner, String), turn: u64) -> bool {
+        let gone = || self.listed.1.iter().any(|place| place.owner == book.0 && !place.books.contains(&book.1));
+        self.read.get(book).is_some_and(|read| *read > turn) || (self.listed.0 > turn && !book.1.is_empty() && gone())
+    }
+
+    /// Whether anything of the account's own came from a later request than `turn`.
+    fn any_past(&self, turn: u64) -> bool {
+        self.listed.0 > turn || self.read.iter().any(|((owner, _), read)| *owner == FolderOwner::Own && *read > turn)
+    }
+
+    /// A request read the book, or changed something in it, taken in once the requests up to
+    /// `applied_after` were given out: later reads of the book know what this one brought.
+    fn note(&mut self, book: (FolderOwner, String), turn: u64, applied_after: u64) {
+        let last = self.read.entry(book.clone()).or_default();
+        *last = turn.max(*last);
+        let said = self.said.entry(book).or_default();
+        *said = applied_after.max(*said);
+    }
+
+    /// The list a request brought, with the books a later one read, which it may not know yet;
+    /// `None` when a later one brought a list.
+    fn take_list(&mut self, turn: u64, listed: &[mailcraft_model::sync::JmapContactPlace]) -> Option<Vec<mailcraft_model::sync::JmapContactPlace>> {
+        if self.listed.0 > turn {
+            return None;
+        }
+        let mut listed = listed.to_vec();
+        for place in &mut listed {
+            for ((owner, id), read) in &self.read {
+                if *owner == place.owner && *read > turn && !place.books.contains(id) {
+                    place.books.push(id.clone());
+                }
+            }
+        }
+        // (A book a list leaves out is refused to an older read by the gone check on `listed`, so
+        // its read watermark stays: a later list that names it again without reading it must not
+        // let an even older read through. There are few books per account, and the whole map is
+        // dropped with the account, so the watermarks cost nothing.)
+        self.listed = (turn, listed.clone());
+        Some(listed)
+    }
+}
+
 /// Which of the directory a request reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -170,6 +228,49 @@ pub fn ews_directory_request(
     // The address books ride the same run: they are read whole, and what waits in the queue of
     // contact changes goes first (the days on screen read calendars alone).
     let contact_changes = super::contacts_remote::contact_upload(s, account).ok().filter(|upload| whole && !upload.ops.is_empty());
+    let contacts = whole && a.keeps_contacts();
+    // (What the mailbox holds in each of the account's own books, by the id a run reads the book
+    // under (empty: the main one): a listing of several pages asks about a held contact its
+    // listings step over before it lets the merge remove the copy (#1270 review).)
+    let contact_held = contacts.then(|| {
+        s.mailbox
+            .contact_folders
+            .iter()
+            // (Only the account's own books: another owner's main folder is named by the empty id
+            // too, and the run reads a book by that name (#3093 review).)
+            .filter(|f| f.account == account && f.owner.is_own())
+            .map(|f| mailcraft_model::sync::BookHeld {
+                book: f.remote.clone(),
+                cursor: f.confirm_cursor,
+                ids: {
+                    let mut ids: Vec<String> = s
+                        .mailbox
+                        .contacts
+                        .values()
+                        .filter(|c| c.origin.account == account && !c.origin.id.is_empty() && c.folder == f.id)
+                        .map(|c| c.origin.id.clone())
+                        .collect();
+                    // (A contact deleted here still carries its server id on the queued Delete:
+                    // the next read must keep asking about it. Left out, a listing that steps
+                    // over the contact could call its book complete around an id it never saw,
+                    // and the merge would drop the Delete that had not gone up yet — the server
+                    // had never been told (#1270 review round 36). A "not found" settles the
+                    // Delete; a body says it stands and holds the read not whole.)
+                    for note in s.mailbox.contact_changes.iter().filter(|n| {
+                        n.account == account
+                            && n.kind == mailcraft_model::contact_sync::ContactChangeKind::Delete
+                            && n.folder == f.id
+                            && !n.remote.is_empty()
+                    }) {
+                        if !ids.contains(&note.remote) {
+                            ids.push(note.remote.clone());
+                        }
+                    }
+                    ids
+                },
+            })
+            .collect()
+    });
     Ok(EwsDirectoryRequest {
         account,
         email: a.email.clone(),
@@ -185,7 +286,9 @@ pub fn ews_directory_request(
         to,
         changes,
         contact_changes,
+        contact_held,
         read_at: s.now(),
+        turn: s.ews_turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1),
         background,
         // Where its calendars and contacts folders were read up to: one the server says nothing
         // changed in since isn't read again (#2594). (Of this version of the mailbox, for this
@@ -452,7 +555,39 @@ pub fn apply_ews_directory(s: &mut Session, result: &EwsDirectoryResult) -> CmdR
     keep_calendar_states(s, result, refused == 0 && result.whole() && !own_waits && !still_looked_for);
     // The contacts merge through the same code a Microsoft account's do, folder by folder.
     let mut contacts = 0usize;
-    for download in &result.contacts {
+    let mut read_through = std::collections::HashMap::new();
+    // What was asked for before what a book was last taken in from is of what the server had
+    // earlier (two asked for apart, answered the other way round): it knows nothing of a contact
+    // the later one brought, so it neither removes one, nor settles its deletion, nor puts older
+    // fields over newer ones, nor says which books are gone. Book by book: one the later run
+    // never got to is taken in (CodeRabbit on #3093). (A number this session hasn't given is none.)
+    let now = s.ews_turn.load(std::sync::atomic::Ordering::Relaxed);
+    let turn = if result.turn <= now { result.turn } else { 0 };
+    // What is taken in now stands in the mailbox behind every request given out so far: a read
+    // asked for earlier may not sweep it away (CodeRabbit on #3093).
+    let applied_after = now.saturating_add(1);
+    let mut taken = s.ews_books_read.remove(&account).unwrap_or_default();
+    // (What this very result takes in for the books it did as part of the run: its read came
+    // after the changes it sent, so the whole-list word of its own reads is held to what stood
+    // before this answer began to be taken in, not to what its own notes add.)
+    let said_before = taken.said.clone();
+    let past = |download: &mailcraft_model::remote::ContactsDownload| turn != 0 && taken.is_past(&book_of(download), turn);
+    let books: Vec<&mailcraft_model::remote::ContactsDownload> = result.contacts.iter().filter(|download| !past(download)).collect();
+    refused = refused.saturating_add(result.contacts.len().saturating_sub(books.len()));
+    // (A contact this run made may be here twice, brought by the later read as well: only a
+    // whole read puts that right, so the folders aren't found unchanged until one has.)
+    if contacts_sent && turn != 0 && taken.any_past(turn) {
+        for folder in s.mailbox.contact_folders.iter_mut().filter(|f| f.account == account && f.owner == FolderOwner::Own) {
+            folder.read_at = 0;
+        }
+    }
+    // (What this run changed in a book on the server an earlier read of it doesn't know: it would
+    // take the contact made there away again, or bring back the one deleted.)
+    let sent = result.contacts_uploaded.iter().filter(|_| contacts_sent && turn != 0).flat_map(|uploaded| &uploaded.outcomes);
+    for outcome in sent.filter(|outcome| matches!(outcome.result, ContactResult::Done | ContactResult::Gone)) {
+        taken.note((outcome.op.owner.clone(), mailcraft_model::remote::clean_key(&outcome.op.folder)), turn, applied_after);
+    }
+    for download in books.iter().copied() {
         // So with a folder found unchanged that isn't at the position the run asked from any
         // more: gone since, or put back by an undo or a redo as it was at an older one. Taken in,
         // it would make the folder again, empty, or move an older one on to the server's
@@ -470,9 +605,55 @@ pub fn apply_ews_directory(s: &mut Session, result: &EwsDirectoryResult) -> CmdR
             refused = refused.saturating_add(1);
             continue;
         }
+        // (A read asked for before another read's answer of the same book was taken in knows
+        // nothing of the card that answer brought: taken whole, it would sweep that card away and
+        // drop a deletion the owner queued for it. Without its whole-list word it merges what it
+        // did see and leaves the rest to the next read (CodeRabbit on #3093). The changes this
+        // very answer brought were part of its own run, and its read came after them, so it is
+        // held to what stood before this answer began to be taken in.)
+        let stale = turn != 0 && download.complete && said_before.get(&book_of(download)).copied().unwrap_or_default() > turn;
+        let withheld = if stale {
+            let mut held = download.clone();
+            held.complete = false;
+            // (Its position is older than the read this answer came in after: installed as the
+            // book's, it would let the next run find the book unchanged from a state that
+            // predates the card it never saw. Said away, the merge invalidates the book's
+            // reusable-read mark instead, and the next run reads it whole (CodeRabbit on #3093).)
+            held.delta.clear();
+            Some(held)
+        } else {
+            None
+        };
+        let download: &mailcraft_model::remote::ContactsDownload = withheld.as_ref().unwrap_or(download);
+        // (This book's confirmation cursor steps with this read alone — by what the read actually
+        // put to the server one at a time: the by-id window's head stands where this book's
+        // confirmations stopped working, so the days on screen and the other accounts' runs can't
+        // pin it, and a read that got little asks the next time where this one stopped (#1270
+        // review rounds 37–40). It steps only from where the read began: the same result taken
+        // in again, or a read that began before another moved the head on, steps it no further
+        // — a step taken twice would start the next window past ids nobody asked about.)
+        if let Some(f) = download.folder.as_ref()
+            && let Some(folder) =
+                s.mailbox.contact_folders.iter_mut().find(|cf| cf.account == download.account && cf.owner == f.owner && cf.remote == f.id.trim())
+            && folder.confirm_cursor == download.confirm_from
+        {
+            folder.confirm_cursor = download.confirm_from.saturating_add(u64::from(download.confirm_walked));
+        }
         contacts = contacts.saturating_add(download.contacts.len());
-        match super::remote::take_in_contacts(s, download) {
-            Ok(merged) => said.extend(merged.messages),
+        let applied = super::remote::take_in_contacts(s, download);
+        // (A book listed and left unread, as the run held all it may, says nothing of what is in it.)
+        let said_something = download.complete || download.through || found_unchanged(download);
+        if applied.is_ok() && turn != 0 && (said_something || !download.contacts.is_empty() || !download.gone.is_empty()) {
+            taken.note(book_of(download), turn, applied_after);
+        }
+        match applied {
+            Ok(merged) => {
+                said.extend(merged.messages);
+                if download.through {
+                    let folder = super::contacts_remote::folder_of(&s.mailbox, download.account, download.folder.as_ref());
+                    read_through.extend(folder.map(|folder| (folder, download.read_at)));
+                }
+            }
             Err(e) => {
                 refused = refused.saturating_add(1);
                 said.push(e.to_string());
@@ -480,19 +661,33 @@ pub fn apply_ews_directory(s: &mut Session, result: &EwsDirectoryResult) -> CmdR
         }
     }
     counts["contacts"] = json!(contacts);
+    // (A new contact whose answer was lost and that no whole read of its book has ruled in or out
+    // for a day goes up again, as a JMAP account's does: a book whose listing leaves out more
+    // held contacts than a refresh confirms never reads whole (CodeRabbit on #3093). Only once
+    // this run read its own book through: in one that was stopped, left out or never reached, the
+    // contact may be there and nobody saw it, whatever the other books said (benandez on #3093).
+    // Nor does a read from before it was sent say anything (CodeRabbit on #3093).)
+    let released = super::contacts_remote::release_unconfirmed(s, account, Some(&read_through));
     // The address books gone from the server: their folders go with them, and a change that
     // waited to go up stays here unfiled rather than being lost (as a Microsoft account's).
     let mut books_gone = false;
-    if !result.contact_listed.is_empty() {
-        let (dropped, kept) = super::contacts_remote::drop_gone_folders(&mut s.mailbox, account, &result.contact_listed);
+    let listed = if turn == 0 || result.contact_listed.is_empty() {
+        Some(result.contact_listed.clone())
+    } else {
+        taken.take_list(turn, &result.contact_listed)
+    };
+    if let Some(listed) = listed.filter(|listed| !listed.is_empty()) {
+        let (dropped, kept) = super::contacts_remote::drop_gone_folders(&mut s.mailbox, account, &listed);
         books_gone = dropped;
         said.extend(kept);
     }
+    s.ews_books_read.insert(account, taken);
+    s.ews_books_read.retain(|account, _| s.mailbox.account_row(*account).is_some());
     // (What was found unchanged leaves the mailbox as it is, and nothing to save. The list of
     // calendars and a folder's new name or rights have said so themselves when they changed
     // anything, #3027 review.)
-    let read = result.events.iter().any(|download| !download.unchanged) || result.contacts.iter().any(|download| !found_unchanged(download));
-    if uploaded || contacts_sent || books_gone || read {
+    let read = result.events.iter().any(|download| !download.unchanged) || books.iter().any(|download| !found_unchanged(download));
+    if uploaded || contacts_sent || books_gone || released || read {
         s.mailbox_changed();
     }
     said.truncate(20);
@@ -505,13 +700,20 @@ pub fn apply_ews_directory(s: &mut Session, result: &EwsDirectoryResult) -> CmdR
         "contactsUpdated": counts["contactsUpdated"],
         "refused": refused,
         "calendarsRefused": calendars_refused,
-        // The calendars came whole: their list taken in and none of them refused (#2416).
-        "calendarsTaken": list_taken && calendars_refused == 0,
+        // The calendars came whole: their list taken in, none of them refused (#2416), and every
+        // stretch of events read whole — a row the reader couldn't pair leaves a hole and no
+        // error, and those days must be read again (CodeRabbit on #3093).
+        "calendarsTaken": list_taken && calendars_refused == 0 && result.events.iter().all(|download| download.complete),
         "errors": said,
         "busyFor": result.busy_for,
         "authRefused": result.auth_refused,
         "untrusted": result.untrusted,
     }))
+}
+
+/// Which book a list of contacts is of: whose, and its id (empty: the main one's).
+fn book_of(download: &mailcraft_model::remote::ContactsDownload) -> (FolderOwner, String) {
+    download.folder.as_ref().map(|f| (f.owner.clone(), mailcraft_model::remote::clean_key(&f.id))).unwrap_or_default()
 }
 
 #[cfg(test)]

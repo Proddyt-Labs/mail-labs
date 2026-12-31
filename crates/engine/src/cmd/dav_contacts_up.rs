@@ -32,7 +32,8 @@
 //!
 //! And a card there is taken in by the rule of any read ([`ContactChange::stands`]), field by
 //! field. A contact deleted here that is another there by then comes back, and that is said. One
-//! gone there that was changed here, or whose deletion was undone, is made again, from its last
+//! gone there that was changed here stays gone, and the owner's version is kept as a contact of this
+//! computer's; one whose deletion was undone is made again, from its last
 //! card where that is still known, and it is said where it isn't; but not one whose card the
 //! server had taken, which is kept on this computer.
 //!
@@ -132,7 +133,9 @@ const STILL_SENT: &str = "what was changed of this contact is still being sent t
 const NOT_WHOLE: &str = "this can't be written into the contact's card on its server without losing something of it";
 const OTHER_VERSION: &str = "the address book doesn't take cards of the version this contact's is in, and changing that could lose something of it";
 const MORE: &str = "its card has a photo, or something else that can't be moved to another kind of server and would be lost";
-const OFF: &str = "changes to contacts on a contacts server are not sent in this version";
+const DESKTOP_ONLY: &str = "contacts on a contacts server can only be changed in the desktop app, and not when it is started with those servers off";
+const READ_ONLY: &str = "contacts on a contacts server can only be read: MailCraft was started so that nothing is sent to contacts servers";
+const OFF: &str = "changes to contacts are not sent to this account's server: File › Info › Calendars and Contacts turns that on";
 /// Why a change waits.
 const NO_ANSWER: &str = "the server's answer didn't come: what it has is looked at first";
 const NOT_SENT: &str = "the server couldn't be told yet";
@@ -241,8 +244,12 @@ pub(crate) fn check(s: &Session, before: &Mailbox) -> Result<(), CmdError> {
         if had.get(&note.contact) == Some(&note) && same || !s.mailbox.account(note.account).is_some_and(mailcraft_model::Account::contacts_in_dav) {
             continue;
         }
-        if !s.dav_writes_on() {
-            return Err(fail(OFF));
+        if !s.sends_contact_changes(note.account) {
+            return Err(match (s.dav_enabled, s.dav_may_send()) {
+                (false, _) => fail(DESKTOP_ONLY),
+                (_, false) => fail(READ_ONLY),
+                _ => fail(OFF),
+            });
         }
         // Moved to a server of another kind, which gets what is shown here alone.
         let goes = |c: &&std::sync::Arc<Contact>| {
@@ -282,11 +289,12 @@ pub(crate) fn check(s: &Session, before: &Mailbox) -> Result<(), CmdError> {
 /// in the mailbox that is saved before anything is sent: one sent by a program that then stopped
 /// with nothing more saved is made once.
 pub(crate) fn choose_places(s: &mut Session) {
-    if !s.dav_writes_on() {
+    if !s.dav_may_send() || s.mailbox.contact_changes.is_empty() {
         return;
     }
     let mailbox = &s.mailbox;
-    let dav = |n: &ContactChange| mailbox.account(n.account).is_some_and(mailcraft_model::Account::contacts_in_dav);
+    let dav =
+        |n: &ContactChange| s.sends_contact_changes(n.account) && mailbox.account(n.account).is_some_and(mailcraft_model::Account::contacts_in_dav);
     let new = |n: &ContactChange| n.kind == ContactChangeKind::Create && n.place.is_empty() && dav(n);
     let places: Vec<(usize, String)> = mailbox
         .contact_changes
@@ -304,10 +312,11 @@ pub(crate) fn choose_places(s: &mut Session) {
 
 /// The account of each change that is due to go to a contacts server.
 pub fn waiting(s: &Session) -> impl Iterator<Item = Id> + '_ {
-    let (on, now) = (s.dav_writes_on(), s.now());
+    let now = s.now();
     let held = super::contacts_move::held_deletions(&s.mailbox);
     let due = move |n: &&ContactChange| {
-        on && n.next_try <= now
+        n.next_try <= now
+            && s.sends_contact_changes(n.account)
             && !(n.kind == ContactChangeKind::Delete && held.contains(&n.contact))
             && home(&s.mailbox, n.folder).is_some_and(|f| f.writable)
             && s.mailbox.account(n.account).is_some_and(mailcraft_model::Account::contacts_in_dav)
@@ -320,7 +329,7 @@ pub fn waiting(s: &Session) -> impl Iterator<Item = Id> + '_ {
 /// of it again before its card was looked at. One that can't be sent after all is given up and
 /// said ([`Took::messages`] of the answer it would have had).
 pub(super) fn writes(s: &mut Session, account: Id) -> Vec<DavWrite> {
-    if !s.dav_writes_on() {
+    if !s.sends_contact_changes(account) {
         return Vec::new();
     }
     let now = s.now();
@@ -429,11 +438,23 @@ fn refuse(mailbox: &mut Mailbox, note: &ContactChange, why: &str, applied: &mut 
     if let Some(n) = at.and_then(|at| mailbox.contact_changes.get_mut(at)) {
         n.unsure = None;
     }
+    let here = mailbox.contact(note.contact).filter(|_| note.kind == ContactChangeKind::Change).cloned();
     let sent = note.unsure.as_deref().and_then(|u| u.sent.as_deref()).or_else(|| mailbox.contact(note.contact));
     let values = sent.map(RemoteContact::of).unwrap_or_default();
     let fields: BTreeSet<ContactField> = note.fields.clone();
     let op = ContactOp { kind: note.kind, contact: note.contact, remote: note.remote.clone(), fields, values, ..Default::default() };
     give_up(mailbox, at, &ContactOutcome { op, result: ContactResult::Refused, error: why.to_string(), ..Default::default() }, applied);
+    // What the owner had written goes with that: it stays, as a contact of its own.
+    if let Some(here) = here.filter(|here| mailbox.contact(note.contact).is_none_or(|c| !ContactField::changed(c, here).is_empty())) {
+        super::contacts_remote::keep_copy(mailbox, &here);
+        let name = called(Some(&here));
+        let line = said!("Your version of {name} is kept as a contact on this computer.", name).to_string();
+        // (With what was just said of it.)
+        match applied.messages.last_mut() {
+            Some(said) => *said = format!("{said} {line}"),
+            None => applied.messages.push(line),
+        }
+    }
 }
 
 /// Why a server didn't take a change, from its status.
@@ -484,6 +505,10 @@ fn take_one(s: &mut Session, account: Id, one: &DavWritten, cards: &mut Option<C
     let there = one.card.as_ref().filter(|c| !c.gone);
     if one.card.as_ref().is_some_and(|c| c.gone) {
         keep_old(s, account, &one.href);
+    }
+    // (Nothing was there to delete: gone already, or a server out of order. A whole read says which.)
+    if one.kind == DavWriteKind::Delete && matches!(one.status, 404 | 410) {
+        super::dav_sync::read_whole(&mut s.mailbox, account, &one.href);
     }
 
     // What isn't known after it.
@@ -581,6 +606,14 @@ fn take_one(s: &mut Session, account: Id, one: &DavWritten, cards: &mut Option<C
             } else {
                 note
             };
+            if taken && one.result == DavWriteResult::Written {
+                // (Read back at once from what was just put there: a value written another way is
+                // the server's own way of writing it, not somebody else's change.)
+                let n = s.mailbox.contact_changes.iter_mut().find(|n| n.contact == note.contact);
+                if let Some(unsure) = n.and_then(|n| n.unsure.as_deref_mut()) {
+                    unsure.card = Some(Box::new(theirs.clone()));
+                }
+            }
             let deleting = note.kind == ContactChangeKind::Delete;
             let ours = deleting && nobody_else(s, &note, one, &was, &theirs, raw);
             if let Some(cards) = cards.as_mut() {
@@ -701,7 +734,7 @@ fn merge(
         hold(s, note.contact, NOT_SENT);
         return Ok(());
     };
-    let download = ContactsDownload { contacts, gone, ..download_of(account, &state, s.dav_writes_on()) };
+    let download = ContactsDownload { contacts, gone, ..download_of(account, &state, s.sends_contact_changes(account)) };
     let merged = merge_contacts(&mut s.mailbox, &download)?;
     took.added += merged.added;
     took.updated += merged.updated;

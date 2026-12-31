@@ -252,19 +252,52 @@ fn wanted(property: u32) -> bool {
     .contains(&id)
 }
 
-/// The address list of a compressed full file: its people, by name. A list longer than
+/// The address list of a compressed full file: its people, by name, and what the entry of the
+/// account `owner` (its address) says its mailbox takes mail at. A list longer than
 /// [`MAX_ADDRESS_LIST`], or one whose values pass [`MAX_VALUES`] or [`MAX_KEPT_BYTES`], is
 /// cut where it reaches the cap: the people of the file before that are kept, and `more` says
 /// there are others.
-pub fn address_list(file: &[u8]) -> Result<EwsAddressList, mailcraft_oab::Error> {
-    address_list_within(file, MAX_ADDRESS_LIST, MAX_VALUES, MAX_KEPT_BYTES)
+pub fn address_list(file: &[u8], owner: &str) -> Result<EwsAddressList, mailcraft_oab::Error> {
+    address_list_within(file, owner, MAX_ADDRESS_LIST, MAX_VALUES, MAX_KEPT_BYTES)
+}
+
+/// The SMTP addresses among an entry's proxy addresses (`SMTP:` the main one, `smtp:` the others;
+/// the prefix in either case), as written.
+fn smtp_proxies(record: &Record) -> impl Iterator<Item = &str> {
+    record.texts(tag::PROXY_ADDRESSES).iter().filter_map(|a| a.get(..5).filter(|p| p.eq_ignore_ascii_case("smtp:")).and(a.get(5..)))
+}
+
+/// What the entry of the account whose address is `owner` says its mailbox takes mail at besides
+/// that address: the SMTP address and SMTP proxy addresses of the first mailbox entry (a
+/// person's, or one whose kind isn't said) that has `owner` among them, cleaned
+/// ([`mailcraft_model::organisation::clean_server_addresses`]). `None` when no entry has it: a
+/// list, a public folder or a contact outside the organisation is never the account's.
+pub fn own_addresses(records: &[Record], owner: &str) -> Option<Vec<String>> {
+    let owner = owner.trim();
+    if owner.is_empty() {
+        return None;
+    }
+    let own = records.iter().filter(|r| matches!(r.integer(tag::DISPLAY_TYPE), None | Some(0))).find(|r| {
+        smtp_proxies(r).any(|a| a.trim().eq_ignore_ascii_case(owner))
+            || r.text(tag::SMTP_ADDRESS).is_some_and(|a| a.trim().eq_ignore_ascii_case(owner))
+    })?;
+    // (Its own SMTP address too: found by an alias, its main address is another the mailbox takes
+    // mail at, whether or not its proxy addresses list it.)
+    Some(mailcraft_model::organisation::clean_server_addresses(owner, own.text(tag::SMTP_ADDRESS).into_iter().chain(smtp_proxies(own))))
 }
 
 /// [`address_list`] with its caps given.
-pub(crate) fn address_list_within(file: &[u8], first: usize, values: usize, kept_bytes: usize) -> Result<EwsAddressList, mailcraft_oab::Error> {
+pub(crate) fn address_list_within(
+    file: &[u8],
+    owner: &str,
+    first: usize,
+    values: usize,
+    kept_bytes: usize,
+) -> Result<EwsAddressList, mailcraft_oab::Error> {
     let limits = Limits { max_output: MAX_UNPACKED, max_values: values, max_kept_bytes: kept_bytes, keep_first: Some(first), ..Limits::default() };
     let details = mailcraft_oab::read_details_keeping(&mailcraft_oab::decompress(file, &limits)?, &limits, wanted)?;
     let mut people: Vec<DirectoryPerson> = details.records.iter().filter_map(person).collect();
+    let own_addresses = own_addresses(&details.records, owner);
     // (No more than `first` entries are read, so the people are never more than that.)
     let more = details.cut;
     // The certificates held, in all: past it, the people after have none.
@@ -281,7 +314,7 @@ pub(crate) fn address_list_within(file: &[u8], first: usize, values: usize, kept
     }
     people.sort_by_cached_key(|p| (p.name.to_lowercase(), p.email.to_lowercase()));
     let name = details.name().map(|n| mailcraft_model::sync::one_line(n, 256)).unwrap_or_default();
-    Ok(EwsAddressList { name, sequence: details.sequence().unwrap_or(0), people: people.into_iter().map(Arc::new).collect(), more })
+    Ok(EwsAddressList { name, sequence: details.sequence().unwrap_or(0), people: people.into_iter().map(Arc::new).collect(), more, own_addresses })
 }
 
 /// What stopped a download of the address list.
@@ -363,7 +396,7 @@ pub async fn fetch<E: HttpExchange>(
     go_on()?;
     let file = exchange.exchange(&get(&format!("{url}{}", full.name), authorization, MAX_FILE)?).await.map_err(Error::from).map_err(file_failure)?;
     go_on()?;
-    let list = address_list(judged(&file, MAX_FILE).map_err(file_failure)?).map_err(OabError::File)?;
+    let list = address_list(judged(&file, MAX_FILE).map_err(file_failure)?, email).map_err(OabError::File)?;
     Ok(Some(list))
 }
 

@@ -23,7 +23,10 @@
 //!   draft a Bcc recipient's copy of an Encrypted message was made as, in `drafts.rs` and nowhere
 //!   else (#30 part 7, guarded by a test of the command line's that scans the code). A delete the server refuses (403, 400) is followed by a read of the
 //!   message (`GET /me/messages/{id}`), for the engine to put it back here as the server has it;
-//!   one whose read isn't answered waits for the next run, delete and all.
+//!   one whose read isn't answered waits for the next run, delete and all. One that is among the
+//!   recoverable items was deleted before (its answer was lost), and is done (#3700). They go
+//!   [`DELETES_AT_ONCE`] at a time, each lot settled before the next is sent, so that a server that
+//!   has had enough part-way always leaves fewer of them for the next run.
 //!
 //! Every address is the mailbox's own ([`Graph::batch_path`]): `/me/…` for the owner's, and
 //! `/users/{address}/…` for a shared mailbox (#70), with that mailbox's own ids; nothing meant
@@ -38,6 +41,7 @@
 //! subject, address, id or name of a message goes into a log line or an error.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime};
 
 use mailcraft_model::sync::{FlagUp, MessageChange, MessageChangeDone, MessageOutcome, SharedRefusal, merge_categories};
 use mailcraft_model::{FlagStatus, Importance};
@@ -57,6 +61,19 @@ pub(crate) const MARKER: &str = "String {6d1c4e3a-8f2b-4c5d-9e0a-1b2c3d4e5f60} N
 /// Most categories taken from the server's answer, and longest name.
 const MAX_CATEGORIES: usize = 25;
 const MAX_CATEGORY: usize = 255;
+/// Most deletes one run asks the server for; the rest go in the next ones. Microsoft allows 10,000
+/// requests in 10 minutes for a mailbox, a refused delete takes two, and the rest of Send/Receive
+/// needs some too (#3700).
+const MAX_DELETES: usize = 3_000;
+/// Deletes sent before the refused ones among them are read and settled.
+const DELETES_AT_ONCE: usize = 100;
+/// How many times the longest wait of a run ([`super::super::pace::Retry::longest_wait`]) its
+/// deletes may take before no more of them are sent.
+const LONGEST_WAITS: u32 = 5;
+/// Graph's code for a delete of what is among the recoverable items already (and of other things).
+const CANNOT_DELETE: &str = "ErrorCannotDeleteObject";
+/// The well-known name of the folder a message deleted for good is kept in for the retention period.
+const RECOVERABLE: &str = "recoverableitemsdeletions";
 /// Longest marker sent (the engine's are far shorter).
 const MAX_MARKER: usize = 100;
 
@@ -96,7 +113,7 @@ pub(super) fn messages(
     if changes.is_empty() {
         return Ok(0);
     }
-    let mut up = Up { graph, changes: &changes, out, denied: None, held: 0 };
+    let mut up = Up { graph, changes: &changes, out, denied: None, held: 0, recoverable: None };
     up.updates()?;
     up.denied()?;
     up.moves(made)?;
@@ -119,6 +136,9 @@ struct Up<'g, 'c, 'o> {
     denied: Option<SharedRefusal>,
     /// Changes of a shared mailbox refused with a 403 of another code: they wait here too.
     held: usize,
+    /// The id of the folder of recoverable items, once it was asked for (`Some(None)`: the
+    /// server doesn't say).
+    recoverable: Option<Option<String>>,
 }
 
 /// An id as the server writes one, as a piece of an address.
@@ -294,8 +314,9 @@ impl Up<'_, '_, '_> {
     /// Requests that are the same however often they are made (reads, properties, deletes): in
     /// batches, each one that was told to come back later asked again after the wait it named
     /// (S21), as often as the retry policy allows. What each was answered, by the change it is
-    /// for; one that never got an answer isn't there.
-    fn repeatable(&self, kind: Kind, mut subs: Vec<Sub>) -> Result<Vec<(Sub, u16, Value)>, NetError> {
+    /// for; one that never got an answer isn't there. What stopped the batches, when something
+    /// did: what was answered before is answered all the same (#3700).
+    fn repeatable(&self, kind: Kind, mut subs: Vec<Sub>) -> (Vec<(Sub, u16, Value)>, Option<NetError>) {
         let mut answered = Vec::new();
         let (tries, retry) = match &self.graph.pace {
             Some(pace) => (pace.retry.tries.max(1), Some(pace.retry)),
@@ -305,7 +326,11 @@ impl Up<'_, '_, '_> {
             let mut again: Vec<Sub> = Vec::new();
             let mut wait: Option<u32> = None;
             for chunk in subs.chunks(BATCH_SIZE) {
-                for (sub, said) in chunk.iter().zip(self.batch(kind, chunk)?) {
+                let said = match self.batch(kind, chunk) {
+                    Ok(said) => said,
+                    Err(e) => return (answered, Some(e)),
+                };
+                for (sub, said) in chunk.iter().zip(said) {
                     match said {
                         Said::Status(status, _, retry_after) if busy(status) => {
                             wait = wait.max(retry_after);
@@ -315,26 +340,38 @@ impl Up<'_, '_, '_> {
                         Said::Lost => again.push(sub.clone()),
                     }
                 }
+                // Longer than a run waits: the rest aren't sent to be refused as well.
+                if self.too_long(wait) {
+                    break;
+                }
             }
             let (Some(retry), Some(pace)) = (retry, self.graph.pace.as_ref()) else { break };
-            if again.is_empty() || tried >= tries {
-                if !again.is_empty() {
-                    log::info!("graph changes: {} changes were not taken yet; they wait for the next run", again.len());
-                }
+            if again.is_empty() {
+                break;
+            }
+            // (Whatever the try: after the last one too the mailbox is left alone that long.)
+            if let (true, Some(asked)) = (self.too_long(wait), wait) {
+                log::info!("graph changes: the server asked for a wait of {asked} s; {} changes wait for the next run", again.len());
+                pace.gate.pause(Duration::from_secs(u64::from(asked)));
+                break;
+            }
+            if tried >= tries {
+                log::info!("graph changes: {} changes were not taken yet; they wait for the next run", again.len());
                 break;
             }
             let wait = retry.wait_before(tried.saturating_add(1), wait);
-            if wait > retry.longest_wait {
-                log::info!("graph changes: the server asked for a wait of {} s; {} changes wait for the next run", wait.as_secs(), again.len());
-                pace.gate.pause(wait);
-                break;
-            }
             log::debug!("graph changes: {} changes told to come back later; asked again in {} s", again.len(), wait.as_secs());
             // Everybody asking this mailbox waits, and these are asked again after.
             pace.gate.pause(wait);
             subs = again;
         }
-        Ok(answered)
+        (answered, None)
+    }
+
+    /// Whether the server asked for a wait longer than a run waits out.
+    fn too_long(&self, wait: Option<u32>) -> bool {
+        let longest = self.graph.pace.as_ref().map(|pace| pace.retry.longest_wait);
+        wait.zip(longest).is_some_and(|(wait, longest)| Duration::from_secs(u64::from(wait)) > longest)
     }
 
     /// Requests that would happen twice (moves, copies), in batches, once each. What each was
@@ -348,10 +385,17 @@ impl Up<'_, '_, '_> {
                 Ok(said) => said,
                 Err(e) => return (answered, Some(e)),
             };
+            let mut wait: Option<u32> = None;
             for (sub, said) in chunk.iter().zip(said) {
-                if !matches!(said, Said::Status(status, _, _) if busy(status)) {
-                    answered.push((sub.clone(), said));
+                match said {
+                    Said::Status(status, _, retry_after) if busy(status) => wait = wait.max(retry_after),
+                    said => answered.push((sub.clone(), said)),
                 }
+            }
+            // Longer than a run waits: the rest wait for the next one, and so does the mailbox.
+            if let (true, Some(wait), Some(pace)) = (self.too_long(wait), wait, self.graph.pace.as_ref()) {
+                pace.gate.pause(Duration::from_secs(u64::from(wait)));
+                break;
             }
         }
         (answered, None)
@@ -377,7 +421,8 @@ impl Up<'_, '_, '_> {
         }
         let mut server: HashMap<usize, Vec<String>> = HashMap::new();
         let mut settled: Vec<usize> = Vec::new();
-        for (sub, status, body) in self.repeatable(Kind::Read, reads)? {
+        let (answers, stopped) = self.repeatable(Kind::Read, reads);
+        for (sub, status, body) in answers {
             match status {
                 200 => {
                     server.insert(sub.at, categories_of(&body).unwrap_or_default());
@@ -388,6 +433,9 @@ impl Up<'_, '_, '_> {
                     settled.push(sub.at);
                 }
             }
+        }
+        if let Some(e) = stopped {
+            return Err(e);
         }
         let mut patches = Vec::new();
         let mut sent: HashMap<usize, (Option<Vec<String>>, Option<FlagUp>)> = HashMap::new();
@@ -426,13 +474,17 @@ impl Up<'_, '_, '_> {
             sent.insert(at, (merged, flag.clone()));
             patches.push(Sub { at, method: "PATCH", url: self.graph.batch_path(&format!("/messages/{id}")), body: Some(Value::Object(body)) });
         }
-        for (sub, status, body) in self.repeatable(Kind::Same, patches)? {
+        let (answers, stopped) = self.repeatable(Kind::Same, patches);
+        for (sub, status, body) in answers {
             if (200..300).contains(&status) {
                 let (categories, flag) = sent.remove(&sub.at).unwrap_or_default();
                 self.settle(sub.at, MessageOutcome::Done { categories, flag, folder: String::new(), id: String::new() });
             } else {
                 self.refused(sub.at, status, &body, "a change of a message");
             }
+        }
+        if let Some(e) = stopped {
+            return Err(e);
         }
         Ok(())
     }
@@ -496,7 +548,8 @@ impl Up<'_, '_, '_> {
                 })
                 .collect();
             let mut again = Vec::new();
-            for (look, status, body) in self.repeatable(Kind::Read, looks)? {
+            let (answers, stopped) = self.repeatable(Kind::Read, looks);
+            for (look, status, body) in answers {
                 let to = to_of.get(&look.at).cloned().unwrap_or_default();
                 match status {
                     200 if text(&body, "parentFolderId") == to => self.settle(look.at, placed(to, String::new())),
@@ -505,6 +558,9 @@ impl Up<'_, '_, '_> {
                         self.refused(look.at, status, &body, "looking for a moved message");
                     }
                 }
+            }
+            if let Some(e) = stopped {
+                return Err(e);
             }
             subs = again;
         }
@@ -529,12 +585,16 @@ impl Up<'_, '_, '_> {
             plan.insert(at, (id, to, marker.clone()));
         }
         let mut marked = Vec::new();
-        for (sub, status, body) in self.repeatable(Kind::Same, marks)? {
+        let (answers, stopped) = self.repeatable(Kind::Same, marks);
+        for (sub, status, body) in answers {
             if (200..300).contains(&status) {
                 marked.push(sub.at);
             } else {
                 self.refused(sub.at, status, &body, "marking a message to be copied");
             }
+        }
+        if let Some(e) = stopped {
+            return Err(e);
         }
         for round in 0..2 {
             // A copy the marker is on already (an answer lost, now or in an earlier run).
@@ -553,7 +613,8 @@ impl Up<'_, '_, '_> {
                 })
                 .collect();
             let mut to_copy = Vec::new();
-            for (look, status, body) in self.repeatable(Kind::Read, looks)? {
+            let (answers, stopped) = self.repeatable(Kind::Read, looks);
+            for (look, status, body) in answers {
                 let first = body.get("value").and_then(Value::as_array).and_then(|all| all.first()).and_then(|m| id_of(text(m, "id")));
                 match (status, first) {
                     (200, Some(made)) => {
@@ -574,6 +635,9 @@ impl Up<'_, '_, '_> {
                         self.refused(look.at, status, &body, "looking for a copied message");
                     }
                 }
+            }
+            if let Some(e) = stopped {
+                return Err(e);
             }
             let mut lost = Vec::new();
             let (answers, stopped) = self.once(&to_copy);
@@ -614,50 +678,120 @@ impl Up<'_, '_, '_> {
                 None => self.settle(at, MessageOutcome::Refused { status: 400 }),
             }
         }
-        // A delete for good refused is put back here as the server has it: read first. One whose
-        // look isn't answered waits for the next run with it (a delete is the same however often).
+        if subs.len() > DELETES_AT_ONCE {
+            // Begun anywhere among them: ones that wait here for good (a shared mailbox's, held),
+            // or that use up the time below, don't keep those after them from ever being asked for.
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.subsec_micros());
+            let start = usize::try_from(now).unwrap_or(0) % subs.len();
+            subs.rotate_left(start);
+        }
+        if subs.len() > MAX_DELETES {
+            log::info!("graph changes: {} of {} deletes of messages go in this run", MAX_DELETES, subs.len());
+            subs.truncate(MAX_DELETES);
+        }
+        // Each lot may wait for the server a few times: together no longer than this.
+        let patience = self.graph.pace.as_ref().map(|pace| pace.retry.longest_wait.saturating_mul(LONGEST_WAITS));
+        let begun = Instant::now();
+        for lot in subs.chunks(DELETES_AT_ONCE) {
+            self.deletes_of(lot)?;
+            self.denied()?;
+            if patience.is_some_and(|patience| begun.elapsed() > patience) {
+                log::info!("graph changes: the deletes of messages took long; what is left of them waits for the next run");
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// One lot of [`Up::deletes`], settled whole. A delete for good refused is put back here as the
+    /// server has it: read first. One whose look isn't answered waits for the next run with it
+    /// (a delete is the same however often).
+    fn deletes_of(&mut self, subs: &[Sub]) -> Result<(), NetError> {
         let mut looks = Vec::new();
-        for (sub, status, body) in self.repeatable(Kind::Same, subs)? {
-            let refused_for_good = matches!(refusal(status), Some(MessageOutcome::Refused { .. }));
+        let mut refused: HashMap<usize, (u16, Value)> = HashMap::new();
+        let (answers, mut stopped) = self.repeatable(Kind::Same, subs.to_vec());
+        for (sub, status, body) in answers {
+            let for_good = matches!(self.changes.get(sub.at), Some(MessageChange::Delete { .. }));
+            let maybe_done = status == 403 && body.pointer("/error/code").and_then(Value::as_str) == Some(CANNOT_DELETE);
             if (200..300).contains(&status) {
                 self.settle(sub.at, done());
-            } else if self.held_back(status, &body, "a delete of a message") {
+            } else if !maybe_done && self.held_back(status, &body, "a delete of a message") {
                 // Waits here, delete and all.
-            } else if refused_for_good && matches!(self.changes.get(sub.at), Some(MessageChange::Delete { .. })) {
-                let code = logged_code(body.to_string().as_bytes(), &[self.graph.token]);
-                log::info!("graph changes: a delete of a message was refused (status {status}{code}); it is read to be put back");
+            } else if maybe_done || (for_good && matches!(refusal(status), Some(MessageOutcome::Refused { .. }))) {
                 let query = http::form(&[("$select", super::down::FIELDS), ("$expand", super::down::SIZE)]);
-                looks.push((Sub { method: "GET", url: format!("{}?{query}", sub.url), body: None, ..sub }, status));
+                refused.insert(sub.at, (status, body));
+                looks.push(Sub { method: "GET", url: format!("{}?{query}", sub.url), body: None, ..sub });
             } else {
                 self.refused(sub.at, status, &body, "a delete of a message");
             }
         }
-        let refused: HashMap<usize, u16> = looks.iter().map(|(sub, status)| (sub.at, *status)).collect();
-        for (look, status, body) in self.repeatable(Kind::Read, looks.into_iter().map(|(sub, _)| sub).collect())? {
-            let was = refused.get(&look.at).copied().unwrap_or(403);
-            match status {
-                200 => {
-                    let there = super::down::message_of(&body).map(Box::new);
-                    if let Some(change) = self.changes.get(look.at) {
-                        self.out.push(MessageChangeDone { change: (*change).clone(), outcome: MessageOutcome::Refused { status: was }, there });
-                    }
-                }
-                // Gone after all.
-                404 | 410 => self.settle(look.at, MessageOutcome::Gone),
-                // Not to be read either: put back from what is kept here (in a shared mailbox, a
-                // 403 leaves it waiting).
-                400 | 403 => {
-                    if !self.held_back(status, &body, "reading a message whose delete was refused") {
-                        self.settle(look.at, MessageOutcome::Refused { status: was });
-                    }
-                }
-                _ => log::info!("graph changes: a message whose delete was refused couldn't be read (status {status}); it waits for the next run"),
+        if let Some((status, body)) = refused.values().next() {
+            let code = logged_code(body.to_string().as_bytes(), &[self.graph.token]);
+            log::info!("graph changes: {} deletes of messages were refused (one with status {status}{code}); they are read", looks.len());
+        }
+        if stopped.is_none() && !looks.is_empty() {
+            stopped = self.looked_at(looks, &refused)?;
+        }
+        stopped.map_or(Ok(()), Err)
+    }
+
+    /// Settle the refused deletes by where the server has their messages now (`looks`). What
+    /// stopped it, when something did: the ones not answered wait.
+    fn looked_at(&mut self, looks: Vec<Sub>, refused: &HashMap<usize, (u16, Value)>) -> Result<Option<NetError>, NetError> {
+        // Not said just now: whether they were deleted before can't be told, and they wait.
+        let Some(recoverable) = self.recoverable()? else { return Ok(None) };
+        let (answers, stopped) = self.repeatable(Kind::Read, looks);
+        for (look, status, body) in answers {
+            let Some((was, why)) = refused.get(&look.at) else { continue };
+            // Deleted for good before, or gone after all.
+            let deleted = status == 200 && recoverable.is_some() && id_of(text(&body, "parentFolderId")) == recoverable;
+            if deleted || matches!(status, 404 | 410) {
+                self.settle(look.at, MessageOutcome::Gone);
+                continue;
+            }
+            if !matches!(status, 200 | 400 | 403) {
+                log::info!("graph changes: a message whose delete was refused couldn't be read (status {status}); it waits for the next run");
+                continue;
+            }
+            // Refused, and still there: in a shared mailbox a 403 leaves it waiting.
+            if self.held_back(*was, why, "a delete of a message") {
+                continue;
+            }
+            if status != 200 && self.held_back(status, &body, "reading a message whose delete was refused") {
+                continue;
+            }
+            // Put back as the server has it; not to be read either, from what is kept here.
+            let there = (status == 200).then(|| super::down::message_of(&body)).flatten().map(Box::new);
+            if let Some(change) = self.changes.get(look.at) {
+                self.out.push(MessageChangeDone { change: (*change).clone(), outcome: MessageOutcome::Refused { status: *was }, there });
             }
         }
-        Ok(())
+        Ok(stopped)
+    }
+
+    /// The id of the folder of recoverable items, asked for until the server says it, or says
+    /// that it has none to show (`Some(None)`). `None` when it said neither this time.
+    fn recoverable(&mut self) -> Result<Option<Option<String>>, NetError> {
+        if self.recoverable.is_none() {
+            let url = self.graph.batch_path(&format!("/mailFolders/{RECOVERABLE}?{}", http::form(&[("$select", "id")])));
+            let (answers, stopped) = self.repeatable(Kind::Read, vec![Sub { at: 0, method: "GET", url, body: None }]);
+            if let Some(e) = stopped {
+                return Err(e);
+            }
+            match answers.first() {
+                Some((_, 200, body)) => self.recoverable = Some(id_of(text(body, "id"))),
+                Some((_, 400 | 403 | 404, _)) => self.recoverable = Some(None),
+                _ => log::info!("graph changes: the server didn't say which folder holds the recoverable items; refused deletes wait"),
+            }
+        }
+        Ok(self.recoverable.clone())
     }
 }
 
 #[cfg(test)]
 #[path = "category_up_tests.rs"]
 mod category_up_tests;
+
+#[cfg(test)]
+#[path = "up_deletes_tests.rs"]
+mod up_deletes_tests;

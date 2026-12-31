@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 
 use crate::MailApp;
 use crate::dialogs::{Dialog, buttons};
+use crate::graph_fetch::SignedInWith;
 use crate::theme::regular;
 
 /// The dialog's width.
@@ -49,8 +50,9 @@ pub(crate) struct Resolving {
     account: Id,
     rx: Receiver<EwsResolveResult>,
     cancel: Arc<AtomicBool>,
-    /// The password it went with: only that one is forgotten when the server turns it down.
-    used: String,
+    /// Who it signed in as, with which password: only that one is forgotten when the server turns
+    /// it down.
+    used: SignedInWith,
     /// The names not asked yet.
     rest: Vec<String>,
     gathered: Gathered,
@@ -134,7 +136,7 @@ impl MailApp {
         let rest = names.into_iter().filter(|name| !key(name).is_empty() && !sent.contains(&key(name))).collect();
         let account = request.account;
         let cancel = Arc::new(AtomicBool::new(false));
-        let used = secret.clone();
+        let used = self.ews_signs_in_with(account, &secret);
         let rx = resolve(EwsResolveJob { request, secret: secret.into(), cancel: cancel.clone() });
         gathered.asked.extend(sent);
         self.resolving = Some(Resolving { compose, opening, account, rx, cancel, used, rest, gathered });

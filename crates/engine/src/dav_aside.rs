@@ -48,6 +48,7 @@ struct Remembered {
     generation: HashMap<Id, u64>,
     sent: HashMap<Id, Event>,
     again: HashSet<Id>,
+    own_asked: HashMap<Id, i64>,
     asked_from: HashMap<Id, HashMap<String, (String, String)>>,
 }
 
@@ -68,6 +69,7 @@ impl Session {
             generation: self.dav_generation.clone(),
             sent: self.dav_sent.clone(),
             again: self.dav_again.clone(),
+            own_asked: self.dav_own_asked.clone(),
             asked_from: self.dav_asked_from.clone(),
         }));
     }
@@ -125,6 +127,7 @@ impl Session {
         self.dav_generation = was.generation;
         self.dav_sent = was.sent;
         self.dav_again = was.again;
+        self.dav_own_asked = was.own_asked;
         self.dav_asked_from = was.asked_from;
     }
 }

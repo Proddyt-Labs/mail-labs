@@ -115,7 +115,7 @@ impl Backend for Headless {
                 let p = params.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
                 self.run(&id, &p)
             }
-            "engine.commands" => Ok(self.session.registry.describe()),
+            "engine.commands" => Ok(self.session.registry.describe(self.session.key_set())),
             "mailbox.inspect" => self.session.run("file.info", &json!({})).map_err(|e| e.to_string()),
             "ui.parity" => Ok(mailcraft_engine::catalog::parity(&self.session.registry)),
             // Headless, the mailbox is open from the start.

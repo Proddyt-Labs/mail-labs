@@ -9,12 +9,16 @@
 use std::io::{ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
-use super::{LINE_PATIENCE, MAX_INTERRUPTS, MAX_STREAM_CHUNK, Reader, Url, closed, head_of, io_problem, nonsense, problem, read_head, write_all};
+use super::{
+    LINE_PATIENCE, MAX_INTERRUPTS, MAX_STREAM_CHUNK, Reader, Url, closed, connect_until, head_of, io_problem, nonsense, problem, read_head, too_slow,
+    write_all,
+};
 use crate::NetError;
 use crate::transport::Stream;
 
-/// A connection read with [`Stream::read_watched`]: every read ends once `go_on` says no, also in the
-/// middle of a TLS record that comes a byte at a time.
+/// A connection read with [`Stream::read_watched`], and written the same way: every read and write ends
+/// once `go_on` says no, also in the middle of a TLS record that comes a byte at a time, and nothing is
+/// written after it.
 struct Watched<'a, 'b> {
     stream: &'a mut Stream<'static>,
     go_on: &'b mut dyn FnMut() -> bool,
@@ -26,7 +30,32 @@ impl Read for Watched<'_, '_> {
     }
 }
 
-/// How long one read waits before the caller's stop and the clock are looked at again.
+impl Watched<'_, '_> {
+    /// `step`, again for as long as it gives up waiting for the server and `go_on` says yes.
+    fn watched<T>(&mut self, mut step: impl FnMut(&mut Stream<'static>) -> std::io::Result<T>) -> std::io::Result<T> {
+        loop {
+            if !(self.go_on)() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match step(self.stream) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                other => return other,
+            }
+        }
+    }
+}
+
+impl Write for Watched<'_, '_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.watched(|stream| stream.write(buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.watched(Stream::flush)
+    }
+}
+
+/// How long one read or write waits before the caller's stop and the clock are looked at again.
 pub(crate) const LOOK: Duration = Duration::from_millis(250);
 
 /// What a listen that was told to stop ends with.
@@ -77,27 +106,73 @@ pub(crate) struct Flow {
     framing: Framing,
     /// The connection has ended.
     ended: bool,
+    /// How long a line of the framing may take once its first byte is here.
+    pub(crate) line_patience: Duration,
 }
 
-/// Send a `GET` of `url` with `headers` on `stream` (whose reads give up after [`LOOK`] or so) and read
-/// the head of its answer, which has `within` from the request to come whole; while it waits, `stop`
-/// is looked at a few times a second. The body is not read: it is given back to be read as it comes.
+/// A connection to `url`'s server (TLS shaken hands over included), all of it by `until`; while it
+/// is made, `stop` is looked at a few times a second, and once it says so the call ends
+/// ([`is_stopped`]) and the connection that was being made is given up.
+/// The name lookup, the TCP connect and the handshake run on a thread of their own, which holds
+/// nothing of the caller's and may outlive the call: a name lookup, or a connect to one address,
+/// that is under way isn't cut short. Nothing is begun after it.
+pub(crate) fn connect(
+    url: &Url,
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    until: Instant,
+    stop: &dyn Fn() -> bool,
+) -> Result<Stream<'static>, NetError> {
+    let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (own, flag) = (url.clone(), abort.clone());
+    std::thread::Builder::new()
+        .name("https connect".into())
+        .spawn(move || {
+            let _ = tx.send(connect_until(&own, until, tls, &flag));
+        })
+        .map_err(|_| problem("couldn't start a connection"))?;
+    // (The thread ends by `until` by itself, unless a name lookup holds it up; a moment more for its answer to come.)
+    let last = until.checked_add(LOOK * 2).unwrap_or(until);
+    loop {
+        match rx.recv_timeout(LOOK) {
+            Ok(done) if stop() => {
+                drop(done);
+                return Err(stopped());
+            }
+            Ok(done) => return done,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stop() => {
+                abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(stopped());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() >= last => {
+                abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(too_slow());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(problem("couldn't make a connection")),
+        }
+    }
+}
+
+/// Send a `GET` of `url` with `headers` on `stream` (whose reads and writes give up after [`LOOK`] or so) and read
+/// the head of its answer, which has `within` from `started` (when the call began) to come whole; while it waits, `stop`
+/// is looked at a few times a second. Once that time is over, or `stop` says so, nothing more is sent. The body is not read: it is given back to be read as it comes.
 pub(crate) fn open(
     mut stream: Stream<'static>,
     url: &Url,
     headers: &[(&str, &str)],
+    started: Instant,
     within: Duration,
     stop: &dyn Fn() -> bool,
 ) -> Result<(Head, Flow), NetError> {
-    let started = Instant::now();
-    // (A `GET` has no body; the connection is not kept for another request.)
-    write_all(&mut stream, head_of("GET", url, headers, None, false).as_bytes())?;
-    stream.flush().map_err(|e| io_problem(&e))?;
     let mut go_on = || !stop() && started.elapsed() < within;
     let (head, rest) = {
         let mut watched = Watched { stream: &mut stream, go_on: &mut go_on };
+        // (A `GET` has no body; the connection is not kept for another request.)
+        let sent =
+            write_all(&mut watched, head_of("GET", url, headers, None, false).as_bytes()).and_then(|()| watched.flush().map_err(|e| io_problem(&e)));
         let mut reader = Reader { stream: &mut watched, buf: Vec::new(), start: 0, ended: false, started, patience: within };
-        let head = (|| {
+        let head = sent.and_then(|()| {
             let mut head = read_head(&mut reader)?;
             for _ in 0..4 {
                 if !(100..200).contains(&head.status) {
@@ -105,8 +180,8 @@ pub(crate) fn open(
                 }
                 head = read_head(&mut reader)?;
             }
-            Ok::<_, NetError>(head)
-        })();
+            Ok(head)
+        });
         let head = match head {
             Err(_) if stop() => return Err(problem(STOPPED)),
             other => other?,
@@ -138,10 +213,18 @@ pub(crate) fn open(
         date: head.date,
     };
     log::debug!("{} answered {} (a stream)", url.host, reply.status);
-    Ok((reply, Flow { stream, buf: rest.0, start: 0, framing, ended: rest.1 }))
+    Ok((reply, Flow { stream, buf: rest.0, start: 0, framing, ended: rest.1, line_patience: LINE_PATIENCE }))
 }
 
 impl Flow {
+    /// The octets of the body still to come, when the answer gave its length.
+    pub(crate) fn length(&self) -> Option<u64> {
+        match self.framing {
+            Framing::Length(left) => Some(left),
+            _ => None,
+        }
+    }
+
     fn pending(&self) -> &[u8] {
         self.buf.get(self.start..).unwrap_or(&[])
     }
@@ -185,6 +268,10 @@ impl Flow {
                 }
                 Framing::SizeLine | Framing::ChunkEnd => {
                     if let Some(end) = self.pending().iter().position(|b| *b == b'\n') {
+                        // A line that came whole but late is no better than one that never did.
+                        if begun.is_some_and(|at| at.elapsed() >= self.line_patience) {
+                            return Err(problem(SILENT));
+                        }
                         let line = self.pending().get(..end).unwrap_or(&[]);
                         let line = line.strip_suffix(b"\r").unwrap_or(line).to_vec();
                         self.start = self.start.saturating_add(end).saturating_add(1);
@@ -195,14 +282,15 @@ impl Flow {
                     if self.pending().len() > 257 {
                         return Err(nonsense("the server's answer has a line that is too long"));
                     }
-                    if !self.pending().is_empty() && begun.get_or_insert_with(Instant::now).elapsed() >= LINE_PATIENCE {
+                    if !self.pending().is_empty() && begun.get_or_insert_with(Instant::now).elapsed() >= self.line_patience {
                         return Err(problem(SILENT));
                     }
                 }
                 _ => {}
             }
-            // More is needed.
-            if !self.fill(started, within, stop)? {
+            // More is needed: no longer than a line that has begun may still take.
+            let room = begun.map_or(within, |at| within.min(self.line_patience.saturating_sub(started.saturating_duration_since(at))));
+            if !self.fill(started, room, stop)? {
                 return match self.framing {
                     // A body that runs to the end of the connection has ended.
                     Framing::ToClose => {

@@ -13,9 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.customActions
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -158,17 +155,28 @@ internal fun styleOf(span: SpanView, paper: Paper, linked: Boolean): SpanStyle =
     fontFamily = familyOf(span.face, span.code),
 )
 
-/** The spans as styled text. A link that is not followable ([links] has no word of it) is plain text. */
-internal fun styled(spans: List<SpanView>, paper: Paper, links: Map<String, LinkInfo>): StyledText {
+/**
+ * The spans as styled text, [base] the size of what asks for none. A link that is not followable ([links]
+ * has no word of it) is plain text.
+ */
+internal fun styled(
+    spans: List<SpanView>,
+    paper: Paper,
+    links: Map<String, LinkInfo>,
+    base: Int = BASE_SIZE,
+): StyledText {
     val found = ArrayList<LinkRange>()
     val text = AnnotatedString.Builder()
-    for (span in spans) {
+    for ((span, parts) in spans.zip(raisedParts(spans, base))) {
         if (span.text.isEmpty()) continue
         val link = span.link?.let { links[it] }
         val start = text.length
-        text.pushStyle(styleOf(span, paper, link != null))
-        text.append(span.text)
-        text.pop()
+        val style = styleOf(span, paper, link != null)
+        for (part in parts) {
+            text.pushStyle(style.copy(baselineShift = part.shift))
+            text.append(part.text)
+            text.pop()
+        }
         if (link != null) found += LinkRange(start, text.length, link)
     }
     return StyledText(text.toAnnotatedString(), found)
@@ -176,7 +184,15 @@ internal fun styled(spans: List<SpanView>, paper: Paper, links: Map<String, Link
 
 /** What a screen reader says for each link of a text: where it really goes. */
 internal fun linkActionLabels(texts: Texts, links: List<LinkRange>): List<String> =
-    links.map { it.link }.distinctBy { it.shown }.map { "${texts.t("Open link")}: ${it.shown}" }
+    linkActions(links).let { offered ->
+        offered.actions.map { (choice, link) ->
+            when (choice) {
+                LinkChoice.Open -> "${texts.t("Open link")}: ${link.shown}"
+                LinkChoice.CopyLink -> "${choice.label(texts)}: ${link.shown}"
+                else -> "${choice.label(texts)}: ${link.asWritten().shown}"
+            }
+        } + listOfNotNull(texts.t("Links").takeIf { offered.more })
+    }
 
 /**
  * Text that has links in it. A tap on a link follows it (the owner's phone opens it in the
@@ -192,10 +208,9 @@ internal fun LinkedText(
 ) {
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val links = styledText.links
+    var listed by remember { mutableStateOf(false) }
     var base = modifier
     if (links.isNotEmpty()) {
-        val labels = linkActionLabels(env.texts, links)
-        val distinct = links.map { it.link }.distinctBy { it.shown }
         base = base
             .pointerInput(styledText) {
                 detectTapGestures(
@@ -203,14 +218,13 @@ internal fun LinkedText(
                     onLongPress = { at -> linkAt(layout, styledText, at)?.let(env.onLinkDetails) },
                 )
             }
-            .semantics {
-                customActions = distinct.mapIndexed { n, link ->
-                    CustomAccessibilityAction(labels[n]) {
-                        env.onLink(link)
-                        true
-                    }
-                }
-            }
+            .linkSemantics(env, links) { listed = true }
     }
     BasicText(text = styledText.text, style = style, onTextLayout = { layout = it }, modifier = base)
+    if (listed) {
+        LinkList(env.texts, linkList(links), { link ->
+            listed = false
+            env.onLinkDetails(link)
+        }) { listed = false }
+    }
 }

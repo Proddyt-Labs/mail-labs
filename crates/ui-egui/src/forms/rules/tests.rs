@@ -257,6 +257,23 @@ fn run_rules_now_in_the_rules_window_runs_the_owners_rules_over_the_archive_in_v
     assert_eq!(RulesForm::run_rules_now_over(mb, owner, theirs.unwrap()), inbox);
 }
 
+/// CodeRabbit on #786: All accounts' rules, run from the Rules window with a shared mailbox's
+/// folder in view, run over the default account's Inbox; with that account having no Inbox (a
+/// server's listing took it away), over none, never another account's folder in its place.
+#[test]
+fn all_accounts_rules_run_over_the_default_inbox_or_none() {
+    let mut s = Session::empty();
+    let mine = s.run("account.add", &json!({"email": "ada@corp.example", "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
+    let shared = s.mailbox.add_shared_mailbox(mine, "team@corp.example").unwrap();
+    let theirs = s.mailbox.folder_of_kind(shared, FolderKind::Inbox).unwrap();
+    let inbox = s.mailbox.folder_of_kind(mine, FolderKind::Inbox).unwrap();
+    assert!(!s.mailbox.rules_reach(shared));
+    assert_eq!(RulesForm::run_rules_now_over(&s.mailbox, 0, theirs), Some(inbox));
+    s.mailbox.folders.retain(|f| f.id != inbox);
+    assert!(s.mailbox.inbox().is_some(), "the mailbox's own fallback gives some folder");
+    assert_eq!(RulesForm::run_rules_now_over(&s.mailbox, 0, theirs), None);
+}
+
 /// #2276: Manage Rules with a folder of an online archive in view opens on the rules of the
 /// archive's owner, which are the archive's, and not on the first account added.
 #[test]

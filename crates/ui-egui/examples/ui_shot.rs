@@ -8,6 +8,9 @@
 //! The script is JSON lines: control-channel requests (`{"method": …, "params": …}`, see
 //! `docs/control-protocol.md`), `{"shot": "/abs/out.png"}` to save the window as PNG,
 //! `{"wheel": {"x": x, "y": y, "dx": dx, "dy": dy}}` to send a trackpad movement at a point,
+//! `{"pointer": {"label": "Move", "nth": 0, "dx": 0, "dy": 30, "down": true}}` to move the pointer
+//! to the centre of the `nth` thing with that label (or to `x`, `y`), plus `dx`, `dy`, and press
+//! (`"down": true`) or let go (`false`) the button there: `{"down": true}` then moves of it make a drag,
 //! `{"open": "/abs/file.ics"}` (or a `mailto:` link) as a later start would hand it over (#505),
 //! `{"trust": "/abs/ca.der"}` to trust a certification authority as the system's are (#30),
 //! `{"steps": n}` to run extra frames (a request with `"agent": {"allow": [...]}` comes as the MCP
@@ -49,6 +52,9 @@
 //! (#209): it asks once about `dav.example.net`, and on a yes finds two calendars and an address
 //! book there (nothing is sent). `{"click": "label"}` clicks the last thing with that label (the
 //! one in front), and `{"typePassword": "text"}` types into the password field in front.
+//! `{"host": {"dav": "waits"}}` gives the first account a stand-in calendar server with a calendar and
+//! two events, which leaves what is changed waiting; `"refuses"`, one that takes no change, and
+//! `"question"`, after one of these, puts the question an account set up before gets (nothing is sent anywhere).
 //! `{"host": {"ownKeys": true}}` lists two made-up keys of the owner's in File › Options › Security (#30).
 //! `{"host": {"printers": true}}` has two made-up printers for File › Print (#32), the first the
 //! default, as a host lists them; a job sent to one is taken and goes nowhere.
@@ -57,7 +63,8 @@
 //! `{"host": {"tasksWork": true}}` has every Microsoft account's To Do work, so that the window
 //! asks whether the tasks that exist only here are to be sent to it (#248).
 //! `{"host": {"syncQuestion": "question"}}` puts the question of keeping a Microsoft account in step with
-//! Outlook (#1129) over the window (`"settings"`: its Account Settings). `{"host": {"autoReplies": "on"}}` gives every Microsoft account automatic replies that go out
+//! Outlook (#1129) over the window (`"settings"`: its Account Settings). `{"host": {"categoriesQuestion": "question"}}`
+//! puts the one of keeping an IMAP account's categories on its server (#3355), or its Account Settings. `{"host": {"autoReplies": "on"}}` gives every Microsoft account automatic replies that go out
 //! now, as a server has them; `"readOnly"`, the same read with a sign-in that may not change them.
 //! `{"host": {"categories": "allowed"}}` gives every Microsoft account the list of categories its
 //! server has (four made-up ones, the first time) and lets it be changed there (#661);
@@ -677,7 +684,9 @@ fn stand_in(host: &Arc<Mutex<Host>>) -> Services {
             let dir = tree.lock().map(|host| host.tree_dir.clone()).unwrap_or_default();
             if !dir.is_empty() {
                 // Answered at once from a folder on this computer (`treeDir`).
-                return answered(mailcraft_engine::import_tree::load_path(&dir, None, job.count_only, &job.progress).map_err(|e| e.to_string()));
+                return answered(
+                    mailcraft_engine::import_tree::load_path(&dir, None, job.count_only, &job.room, &job.progress).map_err(|e| e.to_string()),
+                );
             }
             let (tx, rx) = channel();
             if let Ok(mut host) = tree.lock() {
@@ -934,6 +943,13 @@ fn main() {
             }
             // Find searches a stand-in for calendar and contacts servers (#209): one question,
             // then what a yes finds.
+            if let Some(how) = said.get("dav").and_then(|v| v.as_str()) {
+                if how == "question" {
+                    harness.state_mut().stand_in_dav_answer(None);
+                } else {
+                    dav_server(harness.state_mut(), how == "refuses");
+                }
+            }
             if said.get("davFind").is_some() {
                 harness.state_mut().services.dav_find = Some(Box::new(|job: mailcraft_ui_egui::dav_find::DavFindJob| {
                     use mailcraft_ui_egui::dav_find::DavFindEvent;
@@ -970,6 +986,10 @@ fn main() {
             // The one question of keeping a Microsoft account in step with Outlook, put now.
             if let Some(what) = said.get("syncQuestion").and_then(|v| v.as_str()) {
                 harness.state_mut().stand_in_sync_question(what == "settings");
+            }
+            // Whether an IMAP account's categories go to its server, asked now.
+            if let Some(what) = said.get("categoriesQuestion").and_then(|v| v.as_str()) {
+                harness.state_mut().stand_in_categories_question(what == "settings");
             }
             // Every Microsoft account's automatic replies as a server has them: on (`"on"`), or
             // on and only readable with the sign-in it has (`"readOnly"`).
@@ -1061,7 +1081,29 @@ fn main() {
             harness.event(egui::Event::Text(text.to_owned()));
             step_n(&mut harness, 2);
         }
-        if let Some(wheel) = l.get("wheel") {
+        if let Some(pointer) = l.get("pointer") {
+            use egui_kittest::kittest::Queryable;
+            let n = |key: &str| pointer.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let base = match pointer.get("label").and_then(|v| v.as_str()) {
+                Some(label) => {
+                    let nth = pointer.get("nth").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    harness.query_all_by_label(label).nth(nth).expect("something with that label").rect().center()
+                }
+                None => egui::pos2(n("x"), n("y")),
+            };
+            let at = base + egui::vec2(n("dx"), n("dy"));
+            harness.event(egui::Event::PointerMoved(at));
+            if let Some(pressed) = pointer.get("down").and_then(|v| v.as_bool()) {
+                harness.step();
+                harness.event(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            step_n(&mut harness, 2);
+        } else if let Some(wheel) = l.get("wheel") {
             let n = |key: &str| wheel.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
             harness.event(egui::Event::PointerMoved(egui::pos2(n("x"), n("y"))));
             step_n(&mut harness, 1);
@@ -1123,4 +1165,76 @@ fn step_n(harness: &mut egui_kittest::Harness<'_, MailApp>, n: usize) {
     for _ in 0..n {
         step(harness);
     }
+}
+
+/// A stand-in calendar server for the first account ("dav"): one calendar with two events today.
+fn dav_server(app: &mut MailApp, refuses: bool) {
+    use mailcraft_model::{
+        DavCalendar, DavChange, DavCreated, DavDeleted, DavDownload, DavGone, DavListing, DavPut, DavPutOver, DavRead, DavReadState, DavUpdated,
+    };
+    const HOME: &str = "https://dav.example.org/calendars/";
+    if app.session.path.is_none() {
+        // (The server's documents are kept beside a mailbox's file.)
+        let dir = std::env::temp_dir().join(format!("ui-shot-dav-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        app.session.path = Some(dir.join("shot.mailcraft"));
+        app.autosave = false;
+    }
+    let Some(id) = app.session.mailbox.accounts.first().map(|a| a.id) else { return };
+    // (The sample's own account is on this computer only, and has no such server.)
+    if let Ok(a) = app.session.mailbox.account_mut(id)
+        && !a.may_have_dav()
+    {
+        a.kind = mailcraft_model::AccountKind::Imap;
+    }
+    if app.session.mailbox.account(id).is_some_and(|a| a.dav.is_none()) {
+        let _ = app.run("account.davSet", serde_json::json!({"id": id, "calendarHomes": [HOME]}));
+        app.stand_in_dav_answer(Some(true));
+    }
+    let today = app.session.local_now().date.iso().replace('-', "");
+    app.services.dav = Some(Box::new(move |job: mailcraft_ui_egui::DavJob| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ask = job.ask;
+        let work = format!("{HOME}work/");
+        let event = |name: &str, title: &str, from: u32| DavChange {
+            href: format!("{work}{name}.ics"),
+            etag: "\"1\"".into(),
+            raw: Some(format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{name}\r\nDTSTART:{today}T{from:02}0000Z\r\nDTEND:{today}T{:02}0000Z\r\nSUMMARY:{title}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                from + 1
+            )),
+            gone: false,
+        };
+        let first = !ask.contacts && ask.collections.is_empty();
+        let (made, put, gone) =
+            if refuses { (DavPut::Refused, DavPutOver::Refused, DavGone::Refused) } else { (DavPut::NotNow, DavPutOver::NotNow, DavGone::NotNow) };
+        let read = |changes| DavRead {
+            href: work.clone(),
+            state: DavReadState::Read,
+            complete: true,
+            sync_token: "t".into(),
+            changes,
+            ..Default::default()
+        };
+        let _ = tx.send(mailcraft_ui_egui::DavDone {
+            download: DavDownload {
+                account: ask.account,
+                email: ask.email,
+                server: ask.server,
+                generation: ask.generation,
+                contacts: ask.contacts,
+                listing: first.then(|| DavListing {
+                    calendars: vec![DavCalendar { href: work.clone(), name: "Family".into(), ..Default::default() }],
+                    complete: true,
+                    capped: false,
+                }),
+                collections: if first { vec![read(vec![event("dentist", "Dentist", 16), event("piano", "Piano lesson", 18)])] } else { Vec::new() },
+                created: ask.creates.iter().map(|c| DavCreated { event: c.event, outcome: made, ..Default::default() }).collect(),
+                updated: ask.updates.iter().map(|u| DavUpdated { href: u.href.clone(), outcome: put }).collect(),
+                deleted: ask.deletes.iter().map(|d| DavDeleted { href: d.href.clone(), outcome: gone }).collect(),
+                ..Default::default()
+            },
+        });
+        rx
+    }));
 }

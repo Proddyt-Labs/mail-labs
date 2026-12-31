@@ -57,15 +57,11 @@ pub struct ImapAnswer {
     pub renewal: Renewal,
 }
 
-/// Whether `piece` says that a server refused the sign-in the run went with.
+/// Whether `piece` says that a server refused the sign-in the run went with. Only the run's own
+/// verdict says so, never the words of a problem: a setting that kept it from going ("a Microsoft
+/// sign-in is only used with...") is no refusal that signing in again would mend (#1556).
 pub fn sign_in_refused(piece: &SyncResult) -> bool {
-    piece.auth_refused.unwrap_or_else(|| {
-        piece.errors.iter().any(|e| {
-            let e = e.to_lowercase();
-            // Microsoft's word for a token that ran out during the run.
-            e.contains("sign-in") || e.contains("sign in") || e.contains("accesstokenexpired")
-        })
-    })
+    piece.auth_refused == Some(true)
 }
 
 /// What a run that is over says of the secrets it went with.

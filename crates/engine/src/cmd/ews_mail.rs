@@ -406,6 +406,7 @@ pub fn ews_resolve_request_for(s: &Session, account: Id, texts: &[String]) -> Re
         texts: asked,
         address_list: false,
         address_list_held: None,
+        own_not_held: false,
     })
 }
 
@@ -457,6 +458,14 @@ fn receiving(mb: &Mailbox, account: Id, email: &str, url: &str, username: &str) 
     }
     // (Its name as names are shown, #454: what a run says of trouble names it so.)
     Ok(a.shown_name(200))
+}
+
+/// Whether a piece of an Exchange run, said to be for `email` at `url` signing in as `username`, is
+/// for `account` as it is now: the engine takes in no other. One for the address, server or name the
+/// account had before (it was edited while the run was under way) says nothing of its sign-in
+/// either (#1556).
+pub fn run_is_for(mb: &Mailbox, account: Id, email: &str, url: &str, username: &str) -> bool {
+    receiving(mb, account, email, url, username).is_ok()
 }
 
 /// Take in a piece of what an Exchange run brought back (pieces come in the order the run made
@@ -731,6 +740,7 @@ fn take_in(s: &mut Session, result: EwsMailResult) -> CmdResult {
         }
     }
     s.graph_index = index;
+    s.filled.append(&mut down.filled);
     down.end_piece(s, account, result.partial);
     // The calendars the run brought after its mail. A part that goes wrong is
     // said and leaves the mail it brought as it is.
@@ -932,7 +942,7 @@ pub fn apply_ews_fetch(s: &mut Session, result: GraphFetchResult) -> CmdResult {
 
 /// Marks those of `result` that didn't come and are too large to download
 /// ([`graph_down::mark_too_large`]): what the owner is told of each that wasn't known to be.
-fn take_too_large(s: &mut Session, account: Id, result: &GraphFetchResult) -> Vec<String> {
+pub(super) fn take_too_large(s: &mut Session, account: Id, result: &GraphFetchResult) -> Vec<String> {
     if result.too_large.is_empty() && result.past_limit.is_empty() {
         return Vec::new();
     }

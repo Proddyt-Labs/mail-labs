@@ -155,15 +155,15 @@ fn a_failed_single_file_export_keeps_the_destination_and_removes_its_temporary_f
     fs::write(&path, &before).unwrap();
     let mb = mailbox(3, 100);
     let last = *mb.messages.keys().last().unwrap();
-    let error =
-        save_single_with(
-            &path,
-            &mb,
-            |id| {
-                if id == last { Err("synthetic missing attachment".into()) } else { Ok(mb.messages.get(&id).unwrap().clone()) }
-            },
-        )
-        .unwrap_err();
+    let error = save_single_with(
+        &path,
+        &mb,
+        |id| {
+            if id == last { Err("synthetic missing attachment".into()) } else { Ok(mb.messages.get(&id).unwrap().clone()) }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
     assert!(error.contains("synthetic missing attachment"), "{error}");
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
@@ -174,6 +174,30 @@ fn a_failed_single_file_export_keeps_the_destination_and_removes_its_temporary_f
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
     assert_eq!(open(&path).unwrap().mailbox.messages.len(), 2);
+}
+
+/// A link that leads elsewhere by the end of the writing changes nothing: what is asked about is the
+/// file that would be replaced.
+#[test]
+fn whether_a_copy_may_replace_a_file_is_asked_of_the_file_it_would_replace() {
+    let tmp = Temp::new("export-link");
+    let (path, good, free) = (tmp.file(), tmp.0.join("good.mailcraft"), tmp.0.join("free.mailcraft"));
+    fs::write(&good, b"the last whole copy").unwrap();
+    if !super::tests::link(&good, &path) {
+        return;
+    }
+    let mb = mailbox(3, 100);
+    let last = *mb.messages.keys().last().unwrap();
+    let load = |id| {
+        if id == last {
+            fs::remove_file(&path).unwrap();
+            assert!(super::tests::link(&free, &path));
+        }
+        Ok(mb.messages.get(&id).unwrap().clone())
+    };
+    let replaces = |there: &Path| if there.exists() { Err("a file is there already".to_string()) } else { Ok(()) };
+    assert!(save_single_with(&path, &mb, load, replaces).is_err());
+    assert_eq!(fs::read(&good).unwrap(), b"the last whole copy");
 }
 
 #[test]

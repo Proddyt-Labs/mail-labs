@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The order the owner puts an account's folders in (#1514): among the folders that share a
-//! parent, kept on this computer, with Inbox, Drafts, Sent Items and Deleted Items leading.
+//! parent, kept on this computer, with Inbox, Drafts, Sent Items and Deleted Items leading until
+//! they are put elsewhere.
 
 use crate::*;
 
@@ -38,7 +39,7 @@ fn folders_are_listed_by_name_until_one_is_moved() {
     assert_eq!(listed(&read, account, None), want);
 }
 
-/// Projects goes before Archive, then last; the four that lead stay; a subfolder moves among its
+/// Projects goes before Archive, then last; the four that lead stay where they are; a subfolder moves among its
 /// siblings only; the order survives the file.
 #[test]
 fn a_folder_moved_stays_where_it_was_put() {
@@ -73,8 +74,8 @@ fn what_cant_be_moved_is_refused() {
     let inbox = mb.folder_of_kind(account, FolderKind::Inbox).unwrap();
     let was = mb.folders.clone();
     for (id, before) in [
-        (inbox, None),
-        (projects, Some(inbox)),
+        (inbox, Some(inbox)),
+        (inbox, Some(a)),
         (projects, Some(projects)),
         (projects, Some(a)),
         (a, Some(clients)),
@@ -151,6 +152,100 @@ fn a_folder_added_after_a_move_goes_among_the_placed_by_name() {
     assert!(mb.folders.iter().filter(|f| f.account == account && f.parent.is_none() && !leads(f)).all(|f| f.place.is_some()));
 }
 
+/// Any folder goes anywhere in an account's list, Inbox, Drafts, Sent Items and Deleted Items
+/// too: Projects above the Inbox and Deleted Items last. The file keeps it, and the four back at
+/// the head in their own order leave no trace in it.
+#[test]
+fn the_folders_that_lead_move_too() {
+    let (mut mb, account, [projects, ..]) = mailbox();
+    let of = |mb: &Mailbox, kind| mb.folder_of_kind(account, kind).unwrap();
+    let (inbox, drafts, sent, deleted) =
+        (of(&mb, FolderKind::Inbox), of(&mb, FolderKind::Drafts), of(&mb, FolderKind::Sent), of(&mb, FolderKind::Deleted));
+    assert_eq!(mb.reorder_folder(projects, Some(inbox)), Ok(true));
+    let rest = ["Archive", "Clients", "Junk Email", "Outbox"];
+    assert_eq!(listed(&mb, account, None), [&["Projects"], &LEAD[..], &rest[..]].concat());
+    assert_eq!(mb.reorder_folder(deleted, None), Ok(true));
+    assert_eq!(mb.reorder_folder(deleted, None), Ok(false), "last already");
+    assert_eq!(mb.reorder_folder(sent, Some(drafts)), Ok(true));
+    let want = [&["Projects", "Inbox", "Sent Items", "Drafts"], &rest[..], &["Deleted Items"]].concat();
+    assert_eq!(listed(&mb, account, None), want);
+    assert_eq!(mb.children(account, None).iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), want);
+    let mut read: Mailbox = serde_json::from_str(&serde_json::to_string(&mb).unwrap()).unwrap();
+    assert_eq!(listed(&read, account, None), want);
+    // A folder made since goes by its name among the others under the Inbox: never above the
+    // Inbox by it, nor under the Deleted Items put last.
+    read.add_folder(account, None, "Aardvark").unwrap();
+    read.add_folder(account, None, "Zebra").unwrap();
+    let want = [&["Projects", "Inbox", "Sent Items", "Drafts", "Aardvark"], &rest[..], &["Zebra", "Deleted Items"]].concat();
+    assert_eq!(listed(&read, account, None), want);
+    // Back as they were: the four have no place again.
+    for (id, before) in [(projects, None), (deleted, Some(of(&mb, FolderKind::Archive))), (drafts, Some(sent))] {
+        assert_eq!(mb.reorder_folder(id, before), Ok(true));
+    }
+    assert_eq!(listed(&mb, account, None), [&LEAD[..], &rest[..], &["Projects"]].concat());
+    assert!([inbox, drafts, sent, deleted].iter().all(|id| mb.folder(*id).unwrap().place.is_none()));
+}
+
+/// With the Inbox first and a folder among the four, a new one never goes above the Inbox.
+#[test]
+fn a_new_folder_never_goes_above_the_inbox_by_its_name() {
+    let (mut mb, account, [_, clients, ..]) = mailbox();
+    let drafts = mb.folder_of_kind(account, FolderKind::Drafts).unwrap();
+    assert_eq!(mb.reorder_folder(clients, Some(drafts)), Ok(true));
+    mb.add_folder(account, None, "Aardvark").unwrap();
+    assert_eq!(listed(&mb, account, None)[..4], ["Inbox", "Aardvark", "Clients", "Drafts"]);
+}
+
+/// An older version keeps the four at the head and numbers the others from 0 among themselves:
+/// the order it writes is read here with the four where they were put.
+#[test]
+fn an_order_changed_by_an_older_version_keeps_the_ones_that_lead_where_they_were_put() {
+    let (mut mb, account, [projects, clients, ..]) = mailbox();
+    let deleted = mb.folder_of_kind(account, FolderKind::Deleted).unwrap();
+    assert_eq!(mb.reorder_folder(deleted, None), Ok(true));
+    let others: Vec<Id> = mb.children(account, None).iter().filter(|f| !leads(f)).map(|f| f.id).collect();
+    let places: Vec<Option<u32>> = others.iter().map(|id| mb.folder(*id).unwrap().place).collect();
+    assert_eq!(places, (0..others.len()).map(|n| Some(n as u32)).collect::<Vec<_>>());
+    // What the older version does with Projects put before Clients: the others alone, renumbered.
+    let mut order: Vec<Id> = others.into_iter().filter(|id| *id != projects).collect();
+    let at = order.iter().position(|id| *id == clients).unwrap();
+    order.insert(at, projects);
+    for (n, id) in order.iter().enumerate() {
+        mb.folder_mut(*id).unwrap().place = Some(n as u32);
+    }
+    let want = ["Inbox", "Drafts", "Sent Items", "Archive", "Projects", "Clients", "Junk Email", "Outbox", "Deleted Items"];
+    assert_eq!(listed(&mb, account, None), want);
+}
+
+/// One of the four without a place, its kind learned from the server after the owner put the
+/// list in order, goes after the one that leads before it.
+#[test]
+fn a_leading_folder_without_a_place_follows_the_one_before_it() {
+    let (mut mb, account, [projects, ..]) = mailbox();
+    let (inbox, sent) = (mb.folder_of_kind(account, FolderKind::Inbox).unwrap(), mb.folder_of_kind(account, FolderKind::Sent).unwrap());
+    assert_eq!(mb.reorder_folder(projects, Some(inbox)), Ok(true));
+    mb.folder_mut(sent).unwrap().place = None;
+    assert_eq!(listed(&mb, account, None)[..5], ["Projects", "Inbox", "Drafts", "Sent Items", "Deleted Items"]);
+}
+
+/// A refused move puts a folder back at its rank among the others, with the four left where the
+/// owner put them meanwhile (#1960).
+#[test]
+fn a_folder_put_back_leaves_the_ones_that_lead_where_they_are() {
+    let (mut mb, account, [projects, clients, ..]) = mailbox();
+    let of = |mb: &Mailbox, kind| mb.folder_of_kind(account, kind).unwrap();
+    let (inbox, deleted, archive) = (of(&mb, FolderKind::Inbox), of(&mb, FolderKind::Deleted), of(&mb, FolderKind::Archive));
+    assert_eq!(mb.reorder_folder(projects, Some(clients)), Ok(true));
+    let place = mb.folder(projects).unwrap().place;
+    mb.move_folder(projects, Some(inbox)).unwrap();
+    assert_eq!(mb.reorder_folder(deleted, None), Ok(true));
+    assert_eq!(mb.reorder_folder(clients, Some(archive)), Ok(true));
+    mb.folder_mut(projects).unwrap().parent = None;
+    mb.put_back_in_place(projects, place);
+    let want = ["Inbox", "Drafts", "Sent Items", "Clients", "Projects", "Archive", "Junk Email", "Outbox", "Deleted Items"];
+    assert_eq!(listed(&mb, account, None), want);
+}
+
 /// A file from before `moveWaiting` keeps a move's saved place through a second move (#1960).
 #[test]
 fn a_saved_place_from_an_older_file_survives_a_second_move() {
@@ -161,4 +256,25 @@ fn a_saved_place_from_an_older_file_survives_a_second_move() {
     f.set_parent(Some(projects));
     let f = mb.folder(a).unwrap();
     assert_eq!((f.place_before_move, f.move_waiting), (Some(4), true));
+}
+
+/// With a folder of the owner's above the Inbox, neither the folder Snooze makes nor one the
+/// owner makes goes above it, or above the Inbox, by its name; nor when every folder is up there.
+#[test]
+fn a_new_folder_stays_under_the_inbox_when_the_owner_has_folders_above_it() {
+    let (mut mb, account, [projects, ..]) = mailbox();
+    let inbox = mb.folder_of_kind(account, FolderKind::Inbox).unwrap();
+    assert_eq!(mb.reorder_folder(projects, Some(inbox)), Ok(true));
+    mb.ensure_snoozed_folder(account, "Old").unwrap();
+    mb.add_folder(account, None, "Aardvark").unwrap();
+    let names = listed(&mb, account, None);
+    assert_eq!(names[..2], ["Projects", "Inbox"], "{names:?}");
+    let others: Vec<Id> = mb.children(account, None).iter().filter(|f| !leads(f)).map(|f| f.id).collect();
+    for id in others {
+        assert!(mb.reorder_folder(id, Some(inbox)).is_ok());
+    }
+    mb.add_folder(account, None, "Aaa").unwrap();
+    let names = listed(&mb, account, None);
+    let at = |name: &str| names.iter().position(|n| n == name).unwrap();
+    assert!(at("Aaa") > at("Inbox"), "{names:?}");
 }

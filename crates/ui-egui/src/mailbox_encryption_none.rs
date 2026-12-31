@@ -26,6 +26,11 @@ impl State {
     }
 }
 
+/// Whether this frame's input is the owner's own, as in the desktop's.
+pub(crate) fn by_owner(app: &MailApp) -> bool {
+    !app.driven && !app.control_recent()
+}
+
 pub(crate) fn refuse() -> Result<Value, String> {
     Err(tl!("The browser keeps no mailbox file to encrypt").to_string())
 }

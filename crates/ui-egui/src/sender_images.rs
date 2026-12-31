@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Sender images: a picture in place of a sender's initials, in the message list, over the
-//! message being read, and in place of a contact's in People.
+//! message being read, and in place of a contact's in People. (A contact's own picture, from their
+//! card, comes first: [`crate::contact_pictures`].)
 //!
 //! Off unless the owner turns it on in File › Options. Asking for a picture tells whoever keeps
 //! it whose picture is looked at, so it is asked for only
@@ -33,8 +34,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use egui::{Rect, Ui, vec2};
-use mailcraft_model::{Address, Message};
+use egui::Ui;
+use mailcraft_model::{Address, Id, Message};
 use serde_json::{Value, json};
 
 use crate::MailApp;
@@ -184,7 +185,7 @@ pub fn picture(app: &mut MailApp, ctx: &egui::Context, m: &Message, who: &Addres
     // The say-so for a message's pictures is its sender's: whoever it goes to must be known.
     let sender = key(&m.from).is_some_and(|from| from == address);
     // Who it went to is the owner's word (it is theirs); who sent it, only the server's.
-    if sender && !crate::reading::remote::vouched(app.session.mailbox.account(m.account), m) {
+    if sender && !crate::reading::remote::vouched(app.session.mailbox.receiver(m.account), m) {
         return None;
     }
     if !is_known(app, &address) && !(sender && crate::reading::remote::access(app, m) == crate::reading::Access::Allowed) {
@@ -248,15 +249,19 @@ fn look(app: &mut MailApp, ctx: &egui::Context, address: String) -> Option<egui:
     }
 }
 
-/// `who`'s round avatar on the mail `m`: their picture when there is one, else their initials.
-pub fn avatar(app: &mut MailApp, ui: &Ui, center: egui::Pos2, radius: f32, m: &Message, who: &Address) {
-    let texture = picture(app, ui.ctx(), m, who);
+/// `who`'s round avatar on the mail `m`, as its sender or one it went to (`role`): the picture of
+/// the contact they are when there is one ([`crate::contact_pictures`]), else their picture from
+/// the web when there is one, else their initials.
+pub fn avatar(app: &mut MailApp, ui: &Ui, center: egui::Pos2, radius: f32, m: &Message, who: &Address, role: crate::contact_pictures::Role) {
+    let texture = crate::contact_pictures::on_mail(app, ui.ctx(), m, who, role).or_else(|| picture(app, ui.ctx(), m, who));
     paint(ui, center, radius, texture, who);
 }
 
-/// A contact's round avatar in People: their picture when there is one, else their initials.
-pub fn contact_avatar(app: &mut MailApp, ui: &Ui, center: egui::Pos2, radius: f32, who: &Address) {
-    let texture = contact_picture(app, ui.ctx(), who);
+/// The round avatar of the contact `id` in People: their own picture when they have one
+/// ([`crate::contact_pictures`]), else their picture from the web when there is one, else their
+/// initials (`who`).
+pub fn contact_avatar(app: &mut MailApp, ui: &Ui, center: egui::Pos2, radius: f32, id: Id, who: &Address) {
+    let texture = crate::contact_pictures::of_contact(app, ui.ctx(), id).or_else(|| contact_picture(app, ui.ctx(), who));
     paint(ui, center, radius, texture, who);
 }
 
@@ -265,11 +270,7 @@ fn paint(ui: &Ui, center: egui::Pos2, radius: f32, texture: Option<egui::Texture
         crate::widgets::avatar(ui, center, radius, who);
         return;
     };
-    // On white, as a browser shows an icon: one with see-through parts stays readable in the dark.
-    ui.painter().circle_filled(center, radius, crate::theme::Tokens::get(ui.ctx()).avatar_backdrop);
-    egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
-        .corner_radius(radius)
-        .paint_at(ui, Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0)));
+    crate::contact_pictures::paint(ui, center, radius, &texture);
 }
 
 /// The row of File › Options, saying who is asked and what each is told.

@@ -18,6 +18,7 @@
 //! | underline, strike | `text-decoration`, `text-decoration-line` |
 //! | alignment | `text-align`; `start`, `end` and `justify` follow the paragraph's direction, the sides don't |
 //! | direction | `direction` (`ltr`, `rtl`) and the `dir` attribute (`ltr`, `rtl`, `auto`): a paragraph that reads from the right stands at the right; one with none reads left to right, as in a browser, and only `dir=auto` takes it from its first letter that has a direction (`bidi.rs`) |
+//! | how the text keeps its white space | `white-space`: `pre` and `pre-wrap` keep the white space as it is written and a newline in the text breaks the line, `pre-line` collapses the white space but keeps those newlines, `normal` and `nowrap` collapse as ever (the pane wraps every text at its width); what the property gives is inherited, as in a browser |
 //! | font size | `font-size`, the size in `font` |
 //! | font family | `font-family`, `<font face>`, the families after the size in `font`: the list of names (at most [`MAX_FAMILIES`]), for the reading pane to draw in the first that is installed on this computer and for pasting into the composer; a font is never fetched (`@font-face` is ignored) |
 //! | hidden | `display:none`, `visibility:hidden`, `opacity:0`, `max-height:0`, `max-width:0` (except on unclipped native table cells), a zero `height` or `width` with `overflow:hidden` |
@@ -36,6 +37,7 @@
 //! | a link or a span as a box of its own | `display: block` on an `<a>` or a `<span>` that has a background, a frame, padding or a width: a block as wide as its line, as a button written so is (no other `display` value says anything but `none` and the table parts below) |
 //! | table parts | `display: table-row` and `display: table-cell` on ordinary blocks and spans |
 //! | where a cell's content sits | `vertical-align`: `top`, `middle`, `bottom` (`text-top` and `baseline` as `top`, `text-bottom` as `bottom`) |
+//! | superscript, subscript | `<sup>`, `<sub>`, and `vertical-align` on text in a line: `super`, `sub`, or a length or percentage, at most [`MAX_RISE`] hundredths of the size of the text round it either way ([`Rise`]) |
 //! | gaps between cells | `border-spacing`: its first length, 0 to 16 pixels |
 //! | a picture's size | `width` and `height` in pixels, where its attributes give none |
 //!
@@ -58,8 +60,8 @@
 use crate::bg::{BgCss, is_bg_property, without_urls};
 use crate::bidi::{AlignFrom, Dir};
 use crate::{
-    Align, Insets, Length, Line, LineHeight, LineStyle, MAX_BOX_PX, MAX_LINE_HEIGHT, MAX_LINE_PX, MAX_RADIUS_PX, MAX_SPACING_PX, MIN_FONT_PX,
-    MIN_LINE_HEIGHT, Rgb, VAlign, truncate,
+    Align, Insets, Length, Line, LineHeight, LineStyle, MAX_BOX_PX, MAX_LINE_HEIGHT, MAX_LINE_PX, MAX_RADIUS_PX, MAX_RISE, MAX_SPACING_PX,
+    MIN_FONT_PX, MIN_LINE_HEIGHT, Rgb, VAlign, truncate,
 };
 
 /// Longest `style` attribute read, in bytes; the rest is ignored.
@@ -108,6 +110,70 @@ impl Size {
     }
 }
 
+/// How much smaller than the text round it `<sup>` and `<sub>` are, as Word draws them.
+pub(crate) const RAISED_SCALE: f32 = 0.7;
+
+/// How far text is raised above its line, or below 0 lowered, before it is resolved against the
+/// size of the text round it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Rise {
+    /// Hundredths of the size of the text round it.
+    Share(f32),
+    /// CSS pixels.
+    Px(f32),
+}
+
+impl Rise {
+    /// `super` and `<sup>`: about a third of the size, so that its top is about level with the capitals.
+    pub const SUPER: Rise = Rise::Share(33.0);
+    /// `sub` and `<sub>`.
+    pub const SUB: Rise = Rise::Share(-20.0);
+
+    /// The value of `vertical-align` on text in a line: `Some(None)` for a word that raises nothing
+    /// (`baseline`, `middle`) and a length of nothing, `None` for what can't be read.
+    fn of(value: &str) -> Option<Option<Rise>> {
+        let rise = match value.trim() {
+            "super" => return Some(Some(Rise::SUPER)),
+            "sub" => return Some(Some(Rise::SUB)),
+            "baseline" | "top" | "middle" | "bottom" | "text-top" | "text-bottom" | "0" => return Some(None),
+            "inherit" | "initial" | "unset" | "revert" | "revert-layer" => return Some(None),
+            length => match dimension(length)? {
+                (n, "em") => Rise::Share(n * 100.0),
+                (n, "rem") => Rise::Px(n * BASE_FONT_PX),
+                // (A share of the line's height, which is about 1.2 of the size.)
+                (n, "%") => Rise::Share(n * 1.2),
+                _ => Rise::Px(length_px(length)?),
+            },
+        };
+        let (Rise::Share(n) | Rise::Px(n)) = rise;
+        n.is_finite().then(|| (n != 0.0).then_some(rise))
+    }
+
+    /// The rise of text in an element that asks for this one, in hundredths of the size `line` of
+    /// the text on the line, inside text of size `around` that is raised by `outer`: within
+    /// [`MAX_RISE`] either way.
+    pub fn within(self, outer: i8, around: f32, line: f32) -> i8 {
+        let px = match self {
+            Rise::Share(share) => share / 100.0 * around,
+            Rise::Px(px) => px,
+        };
+        let share = px * 100.0 / line.max(1.0);
+        let max = f32::from(MAX_RISE);
+        (f32::from(outer) + share).round().clamp(-max, max) as i8
+    }
+}
+
+/// The size a heading's text has when the message gives none, in CSS pixels, about as the
+/// reading pane draws it.
+pub(crate) fn heading_px(level: u8) -> u8 {
+    match level {
+        0 | 1 => 20,
+        2 => 17,
+        3 => 15,
+        _ => 14,
+    }
+}
+
 /// What an Outlook list paragraph says about itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MsoList {
@@ -122,6 +188,20 @@ pub(crate) enum MsoList {
 pub(crate) enum TableDisplay {
     Row,
     Cell,
+}
+
+/// How an element's text keeps its white space (`white-space`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WhiteSpace {
+    /// The white space collapses and a line breaks only where the text or a `<br>` says: the
+    /// default, and what `nowrap` asks for here too, for the pane wraps every text at its width.
+    #[default]
+    Normal,
+    /// `pre` or `pre-wrap`: the white space is kept as it is written and a newline in the text
+    /// breaks the line. (A browser does not wrap `pre`; the pane wraps it as every text.)
+    Keep,
+    /// `pre-line`: the white space collapses, but a newline in the text still breaks the line.
+    Breaks,
 }
 
 /// The whitelisted facts of one `style` attribute.
@@ -140,6 +220,8 @@ pub(crate) struct Css {
     pub align_from: AlignFrom,
     /// `direction`, and the `dir` attribute where it gives none ([`crate::blocks::css_of`]).
     pub direction: Option<Dir>,
+    /// `white-space`: how the text keeps its white space.
+    pub white_space: Option<WhiteSpace>,
     pub size: Option<Size>,
     /// The families of `font-family`, as [`family`] gives them.
     pub font: Option<String>,
@@ -180,6 +262,12 @@ pub(crate) struct Css {
     pub margin_left_auto: Option<bool>,
     pub margin_right_auto: Option<bool>,
     pub valign: Option<VAlign>,
+    /// What the same property says of text in a line: how far it is raised or lowered.
+    pub rise: Option<Rise>,
+    /// It says that text stays on the line (`vertical-align: baseline`).
+    pub on_line: bool,
+    /// Whether `top` and `bottom` move the element from there, which isn't followed.
+    pub moved: [bool; 2],
     /// `display: inline-block`.
     pub inline_block: bool,
     /// `display: table`: a box as wide as what is in it on anything but a `<table>`, whose display
@@ -293,6 +381,7 @@ impl Css {
                     }
                 }
                 "direction" => css.direction = Dir::css(value).or(css.direction),
+                "white-space" => css.white_space = white_space(value).or(css.white_space),
                 "font-size" => css.size = font_size(value).or(css.size),
                 "font-family" => css.font = family(value).or(css.font.take()),
                 "display" => {
@@ -446,7 +535,14 @@ impl Css {
                 }
                 "border-radius" => css.radius = radius_px(value).unwrap_or(css.radius),
                 "line-height" => css.line_height = line_height(value).or(css.line_height),
-                "vertical-align" => css.valign = valign(value).or(css.valign),
+                "vertical-align" => {
+                    css.valign = valign(value).or(css.valign);
+                    if let Some(rise) = Rise::of(value) {
+                        (css.rise, css.on_line) = (rise, rise.is_none());
+                    }
+                }
+                "top" => css.moved[0] = !matches!(value.trim(), "auto" | "0" | "0px"),
+                "bottom" => css.moved[1] = !matches!(value.trim(), "auto" | "0" | "0px"),
                 "border-spacing" => css.spacing = tokens(value).next().and_then(spacing).or(css.spacing),
                 "mso-list" => {
                     css.mso_list = if value.starts_with("ignore") {
@@ -1009,6 +1105,16 @@ fn align(value: &str) -> Option<Align> {
         "left" | "start" | "justify" => Some(Align::Left),
         "center" | "-webkit-center" | "-moz-center" => Some(Align::Center),
         "right" | "end" => Some(Align::Right),
+        _ => None,
+    }
+}
+
+/// A `white-space` value. `break-spaces` and anything unreadable is left to what is around.
+fn white_space(value: &str) -> Option<WhiteSpace> {
+    match value {
+        "normal" | "nowrap" => Some(WhiteSpace::Normal),
+        "pre" | "pre-wrap" => Some(WhiteSpace::Keep),
+        "pre-line" => Some(WhiteSpace::Breaks),
         _ => None,
     }
 }

@@ -107,6 +107,12 @@ pub struct ContactFolder {
     /// Where the server's list of changes was last read up to; empty until it was.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub delta: String,
+    /// How many by-id confirmation windows this book has spent: its own reads step the window
+    /// along, so a deletion waiting behind the window is reached even when other reads — the
+    /// days on screen, another account's books — run between two reads of this book
+    /// (#1270 review round 37).
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub confirm_cursor: u64,
     /// What read the contacts up to `delta` ([`EWS_CONTACT_READER`]), and when it read them all
     /// (Unix seconds): of an Exchange server account's folder alone, which isn't read again while
     /// its server says nothing in it changed. 0 in a file from before they were kept.
@@ -114,6 +120,10 @@ pub struct ContactFolder {
     pub read_as: u32,
     #[serde(skip_serializing_if = "is_no_time")]
     pub read_at: i64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 fn is_no_reader(reader: &u32) -> bool {
@@ -488,6 +498,121 @@ pub struct ContactOp {
     /// ([`with_addresses_that_came`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known_addresses: Option<Vec<PostalAddress>>,
+    /// For a change of the e-mail addresses, and of the phone numbers: those its server was last
+    /// known to have, in its order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub known_emails: Vec<Labeled>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub known_phones: Vec<Labeled>,
+}
+
+/// Whether two e-mail addresses or phone numbers are the same one, whatever their labels.
+pub fn same_value(a: &Labeled, b: &Labeled) -> bool {
+    a.value.trim().eq_ignore_ascii_case(b.value.trim())
+}
+
+/// Whether two postal addresses are the same entry of the server's: by its key or, from a server
+/// that gives none, by what they say.
+pub fn same_entry(a: &PostalAddress, b: &PostalAddress) -> bool {
+    a.key == b.key && (!a.key.is_empty() || a.text() == b.text())
+}
+
+/// Where in `there` each of `list` is (`same`), each at a place of its own: of several alike, first
+/// the one that is just the same.
+fn places<T: PartialEq>(list: &[T], there: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<Option<usize>> {
+    places_left(vec![None; list.len()], list, there, same)
+}
+
+/// [`places`] for those of `list` that have none in `places` yet, among what is left of `there`.
+fn places_left<T: PartialEq>(mut places: Vec<Option<usize>>, list: &[T], there: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<Option<usize>> {
+    let mut free: Vec<usize> = (0..there.len()).filter(|i| !places.contains(&Some(*i))).collect();
+    for exact in [true, false] {
+        for (place, a) in places.iter_mut().zip(list).filter(|(place, _)| place.is_none()) {
+            let is = |i: &usize| there.get(*i).is_some_and(|t| same(a, t) && (!exact || a == t));
+            *place = free.iter().position(is).map(|at| free.remove(at));
+        }
+    }
+    places
+}
+
+/// The most pairs of two lists that are weighed against each other, to bound the work; longer
+/// ones are taken as [`places`] pairs them off.
+const MAX_PAIRINGS: usize = 1 << 16;
+
+/// [`places`] of `list` in `known`, paired off from the top down; `None` when that leaves one out
+/// or parts two that are just the same: `list` was put in another order.
+fn in_order<T: PartialEq>(list: &[T], known: &[T], same: impl Fn(&T, &T) -> bool) -> Option<Vec<Option<usize>>> {
+    let any = places(list, known, &same);
+    let width = known.len().saturating_add(1);
+    let cells = list.len().saturating_add(1).saturating_mul(width);
+    if cells > MAX_PAIRINGS {
+        return any.iter().flatten().is_sorted().then_some(any);
+    }
+    // (How many pairs, and how many of them just the same: the most in order from `list[i]` and
+    // `known[j]` on.)
+    let mut most = vec![(0usize, 0usize); cells];
+    let at = |most: &[(usize, usize)], i: usize, j: usize| most.get(i * width + j).copied().unwrap_or_default();
+    let with = |(pairs, exact): (usize, usize), a: &T, k: &T| (pairs + 1, exact + usize::from(a == k));
+    for (i, a) in list.iter().enumerate().rev() {
+        for (j, k) in known.iter().enumerate().rev() {
+            let pair = if same(a, k) { with(at(&most, i + 1, j + 1), a, k) } else { (0, 0) };
+            let best = pair.max(at(&most, i + 1, j)).max(at(&most, i, j + 1));
+            if let Some(cell) = most.get_mut(i * width + j) {
+                *cell = best;
+            }
+        }
+    }
+    let all = any.iter().zip(list).filter_map(|(place, a)| Some((a, known.get((*place)?)?))).fold((0, 0), |sum, (a, k)| with(sum, a, k));
+    if at(&most, 0, 0) < all {
+        return None;
+    }
+    let mut out = vec![None; list.len()];
+    let (mut i, mut j) = (0, 0);
+    while let (Some(a), Some(k)) = (list.get(i), known.get(j)) {
+        let best = at(&most, i, j);
+        if same(a, k) && best == with(at(&most, i + 1, j + 1), a, k) {
+            if let Some(place) = out.get_mut(i) {
+                *place = Some(j);
+            }
+            (i, j) = (i + 1, j + 1);
+        } else if best == at(&most, i + 1, j) {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Whether what `list` and `known` both have (`same`) stands in another order in `list`: it can't be
+/// paired off from the top down without leaving one out, or parting two that are just the same.
+pub fn reordered<T: PartialEq>(list: &[T], known: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
+    in_order(list, known, same).is_none()
+}
+
+/// Puts what `mine` shares with `theirs` (`places`, there) in the order it has there. What `theirs`
+/// doesn't have (new or corrected here) keeps its place in the list.
+fn put_in_order_of<T: Clone>(mine: &mut [T], places: &[Option<usize>]) {
+    let mut had: Vec<(usize, T)> = places.iter().zip(&*mine).filter_map(|(place, a)| Some(((*place)?, a.clone()))).collect();
+    had.sort_by_key(|(place, _)| *place);
+    let slots = mine.iter_mut().zip(places).filter(|(_, place)| place.is_some());
+    for ((slot, _), (_, a)) in slots.zip(had) {
+        *slot = a;
+    }
+}
+
+/// Puts the owner's list `mine` in the order of the server's, `theirs`, where that isn't the order
+/// the server was last known to have it in (`known`) and the owner didn't put it in another (#3041).
+pub fn in_their_order<T: Clone + PartialEq>(mine: &mut [T], known: &[T], theirs: &[T], same: impl Fn(&T, &T) -> bool) {
+    if let Some(was) = in_order(mine, known, &same)
+        && reordered(theirs, known, &same)
+    {
+        // (Of one value twice, each goes where the one it was in `known` went.)
+        let went = places(known, theirs, &same);
+        let through = was.into_iter().map(|k| went.get(k?).copied().flatten()).collect();
+        let places = places_left(through, mine, theirs, same);
+        put_in_order_of(mine, &places);
+    }
 }
 
 /// The owner's list `mine`, which waits to go up, with the addresses another device added to those
@@ -547,6 +672,17 @@ pub fn with_addresses_that_came(mine: &[PostalAddress], known: &[PostalAddress],
             Some(own) => (own.key, own.read_as) = (came.key.clone(), came.read_as.clone()),
             None => out.push(came.clone()),
         }
+    }
+    out
+}
+
+/// [`with_addresses_that_came`], each where the server has it unless the owner put the list in
+/// another order (#3041).
+pub fn addresses_merged(mine: &[PostalAddress], known: &[PostalAddress], theirs: &[PostalAddress]) -> Vec<PostalAddress> {
+    let mut out = with_addresses_that_came(mine, known, theirs);
+    if !reordered(mine, known, same_entry) {
+        let places = places(&out, theirs, same_entry);
+        put_in_order_of(&mut out, &places);
     }
     out
 }
@@ -803,6 +939,47 @@ fn ews_phone_key(label: &str) -> Option<&'static str> {
     }
 }
 
+/// The label a read gives the e-mail address an Exchange server holds under `key`.
+pub fn ews_email_label(key: &str) -> &'static str {
+    match key {
+        "EmailAddress1" => "work",
+        "EmailAddress2" => "home",
+        _ => "other",
+    }
+}
+
+/// The label a read gives the phone number an Exchange server holds under `key`.
+pub fn ews_phone_label(key: &str) -> &'static str {
+    match key {
+        "BusinessPhone" | "BusinessPhone2" => "business",
+        "HomePhone" | "HomePhone2" => "home",
+        "MobilePhone" => "mobile",
+        "BusinessFax" => "business fax",
+        "HomeFax" => "home fax",
+        "OtherFax" => "other fax",
+        "Pager" => "pager",
+        "AssistantPhone" => "assistant",
+        "CompanyMainPhone" => "company",
+        "CarPhone" => "car",
+        "Callback" => "callback",
+        "Isdn" => "isdn",
+        "PrimaryPhone" => "primary",
+        "RadioPhone" => "radio",
+        "Telex" => "telex",
+        "TtyTddPhone" => "tty",
+        _ => "other",
+    }
+}
+
+/// The label a read gives the postal address an Exchange server holds under `key`.
+pub fn ews_address_label(key: &str) -> &'static str {
+    match key {
+        "Business" => "business",
+        "Home" => "home",
+        _ => "other",
+    }
+}
+
 /// Exchange's places for `emails`, `phones`, `addresses` and `websites`: each address under the
 /// key its label names (work, home, other — the keys a read labels back the same way), the rest
 /// into the free keys in order; each number whose label names a kind the server has a key for — when
@@ -1021,6 +1198,22 @@ fn same_text(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
+/// Whether two entries' text is the same as an Exchange server is sent it: words with one space
+/// between them, whatever white space they have here.
+fn same_words(a: &str, b: &str) -> bool {
+    fn words(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty())
+    }
+    let (mut a, mut b) = (words(a), words(b));
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
+            _ => return false,
+        }
+    }
+}
+
 /// One of a contact's lists: the list, those of it that wait, where its entries fit, when two of
 /// them are the same, and whether one says anything.
 struct ListOf<T> {
@@ -1124,13 +1317,117 @@ pub fn keep_graph_overflow(fresh: &mut Contact, was: &Contact) {
 /// a read brings come before those kept here and have their places either way, so one the server
 /// lets go goes here too. After a whole read, what has a place is there: kept as well, a number the
 /// server let go would go back up (#3113).
+///
+/// What the server does hold keeps the label it has here ([`keep_ews_labels`]).
 pub fn keep_ews_overflow(fresh: &mut Contact, was: &Contact, unread: bool) {
+    keep_ews_labels(fresh, was);
     let mut held = ews_of(was);
     if unread {
         let before = ews_places_as(&[], &was.phones, &[], &[], true);
         held.phones.retain(|at| before.has_phone(*at));
     }
     keep_overflow(fresh, was, held, ews_of);
+}
+
+/// One of the lists an Exchange server keeps under keys: which entry goes under which, the label a
+/// read gives a key, and an entry's own label and whether two say the same whatever their labels.
+struct KeyedList<T> {
+    places: fn(&[T]) -> Vec<(usize, &'static str)>,
+    read_as: fn(&str) -> &'static str,
+    label: fn(&mut T) -> &mut String,
+    same: fn(&T, &T) -> bool,
+}
+
+/// An Exchange server keeps no labels, only keys that each stand for one: a "work" number comes
+/// back as "business", a second "work" e-mail address as "home", one labelled "school" as "work"
+/// (#2302). So each entry `fresh` came with that is one of `was` (the same contact here), with the
+/// label that one's key reads back as, is given the label it has here; the entries are given their
+/// order here too, as which key one takes goes by it. An entry with another label than that was
+/// moved to another key there, and one `was` doesn't have was put there: these keep what they came
+/// with.
+pub fn keep_ews_labels(fresh: &mut Contact, was: &Contact) {
+    let same: fn(&Labeled, &Labeled) -> bool = |a, b| same_words(&a.value, &b.value);
+    let label: fn(&mut Labeled) -> &mut String = |e| &mut e.label;
+    KeyedList { places: |l| ews_places(l, &[], &[], &[]).emails, read_as: ews_email_label, label, same }.keep(&mut fresh.emails, &was.emails);
+    KeyedList { places: |l| ews_places(&[], l, &[], &[]).phones, read_as: ews_phone_label, label, same }.keep(&mut fresh.phones, &was.phones);
+    KeyedList {
+        places: |l| ews_places(&[], &[], l, &[]).addresses,
+        read_as: ews_address_label,
+        label: |a| &mut a.label,
+        same: |a, b| {
+            [(&a.street, &b.street), (&a.city, &b.city), (&a.region, &b.region), (&a.postal_code, &b.postal_code), (&a.country, &b.country)]
+                .iter()
+                .all(|(a, b)| same_words(a, b))
+        },
+    }
+    .keep(&mut fresh.addresses, &was.addresses);
+}
+
+/// Whether `theirs`, as an Exchange server gives it, has the e-mail addresses it was sent of `sent`:
+/// each under its key and no other, whichever comes first. (One of `sent` that no key was left for
+/// was never sent.)
+pub fn same_ews_emails(sent: &Contact, theirs: &Contact) -> bool {
+    let places = ews_places(&sent.emails, &[], &[], &[]).emails;
+    places.len() == theirs.emails.len()
+        && places.iter().all(|(at, key)| {
+            let there = theirs.emails.iter().find(|e| e.label == ews_email_label(key));
+            sent.emails.get(*at).zip(there).is_some_and(|(sent, there)| same_words(&sent.value, &there.value))
+        })
+}
+
+impl<T: Clone> KeyedList<T> {
+    /// The label each entry of `list` comes back with once it was sent; none for one without a place.
+    fn read_back(&self, list: &[T]) -> Vec<Option<&'static str>> {
+        let mut labels = vec![None; list.len()];
+        for (at, key) in (self.places)(list) {
+            if let Some(label) = labels.get_mut(at) {
+                *label = Some((self.read_as)(key));
+            }
+        }
+        labels
+    }
+
+    /// [`keep_ews_labels`] for one list.
+    fn keep(&self, fresh: &mut Vec<T>, was: &[T]) {
+        let said: Vec<String> = fresh.iter_mut().map(|entry| (self.label)(entry).clone()).collect();
+        // The entries here that the server may have, and what their keys read back as.
+        let mut here: Vec<(T, &str)> = was.iter().cloned().zip(self.read_back(was)).filter_map(|(entry, label)| Some((entry, label?))).collect();
+        // Their order: where this list has an entry of a label, the server's (next) one of it goes.
+        // One more than there were stays after the one it came after.
+        let mut order: Vec<usize> = Vec::with_capacity(fresh.len());
+        for (_, label) in &here {
+            let next = (0..said.len()).find(|at| said.get(*at).is_some_and(|s| s == label) && !order.contains(at));
+            order.extend(next);
+        }
+        for at in 0..said.len() {
+            if !order.contains(&at) {
+                let after = at.checked_sub(1).and_then(|before| order.iter().position(|o| *o == before)).map_or(0, |p| p + 1);
+                order.insert(after, at);
+            }
+        }
+        // Their labels.
+        let mut list: Vec<(T, String)> = order.into_iter().filter_map(|at| Some((fresh.get(at)?.clone(), said.get(at)?.clone()))).collect();
+        for (entry, said) in &mut list {
+            if let Some(at) = here.iter().position(|(own, label)| label == said && (self.same)(own, entry)) {
+                let (mut own, _) = here.remove(at);
+                (self.label)(entry).clone_from((self.label)(&mut own));
+            }
+        }
+        // With another entry gone or come there, one may take another key by its own label than the
+        // one it is under: that label would change with a later read, so it gives way now.
+        loop {
+            *fresh = list.iter().map(|(entry, _)| entry.clone()).collect();
+            let back = self.read_back(fresh);
+            let gives_way = list.iter_mut().zip(back).find_map(|((entry, said), back)| {
+                let label = (self.label)(entry);
+                (label != said && back != Some(said.as_str())).then_some((label, said))
+            });
+            match gives_way {
+                Some((label, said)) => label.clone_from(said),
+                None => return,
+            }
+        }
+    }
 }
 
 /// Where a contact's entries fit in a Microsoft account.

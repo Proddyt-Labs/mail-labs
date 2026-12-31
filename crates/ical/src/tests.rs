@@ -474,6 +474,20 @@ fn valid_text() -> String {
     write(&events.iter().collect::<Vec<_>>(), &tasks.iter().collect::<Vec<_>>(), &options())
 }
 
+/// A server that writes each line break as `\r\n` in characters: every text of an event and a to-do.
+#[test]
+fn a_windows_line_break_is_read_in_every_text() {
+    let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261102T100000Z\r\nSUMMARY:Plan\\r\\nDay 1\r\nLOCATION:Room 2\\r\\nMill Lane\r\nDESCRIPTION:Bring slides\\r\\nand C:\\reports\\r\\n\r\nCATEGORIES:Work\\r\\n,Travel\r\nEND:VEVENT\r\nBEGIN:VTODO\r\nUID:b\r\nSUMMARY:Pack\r\nDESCRIPTION:Boots\\r\\nMap\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let file = parse(text, &|_| 0);
+    let e = &file.events[0];
+    assert_eq!(
+        (e.title.as_str(), e.location.as_str(), e.description.as_str()),
+        ("Plan\nDay 1", "Room 2\nMill Lane", "Bring slides\nand C:\\reports\n")
+    );
+    assert_eq!(e.categories, ["Work", "Travel"]);
+    assert!(format!("{:?}", file.tasks[0]).contains("Boots\\nMap"), "{:?}", file.tasks[0]);
+}
+
 /// Whatever the reader gives must also be writable and readable again.
 fn survives(text: &str) -> IcsFile {
     let file = parse(text, &|ts| (ts % 1500) as i32);

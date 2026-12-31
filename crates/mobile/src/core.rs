@@ -605,10 +605,11 @@ impl Core {
     /// Follow a link of a message: a web address goes to the browser and a telephone number to the
     /// dialer, through the platform. Only an address [`crate::links::link_target`] vouches for is
     /// handed on; anything else (another scheme, a mail address, a part of the message) is refused
-    /// here and the platform is never asked.
+    /// here and the platform is never asked. The address is opened as handed over: what takes
+    /// tracking codes off is [`crate::links::link_target`], whose answer the owner was shown.
     pub fn open_link(&self, url: String) -> Result<(), HostError> {
-        match crate::links::link_target(url) {
-            Some(LinkTarget { kind: LinkKind::Web | LinkKind::Phone, shown }) => self.platform.open_link(shown).map_err(|_| HostError::Failed),
+        match crate::links::vouched(url) {
+            Some(LinkTarget { kind: LinkKind::Web | LinkKind::Phone, shown, .. }) => self.platform.open_link(shown).map_err(|_| HostError::Failed),
             _ => Err(HostError::Unsupported),
         }
     }

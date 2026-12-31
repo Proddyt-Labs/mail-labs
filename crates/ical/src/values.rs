@@ -166,8 +166,10 @@ pub(crate) fn escape_text(s: &str) -> String {
 }
 
 /// Undo [`escape_text`]: `\n` and `\N` are line breaks, `\\`, `\;`, `\,` (and the `\:` and `\"`
-/// some writers add) their second character; any other backslash is kept. Control characters
-/// except tab are dropped.
+/// some writers add) their second character; any other backslash is kept. An `\r` right before a `\n`
+/// is how some servers write a Windows line break: one break, the two together (#3439); one by itself
+/// stays, as a path (`C:\reports`) written without escapes has it. Control characters except tab are
+/// dropped.
 pub(crate) fn unescape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -175,6 +177,8 @@ pub(crate) fn unescape_text(s: &str) -> String {
         match c {
             '\\' => match chars.next() {
                 Some('n' | 'N') => out.push('\n'),
+                // (The break after it is the line's.)
+                Some('r') if matches!(chars.as_str().get(..2), Some("\\n" | "\\N")) => {}
                 Some(x @ ('\\' | ';' | ',' | ':' | '"')) => out.push(x),
                 Some(x) => {
                     out.push('\\');
@@ -332,6 +336,16 @@ mod tests {
         assert_eq!(unescape_text("a\u{0}b\u{1b}c\td"), "abc\td");
     }
 
+    /// A line break as some servers write a Windows one: `\r\n`, in characters.
+    #[test]
+    fn a_line_break_written_as_a_return_and_a_break_is_one() {
+        assert_eq!(unescape_text("Bring slides\\r\\nRoom 2\\r\\N\\r\\nTea\\r\\n"), "Bring slides\nRoom 2\n\nTea\n");
+        // A backslash that is one stays, and so does an `r` after one that no break follows.
+        assert_eq!(unescape_text("C:\\\\r\\nnext"), "C:\\r\nnext");
+        assert_eq!(unescape_text("C:\\reports D:\\r"), "C:\\reports D:\\r");
+        assert_eq!(unescape_text("a\\rb\\r\\\\n"), "a\\rb\\r\\n");
+    }
+
     #[test]
     fn lists_split_on_unescaped_commas() {
         assert_eq!(split_list("Work,Travel\\, abroad,,Home\\\\,x", 10), ["Work", "Travel\\, abroad", "", "Home\\\\", "x"]);
@@ -345,6 +359,13 @@ mod tests {
         #[test]
         fn clean_text_survives_escaping(s in "(\\PC|[\n\t;,\\\\:\"]){0,80}") {
             proptest::prop_assert_eq!(unescape_text(&escape_text(&s)), s);
+        }
+
+        /// However its line breaks are written, a text is the same.
+        #[test]
+        fn a_windows_line_break_reads_as_any_other(s in "(\\PC|[\n;,\\\\rnN]){0,60}") {
+            let written: Vec<String> = s.split('\n').map(escape_text).collect();
+            proptest::prop_assert_eq!(unescape_text(&written.join("\\r\\n")), s);
         }
 
         #[test]

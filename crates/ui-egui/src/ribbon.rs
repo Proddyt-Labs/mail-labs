@@ -160,6 +160,8 @@ pub(crate) enum Menu {
     Rules,
     CategorizeMail,
     FollowUp,
+    /// Home › Tags › Snooze (#949).
+    Snooze,
     /// Follow Up in the message being written (#948).
     ComposeFollowUp,
     FilterMail,
@@ -178,6 +180,8 @@ pub(crate) enum Menu {
     ArrangeBy,
     Theme,
     RibbonLayout,
+    /// Open in New Window (#287): which module.
+    NewWindow,
     TimeScale,
     ChangeView,
     Zoom,
@@ -202,6 +206,7 @@ impl Menu {
             Menu::FontColor => Some("format.color"),
             Menu::Highlight => Some("format.highlight"),
             Menu::RecentAttachments => Some("ui.attach"),
+            Menu::Snooze => Some("mail.snooze"),
             _ => None,
         }
     }
@@ -228,7 +233,10 @@ pub(crate) fn usable(app: &MailApp, ctx: &egui::Context, item: &Item) -> bool {
 
 /// Whether a menu can be opened now: the command it stands for can run, or it stands for none.
 fn menu_usable(app: &MailApp, menu: Menu) -> bool {
-    (menu != Menu::RecentAttachments || crate::recent_attachments::available(app)) && menu.command().is_none_or(|command| app.enabled(command))
+    // (Return Now is in Snooze's, also where nothing selected can be snoozed again.)
+    let other = menu == Menu::Snooze && crate::snooze::selected_waits(app);
+    (menu != Menu::RecentAttachments || crate::recent_attachments::available(app))
+        && (other || menu.command().is_none_or(|command| app.enabled(command)))
 }
 
 /// Whether a menu holds a text field the owner clicks in and types into: the font menu's search
@@ -257,6 +265,7 @@ pub(crate) fn holds_a_field(menu: Menu) -> bool {
         | Menu::Highlight
         | Menu::CategorizeMail
         | Menu::FollowUp
+        | Menu::Snooze
         | Menu::ComposeFollowUp
         | Menu::FilterMail
         | Menu::ShowAs
@@ -273,6 +282,7 @@ pub(crate) fn holds_a_field(menu: Menu) -> bool {
         | Menu::ArrangeBy
         | Menu::Theme
         | Menu::RibbonLayout
+        | Menu::NewWindow
         | Menu::TimeScale
         | Menu::ChangeView
         | Menu::Zoom
@@ -646,6 +656,7 @@ fn home_mail(app: &MailApp) -> Tab {
                 Item::big("toggleRead", "Unread/\nRead", "mail.toggleRead", no()).at(3, 3),
                 Item::big_menu("categorize", "categorize", "Categorize", "Categorize", Menu::CategorizeMail).at(3, 3).plain(),
                 Item::big_menu("followUp", "flag", "Follow\nUp", "Follow Up", Menu::FollowUp).at(3, 3).plain(),
+                Item::big_menu("snooze", "snooze", "Snooze", "Snooze", Menu::Snooze).at(3, 4).plain(),
                 Item::small("pin", "Pin", "Pin to the top of the list", "mail.pin", no()).checked(pinned).at(5, 5),
             ],
         ),
@@ -847,6 +858,7 @@ pub(crate) fn move_params(app: &MailApp) -> Value {
 fn home_tasks(app: &MailApp) -> Tab {
     let task = app.session.sel.task.and_then(|id| app.session.mailbox.task(id));
     let done = task.is_some_and(|x| x.is_complete());
+    let repeats = task.is_some_and(|x| x.repeat.is_some());
     let importance = task.map(|x| x.importance);
     let today = app.session.today();
     let to_friday = (4 - i64::from(today.weekday().index())).max(0);
@@ -869,6 +881,8 @@ fn home_tasks(app: &MailApp) -> Tab {
             vec![
                 Item::big("complete", "Mark\nComplete", "tasks.complete", no()).checked(done).at(2, 2),
                 Item::big("edit", "Edit\nTask", "tasks.edit", no()).at(2, 3),
+                // (It opens a dialog, so it is a button, though it looks on.)
+                Item { checked: repeats, ..Item::big("recurrence", "Recurrence", "tasks.recurrence", no()).at(2, 5) },
                 Item::big("mail", "Send Status\nReport", "tasks.statusReport", no()).at(2, 4),
             ],
         ),
@@ -1404,7 +1418,7 @@ fn view(app: &MailApp) -> Tab {
 fn view_of_any(app: &MailApp) -> Tab {
     let v = &app.session.view;
     let (tight, shade) = (app.session.prefs.tight_spacing, app.session.prefs.shade_rows);
-    let highlight_unread = app.session.prefs.highlight_unread;
+    let (highlight_unread, compact) = (app.session.prefs.highlight_unread, app.session.prefs.compact_rows);
     let mut layout = vec![
         Item::big("folderPane", "Folder\nPane", "view.folderPane", no()).checked(v.folder_pane || v.folder_list).at(0, 1),
         Item::big_menu("readingPane", "readingPane", "Reading\nPane", "Reading Pane", Menu::ReadingPane).at(0, 2),
@@ -1413,6 +1427,10 @@ fn view_of_any(app: &MailApp) -> Tab {
     // Gmail's categories as folders or as tabs (#911): only with a Gmail account that shows them.
     if mailcraft_engine::gmail::offered(&app.session).is_none() {
         layout.push(Item::big_menu("gmailCategories", "inbox", "Gmail\nCategories", "Gmail Categories", Menu::GmailCategories).at(0, 3));
+    }
+    // All Accounts (#625) at the top of the folder pane, with two mailboxes at least.
+    if mailcraft_engine::unified::offered(&app.session.mailbox) {
+        layout.push(Item::big("inbox", "All\nAccounts", "ui.showAllAccounts", no()).checked(app.ui.show_all_accounts).at(0, 3));
     }
     layout.push(Item::big_menu("ribbonLayout", "ribbon", "Ribbon\nLayout", "Ribbon Layout", Menu::RibbonLayout).at(3, 4));
     Tab::of(vec![
@@ -1433,6 +1451,7 @@ fn view_of_any(app: &MailApp) -> Tab {
             vec![
                 Item::big_menu("arrangeBy", "sort", "Arrange\nBy", "Arrange By", Menu::ArrangeBy).at(2, 2),
                 Item::big("reverseSort", "Reverse\nSort", "view.reverseSort", no()).at(2, 3),
+                Item::big("compactRows", "Compact\nRows", "view.compactRows", no()).checked(compact).at(2, 4),
             ],
         ),
         g("Search", vec![Item::big_menu("recentSearches", "recentSearches", "Recent\nSearches", "Recent Searches", Menu::RecentSearches).at(2, 4)]),
@@ -1441,6 +1460,7 @@ fn view_of_any(app: &MailApp) -> Tab {
             vec![
                 Item::big_menu("theme", "theme", "Theme", "Interface Theme", Menu::Theme).at(3, 3),
                 Item::big_menu("zoom", "zoom", "Zoom", "Zoom the Message", Menu::Zoom).at(3, 4),
+                Item::big_menu("newWindow", "popOut", "New\nWindow", "Open in New Window", Menu::NewWindow).at(3, 4),
                 Item::big("bell", "Reminders\nWindow", "view.reminders", no()).at(3, 4),
                 Item::big("reset", "Reset\nView", "view.reset", no()).at(3, 5),
             ],
@@ -2036,6 +2056,12 @@ pub(crate) fn menu_contents(ui: &mut Ui, app: &mut MailApp, menu: Menu) {
                 Some("mail.clearCategories"),
             );
         }
+        Menu::Snooze => {
+            crate::snooze::items(ui, app);
+            if crate::snooze::any_waiting(app) {
+                mi(ui, app, "Return Now", "mail.unsnooze", json!({}));
+            }
+        }
         Menu::FollowUp => {
             let today = app.session.today();
             let weekday = i64::from(today.weekday().index());
@@ -2224,6 +2250,11 @@ pub(crate) fn menu_contents(ui: &mut Ui, app: &mut MailApp, menu: Menu) {
             let mode = app.ui.ribbon_mode;
             for m in Mode::ALL {
                 mi_check(ui, app, m.label(), m == mode, "ui.ribbonMode", json!({"value": m.code()}));
+            }
+        }
+        Menu::NewWindow => {
+            for m in crate::module_window::MODULES {
+                mi(ui, app, m.label(), "view.newWindow", json!({"module": m}));
             }
         }
         Menu::TimeScale => crate::calendar_view::time_scale_menu(ui, app),
@@ -3055,6 +3086,37 @@ pub(crate) fn show_window(app: &mut MailApp, ui: &mut Ui, window: u64, tab: &mut
     described.groups.retain(|group| !group.items.is_empty());
     // Leave the same gutter at both edges of the composer window.
     band(app, ui, &described, egui::Id::unique(("ribbon", window)));
+}
+
+/// The ribbon of a window with a module of its own (#287), numbered `window`: its `tabs`, of which
+/// `tab` is in view, with what the main window's have for that module. Left out is what is about
+/// the main window alone: its message list, its reading pane, its switch between the modules.
+pub(crate) fn show_module(app: &mut MailApp, ui: &mut Ui, window: u64, module: Module, tabs: &[&'static str], tab: &mut &'static str) {
+    if let Some((chosen, _)) = strip(app, ui, tabs, tab, egui::Id::unique(("tabs", window))) {
+        *tab = chosen;
+    }
+    let described = module_tab(app, module, tab);
+    band(app, ui, &described, egui::Id::unique(("ribbon", window)));
+}
+
+/// What the tab `tab` of a window with `module` has ([`show_module`]).
+pub(crate) fn module_tab(app: &MailApp, module: Module, tab: &str) -> Tab {
+    let mut described = describe_tab(app, tab);
+    if tab == "View" {
+        described.groups.retain(|group| !matches!(group.title, "Current View" | "Messages" | "Search"));
+        for group in &mut described.groups {
+            group.items.retain(|item| match item.key {
+                "readingPane" => item.menu.is_none(),
+                "view.folderPane" => module == Module::Calendar,
+                // (The calendar has no order of its own: these would be the message list's.)
+                "arrangeBy" => module == Module::People,
+                "navigationBar" | "gmailCategories" | "zoom" | "view.reset" | "view.reverseSort" => false,
+                _ => true,
+            });
+        }
+        described.groups.retain(|group| !group.items.is_empty());
+    }
+    described
 }
 
 /// The row of tabs, `current` the one in view, with Search commands at its right end; `id` names

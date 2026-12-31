@@ -284,6 +284,18 @@ fn a_refusal_that_comes_late_is_heard_but_never_of_a_password_given_since() {
     let app = harness.state();
     assert!(!app.jmap_refused.contains(&account) && app.passwords.get(&account).is_some_and(|p| p == "tok-2"));
 
+    // The same secret, sent as a password now and no longer as a bearer token: another sign-in (#1556).
+    let (mut harness, [_, id], _, _) = two_accounts(|| Ok(png(40, 30)));
+    let late = answering_late(&mut harness);
+    open(&mut harness, id);
+    harness.state_mut().execute("account.edit", json!({"id": account, "jmap": {"bearer": false}})).unwrap();
+    harness.state_mut().adopt_password(account, "tok-1".into());
+    late.borrow()[0].send(Err(NoPicture::Refused)).unwrap();
+    harness.run_steps(4);
+    let app = harness.state();
+    assert!(!app.jmap_refused.contains(&account) && app.passwords.contains_key(&account));
+    assert!(!app.session.mailbox.account(account).unwrap().sign_in_needed);
+
     // Nor, of a credential the host holds, does one refused along with another that was heard already.
     let (mut harness, [_, id], _, _) = with_pictures(2, || Ok(png(40, 30)));
     harness.state_mut().passwords.clear();

@@ -33,6 +33,9 @@ pub mod columns;
 pub mod composing;
 mod conversations;
 pub mod counts;
+pub mod date_format;
+#[cfg(test)]
+mod date_format_tests;
 mod dav_aside;
 pub(crate) mod dav_cards;
 #[cfg(not(target_arch = "wasm32"))]
@@ -44,9 +47,14 @@ mod digital_signature;
 #[cfg(test)]
 mod digital_signature_tests;
 pub mod gmail;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod import_mbox;
 pub mod import_pst;
 pub mod import_tree;
 pub mod io;
+pub mod keys;
+#[cfg(test)]
+mod keys_tests;
 #[cfg(test)]
 mod launchable_tests;
 pub mod list;
@@ -86,6 +94,9 @@ mod saved_search_unread_tests;
 pub mod send_warnings;
 pub mod sender_warnings;
 mod session;
+pub mod shared;
+#[cfg(test)]
+mod shared_tests;
 #[cfg(test)]
 mod signed_as_shown_tests;
 #[cfg(test)]
@@ -93,6 +104,7 @@ mod signed_by_gnupg_tests;
 #[cfg(test)]
 mod signed_whole_tests;
 pub mod spelling;
+pub(crate) mod spill;
 #[cfg(test)]
 mod steps_aside_tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -117,14 +129,16 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+pub use digital_signature::background::{SignatureChecked, SignatureJob};
 pub use mailcraft_html as html;
 pub use mailcraft_mime_model as mime;
 pub use mailcraft_model as model;
 pub use mailcraft_time as time;
 pub use session::{
-    AfterRemoval, BodyFormat, BodyLater, BodyRead, CalView, Clock, Compose, ComposeMode, Doc, Drawn, Filter, InsertedSignature, MAX_SELECTED_EVENTS,
-    MAX_THEN_BY, Missing, Module, Pane, Part, PeopleSort, Prefs, Quote, READ_DELAY_MAX, ReadIn, RefusedDocument, RefusedDocuments, Scope,
-    SelectedEvent, Selection, Session, SignatureEdit, SortBy, SortKey, Stays, TaskFilter, TaskSort, ViewState, WordIndex, clean_then_by,
+    AfterRemoval, BodyFormat, BodyLater, BodyRead, CalView, Clock, Compose, ComposeMode, Doc, Drawn, Filter, InsertedSignature, ListDates,
+    MAX_SELECTED_EVENTS, MAX_THEN_BY, Missing, Module, Pane, Part, PeopleSort, Prefs, Quote, READ_DELAY_MAX, ReadIn, RefusedDocument,
+    RefusedDocuments, Scope, SelectedEvent, Selection, Session, SignatureEdit, SortBy, SortKey, Stays, TaskFilter, TaskSort, ViewState, WordIndex,
+    clean_then_by,
 };
 
 /// What a message says instead of text that couldn't be read back from where the mailbox keeps
@@ -188,6 +202,7 @@ pub struct CommandSpec {
     /// Where it lives in the UI: `Home › Respond`, `Folder › New`, `File`…
     pub location: &'static str,
     /// Default shortcut in a portable form (`Mod+R`, `Mod+Shift+M`, `F9`). `Mod` = Ctrl, or ⌘ on macOS.
+    /// What it is now is the key set's to say ([`keys::KeySet::of`]).
     pub shortcut: &'static str,
     /// Parameter description for agents (`{"id": number}`).
     pub params: &'static str,
@@ -289,22 +304,23 @@ impl Registry {
     pub fn all(&self) -> &[CommandSpec] {
         &self.specs
     }
-    /// Command list as JSON (for agents: `commands` / `list_commands`).
-    pub fn describe(&self) -> Value {
+    /// Command list as JSON (for agents: `commands` / `list_commands`), with the keys each has in
+    /// `keys`.
+    pub fn describe(&self, keys: keys::KeySet) -> Value {
         Value::Array(
             self.specs
                 .iter()
                 .map(|s| {
-                    let mut v = serde_json::json!({"id": s.id, "label": s.label, "location": s.location, "shortcut": s.shortcut, "params": s.params, "mutates": s.mutates});
+                    let mut v = serde_json::json!({"id": s.id, "label": s.label, "location": s.location, "shortcut": keys.of(s), "params": s.params, "mutates": s.mutates});
                     agent_fields(&mut v, s.id);
                     v
                 })
                 .collect(),
         )
     }
-    /// The command bound to a shortcut, if any.
-    pub fn by_shortcut(&self, key: &str) -> Option<&CommandSpec> {
-        self.specs.iter().find(|s| !s.shortcut.is_empty() && s.shortcut.split(" / ").any(|k| k.eq_ignore_ascii_case(key)))
+    /// The command `key` is bound to in `keys`, if any.
+    pub fn by_shortcut(&self, key: &str, keys: keys::KeySet) -> Option<&CommandSpec> {
+        self.specs.iter().find(|s| keys.has(s, key))
     }
 }
 
@@ -498,6 +514,10 @@ mod imap_status_tests;
 #[cfg(test)]
 mod import_fold_tests;
 #[cfg(test)]
+mod import_mbox_tests;
+#[cfg(test)]
+mod import_originals_tests;
+#[cfg(test)]
 mod import_pst_calendar_tests;
 #[cfg(test)]
 mod import_pst_memory_tests;
@@ -507,6 +527,8 @@ mod import_pst_review_tests;
 mod import_pst_tests;
 #[cfg(test)]
 mod import_tests;
+#[cfg(test)]
+mod import_tree_large_tests;
 #[cfg(test)]
 mod import_tree_progress_tests;
 #[cfg(test)]

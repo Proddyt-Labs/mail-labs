@@ -175,7 +175,7 @@ impl<S: Read + Write> Smtp<S> {
     pub fn auth(&mut self, user: &str, password: &str) -> Result<(), ProtoError> {
         self.password_sent = false;
         if user.contains('\0') || password.contains('\0') {
-            return Err(ProtoError::Auth(said!("the user name or password has a character that can't be sent")));
+            return Err(ProtoError::Unsent(said!("the user name or password has a character that can't be sent")));
         }
         self.secrets.add(password);
         self.verb = Some("AUTH");
@@ -252,7 +252,7 @@ impl<S: Read + Write> Smtp<S> {
     fn auth_token(&mut self, mechanism: &str, offered: bool, token: &str, payload: &str, failure_answer: &str) -> Result<(), ProtoError> {
         self.sasl_failure = None;
         if !offered {
-            return Err(ProtoError::Auth(said!("the server offers no way to sign in with an access token")));
+            return Err(ProtoError::Unsent(said!("the server offers no way to sign in with an access token")));
         }
         self.secrets.add(token);
         self.secrets.add(payload);

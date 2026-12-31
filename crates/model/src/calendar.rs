@@ -561,6 +561,57 @@ impl Recurrence {
         Recurrence { freq, interval: 1, ..Default::default() }
     }
 
+    /// Whether the series goes by its start's own day: it names no weekday, or only the one it
+    /// starts on (`start`), or is on every day.
+    pub fn goes_by(&self, start: Date) -> bool {
+        self.by_day.is_empty() || self.by_day == [start.weekday()] || self.on_every_weekday()
+    }
+
+    /// Whether the series is on whatever weekday comes: a daily one that names none, or one that
+    /// names all seven.
+    pub fn on_every_weekday(&self) -> bool {
+        match self.freq {
+            Freq::Daily if self.by_day.is_empty() => true,
+            Freq::Daily | Freq::Weekly => self.step() == 1 && self.distinct_days() == 7,
+            Freq::Monthly | Freq::Yearly => false,
+        }
+    }
+
+    /// The day a series ends on once it starts on `to` by the rule `now` instead of on `from` by
+    /// this one: its last occurrence stays the last. `None` when it has no such end, or goes by
+    /// other weekdays now.
+    pub fn until_moved(&self, from: Date, now: &Recurrence, to: Date) -> Option<Date> {
+        let until = self.until?;
+        let moved = until.add_days(from.days_until(to));
+        let goes = self.goes_by(from) && now.goes_by(to);
+        if !goes && self.by_day != now.by_day {
+            return None;
+        }
+        if goes && matches!(self.freq, Freq::Daily | Freq::Weekly) {
+            return Some(moved);
+        }
+        // (A month can lack the day, and named weekdays are not evenly apart: the same number of
+        // occurrences.)
+        // (An end no occurrence comes after, the year 9999, moves by the days.)
+        let last = self.days(from).position(|day| day > until).and_then(|many| many.checked_sub(1));
+        Some(last.and_then(|n| now.days(to).nth(n)).unwrap_or(moved))
+    }
+
+    /// Every day a series that starts on `start` falls on, in order, whatever ends it. (A month that
+    /// lacks its day has one all the same, its last: moved to another day, a series is counted by months.)
+    pub fn days(&self, start: Date) -> impl Iterator<Item = Date> + '_ {
+        let mut previous: Option<Date> = None;
+        let rule = Recurrence { skip_short_months: false, ..self.clone() };
+        let periods = (0..MAX_STEPS).map(move |p| rule.period(start, p));
+        // (The calendar ends at year 9999: stop rather than repeat the clamped last day.)
+        let ahead = periods.take_while(move |period| {
+            let on = period.first().zip(previous).is_none_or(|(first, prev)| *first > prev);
+            previous = period.last().copied().or(previous);
+            on
+        });
+        ahead.flatten().filter(move |day| *day >= start)
+    }
+
     fn step(&self) -> i64 {
         i64::from(self.interval.clamp(1, 1000))
     }
@@ -683,8 +734,8 @@ impl Recurrence {
         let behind = match self.freq {
             Freq::Daily => start.days_until(from) / self.step(),
             Freq::Weekly => start.days_until(from) / (7 * self.step()),
-            Freq::Monthly => (i64::from(from.year - start.year) * 12 + i64::from(from.month) - i64::from(start.month)) / self.step(),
-            Freq::Yearly => i64::from(from.year - start.year) / self.step(),
+            Freq::Monthly => ((i64::from(from.year) - i64::from(start.year)) * 12 + i64::from(from.month) - i64::from(start.month)) / self.step(),
+            Freq::Yearly => (i64::from(from.year) - i64::from(start.year)) / self.step(),
         };
         let skip = (behind - 1).max(0);
         // The start that the rule doesn't name comes before all its days.
@@ -702,6 +753,17 @@ impl Recurrence {
                 }
                 produced = u32::try_from(before).unwrap_or(u32::MAX);
                 skip
+            }
+            // (Any day, but only on some days of the week: every seven periods give as many.)
+            (Some(count), None) if self.freq == Freq::Daily => {
+                let weeks = (skip / 7).max(0);
+                let each = (0..7).map(|p| self.period(start, p).len()).sum::<usize>() as u64;
+                let before = each.saturating_mul(weeks as u64).saturating_add(u64::from(apart));
+                if before >= u64::from(count) && weeks > 0 {
+                    return out;
+                }
+                produced = u32::try_from(before).unwrap_or(u32::MAX);
+                weeks * 7
             }
             (Some(_), _) => 0,
         };

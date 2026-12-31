@@ -514,7 +514,7 @@ pub(crate) fn show(app: &mut MailApp, ctx: &egui::Context, anchor: Rect, button:
     if save && let Some(query) = panel.query().filter(|q| !q.trim().is_empty()) {
         let scope = crate::chrome::scope_code(panel.scope);
         app.advanced_search_held = Some(panel);
-        app.dialog = Some(crate::dialogs::Dialog::SearchFavorite { name: String::new(), query, scope: scope.to_string(), error: String::new() });
+        app.set_dialog(Some(crate::dialogs::Dialog::SearchFavorite { name: String::new(), query, scope: scope.to_string(), error: String::new() }));
         return;
     }
     if (search || enter) && panel.query().is_some() {

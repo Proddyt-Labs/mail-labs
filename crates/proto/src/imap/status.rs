@@ -145,7 +145,7 @@ impl<S: Read + Write> Imap<S> {
                 }
                 Response::Status { tag: None, line } => {
                     if line.status == Status::Bye && !self.leaving {
-                        return Err(ProtoError::Io(said!("the server ended the session")));
+                        return Err(self.ended(&line, said!("the server ended the session")));
                     }
                     self.note_status(&line);
                 }

@@ -23,6 +23,24 @@ const MAX_LABEL: usize = 1_000;
 const MAX_DEPTH: usize = 8;
 /// Most bytes of keys (`KEY`) kept from one text, all its cards together.
 pub(crate) const MAX_KEY_BYTES: usize = 64 << 20;
+/// Most bytes of pictures (`PHOTO`) kept from one text, all its cards together: each is at most
+/// [`mailcraft_model::ContactPicture::MAX_BYTES`], so without this a file of many cards could
+/// keep hundreds of MiB of them. A card past it is still read, without its picture.
+pub(crate) const MAX_PICTURE_BYTES: usize = 64 << 20;
+
+/// What the cards of one text may still keep, all of them together.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Room {
+    /// Bytes of keys.
+    pub keys: usize,
+    /// Bytes of pictures.
+    pub pictures: usize,
+}
+
+impl Room {
+    /// What [`parse`] lets one text keep.
+    pub(crate) const FULL: Room = Room { keys: MAX_KEY_BYTES, pictures: MAX_PICTURE_BYTES };
+}
 
 /// Parse one or many vCards (2.1, 3.0, 4.0). Never fails: junk gives an empty list, and a card
 /// with nothing in it is skipped. Ids are left 0.
@@ -32,34 +50,37 @@ pub(crate) const MAX_KEY_BYTES: usize = 64 << 20;
 /// `X-ABLabel` of the property's group (`item1.X-ABLabel:Family`); it is empty when neither says
 /// anything. An S/MIME certificate or OpenPGP public key (`KEY`) is kept as bytes when its bytes
 /// have the shape of one, and the address of one as an address, never fetched; secret key
-/// material is never kept (`crate::key`). A card with nothing but keys is skipped. Photos, logos,
-/// sounds and unknown properties are skipped.
+/// material is never kept (`crate::key`). A card with nothing but keys, or a picture, is skipped.
+/// A photo given inline is kept when its bytes are a PNG, JPEG or GIF within the cap
+/// (`crate::photo`); one given as an address is never fetched, and not kept. Logos, sounds and
+/// unknown properties are skipped.
 ///
 /// Work is bounded: at most 100 000 cards are read, 100 e-mail addresses, phone numbers, postal
 /// addresses and web sites per card, 32 keys of at most 64 KiB per card and 64 MiB of keys in all,
-/// and what a line holds beyond 1 MiB is dropped.
+/// one picture per card and 64 MiB of pictures in all, and what a line holds beyond 1 MiB is
+/// dropped.
 ///
 /// A file's bytes go through [`parse_bytes`], which reads raw 8-bit values in their `CHARSET`.
 pub fn parse(text: &str) -> Vec<Contact> {
-    parse_keeping(text, MAX_KEY_BYTES)
+    parse_keeping(text, Room::FULL)
 }
 
-/// [`parse`], keeping at most `key_room` bytes of keys.
-pub(crate) fn parse_keeping(text: &str, key_room: usize) -> Vec<Contact> {
-    parse_telling(text, key_room, |_, _| {})
+/// [`parse`], keeping at most what `room` allows of keys and pictures.
+pub(crate) fn parse_keeping(text: &str, room: Room) -> Vec<Contact> {
+    parse_telling(text, room, |_, _| {})
 }
 
 /// For each physical line of `text`, whether [`parse`] reads it in a vCard 2.1 card, where a fold
 /// keeps its white space; nothing for the lines after the cards it reads ([`MAX_CARDS`]).
 pub(crate) fn v21_lines(text: &str) -> Vec<bool> {
     let mut v21 = Vec::new();
-    parse_telling(text, 0, |lines, card| v21.extend(std::iter::repeat_n(card, lines)));
+    parse_telling(text, Room { keys: 0, pictures: 0 }, |lines, card| v21.extend(std::iter::repeat_n(card, lines)));
     v21
 }
 
 /// [`parse_keeping`], telling `seen` how many physical lines each logical line it reads takes and
 /// whether it reads that line in a vCard 2.1 card.
-fn parse_telling(text: &str, mut key_room: usize, mut seen: impl FnMut(usize, bool)) -> Vec<Contact> {
+fn parse_telling(text: &str, mut room: Room, mut seen: impl FnMut(usize, bool)) -> Vec<Contact> {
     let mut lines = Lines::new(text);
     // The cards that are open, outermost first, and the finished ones with the order they began in.
     let mut open: Vec<Card> = Vec::new();
@@ -84,7 +105,7 @@ fn parse_telling(text: &str, mut key_room: usize, mut seen: impl FnMut(usize, bo
             ("END", _) if is_card => done.extend(open.pop().and_then(Card::finish)),
             ("BEGIN", Some(card)) => card.foreign = card.foreign.saturating_add(1),
             ("END", Some(card)) => card.foreign = card.foreign.saturating_sub(1),
-            (_, Some(card)) if card.foreign == 0 => card.apply(&line, &mut key_room),
+            (_, Some(card)) if card.foreign == 0 => card.apply(&line, &mut room),
             _ => {}
         }
     }
@@ -123,8 +144,9 @@ struct Card {
 }
 
 impl Card {
-    /// Take in one property; `key_room` is what keys may still take of the text's allowance.
-    fn apply(&mut self, line: &ContentLine, key_room: &mut usize) {
+    /// Take in one property; `room` is what keys and pictures may still take of the text's
+    /// allowance.
+    fn apply(&mut self, line: &ContentLine, room: &mut Room) {
         let v21 = self.v21;
         let contact = &mut self.contact;
         // One line of text, decoded and unescaped.
@@ -203,13 +225,20 @@ impl Card {
                     .extend(split(&value, ',', MAX_CATEGORIES).into_iter().map(|c| single(&unescape(c))).filter(|c| !c.is_empty()).take(room));
             }
             "UID" if contact.uid.is_empty() => contact.uid = one(line),
-            "KEY" if contact.keys.len() < Contact::MAX_KEYS && *key_room > 0 => {
+            "KEY" if contact.keys.len() < Contact::MAX_KEYS && room.keys > 0 => {
                 if let Some(key) = crate::key::read(line) {
                     let cost = key.data.len().saturating_add(key.uri.len());
-                    if cost <= *key_room && !contact.keys.contains(&key) {
-                        *key_room = key_room.saturating_sub(cost);
+                    if cost <= room.keys && !contact.keys.contains(&key) {
+                        room.keys = room.keys.saturating_sub(cost);
                         contact.keys.push(key);
                     }
+                }
+            }
+            "PHOTO" if contact.picture.is_none() && room.pictures > 0 => {
+                // One past what is left is dropped; the card is read on.
+                if let Some(picture) = crate::photo::read(line).filter(|p| p.data.len() <= room.pictures) {
+                    room.pictures = room.pictures.saturating_sub(picture.data.len());
+                    contact.picture = Some(picture);
                 }
             }
             "X-FAVORITE" | "X-MAILCRAFT-FAVORITE" => {
@@ -234,10 +263,12 @@ impl Card {
         contact.emails = emails.into_iter().map(|(group, e)| Labeled { label: label(&group, e.label), value: e.value }).collect();
         contact.phones = phones.into_iter().map(|(group, p)| Labeled { label: label(&group, p.label), value: p.value }).collect();
         contact.addresses = addresses.into_iter().map(|(group, a)| PostalAddress { label: label(&group, a.label.clone()), ..a }).collect();
-        // Keys alone make no contact: a card of nothing but keys is skipped as an empty one is.
+        // Keys or a picture alone make no contact: a card of nothing else is skipped as an empty
+        // one is.
         let keys = std::mem::take(&mut contact.keys);
+        let picture = contact.picture.take();
         let empty = contact == Contact::default();
-        contact.keys = keys;
+        (contact.keys, contact.picture) = (keys, picture);
         (!empty).then_some((order, contact))
     }
 }

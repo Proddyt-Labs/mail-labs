@@ -42,7 +42,7 @@ fn source_of(s: &mut Session, v: &Value, details: bool) -> CmdResult {
     if details {
         let lines = m.all_headers();
         let account = s.mailbox.account(m.account);
-        let auth = mailcraft_model::auth_results::summary(account, &m);
+        let auth = mailcraft_model::auth_results::summary(s.mailbox.receiver(m.account), &m);
         let (source, truncated) = visible(&raw, MAX_SOURCE);
         let summary: Vec<Value> = trace(&lines, auth, exchange_stamped(account, &m))
             .into_iter()

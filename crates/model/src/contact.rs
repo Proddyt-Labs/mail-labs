@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! People.
 
+use std::sync::Arc;
+
 use mailcraft_time::Date;
 use serde::{Deserialize, Serialize};
 
@@ -176,6 +178,65 @@ mod key_bytes {
     }
 }
 
+/// The picture a contact's card carries (vCard `PHOTO` given inline, the contact picture of an
+/// Outlook data file): what People and the reading pane show in place of the initials. Only a
+/// PNG, JPEG or GIF of at most [`ContactPicture::MAX_BYTES`] is kept, its kind read from its own
+/// first bytes ([`crate::signature::picture_mime`]), never from what the card or file says it is.
+/// A picture the card gives as an address (`PHOTO;VALUE=uri:https://…`) is never fetched, and not
+/// kept. Nothing here decodes it: the window does, within its own caps on pixels.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactPicture {
+    /// `image/png`, `image/jpeg` or `image/gif`, from its own bytes.
+    pub mime: String,
+    /// Its bytes, base64 in JSON; shared, so that a copy of the contact doesn't copy them.
+    #[serde(with = "crate::b64")]
+    pub data: Arc<Vec<u8>>,
+}
+
+impl ContactPicture {
+    /// Most bytes of a contact's picture kept: a card's photo is small (Outlook keeps one a few
+    /// tens of kilobytes), and every copy of the mailbox, its undo and its file hold it.
+    pub const MAX_BYTES: usize = 512 * 1024;
+
+    /// The picture `bytes` are, when they are a PNG, JPEG or GIF within [`ContactPicture::MAX_BYTES`].
+    pub fn new(bytes: Vec<u8>) -> Option<ContactPicture> {
+        if bytes.len() > ContactPicture::MAX_BYTES {
+            return None;
+        }
+        let mime = crate::signature::picture_mime(&bytes)?;
+        Some(ContactPicture { mime: mime.to_string(), data: Arc::new(bytes) })
+    }
+
+    /// The vCard `TYPE` of its kind: `PNG`, `JPEG` or `GIF`.
+    pub fn vcard_type(&self) -> &'static str {
+        match self.mime.as_str() {
+            "image/png" => "PNG",
+            "image/gif" => "GIF",
+            _ => "JPEG",
+        }
+    }
+}
+
+/// A contact's picture as a mailbox file has it, read leniently: one that isn't a picture within
+/// the caps (damaged, too large, of another kind, of a later version's shape) is left out rather
+/// than the contact, or the mailbox, failing to open. Its kind is read again from its bytes.
+fn read_picture<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ContactPicture>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Picture { data: String },
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Raw>::deserialize(d)? {
+        // (Base64 of more than the cap is never decoded.)
+        Some(Raw::Picture { data }) if data.len() <= ContactPicture::MAX_BYTES.saturating_mul(4) / 3 + 8 => {
+            mailcraft_charset::base64::STANDARD.decode(data.trim()).ok().and_then(ContactPicture::new)
+        }
+        _ => None,
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Contact {
@@ -202,6 +263,12 @@ pub struct Contact {
     /// [`Contact::MAX_KEYS`]: written back on export, kept by an edit and a merge, not searched.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<ContactKey>,
+    /// The contact's picture, when its card or file carried one ([`ContactPicture`]): shown in
+    /// place of the initials, written back on export, kept by an edit, a merge and a server's
+    /// download (no server is sent it, nor asked for it, yet), not searched. An older version
+    /// opens a mailbox that has it, and leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_picture")]
+    pub picture: Option<ContactPicture>,
     /// vCard `UID`, kept so an exported card updates the same contact elsewhere.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub uid: String,
@@ -340,6 +407,10 @@ impl Contact {
             || self.categories.iter().any(|c| crate::contains_ci(c, n))
     }
 }
+
+#[cfg(test)]
+#[path = "contact_picture_tests.rs"]
+mod picture_tests;
 
 #[cfg(test)]
 mod tests {

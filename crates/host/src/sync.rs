@@ -1102,7 +1102,7 @@ impl SendReceive {
             session.end_run_unfinished(account);
         }
         session.sync_progress.end(account, !leg.last);
-        note_left(session, ctx, account, had);
+        mailcraft_engine::sync_driver::note_left(session, account, had, ctx.now_ms);
         let mut errors = errors;
         errors.extend(renewal.error);
         if let Some(tokens) = renewal.tokens
@@ -1195,7 +1195,7 @@ impl SendReceive {
             }
         }
         session.sync_progress.end(account, false);
-        note_left(session, ctx, account, had);
+        mailcraft_engine::sync_driver::note_left(session, account, had, ctx.now_ms);
         if wrong_person {
             return Taken::WrongPerson { account };
         }
@@ -1319,17 +1319,6 @@ fn mark_going(session: &mut Session, ctx: &Context, account: Id, going: &[Id]) -
         return false;
     }
     true
-}
-
-/// Note what of `account` still waits as its run ends. What waited already when the run was planned
-/// (`had`) is what the server won't have, or can't take now: it doesn't start a run every few
-/// seconds. Anything else was done while it ran, and goes with one at the next look.
-fn note_left(session: &mut Session, ctx: &Context, account: Id, had: &HashSet<String>) {
-    let waiting = mailcraft_engine::sync_driver::waiting_to_go(session, account);
-    session.driver.round.note_pushed(account, waiting, ctx.now_ms);
-    if waiting > 0 && !mailcraft_engine::cmd::account::waiting_changes(session, account).is_subset(had) {
-        session.driver.round.push_again_soon(account, waiting, ctx.now_ms);
-    }
 }
 
 /// Whether the run under way is to be called off: something the owner did waits while it is still

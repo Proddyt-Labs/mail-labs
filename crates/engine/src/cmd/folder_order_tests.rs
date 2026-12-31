@@ -40,7 +40,7 @@ fn a_folder_is_moved_and_undo_puts_it_back() {
     assert_eq!(answer["moved"], json!(true));
     let order: Vec<Id> = answer["order"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
     let archive = s.mailbox.folder_of_kind(account, FolderKind::Archive).unwrap();
-    // (Inbox, Drafts, Sent Items and Deleted Items lead, then the rest.)
+    // (Inbox, Drafts, Sent Items and Deleted Items lead until they are moved, then the rest.)
     assert_eq!(order.first(), s.mailbox.folder_of_kind(account, FolderKind::Inbox).as_ref());
     assert_eq!(order.get(4), Some(&archive), "{order:?}");
     assert!(order.windows(2).any(|w| w == [notes, clients]));
@@ -63,8 +63,8 @@ fn what_cant_be_moved_is_refused() {
     let sub = run(&mut s, "folder.new", json!({"name": "Sub", "parent": projects})).unwrap()["id"].as_u64().unwrap();
     let was = s.mailbox.folders.clone();
     for params in [
-        json!({"id": inbox}),
-        json!({"id": projects, "before": inbox}),
+        json!({"id": inbox, "before": inbox}),
+        json!({"id": sub, "before": inbox}),
         json!({"id": projects, "before": projects}),
         json!({"id": sub, "before": clients}),
         json!({"id": 999_999}),
@@ -75,6 +75,28 @@ fn what_cant_be_moved_is_refused() {
         assert!(run(&mut s, "folder.reorder", params.clone()).is_err(), "{params}");
     }
     assert_eq!(s.mailbox.folders, was);
+}
+
+/// Deleted Items goes last and Notes above the Inbox, in the pane's order and folder.list's and
+/// Folder Properties'; Undo puts each back.
+#[test]
+fn the_standard_folders_move_like_any_other() {
+    let (mut s, account, [_, _, notes]) = session();
+    let [inbox, deleted] = [FolderKind::Inbox, FolderKind::Deleted].map(|kind| s.mailbox.folder_of_kind(account, kind).unwrap());
+    let ids = |v: &Value| -> Vec<Id> { v.as_array().unwrap().iter().map(|f| f.as_u64().or(f["id"].as_u64()).unwrap()).collect() };
+    let was = ids(&s.run("folder.list", &json!({})).unwrap()["accounts"][0]["folders"]);
+    let answer = run(&mut s, "folder.reorder", json!({"id": deleted})).unwrap();
+    assert_eq!((answer["moved"].clone(), ids(&answer["order"]).last().copied()), (json!(true), Some(deleted)));
+    let answer = run(&mut s, "folder.reorder", json!({"id": notes, "before": inbox})).unwrap();
+    let order = ids(&answer["order"]);
+    assert_eq!((order.first(), order.get(1), order.last()), (Some(&notes), Some(&inbox), Some(&deleted)));
+    assert_eq!(ids(&s.run("folder.list", &json!({})).unwrap()["accounts"][0]["folders"]), order);
+    assert_eq!(ids(&s.run("folder.properties", &json!({"account": account})).unwrap()["rows"]), order);
+    // (The Inbox is still what is opened as the Inbox, wherever it is.)
+    assert_eq!(s.mailbox.inbox(), Some(inbox));
+    s.run("edit.undo", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(ids(&s.run("folder.list", &json!({})).unwrap()["accounts"][0]["folders"]), was);
 }
 
 fn favorites(s: &mut Session) -> Vec<Id> {
@@ -191,6 +213,11 @@ fn a_subfolder_moves_out_into_a_place_among_the_top_level() {
     // Null: last, whatever its name.
     run(&mut s, "folder.move", json!({"id": inner, "parent": null, "before": null})).unwrap();
     assert_eq!(top_custom(&mut s, account), [clients, notes, projects, inner]);
+    s.run("edit.undo", &json!({})).unwrap();
+    // Above the Inbox, as any other place there.
+    let inbox = s.mailbox.folder_of_kind(account, FolderKind::Inbox).unwrap();
+    run(&mut s, "folder.move", json!({"id": inner, "parent": null, "before": inbox})).unwrap();
+    assert!(s.mailbox.children(account, None).iter().map(|f| f.id).take(2).eq([inner, inbox]));
     s.run("edit.undo", &json!({})).unwrap();
     // Without `before`, as before: where its name sorts.
     run(&mut s, "folder.move", json!({"id": inner, "parent": null})).unwrap();

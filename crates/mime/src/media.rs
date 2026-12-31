@@ -101,11 +101,18 @@ pub(crate) fn extension_for(media_type: &str) -> Option<&'static str> {
     TYPES.iter().find(|(_, t)| t.eq_ignore_ascii_case(media_type)).map(|(e, _)| *e)
 }
 
+/// Whether the media type `media_type` is a whole message's: `message/rfc822`, or `message/global`,
+/// one whose headers may be in UTF-8 (RFC 6532); whatever its letter case or parameters.
+pub fn is_message_type(media_type: &str) -> bool {
+    let kind = media_type.split(';').next().unwrap_or("").trim();
+    kind.eq_ignore_ascii_case("message/rfc822") || kind.eq_ignore_ascii_case("message/global")
+}
+
 /// A name for an attachment that came without one.
 pub(crate) fn default_name(media_type: &str) -> String {
     match media_type {
         "text/calendar" | "application/ics" => "invite.ics".to_string(),
-        "message/rfc822" => "message.eml".to_string(),
+        message if is_message_type(message) => "message.eml".to_string(),
         other => {
             let stem = if other.starts_with("image/") { "image" } else { "attachment" };
             match extension_for(other) {
@@ -163,6 +170,7 @@ mod tests {
     fn default_names() {
         assert_eq!(default_name("text/calendar"), "invite.ics");
         assert_eq!(default_name("message/rfc822"), "message.eml");
+        assert_eq!(default_name("Message/Global"), "message.eml");
         assert_eq!(default_name("image/png"), "image.png");
         assert_eq!(default_name("image/x-unknown"), "image");
         assert_eq!(default_name("application/pdf"), "attachment.pdf");

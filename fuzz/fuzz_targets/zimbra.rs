@@ -27,6 +27,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             inspect(mailcraft_zimbra::delta::answer(&response, first));
         }
         inspect(mailcraft_zimbra::items::answer(&response));
+        inspect(mailcraft_zimbra::items::probe_answer(&response, "257"));
         inspect(mailcraft_zimbra::fetch::answer(&response));
     }
 });

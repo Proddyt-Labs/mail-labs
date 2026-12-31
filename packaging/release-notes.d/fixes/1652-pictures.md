@@ -1,0 +1,1 @@
+- File › Signatures says why when an HTML signature shows a picture from a file on this computer (`logo.png`, `file:`), and doesn't save it, instead of leaving the picture out of every message without a word; a signature already saved goes out as before ([#1652](https://github.com/UCSLabs/mailcraft/issues/1652)). Thanks to @DonielMoins for reporting it.

@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"name": string, "details": {"name"?, "title"?, "organisation"?, "phone"?, "mobile"?, "email"?, "website"?, "address"?: string}, "restart"?: bool (lay it out again after it was edited by hand)} — lays the signature out from the details (the logo is its first picture); after a hand edit only keeps them, unless restart"#,
         ),
         CommandSpec::new("signature.html", "HTML Signature", "File › Signatures", html).params(
-            r#"{"name"?: string (default: the open one), "html": string (the signature's own HTML, at most 64 KB; sent as written once cleaned of what runs or tracks; pictures only from their web address) | null (rich text again, of what the HTML made)} — makes it an HTML signature, or a rich one again"#,
+            r#"{"name"?: string (default: the open one), "html": string (the signature's own HTML, at most 64 KB; sent as written once cleaned of what runs or tracks; pictures only from their web address or written in as data:, never from a file: one that names a file is refused, by signature.save when the signature is open) | null (rich text again, of what the HTML made)} — makes it an HTML signature, or a rich one again"#,
         ),
         CommandSpec::new("signature.open", "Edit Signature", "File › Signatures", open)
             .pure()
@@ -152,9 +152,32 @@ pub(super) fn edited(e: &SignatureEdit) -> Result<Signature, CmdError> {
     Ok(sig)
 }
 
+/// Why an HTML signature can't be saved as `html`: it shows a picture from a file on this computer,
+/// which is left out of every message (#1652). One saved before this was refused still goes out,
+/// without the picture; so does a signature file, whose page in the window says this instead.
+pub fn file_picture(html: &str) -> Option<mailcraft_i18n::Text> {
+    /// Most characters of the address that are said.
+    const SHOWN: usize = 80;
+    let src = mailcraft_html::signature_file_picture(html)?;
+    let mut said: String = src.trim().chars().filter(|c| !c.is_control() && !mailcraft_html::is_format(*c)).take(SHOWN + 1).collect();
+    if let Some((cut, _)) = said.char_indices().nth(SHOWN) {
+        said.truncate(cut);
+        said.push('…');
+    }
+    Some(said!(
+        "the picture \"{picture}\" is a file on this computer and can't go with the signature: give its address on the web, or embed it as Base64",
+        picture = said
+    ))
+}
+
+fn no_file_picture(html: Option<&str>) -> Result<(), CmdError> {
+    html.and_then(file_picture).map_or(Ok(()), |why| Err(CmdError::Said(why)))
+}
+
 fn save(s: &mut Session, _: &Value) -> CmdResult {
     let e = s.signature_edit.as_ref().ok_or_else(|| fail("no signature is open"))?;
     let sig = edited(e)?;
+    no_file_picture(sig.html())?;
     let name = sig.name.clone();
     // (Removing or renaming the open signature closes or follows it, so it is there.)
     let kept =
@@ -410,6 +433,10 @@ fn html(s: &mut Session, v: &Value) -> CmdResult {
         _ => return Err(bad("`html` is the signature's HTML, or null")),
     };
     let open = names_open(s, v);
+    // (The open one is being written, `src="h` and all: `signature.save` looks at it.)
+    if !open {
+        no_file_picture(html.as_deref())?;
+    }
     // Changed whole or not at all.
     let sig = named(s, v)?;
     let mut changed = sig.clone();

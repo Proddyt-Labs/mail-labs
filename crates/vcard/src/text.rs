@@ -46,7 +46,9 @@ pub(crate) fn escape(s: &str) -> String {
 }
 
 /// Undo [`escape`]: `\n` and `\N` are line breaks, `\\`, `\;`, `\,` (and the `\:` some writers
-/// add) their second character; any other backslash is kept.
+/// add) their second character; any other backslash is kept. An `\r` right before a `\n` is how some
+/// servers write a Windows line break: one break, the two together (#3439). One by itself stays, as a
+/// path (`C:\reports`) written without escapes has it.
 pub(crate) fn unescape(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_string();
@@ -60,6 +62,8 @@ pub(crate) fn unescape(s: &str) -> String {
         }
         match chars.next() {
             Some('n' | 'N') => out.push('\n'),
+            // (The break after it is the line's.)
+            Some('r') if matches!(chars.as_str().get(..2), Some("\\n" | "\\N")) => {}
             Some(x @ ('\\' | ';' | ',' | ':')) => out.push(x),
             Some(x) => {
                 out.push('\\');
@@ -160,6 +164,18 @@ mod tests {
         assert_eq!(unescape("plain"), "plain");
     }
 
+    /// A line break as some servers write a Windows one: `\r\n`, in characters.
+    #[test]
+    fn a_line_break_written_as_a_return_and_a_break_is_one() {
+        assert_eq!(unescape("Rings twice\\r\\nAsk for Ada\\r\\N\\r\\nBack door\\r\\n"), "Rings twice\nAsk for Ada\n\nBack door\n");
+        assert_eq!(component("Bay 4\\r\\nNorth gate\\r\\n", ", ", false), "Bay 4 North gate");
+        assert_eq!(street("1 Mill Lane\\r\\nYard\\r\\n", ", ", false), "1 Mill Lane\nYard");
+        // A backslash that is one stays, and so does an `r` after one that no break follows.
+        assert_eq!(unescape("C:\\\\r\\nnext"), "C:\\r\nnext");
+        assert_eq!(unescape("C:\\reports D:\\r"), "C:\\reports D:\\r");
+        assert_eq!(unescape("a\\rb\\r\\\\n"), "a\\rb\\r\\n");
+    }
+
     #[test]
     fn splits_on_unescaped_separators() {
         assert_eq!(split("Okafor;Nadia;;Dr.;", ';', 9), ["Okafor", "Nadia", "", "Dr.", ""]);
@@ -213,6 +229,13 @@ mod tests {
             let _ = (single(&s), multi(&s), unescape(&s), split(&s, ';', max), component(&s, ", ", false), quoted_printable(&s), base64_bytes(&s));
             proptest::prop_assert!(!escape(&multi(&s)).contains(['\r', '\n']));
             proptest::prop_assert!(!single(&s).contains(['\r', '\n']));
+        }
+
+        /// However its line breaks are written, a text is the same.
+        #[test]
+        fn a_windows_line_break_reads_as_any_other(s in "(\\PC|[\n;,\\\\rnN]){0,60}") {
+            let written: Vec<String> = s.split('\n').map(escape).collect();
+            proptest::prop_assert_eq!(unescape(&written.join("\\r\\n")), s);
         }
     }
 }

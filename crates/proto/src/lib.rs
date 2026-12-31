@@ -43,8 +43,16 @@ pub enum ProtoError {
     Protocol(Text),
     /// The server refused the command (IMAP NO/BAD, SMTP 4xx/5xx); the text is the server's.
     Rejected(Text),
-    /// The server refused the user name, the password or the token itself.
+    /// The server turned the sign-in down: its answer to the credential, never a check of ours.
     Auth(Text),
+    /// A sign-in that never went to the server: the credential can't be sent as it is, or it is a
+    /// token and the server offers no way to take it. Ours, not the server's verdict (#1556 review).
+    /// (A server that takes no password is [`ProtoError::SignInBusy`].)
+    Unsent(Text),
+    /// The server let go of a sign-in part-way through the session, known by what it said and not
+    /// by its words: a command answered with the RFC 5530 `AUTHENTICATIONFAILED` code, or a `BYE`
+    /// that says the access token ran out (#1556 review). The session can't go on.
+    SignInEnded(Text),
     /// A sign-in with a password that came to nothing without the server saying the password is
     /// wrong: a plain no, or a reason of its own that may be the password (a policy). It may be
     /// good, and the owner may have changed it: only the owner knows.
@@ -61,9 +69,11 @@ impl ProtoError {
             ProtoError::Io(why) => said!("connection problem: {reason}", reason = Arg::said(why.clone())),
             ProtoError::Protocol(why) => said!("unexpected server response: {reason}", reason = Arg::said(why.clone())),
             ProtoError::Rejected(why) => said!("the server said: {reason}", reason = Arg::said(why.clone())),
-            ProtoError::Auth(why) | ProtoError::NotSignedIn(why) | ProtoError::SignInBusy(why) => {
-                said!("sign-in failed: {reason}", reason = Arg::said(why.clone()))
-            }
+            ProtoError::Auth(why)
+            | ProtoError::Unsent(why)
+            | ProtoError::SignInEnded(why)
+            | ProtoError::NotSignedIn(why)
+            | ProtoError::SignInBusy(why) => said!("sign-in failed: {reason}", reason = Arg::said(why.clone())),
         }
     }
 
@@ -92,6 +102,8 @@ impl ProtoError {
             | ProtoError::Protocol(why)
             | ProtoError::Rejected(why)
             | ProtoError::Auth(why)
+            | ProtoError::Unsent(why)
+            | ProtoError::SignInEnded(why)
             | ProtoError::NotSignedIn(why)
             | ProtoError::SignInBusy(why) => why,
         }
@@ -110,14 +122,14 @@ impl std::error::Error for ProtoError {}
 /// byte 0x01. A name or a token that would break out of that, or of the line it goes on, is refused.
 pub(crate) fn xoauth2(user: &str, token: &str) -> Result<String, ProtoError> {
     if token.is_empty() {
-        return Err(ProtoError::Auth(said!("there is no access token to sign in with")));
+        return Err(ProtoError::Unsent(said!("there is no access token to sign in with")));
     }
     let unsendable = |text: &str| text.bytes().any(|b| matches!(b, 0 | 1 | b'\r' | b'\n'));
     if unsendable(user) || unsendable(token) {
-        return Err(ProtoError::Auth(said!("the user name or access token has a character that can't be sent")));
+        return Err(ProtoError::Unsent(said!("the user name or access token has a character that can't be sent")));
     }
     if user.len().saturating_add(token.len()) > MAX_XOAUTH2 {
-        return Err(ProtoError::Auth(said!("the user name or access token is too long to be sent")));
+        return Err(ProtoError::Unsent(said!("the user name or access token is too long to be sent")));
     }
     Ok(mailcraft_charset::base64::STANDARD.encode(format!("user={user}\x01auth=Bearer {token}\x01\x01")))
 }
@@ -254,12 +266,12 @@ mod tests {
         // Nothing that could end the name, the token or the line early.
         for (user, token) in [("ada\x01auth=Bearer other", "t"), ("ada", "t\x01"), ("ada\r\n", "t"), ("ada", "t\nQUIT"), ("a\0", "t"), ("ada", "\0")]
         {
-            assert!(matches!(xoauth2(user, token), Err(ProtoError::Auth(_))), "{user:?} {token:?}");
+            assert!(matches!(xoauth2(user, token), Err(ProtoError::Unsent(_))), "{user:?} {token:?}");
         }
-        assert!(matches!(xoauth2("ada", ""), Err(ProtoError::Auth(_))));
+        assert!(matches!(xoauth2("ada", ""), Err(ProtoError::Unsent(_))));
         assert!(xoauth2("ada", &"t".repeat(MAX_XOAUTH2 - 3)).is_ok());
         let err = xoauth2("ada", &"t".repeat(MAX_XOAUTH2)).unwrap_err();
-        assert!(matches!(&err, ProtoError::Auth(why) if why.to_string().len() < 100), "{err:?}");
+        assert!(matches!(&err, ProtoError::Unsent(why) if why.to_string().len() < 100), "{err:?}");
     }
 
     #[test]

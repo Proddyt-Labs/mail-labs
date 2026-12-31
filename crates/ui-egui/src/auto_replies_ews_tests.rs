@@ -118,6 +118,19 @@ fn a_password_the_server_turns_down_is_forgotten() {
     assert!(line.contains("couldn't be read") && line.contains("password"), "{line}");
 }
 
+/// One turned down for the user name the account had before, the same password given again since,
+/// says nothing of the sign-in it has now (#1556 review).
+#[test]
+fn a_password_turned_down_for_another_user_name_is_kept_and_marks_nothing() {
+    let (mut app, owner, answers, _) = window();
+    answers.lock().unwrap().push_back(AutoRepliesResult { account: owner, auth_refused: true, ..Default::default() });
+    assert!(app.auto_replies_tick_at(0.0));
+    app.session.mailbox.account_mut(owner).unwrap().ews.as_mut().unwrap().username = "CORP\\other".into();
+    app.poll_auto_replies();
+    assert!(app.passwords.contains_key(&owner));
+    assert!(!app.session.mailbox.account(owner).unwrap().sign_in_needed);
+}
+
 #[test]
 fn the_organisation_s_no_is_said() {
     let (mut app, owner, answers, _) = window();

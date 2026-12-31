@@ -228,6 +228,7 @@ impl MailApp {
             cancel: Some(tl!("Not now").to_string()),
             tick: None,
             focus_action: false,
+            permanent: false,
             calendar: None,
             cut: None,
             listing: None,

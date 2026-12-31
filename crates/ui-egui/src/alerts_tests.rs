@@ -886,3 +886,336 @@ fn names_and_subjects_can_be_left_out_of_alerts_and_titles() {
     assert_eq!(app.execute("ui.privateTitles", json!({"value": false})).unwrap(), json!({"value": false}));
     assert_eq!(app.title_stem(), title);
 }
+
+#[test]
+fn snoozed_mail_that_comes_back_is_told_of_once() {
+    let (mut app, recorder, account, inbox) = window();
+    let ctx = egui::Context::default();
+    let now = app.session.now();
+    app.session.clock.now = Some(now);
+    let id =
+        app.session.mailbox.add_message(Message { account, folder: inbox, subject: "Kickoff".into(), read: true, ..Default::default() }).unwrap();
+    app.execute("mail.snooze", json!({"ids": [id], "until": now + 60})).unwrap();
+    frame(&mut app, &ctx, false);
+    app.session.clock.now = Some(now + 61);
+    app.snooze_tick(&ctx);
+    app.session.clock.now = Some(now + 200);
+    app.snooze_tick(&ctx);
+    frame(&mut app, &ctx, false);
+    let shown = recorder.shown.lock().unwrap();
+    assert_eq!(shown.iter().map(|a| a.body.as_str()).collect::<Vec<_>>(), ["Kickoff"]);
+}
+
+#[test]
+fn mail_that_came_down_and_came_back_in_one_run_is_told_of_once() {
+    let (mut app, recorder, account, inbox) = window();
+    let ctx = egui::Context::default();
+    let now = app.session.now();
+    app.session.clock.now = Some(now);
+    frame(&mut app, &ctx, false);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.sync_rx = Some(crate::MailRun::Imap { account: 0, opening: app.session.openings(), rx });
+    frame(&mut app, &ctx, false);
+    deliver(&mut app, account, inbox, &[(2, "Zoe", "Kickoff"), (3, "Rowan", "Lunch?")]);
+    let id = app.session.mailbox.messages.values().find(|m| m.subject == "Kickoff").unwrap().id;
+    app.execute("mail.snooze", json!({"ids": [id], "until": now + 60})).unwrap();
+    app.session.clock.now = Some(now + 61);
+    app.snooze_tick(&ctx);
+    frame(&mut app, &ctx, false);
+    app.sync_rx = None;
+    frame(&mut app, &ctx, false);
+    frame(&mut app, &ctx, false);
+    let shown = recorder.shown.lock().unwrap();
+    assert_eq!(shown.iter().map(|a| a.body.as_str()).collect::<Vec<_>>(), ["Kickoff", "Lunch?"]);
+}
+
+// ---- a message held in the Outbox (#3140) ----
+
+/// A message of `subject` queued in `account`'s Outbox, as Send leaves it.
+fn queue(app: &mut MailApp, subject: &str) -> Id {
+    app.session.run("mail.new", &json!({"to": "rowan@sender.example", "subject": subject})).unwrap();
+    app.session.run("compose.set", &json!({"body": "Secret words"})).unwrap();
+    app.session.run("compose.send", &json!({})).unwrap();
+    app.session.mailbox.messages.values().find(|m| m.subject == subject).unwrap().id
+}
+
+/// The next run finds `id` handed over with no answer, and holds it.
+fn hold_it(app: &mut MailApp, account: Id, id: Id) {
+    app.session.mailbox.message_mut(id).unwrap().sending = true;
+    app.session.send_hold_unanswered(account).unwrap();
+}
+
+#[test]
+fn a_held_message_is_told_of_once_not_again_after_a_restart_and_a_click_opens_it() {
+    let (mut app, recorder, account, _) = window();
+    let ctx = egui::Context::default();
+    let id = queue(&mut app, "Re: plans");
+    frame(&mut app, &ctx, false);
+    assert!(recorder.shown.lock().unwrap().is_empty(), "waiting to go isn't held");
+    hold_it(&mut app, account, id);
+    frame(&mut app, &ctx, false);
+    frame(&mut app, &ctx, false);
+    let shown = recorder.shown.lock().unwrap().clone();
+    assert_eq!(told(&recorder), [("1 Outbox message needs attention".to_string(), "Outbox".to_string())]);
+    let outbox = app.session.mailbox.folder_of_kind(account, FolderKind::Outbox).unwrap();
+    assert_eq!(shown[0].opens, Opens::Message { message: id, folder: outbox });
+
+    // Another run, and then a restart over the same mailbox and the same settings.
+    app.session.send_hold_unanswered(account);
+    frame(&mut app, &ctx, false);
+    let kept: crate::UiState = serde_json::from_value(serde_json::to_value(app.prefs()).unwrap()).unwrap();
+    let session = std::mem::replace(&mut app.session, Session::empty());
+    let again = Recorder::default();
+    let services = Services { alert: Some(Box::new(again.clone())), ..Default::default() };
+    let mut restarted = MailApp::new(session, services);
+    restarted.autosave = false;
+    restarted.ui = kept;
+    frame(&mut restarted, &ctx, false);
+    assert_eq!((recorder.shown.lock().unwrap().len(), again.shown.lock().unwrap().len()), (1, 0));
+
+    // A click shows the Outbox with the message selected.
+    let mut app = restarted;
+    let opens = shown[0].opens;
+    open(&mut app, &ctx, opens);
+    assert_eq!(app.session.view.folder, outbox);
+    assert_eq!(app.session.sel.focus(), Some(id));
+
+    // Sent again and lost again: a new hold.
+    app.session.run("mail.sendAgain", &json!({"id": id})).unwrap();
+    frame(&mut app, &ctx, false);
+    hold_it(&mut app, account, id);
+    frame(&mut app, &ctx, false);
+    assert_eq!(again.shown.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_hold_follows_the_window_and_the_notification_settings() {
+    let (mut app, recorder, account, _) = window();
+    let ctx = egui::Context::default();
+    // Seen in front: the status bar says it, and no alert follows later.
+    let first = queue(&mut app, "In front");
+    hold_it(&mut app, account, first);
+    frame(&mut app, &ctx, true);
+    frame(&mut app, &ctx, false);
+    // New mail alerts off, or muted for the account.
+    app.execute("ui.desktopAlerts", json!({"newMail": false})).unwrap();
+    let second = queue(&mut app, "Switched off");
+    hold_it(&mut app, account, second);
+    frame(&mut app, &ctx, false);
+    app.execute("ui.desktopAlerts", json!({"newMail": true})).unwrap();
+    app.execute("account.edit", json!({"id": account, "desktopMailAlerts": false})).unwrap();
+    let third = queue(&mut app, "Muted");
+    hold_it(&mut app, account, third);
+    frame(&mut app, &ctx, false);
+    app.execute("account.edit", json!({"id": account, "desktopMailAlerts": true})).unwrap();
+    frame(&mut app, &ctx, false);
+    assert!(recorder.shown.lock().unwrap().is_empty(), "{:?}", told(&recorder));
+    // The same with names and subjects left out: it has none.
+    app.execute("ui.privateTitles", json!({"value": true})).unwrap();
+    let fourth = queue(&mut app, "Private");
+    hold_it(&mut app, account, fourth);
+    frame(&mut app, &ctx, false);
+    assert_eq!(told(&recorder), [("1 Outbox message needs attention".to_string(), "Outbox".to_string())]);
+}
+
+#[test]
+fn many_holds_at_once_are_counted_in_one_and_a_message_only_moved_there_is_not_told() {
+    let (mut app, recorder, account, inbox) = window();
+    let ctx = egui::Context::default();
+    let outbox = app.session.mailbox.folder_of_kind(account, FolderKind::Outbox).unwrap();
+    let old = app.session.mailbox.messages_in(inbox).next().unwrap().id;
+    app.session.run("mail.move", &json!({"ids": [old], "folder": outbox})).unwrap();
+    assert!(!app.session.mailbox.message(old).unwrap().held.is_empty());
+    frame(&mut app, &ctx, false);
+    assert!(recorder.shown.lock().unwrap().is_empty());
+    let ids: Vec<Id> = (0..4).map(|n| queue(&mut app, &format!("Number {n}"))).collect();
+    for id in ids {
+        app.session.mailbox.message_mut(id).unwrap().sending = true;
+    }
+    app.session.send_hold_unanswered(account).unwrap();
+    frame(&mut app, &ctx, false);
+    assert_eq!(told(&recorder), [("4 Outbox messages need attention".to_string(), "Outbox".to_string())]);
+    assert_eq!(recorder.shown.lock().unwrap()[0].opens, Opens::Folder { folder: outbox });
+}
+
+/// A host with a full queue: it refuses as many alerts as `refuse` says, then accepts.
+struct Busy {
+    refuse: Arc<Mutex<usize>>,
+    calls: Arc<Mutex<usize>>,
+    host: Recorder,
+}
+
+impl AlertHost for Busy {
+    fn show(&self, alert: &DesktopAlert) -> Result<(), String> {
+        *self.calls.lock().unwrap() += 1;
+        let mut refuse = self.refuse.lock().unwrap();
+        if *refuse > 0 {
+            *refuse -= 1;
+            return Err("too many alerts waiting".into());
+        }
+        self.host.show(alert)
+    }
+}
+
+#[test]
+fn a_held_alert_the_host_refused_is_tried_again_later_and_shown_once() {
+    let (mut app, recorder, account, _) = window();
+    let calls = Arc::new(Mutex::new(0));
+    app.services.alert = Some(Box::new(Busy { refuse: Arc::new(Mutex::new(1)), calls: calls.clone(), host: recorder.clone() }));
+    let ctx = egui::Context::default();
+    let id = queue(&mut app, "Lost");
+    hold_it(&mut app, account, id);
+    frame(&mut app, &ctx, false);
+    // Not at every frame, nor at every change of the mailbox.
+    frame(&mut app, &ctx, false);
+    queue(&mut app, "Another change");
+    frame(&mut app, &ctx, false);
+    assert_eq!((*calls.lock().unwrap(), recorder.shown.lock().unwrap().len()), (1, 0));
+    app.alerts.retry_after = Some(std::time::Duration::ZERO);
+    for _ in 0..3 {
+        frame(&mut app, &ctx, false);
+    }
+    assert_eq!((*calls.lock().unwrap(), recorder.shown.lock().unwrap().len()), (2, 1));
+}
+
+#[test]
+fn a_hold_beyond_those_looked_after_waits_for_room_and_none_is_told_twice() {
+    let (mut app, recorder, account, _) = window();
+    app.alerts.held_kept = Some(2);
+    let ctx = egui::Context::default();
+    let ids: Vec<Id> = ["First", "Second", "Third"].into_iter().map(|subject| queue(&mut app, subject)).collect();
+    for &id in &ids {
+        hold_it(&mut app, account, id);
+        frame(&mut app, &ctx, false);
+    }
+    // Changes that leave all three held: nothing again, and nothing for the third yet.
+    for n in 0..3 {
+        queue(&mut app, &format!("Change {n}"));
+        frame(&mut app, &ctx, false);
+    }
+    assert_eq!(recorder.shown.lock().unwrap().len(), 2);
+    // Room: the third is told of.
+    app.session.run("mail.sendAgain", &json!({"id": ids[0]})).unwrap();
+    frame(&mut app, &ctx, false);
+    frame(&mut app, &ctx, false);
+    let shown = recorder.shown.lock().unwrap().clone();
+    assert_eq!(shown.len(), 3);
+    assert!(matches!(shown[2].opens, Opens::Message { message, .. } if message == ids[2]), "{:?}", shown[2]);
+}
+
+#[test]
+fn a_return_nobody_was_told_of_leaves_the_runs_own_alert() {
+    // (New mail alerts are off and a rule asks for one; the desktop refuses the first; the window
+    // was in front.)
+    for case in ["rule", "refused", "in front"] {
+        let (mut app, recorder, account, inbox) = window();
+        let ctx = egui::Context::default();
+        let now = app.session.now();
+        app.session.clock.now = Some(now);
+        match case {
+            "rule" => {
+                app.execute("ui.desktopAlerts", json!({"newMail": false})).unwrap();
+                // (Rules run on what comes to an Inbox that was read whole.)
+                app.session.mailbox.folder_mut(inbox).unwrap().whole = Some(true);
+                let rule = json!({"name": "K", "account": account, "server": false, "conditions": [{"type": "subjectContains", "value": "Kickoff"}], "actions": [], "alert": true});
+                app.session.run("rules.add", &rule).unwrap();
+            }
+            "refused" => {
+                app.services.alert = Some(Box::new(Busy { refuse: Arc::new(Mutex::new(1)), calls: Arc::default(), host: recorder.clone() }));
+            }
+            _ => {}
+        }
+        frame(&mut app, &ctx, false);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.sync_rx = Some(crate::MailRun::Imap { account: 0, opening: app.session.openings(), rx });
+        frame(&mut app, &ctx, case == "in front");
+        deliver(&mut app, account, inbox, &[(2, "Zoe", "Kickoff")]);
+        let id = app.session.mailbox.messages.values().find(|m| m.subject == "Kickoff").unwrap().id;
+        assert_eq!(app.session.mailbox.message(id).unwrap().rule_alert, case == "rule");
+        app.execute("mail.snooze", json!({"ids": [id], "until": now + 60})).unwrap();
+        app.session.clock.now = Some(now + 61);
+        app.snooze_tick(&ctx);
+        assert!(recorder.shown.lock().unwrap().is_empty(), "{case}");
+        app.sync_rx = None;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, false);
+        }
+        assert_eq!(told(&recorder).iter().map(|(_, body)| body.as_str()).collect::<Vec<_>>(), ["Kickoff"], "{case}");
+    }
+}
+
+#[test]
+fn a_return_made_again_silently_is_not_told_of_at_the_runs_end() {
+    // (The server listed the message under a new id before its move back went up: that copy, which
+    // came down in the run, returns once more, and the owner was told the first time.)
+    let (mut app, recorder, account, inbox) = window();
+    let ctx = egui::Context::default();
+    let now = app.session.now();
+    app.session.clock.now = Some(now);
+    frame(&mut app, &ctx, false);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.sync_rx = Some(crate::MailRun::Imap { account: 0, opening: app.session.openings(), rx });
+    frame(&mut app, &ctx, false);
+    deliver(&mut app, account, inbox, &[(2, "Zoe", "Kickoff"), (3, "Rowan", "Lunch?")]);
+    let id = app.session.mailbox.messages.values().find(|m| m.subject == "Kickoff").unwrap().id;
+    app.execute("mail.snooze", json!({"ids": [id], "until": now + 60})).unwrap();
+    app.session.mailbox.message_mut(id).unwrap().snooze.as_mut().unwrap().refusals = 1;
+    app.session.mailbox_changed();
+    app.session.clock.now = Some(now + 61);
+    app.snooze_tick(&ctx);
+    assert!(app.session.mailbox.message(id).unwrap().came_back());
+    app.sync_rx = None;
+    for _ in 0..3 {
+        frame(&mut app, &ctx, false);
+    }
+    assert_eq!(told(&recorder).iter().map(|(_, body)| body.as_str()).collect::<Vec<_>>(), ["Lunch?"]);
+}
+
+/// "Kickoff" came down in a Send/Receive still under way when `busy`, was snoozed, and has come back.
+fn came_back_now(busy: bool, before: impl FnOnce(&mut MailApp, Id)) -> (MailApp, Recorder, egui::Context) {
+    let (mut app, recorder, account, inbox) = window();
+    let ctx = egui::Context::default();
+    let now = app.session.now();
+    app.session.clock.now = Some(now);
+    frame(&mut app, &ctx, false);
+    if busy {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.sync_rx = Some(crate::MailRun::Imap { account: 0, opening: app.session.openings(), rx });
+        frame(&mut app, &ctx, false);
+    }
+    deliver(&mut app, account, inbox, &[(2, "Zoe", "Kickoff")]);
+    let id = app.session.mailbox.messages.values().find(|m| m.subject == "Kickoff").unwrap().id;
+    app.execute("mail.snooze", json!({"ids": [id], "until": now + 60})).unwrap();
+    before(&mut app, id);
+    app.session.clock.now = Some(now + 61);
+    app.snooze_tick(&ctx);
+    (app, recorder, ctx)
+}
+
+#[test]
+fn a_return_and_a_rules_alert_in_one_frame_are_one_alert() {
+    // (Its rules had just run, and asked for an alert at the next frame.)
+    let (mut app, recorder, ctx) = came_back_now(false, |app, id| {
+        app.session.mailbox.message_mut(id).unwrap().rule_alert = true;
+        app.session.mailbox_changed();
+        downloaded(app, &json!({"alerts": [id]}));
+    });
+    for _ in 0..2 {
+        frame(&mut app, &ctx, false);
+    }
+    assert_eq!(shown_subjects(&recorder), ["Kickoff"]);
+}
+
+#[test]
+fn a_returns_alert_the_system_dropped_leaves_the_runs_own() {
+    let (mut app, recorder, ctx) = came_back_now(true, |_, _| {});
+    assert_eq!(shown_subjects(&recorder), ["Kickoff"]);
+    let key = recorder.shown.lock().unwrap()[0].key;
+    recorder.dropped.lock().unwrap().push(key);
+    frame(&mut app, &ctx, false);
+    app.sync_rx = None;
+    for _ in 0..2 {
+        frame(&mut app, &ctx, false);
+    }
+    assert_eq!(shown_subjects(&recorder), ["Kickoff", "Kickoff"]);
+}

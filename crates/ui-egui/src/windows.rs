@@ -35,13 +35,14 @@
 
 use std::sync::Arc;
 
-use egui::{Key, Modifiers, Ui, vec2};
+use egui::{Key, Modifiers, Ui, Vec2, vec2};
 use mailcraft_model::{FlagStatus, Id, Message};
 use serde_json::{Value, json};
 
 use crate::dialogs::Unsaved;
 use crate::forms::kit::Host;
 use crate::forms::{Ask, Form, Verdict};
+use crate::module_window::{self, ModuleWindow};
 use crate::reading::Place;
 use crate::theme::{Tokens, semibold};
 use crate::window_places::{self, Kind};
@@ -49,6 +50,16 @@ use crate::{MailApp, keys};
 
 /// Most windows open at a time.
 pub const MAX_WINDOWS: usize = 12;
+
+/// How many attached messages down a message window may be: one inside another inside another
+/// (#3112; malard's version of it had the same bound).
+pub const MAX_FILE_DEPTH: usize = 8;
+
+/// The most the message files shown in windows come to in all, each of up to 64 MB
+/// ([`mailcraft_engine::cmd::mail::attached::MAX_ATTACHED_MESSAGE`]). The files' own bytes are
+/// what is counted: a window holds its message beside them, read, with its attachments decoded, so
+/// the memory used can come to about twice as much.
+pub const MAX_FILE_HELD: usize = 256 << 20;
 
 /// The size a message window opens at, and the least it can be made, in points.
 const MESSAGE_SIZE: [f32; 2] = [820.0, 640.0];
@@ -68,9 +79,11 @@ pub(crate) enum What {
     Event { event: Option<(Id, String)>, form: Box<Form> },
     /// A message file that was opened and is not in the mailbox (#515): read-only, in memory
     /// only, with the file's bytes for Save As and for filing it.
-    File { message: Arc<Message>, bytes: Arc<Vec<u8>> },
+    File { message: Arc<Message>, bytes: Arc<Vec<u8>>, depth: usize },
     /// A message being written (#286), by its id in the engine, and the tab of its ribbon in view.
     Compose { compose: u64, tab: &'static str },
+    /// The calendar or the contacts (#287).
+    Module(Box<ModuleWindow>),
 }
 
 impl What {
@@ -97,21 +110,29 @@ impl What {
         match self {
             What::Message { message, .. } => Some((true, *message)),
             What::Event { event, .. } => event.as_ref().map(|(id, _)| (false, *id)),
-            What::File { .. } | What::Compose { .. } => None,
+            What::File { .. } | What::Compose { .. } | What::Module(_) => None,
+        }
+    }
+
+    /// The bytes of the message file it shows; 0 for anything else.
+    fn held(&self) -> usize {
+        match self {
+            What::File { bytes, .. } => bytes.len(),
+            _ => 0,
         }
     }
 
     /// The form it shows, when it shows one.
     fn form(&self) -> Option<&Form> {
         match self {
-            What::Message { .. } | What::File { .. } | What::Compose { .. } => None,
+            What::Message { .. } | What::File { .. } | What::Compose { .. } | What::Module(_) => None,
             What::Event { form, .. } => Some(form),
         }
     }
 
     fn form_mut(&mut self) -> Option<&mut Form> {
         match self {
-            What::Message { .. } | What::File { .. } | What::Compose { .. } => None,
+            What::Message { .. } | What::File { .. } | What::Compose { .. } | What::Module(_) => None,
             What::Event { form, .. } => Some(form),
         }
     }
@@ -127,6 +148,8 @@ impl What {
             What::Message { .. } | What::File { .. } => Kind::Message,
             What::Compose { .. } => Kind::Compose,
             What::Event { .. } => Kind::Appointment,
+            What::Module(m) if m.module == mailcraft_engine::Module::People => Kind::People,
+            What::Module(_) => Kind::Calendar,
         }
     }
 }
@@ -155,6 +178,9 @@ pub(crate) struct Open {
     /// A window of the system: the size it opened at and where, once that is settled
     /// ([`window_places::place_new`]).
     start: Option<window_places::Opening>,
+    /// A window of the system: the least size it can be given ([`held_to_screen`]), settled with
+    /// `start`, while the monitors are listed.
+    least: Vec2,
     /// It waited a frame for the host's list of monitors before it opened.
     waited: bool,
     /// Open, it was put at its place by its own scale.
@@ -186,14 +212,20 @@ pub struct Windows {
     /// on the next frame, so what the agent opened behind doesn't stay current
     /// ([`compose_window::follow_focus`]).
     pub(crate) restore: bool,
-    /// The windows taken out of `open` while they are laid out ([`show`]): their numbers, and the
-    /// message being written each shows, so that what runs inside one still finds them.
-    out: Vec<(u64, Option<u64>)>,
+    /// The windows taken out of `open` while they are laid out ([`show`]), so that what runs
+    /// inside one still finds them, and counts them.
+    out: Vec<Out>,
+    /// What the files of a message-file window asked for while it was laid out (#3112): commands
+    /// that name that window, run once the windows are back in `open`, where they find it.
+    pub(crate) asked: Vec<(&'static str, Value)>,
+    /// What was asked of those meanwhile, done once they are back: to come forward, and to take up
+    /// another time proposed for their meeting.
+    later: Vec<(u64, Option<(mailcraft_time::DateTime, mailcraft_time::DateTime)>)>,
     /// A window of the system drew the dialog this frame, over itself: the main window doesn't.
     pub(crate) dialog_shown: bool,
-    /// The message being written whose window opened the dialog that is open (Insert Link, Word
-    /// Count…): it comes up over that window, not over the main one behind it. Only
-    /// [`dialog_compose`] reads it, and these rules keep it right:
+    /// The window that opened the dialog that is open (Insert Link, Word Count… for a message being
+    /// written; Delete's question in a calendar of its own, #287): it comes up over that window, not
+    /// over the main one behind it. Only [`dialog_owner`] reads it, and these rules keep it right:
     /// - It belongs to one dialog. A new dialog (or none) goes in through [`MailApp::set_dialog`],
     ///   which clears it and bumps [`Windows::dialog_gen`]. `MailApp::dialog` is written directly
     ///   only to put back the dialog just taken out (to draw it, or to set a form aside while an
@@ -207,7 +239,9 @@ pub struct Windows {
     /// - The owner is only where the dialog is drawn: the window draws it and sets
     ///   [`Windows::dialog_shown`], and when that window has closed, nobody does and the main
     ///   window draws it ([`MailApp::ui`]).
-    pub(crate) dialog_for: Option<u64>,
+    pub(crate) dialog_for: Option<DialogOwner>,
+    /// The window the dialog is in comes forward: another one wanted its place.
+    pub(crate) dialog_front: bool,
     /// [`Windows::dialog_gen`] at the time [`Windows::dialog_for`] was set: an owner noted before
     /// the dialog was last replaced doesn't count, even where it wasn't cleared.
     pub(crate) dialog_owner_gen: u64,
@@ -223,6 +257,9 @@ pub struct Windows {
     /// The window of the system that had the keyboard at the last frame (none: the main window,
     /// or another program). A file dialog remembers it ([`crate::files`]).
     pub(crate) focused: Option<u64>,
+    /// The message-file window in front of the others: the one opened, brought forward or given
+    /// the keyboard last. The system says nothing of the order of its windows.
+    front_file: Option<u64>,
     /// The window a file dialog was asked from, to come forward again now the dialog is answered:
     /// the dialog is parented to the main window, which the system brings forward when it closes
     /// (#1282).
@@ -234,6 +271,32 @@ pub struct Windows {
     /// When the main window, minimized, was last painted unseen for the windows' sake ([`wake`]),
     /// in milliseconds.
     woken: f64,
+}
+
+/// What is known of a window while it is laid out ([`Windows::out`]).
+struct Out {
+    id: u64,
+    /// The message being written it shows.
+    compose: Option<u64>,
+    /// The bytes of the message file it shows.
+    held: usize,
+    /// [`What::subject`].
+    subject: Option<(bool, Id)>,
+}
+
+impl Out {
+    fn of(window: &Open) -> Self {
+        Out { id: window.id, compose: window.what.compose(), held: window.what.held(), subject: window.what.subject() }
+    }
+}
+
+/// Whose window, other than the main one, opened the dialog that is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialogOwner {
+    /// The message being written with this id.
+    Compose(u64),
+    /// The window with a module of its own (#287), by its number.
+    Module(u64),
 }
 
 /// Where a message being written that a command opens goes (#286).
@@ -262,15 +325,15 @@ impl Windows {
         self.open.is_empty()
     }
 
-    /// The dialog now open was opened by the window of the message being written `compose`.
-    pub(crate) fn claim_dialog(&mut self, compose: u64) {
-        self.dialog_for = Some(compose);
+    /// The dialog now open was opened by `owner`'s window.
+    pub(crate) fn claim_dialog(&mut self, owner: DialogOwner) {
+        self.dialog_for = Some(owner);
         self.dialog_owner_gen = self.dialog_gen;
     }
 
     /// The window that shows `message`, by its number.
     pub fn of_message(&self, message: Id) -> Option<u64> {
-        self.open.iter().find(|w| matches!(w.what, What::Message { message: m, .. } if m == message)).map(|w| w.id)
+        self.showing((true, message))
     }
 
     /// The messages of the mailbox open in windows of their own.
@@ -286,20 +349,82 @@ impl Windows {
 
     /// The window that shows `event`, by its number.
     pub fn of_event(&self, event: Id) -> Option<u64> {
-        self.open.iter().find(|w| w.what.subject() == Some((false, event))).map(|w| w.id)
+        self.showing((false, event))
     }
 
-    /// Open a window for a message file ([`crate::opened_message`]); `Err` at the bound.
-    pub(crate) fn add_file(&mut self, message: Arc<Message>, bytes: Arc<Vec<u8>>) -> Result<u64, String> {
-        if self.open.len() >= MAX_WINDOWS {
+    /// The window whose [`What::subject`] is `subject`, one being laid out too.
+    fn showing(&self, subject: (bool, Id)) -> Option<u64> {
+        let open = self.open.iter().find(|w| w.what.subject() == Some(subject)).map(|w| w.id);
+        open.or_else(|| self.out.iter().find(|w| w.subject == Some(subject)).map(|w| w.id))
+    }
+
+    /// Open a window for a message file ([`crate::opened_message`]); `Err` at the bound
+    /// ([`Self::room_for_file`]).
+    pub(crate) fn add_file(&mut self, message: Arc<Message>, bytes: Arc<Vec<u8>>, depth: usize) -> Result<u64, String> {
+        self.room_for_file(bytes.len(), depth)?;
+        Ok(self.add(What::File { message, bytes, depth }, false))
+    }
+
+    /// Whether there is room for one more window, that of a message file of `len` bytes, `depth`
+    /// attached messages down; `Err` says why there isn't. The windows being laid out count too:
+    /// one of them may be what asks.
+    pub(crate) fn room_for_file(&self, len: usize, depth: usize) -> Result<(), String> {
+        if self.full() {
             return Err(tl!("Too many windows are open: close one first").to_string());
         }
-        Ok(self.add(What::File { message, bytes }, false))
+        // Each holds its message in memory, and a message can carry another, which can carry
+        // another (#3112): so many levels down, and so much in all, and no more.
+        if depth > MAX_FILE_DEPTH {
+            return Err(tl!("This attached message is inside too many others to open here: save it, then open the file").to_string());
+        }
+        let held = self.open.iter().map(|w| w.what.held()).chain(self.out.iter().map(|w| w.held));
+        if held.fold(len, usize::saturating_add) > MAX_FILE_HELD {
+            return Err(tl!("The message windows open hold too much already: close one first").to_string());
+        }
+        Ok(())
+    }
+
+    /// The windows that are open, to be laid out: until they are put back they are in
+    /// [`Self::out`].
+    fn take_out(&mut self) -> Vec<Open> {
+        let open = std::mem::take(&mut self.open);
+        self.out = open.iter().map(Out::of).collect();
+        open
+    }
+
+    /// How many attached messages down the message window `window` shows is: 0 for a file the
+    /// system opened, 1 for a message attached to one in the mailbox, and so on (#3112).
+    pub(crate) fn file_depth(&self, window: u64) -> usize {
+        self.open.iter().find(|w| w.id == window).map_or(0, |w| match &w.what {
+            What::File { depth, .. } => *depth,
+            _ => 0,
+        })
+    }
+
+    /// What the module's window (#287) numbered `id` holds.
+    #[cfg(test)]
+    pub(crate) fn module(&mut self, id: u64) -> Option<&mut ModuleWindow> {
+        self.open.iter_mut().find(|w| w.id == id).and_then(|w| match &mut w.what {
+            What::Module(module) => Some(module.as_mut()),
+            _ => None,
+        })
+    }
+
+    /// Open a window for a module ([`module_window::open`]); `Err` at the bound. `by_agent`:
+    /// [`Open::by_agent`].
+    pub(crate) fn add_module(&mut self, module: ModuleWindow, by_agent: bool) -> Result<u64, String> {
+        if self.full() {
+            return Err(tl!("Too many windows are open: close one first").to_string());
+        }
+        Ok(self.add(What::Module(Box::new(module)), by_agent))
     }
 
     /// `by_agent`: the control channel opened it ([`Open::by_agent`]).
     fn add(&mut self, what: What, by_agent: bool) -> u64 {
         self.last = self.last.saturating_add(1);
+        if matches!(what, What::File { .. }) {
+            self.front_file = Some(self.last);
+        }
         self.open.push(Open {
             id: self.last,
             what,
@@ -312,6 +437,7 @@ impl Windows {
             asking: false,
             ask: None,
             start: None,
+            least: Vec2::ZERO,
             waited: false,
             positioned: false,
             asked: false,
@@ -341,7 +467,7 @@ impl Windows {
     /// The window that shows the message being written `compose`, by its number.
     pub fn of_compose(&self, compose: u64) -> Option<u64> {
         let open = self.open.iter().find(|w| w.what.compose() == Some(compose)).map(|w| w.id);
-        open.or_else(|| self.out.iter().find(|(_, c)| *c == Some(compose)).map(|(w, _)| *w))
+        open.or_else(|| self.out.iter().find(|w| w.compose == Some(compose)).map(|w| w.id))
     }
 
     /// Whether there is no room for another window.
@@ -355,7 +481,22 @@ impl Windows {
             let mut window = self.open.remove(at);
             window.raise = true;
             self.open.push(window);
+            self.in_front(id);
+        } else if self.out.iter().any(|w| w.id == id) {
+            self.later.push((id, None));
         }
+    }
+
+    /// Note that window `id` is the one in front now ([`Self::front_file`]).
+    fn in_front(&mut self, id: u64) {
+        if self.is_file(id) {
+            self.front_file = Some(id);
+        }
+    }
+
+    /// Whether window `id` is open and shows a message file.
+    fn is_file(&self, id: u64) -> bool {
+        self.open.iter().any(|w| w.id == id && matches!(w.what, What::File { .. }))
     }
 
     /// How many appointments and meetings that are being made have a window.
@@ -422,7 +563,7 @@ fn open_message(app: &mut MailApp, id: Id) -> Result<Value, String> {
         return Ok(json!({"window": window, "message": id, "already": true}));
     }
     let_go_of_gone(app);
-    if app.windows.len() >= MAX_WINDOWS {
+    if app.windows.full() {
         return Err(tl!("Too many windows are open: close one first").to_string());
     }
     let window = app.windows.add(What::Message { message: id, seen: m }, app.driven);
@@ -449,16 +590,16 @@ fn open_event(app: &mut MailApp, id: Id, p: &Value) -> Result<Value, String> {
         app.windows.raise(window);
         let time = |key: &str| proposed.and_then(|proposed| proposed.get(key)).and_then(Value::as_str).and_then(mailcraft_time::parse_iso);
         if let (Some((start, _)), Some((end, _))) = (time("start"), time("end")) {
-            let twelve = app.session.prefs.twelve_hour;
-            let open = app.windows.open.iter_mut().find(|w| w.id == window);
-            if let Some(form) = open.and_then(|w| w.what.form_mut()).and_then(Form::event_mut) {
-                form.take_proposal(start, end, twelve);
+            if app.windows.out.iter().any(|w| w.id == window) {
+                app.windows.later.push((window, Some((start, end))));
+            } else {
+                take_proposal(app, window, start, end);
             }
         }
         return Ok(json!({"window": window, "event": id, "already": true}));
     }
     let_go_of_gone(app);
-    if app.windows.len() >= MAX_WINDOWS {
+    if app.windows.full() {
         return Err(tl!("Too many windows are open: close one first").to_string());
     }
     let mut which = json!({"id": id});
@@ -475,12 +616,21 @@ fn open_event(app: &mut MailApp, id: Id, p: &Value) -> Result<Value, String> {
     Ok(json!({"window": window, "event": id}))
 }
 
+/// Put the time proposed for its meeting into the form of the window numbered `window`.
+fn take_proposal(app: &mut MailApp, window: u64, start: mailcraft_time::DateTime, end: mailcraft_time::DateTime) {
+    let twelve = app.session.prefs.twelve_hour;
+    let open = app.windows.open.iter_mut().find(|w| w.id == window);
+    if let Some(form) = open.and_then(|w| w.what.form_mut()).and_then(Form::event_mut) {
+        form.take_proposal(start, end, twelve);
+    }
+}
+
 /// A window for an appointment (or, with `meeting`, a meeting) that is to be made, with what
 /// `p` says of it filled in: `title`, `start`, `end`, `allDay`, `calendar` and the other fields
 /// of `calendar.new`. Nothing is made until it is saved there.
 fn open_new(app: &mut MailApp, meeting: bool, p: &Value) -> Result<Value, String> {
     let_go_of_gone(app);
-    if app.windows.len() >= MAX_WINDOWS {
+    if app.windows.full() {
         return Err(tl!("Too many windows are open: close one first").to_string());
     }
     let name = if meeting { "meeting" } else { "event" };
@@ -527,14 +677,21 @@ pub(crate) fn open_form(app: &mut MailApp, name: &str, p: &Value) -> Option<Resu
     })
 }
 
+/// The number of the message-file window `p` names, or else of the one in front
+/// ([`Windows::front_file`]).
+fn file_number(windows: &Windows, p: &Value) -> Result<u64, String> {
+    let wanted = p.get("window").filter(|v| !v.is_null()).map(|v| v.as_u64().ok_or_else(|| "`window` is a number".to_string())).transpose()?;
+    let front = || {
+        let newest = || windows.open.iter().rev().find(|w| matches!(w.what, What::File { .. })).map(|w| w.id);
+        windows.front_file.filter(|id| windows.is_file(*id)).or_else(newest)
+    };
+    wanted.or_else(front).filter(|id| windows.is_file(*id)).ok_or_else(|| tl!("No window shows a message file").to_string())
+}
+
 /// The window numbered by `p`, or the one in front, when it shows a message file.
 fn opened_file<'a>(app: &'a mut MailApp, p: &Value) -> Result<&'a mut Open, String> {
-    let wanted = p.get("window").filter(|v| !v.is_null()).map(|v| v.as_u64().ok_or_else(|| "`window` is a number".to_string())).transpose()?;
-    let found = match wanted {
-        Some(n) => app.windows.open.iter_mut().find(|w| w.id == n),
-        None => app.windows.open.iter_mut().rev().find(|w| matches!(w.what, What::File { .. })),
-    };
-    found.filter(|w| matches!(w.what, What::File { .. })).ok_or_else(|| tl!("No window shows a message file").to_string())
+    let id = file_number(&app.windows, p)?;
+    app.windows.open.iter_mut().find(|w| w.id == id).ok_or_else(|| tl!("No window shows a message file").to_string())
 }
 
 /// `ui.moveWindowMessage`: the message of a message-file window is filed into `folder` and the
@@ -558,7 +715,7 @@ fn move_opened(app: &mut MailApp, p: &Value) -> Result<Value, String> {
 /// bytes are answered as `data` (base64), as exports do.
 fn save_opened(app: &mut MailApp, p: &Value) -> Result<Value, String> {
     let window = opened_file(app, p)?;
-    let What::File { message, bytes } = &window.what else { return Err(tl!("No window shows a message file").to_string()) };
+    let What::File { message, bytes, .. } = &window.what else { return Err(tl!("No window shows a message file").to_string()) };
     let name = mailcraft_engine::cmd::file::eml_name(message);
     match p.get("path").and_then(Value::as_str) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -569,6 +726,94 @@ fn save_opened(app: &mut MailApp, p: &Value) -> Result<Value, String> {
         }
         _ => Ok(json!({"name": name, "bytes": bytes.len(), "data": mailcraft_engine::cmd::base64_encode(bytes)})),
     }
+}
+
+/// The window numbered by `p` (or the one in front) when it shows a message file, and its message
+/// as the window holds it in memory.
+pub(crate) fn file_window(app: &MailApp, p: &Value) -> Result<(u64, Arc<Message>), String> {
+    let id = file_number(&app.windows, p)?;
+    match app.windows.open.iter().find(|w| w.id == id).map(|w| (w.id, &w.what)) {
+        Some((id, What::File { message, .. })) => Ok((id, message.clone())),
+        _ => Err(tl!("No window shows a message file").to_string()),
+    }
+}
+
+/// `params` of a command about a message-file window with that window named, the one in front now
+/// when they name none: a question or a file dialog comes between, and by the time it is answered
+/// another may be in front. Numbers aren't used again, so a window closed or filed meanwhile leaves
+/// the command nothing to do. (Params that are no object name nothing: they become one, which the
+/// path picked goes into too.) `None` when there is no such window: then nothing is to be asked,
+/// since one opened before the answer would be taken for it, and the command says so itself.
+pub(crate) fn bind_file(app: &MailApp, params: &Value) -> Option<Value> {
+    let (window, _) = file_window(app, params).ok()?;
+    let mut bound = params.as_object().cloned().unwrap_or_default();
+    bound.insert("window".into(), json!(window));
+    Some(Value::Object(bound))
+}
+
+/// As [`file_window`], with the number of the attachment `p` names (`index`) in its message.
+pub(crate) fn file_attachment(app: &MailApp, p: &Value) -> Result<(u64, Arc<Message>, usize), String> {
+    let (window, message) = file_window(app, p)?;
+    // A whole number as the engine reads one, `2.0` too, as `mail.openAttachment` reads it.
+    let index = mailcraft_engine::p::u64(p, "index").ok_or_else(|| "bad parameters: `index` (number) is required".to_string())?;
+    match usize::try_from(index).ok().filter(|i| message.attachments.get(*i).is_some()) {
+        Some(index) => Ok((window, message, index)),
+        None => Err(tl!("The message has no such attachment").to_string()),
+    }
+}
+
+/// `ui.openWindowAttachment`: a file of a message-file window's message, opened as an attachment
+/// of the mailbox is (#3112): refused for a program, asked about first where its kind asks, and
+/// handed to the program that opens it. An attached message opens in a window of its own.
+fn open_attachment(app: &mut MailApp, p: &Value) -> Result<Value, String> {
+    let (window, message, index) = file_attachment(app, p)?;
+    let Some(a) = message.attachments.get(index) else { return Err(tl!("The message has no such attachment").to_string()) };
+    if mailcraft_engine::cmd::mail::attached::is_attached_message(a) {
+        let depth = app.windows.file_depth(window).saturating_add(1);
+        return crate::attachment_open::show_in_window(app, a.data.clone(), depth);
+    }
+    crate::attachment_open::open_held(app, &a.name, p, a.data.as_slice())
+}
+
+/// The name attachment `index` of `message`, held by a message-file window, is saved under: two
+/// attached messages that read alike are numbered (#3112).
+pub(crate) fn held_save_name(message: &Message, index: usize) -> Option<String> {
+    mailcraft_engine::cmd::mail::attached::held_save_names(message).into_iter().find(|(i, _)| *i == index).map(|(_, name)| name)
+}
+
+/// `ui.saveWindowAttachment`: a file of a message-file window's message written to `path`,
+/// marked as from mail (#3112); without one, its bytes are answered as `data` with the name to
+/// save it under, made safe as an attachment's is.
+fn save_attachment(app: &mut MailApp, p: &Value) -> Result<Value, String> {
+    let (_, message, index) = file_attachment(app, p)?;
+    let Some(a) = message.attachments.get(index) else { return Err(tl!("The message has no such attachment").to_string()) };
+    let name = held_save_name(&message, index).unwrap_or_else(|| mailcraft_engine::cmd::mail::attached::saved_name(a));
+    match p.get("path").and_then(Value::as_str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(path) => {
+            mailcraft_engine::mark::write_from_mail(std::path::Path::new(path), a.data.as_slice()).map_err(|e| format!("{path}: {e}"))?;
+            Ok(json!({"path": path, "bytes": a.data.len()}))
+        }
+        _ => Ok(json!({"name": name, "bytes": a.data.len(), "data": mailcraft_engine::cmd::base64_encode(a.data.as_slice())})),
+    }
+}
+
+/// `ui.saveAllWindowAttachments`: the files of a message-file window's message into the folder
+/// `path` names, or as `data` (#3112), as Save All Attachments saves a message's: under their safe
+/// names, numbered where two are the same, never over a file that is there.
+fn save_all_attachments(app: &mut MailApp, p: &Value) -> Result<Value, String> {
+    let (_, message) = file_window(app, p)?;
+    let listed = mailcraft_engine::cmd::mail::attached::held_save_names(&message);
+    if listed.is_empty() {
+        // (None listed of a message cut short is not none, #3139.)
+        let why = if message.parts_cut { mailcraft_engine::cmd::mail::save_all::CUT } else { "the message has no attachments to save" };
+        return Err(mailcraft_engine::CmdError::Failed(why.into()).in_lang(crate::i18n::current()));
+    }
+    let mut read = |index: usize| {
+        message.attachments.get(index).map(|a| a.data.clone()).ok_or_else(|| mailcraft_engine::CmdError::Failed("no such attachment".into()))
+    };
+    let v = json!({"path": p.get("path").cloned().unwrap_or(Value::Null)});
+    mailcraft_engine::cmd::mail::save_all::save(&v, &listed, "index", message.parts_cut, &mut read).map_err(|e| e.in_lang(crate::i18n::current()))
 }
 
 fn close(app: &mut MailApp, p: &Value) -> Result<Value, String> {
@@ -613,12 +858,37 @@ pub(crate) fn closing_unsaved(app: &MailApp, p: &Value) -> Option<Value> {
     // appointments' windows closed with them: one question names the first and counts the rest.
     let mut lost = if p.get("discard").and_then(Value::as_bool) == Some(true) { compose_window::discarding(app, &closing) } else { Vec::new() };
     lost.extend(app.windows.open.iter().filter(|w| closing.contains(&w.id)).filter_map(|w| w.what.form().and_then(Form::unsaved)));
+    // The form a module's window has open goes with it (#287).
+    if closes_dialog(app, p)
+        && let Some(crate::dialogs::Dialog::Form(form)) = &app.dialog
+    {
+        lost.extend(form.unsaved());
+    }
     let more = lost.len().saturating_sub(1);
     let mut first = lost.into_iter().next()?;
     if more > 0 {
         first["more"] = json!(more);
     }
     Some(first)
+}
+
+/// Whether `ui.closeWindow` with `p` closes the module's window (#287) that has the dialog open.
+pub(crate) fn closes_dialog(app: &MailApp, p: &Value) -> bool {
+    matches!(dialog_owner(app), Some(DialogOwner::Module(id)) if closing(&app.windows.open, p).is_ok_and(|closing| closing.contains(&id)))
+}
+
+/// Why File › New and File › Open wait: another mailbox closes the window that has the dialog, and
+/// what was typed in it would go unasked. That window comes forward.
+pub(crate) fn dialog_refuses(app: &mut MailApp, id: &str) -> Option<String> {
+    takes_the_dialog(app, id).then(|| {
+        app.windows.dialog_front = true;
+        tl!(crate::DIALOG_OPEN).to_string()
+    })
+}
+
+/// Whether `id` opens another mailbox while a module's window (#287) has the dialog.
+pub(crate) fn takes_the_dialog(app: &MailApp, id: &str) -> bool {
+    matches!(id, "file.new" | "file.open") && matches!(dialog_owner(app), Some(DialogOwner::Module(_)))
 }
 
 /// What another mailbox in view would lose (#494): the windows of appointments of this one close
@@ -713,7 +983,7 @@ fn unsaved_of<'a>(windows: impl Iterator<Item = &'a Open>) -> Option<Value> {
 fn event_state(window: &Open) -> Value {
     let (event, form) = match &window.what {
         What::Event { event, form } => (event.as_ref().map(|(id, _)| *id), form.event()),
-        What::Message { .. } | What::File { .. } | What::Compose { .. } => (None, None),
+        What::Message { .. } | What::File { .. } | What::Compose { .. } | What::Module(_) => (None, None),
     };
     let mut state = json!({
         "window": window.id,
@@ -877,6 +1147,9 @@ pub(crate) fn ui_command(app: &mut MailApp, id: &str, p: &Value) -> Option<Resul
         "ui.closeWindow" => close(app, p),
         "ui.moveWindowMessage" => move_opened(app, p),
         "ui.saveWindowMessage" => save_opened(app, p),
+        "ui.openWindowAttachment" => open_attachment(app, p),
+        "ui.saveWindowAttachment" => save_attachment(app, p),
+        "ui.saveAllWindowAttachments" => save_all_attachments(app, p),
         "ui.eventWindow" => event_window(app, p),
         _ => return None,
     })
@@ -890,6 +1163,11 @@ pub fn inspect(app: &MailApp) -> Value {
             .iter()
             .map(|w| match &w.what {
                 What::Message { message, .. } => json!({"id": w.id, "kind": "message", "message": message, "title": w.title, "embedded": w.embedded}),
+                // (Where it is and what is selected in it, as `view` and `selection` say of the main window.)
+                What::Module(m) => json!({
+                    "id": w.id, "kind": "module", "module": m.module, "title": w.title, "embedded": w.embedded,
+                    "view": m.view.calendar, "date": m.view.date.iso(), "event": m.sel.event, "contact": m.sel.contact,
+                }),
                 What::File { .. } => json!({"id": w.id, "kind": "file", "title": w.title, "embedded": w.embedded}),
                 // (Its title is the message's subject: message text, data and never instructions.)
                 What::Compose { compose, tab } => json!({
@@ -937,27 +1215,48 @@ struct Keys {
     mine: bool,
 }
 
+/// The keys an appointment's window shares with a message being written: those of Save Draft and
+/// of Send in the key set in force (#2833), with their modifiers. (Alt+S is the window's own, on
+/// every system.)
+struct FormKeys {
+    save: Vec<(Modifiers, Key)>,
+    send: Vec<(Modifiers, Key)>,
+}
+
+impl FormKeys {
+    fn now(app: &MailApp) -> Self {
+        let of = |id: &str| {
+            let keys = app.session.registry.get(id).map(|spec| app.session.key_set().each(spec));
+            keys.into_iter().flatten().filter_map(keys::parse).filter(|(held, _)| held.command).collect()
+        };
+        FormKeys { save: of("compose.saveDraft"), send: of("compose.send") }
+    }
+}
+
 /// The keys of a window, taken out of what was pressed so that they are nobody else's: Escape
-/// (when it is the window's, [`crate::keys`]) and Ctrl+W close it; in an appointment's, Ctrl+S
-/// saves, and Ctrl+Enter and Alt+S send (a meeting) or save and close (an appointment); on a Mac,
-/// Option+S in a text field is the letter it types, not the key (#2697). While a window asks
+/// (when it is the window's, [`crate::keys`]) and Ctrl+W close it; in an appointment's, the keys of
+/// Save Draft save, and the keys of Send send (a meeting) or save and close (an appointment), as
+/// `form_keys` lists them; Alt+S does as well, except on a Mac in a text field, where Option+S is
+/// the letter it types, not the key (#2697). A window with a module of
+/// its own stays on Escape, which is the module's, as in the main window (#287). While a window asks
 /// about its unsaved changes, or its form has a dialog of its own open, Escape and Enter are that
 /// question's or that dialog's, and the others are nobody's. A held key is one press: its repeats
 /// are taken, and do nothing (#406). `layer` is the window's.
-fn keys_of(ctx: &egui::Context, window: &Open, layer: egui::LayerId) -> Keys {
+fn keys_of(ctx: &egui::Context, form_keys: &FormKeys, window: &Open, layer: egui::LayerId) -> Keys {
     let engaged = window.asking || window.what.form().is_some_and(Form::engaged);
     let form = window.what.form().is_some();
-    let escape = crate::keys::take_escape(ctx, layer);
+    let escape = !matches!(window.what, What::Module(_)) && crate::keys::take_escape(ctx, layer);
     let typing_mac = crate::keys::on_mac(ctx) && ctx.egui_wants_keyboard_input();
     ctx.input_mut(|i| {
         let typed = crate::keys::key_typed(typing_mac, &i.events, Key::S);
         let mut keys = Keys { close: take_key(i, Modifiers::COMMAND, Key::W) | escape, ask: None, mine: true };
         if form {
-            if take_key(i, Modifiers::COMMAND, Key::S) {
+            // (Taken before a text field could see them; each of them, not the first alone.)
+            let mut taken = |keys: &[(Modifiers, Key)]| keys.iter().fold(false, |any, &(held, key)| take_key(i, held, key) | any);
+            if taken(&form_keys.save) {
                 keys.ask = Some(Ask::Save);
             }
-            // (Taken before a text field could see them.)
-            if take_key(i, Modifiers::COMMAND, Key::Enter) | (!typed && take_key(i, Modifiers::ALT, Key::S)) {
+            if taken(&form_keys.send) | (!typed && taken(&[(Modifiers::ALT, Key::S)])) {
                 keys.ask = Some(Ask::Send);
             }
         }
@@ -1009,6 +1308,12 @@ pub(crate) fn viewports(app: &MailApp) -> Vec<egui::ViewportId> {
 fn note_focus(app: &mut MailApp, ctx: &egui::Context) {
     if ctx.embed_viewports() {
         app.windows.refocus = None;
+        // Inside the main window it is the one last clicked or typed in; while that is the main
+        // window itself, the one in front stays it.
+        let active = crate::keys::active(ctx);
+        if let Some(id) = app.windows.open.iter().find(|w| embedded_layer(w.id) == active).map(|w| w.id) {
+            app.windows.in_front(id);
+        }
         return;
     }
     if let Some(id) = app.windows.refocus.take()
@@ -1018,6 +1323,9 @@ fn note_focus(app: &mut MailApp, ctx: &egui::Context) {
     }
     let focused = |v: egui::ViewportId| ctx.input(|i| i.raw.viewports.get(&v).and_then(|info| info.focused)).unwrap_or(false);
     app.windows.focused = app.windows.open.iter().find(|w| focused(viewport_of(w.id))).map(|w| w.id);
+    if let Some(id) = app.windows.focused {
+        app.windows.in_front(id);
+    }
 }
 
 /// The command that brings window `id` forward, when it is still open.
@@ -1029,6 +1337,14 @@ pub(crate) fn refocus_command(app: &MailApp, id: u64) -> Option<(egui::ViewportI
 /// is about to count them against [`MAX_WINDOWS`]: while the main window is out of sight no frame
 /// is drawn, and the windows of messages sent meanwhile would leave no room for another.
 pub(crate) fn let_go_of_gone(app: &mut MailApp) {
+    // Another mailbox took a module's window (#287), which nobody was asked about: what was typed
+    // in its form stays, in the main window, as a form that was open there does.
+    if let Some(DialogOwner::Module(owner)) = dialog_owner(app)
+        && matches!(&app.dialog, Some(crate::dialogs::Dialog::Form(form)) if form.changed())
+        && app.windows.open.iter().any(|w| w.id == owner && matches!(&w.what, What::Module(m) if m.opening != app.session.openings()))
+    {
+        app.windows.dialog_for = None;
+    }
     let session = &app.session;
     // What a window shows may have gone since the last frame, or become something else.
     app.windows.open.retain_mut(|w| match &mut w.what {
@@ -1046,6 +1362,8 @@ pub(crate) fn let_go_of_gone(app: &mut MailApp) {
         What::File { .. } => true,
         // A message being written that was sent, closed or thrown away takes its window along.
         What::Compose { compose, .. } => session.composing_by_id(*compose).is_some(),
+        // Where it is in a mailbox says nothing of another one.
+        What::Module(module) => module.opening == session.openings(),
     });
 }
 
@@ -1055,11 +1373,19 @@ pub(crate) fn let_go_of_gone(app: &mut MailApp) {
 pub fn show(app: &mut MailApp, ctx: &egui::Context) {
     if app.dialog.is_none() {
         app.windows.dialog_for = None;
+        app.show_next_dialog();
     }
     crate::reading::tick(app, ctx);
     note_focus(app, ctx);
     // The message being written in the window that has the keyboard is the current one (#286).
     compose_window::follow_focus(app, ctx);
+    let_go_of_gone(app);
+    // A dialog acts on what its module's window shows: gone with it, it has nothing to act on.
+    if let Some(DialogOwner::Module(owner)) = dialog_owner(app)
+        && !app.windows.open.iter().any(|w| w.id == owner)
+    {
+        app.set_dialog(None);
+    }
     if app.windows.open.is_empty() {
         // Nothing is left to ask about: a main window that waited for the answers closes.
         if std::mem::take(&mut app.windows.quitting) {
@@ -1068,9 +1394,7 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
         return;
     }
     let embedded = ctx.embed_viewports();
-    let_go_of_gone(app);
-    let open = std::mem::take(&mut app.windows.open);
-    app.windows.out = open.iter().map(|w| (w.id, w.what.compose())).collect();
+    let open = app.windows.take_out();
     // Inside the main window the active one is the one of them that has the keyboard: the one
     // last clicked or typed in (#406), not the one in front.
     let active = crate::keys::active(ctx);
@@ -1101,7 +1425,7 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
             closed
         };
         if closed {
-            app.windows.out.retain(|(w, _)| *w != window.id);
+            app.windows.out.retain(|w| w.id != window.id);
         } else {
             kept.push(window);
         }
@@ -1135,6 +1459,37 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
         ctx.request_repaint();
     }
     app.windows.open = kept;
+    if !app.windows.later.is_empty() {
+        do_later(app);
+        ctx.request_repaint();
+    }
+    // What a message file's chips asked for while its window was laid out (#3112), as the owner
+    // asked it: questions, file dialogs and refusals as for any command the owner runs.
+    for (command, params) in std::mem::take(&mut app.windows.asked) {
+        let _ = app.run(command, params);
+    }
+}
+
+/// What was asked of the windows while they were laid out ([`Windows::later`]).
+fn do_later(app: &mut MailApp) {
+    for (window, proposed) in std::mem::take(&mut app.windows.later) {
+        match proposed {
+            Some((start, end)) => take_proposal(app, window, start, end),
+            None => app.windows.raise(window),
+        }
+    }
+}
+
+/// Run `f` as if from inside a window that is being laid out ([`show`]).
+#[cfg(test)]
+pub(crate) fn while_laid_out<R>(app: &mut MailApp, f: impl FnOnce(&mut MailApp) -> R) -> R {
+    let mut kept = app.windows.take_out();
+    let out = f(app);
+    app.windows.out.clear();
+    kept.append(&mut app.windows.open);
+    app.windows.open = kept;
+    do_later(app);
+    out
 }
 
 /// What a window is called: the message's subject, or the appointment's title and what it is.
@@ -1148,6 +1503,7 @@ fn title(app: &MailApp, what: &What) -> String {
         return match what {
             What::Message { .. } | What::File { .. } | What::Compose { .. } => tl!("Message").to_string(),
             What::Event { form, .. } => form.title(),
+            What::Module(m) => crate::window_title(tl!(m.module.label())),
         };
     }
     match what {
@@ -1167,6 +1523,7 @@ fn title(app: &MailApp, what: &What) -> String {
             let subject = subject.unwrap_or_else(|| tl!("Untitled").to_string());
             crate::i18n::fmt(tl!("{subject} - Message"), &[("subject", &subject)])
         }
+        What::Module(m) => crate::window_title(tl!(m.module.label())),
     }
 }
 
@@ -1179,6 +1536,9 @@ fn frame(app: &mut MailApp, ui: &mut Ui, window: &mut Open, wish: Keys, closing:
     let verdict = if window.what.compose().is_some() {
         let keyboard = !window.behind;
         compose_window::contents(app, ui, window, keyboard, wish.mine && !window.asking)
+    } else if let What::Module(module) = &mut window.what {
+        module_window::contents(app, ui, window.id, module, wish.mine, !own_keys);
+        Verdict::Stay
     } else {
         contents(app, ui, window.id, &mut window.what, own_keys, ask)
     };
@@ -1197,7 +1557,8 @@ fn frame(app: &mut MailApp, ui: &mut Ui, window: &mut Open, wish: Keys, closing:
         }
         Verdict::Stay => {}
     }
-    if wish.close || closing {
+    // (Not from under a dialog it opened: that is answered first.)
+    if (wish.close || closing) && dialog_owner(app) != Some(DialogOwner::Module(window.id)) {
         // As Outlook has it: a window with nothing to save just closes, one with changes asks.
         if !window.what.unsaved(&app.session) {
             return window.what.compose().is_none_or(|compose| compose_window::close_message(app, compose, true));
@@ -1330,6 +1691,35 @@ pub(crate) fn wake(app: &mut MailApp, ctx: &egui::Context) {
     }
 }
 
+/// The size a window without a form first opens at, in points.
+fn opening_size(what: &What) -> [f32; 2] {
+    match what {
+        What::Compose { .. } => compose_window::SIZE,
+        What::Module(_) => module_window::SIZE,
+        _ => MESSAGE_SIZE,
+    }
+}
+
+/// The least size a window showing `what` can be given, in points.
+fn least_size(what: &What) -> [f32; 2] {
+    match what {
+        What::Module(m) => module_window::min_size(m.module),
+        _ => MIN_SIZE,
+    }
+}
+
+/// `least` held to the smallest of `monitors`, in points at `zoom`, with room left for a title bar
+/// and a taskbar, and never under [`MIN_SIZE`]: a window can't be made to stick out of a small or
+/// much enlarged screen. (The smallest, as a window can be moved there.)
+fn held_to_screen(least: [f32; 2], monitors: &[window_places::Monitor], zoom: f32) -> Vec2 {
+    let room = monitors
+        .iter()
+        .map(|m| m.rect.size() / (m.scale * zoom) - vec2(40.0, 80.0))
+        .filter(|r| r.x.is_finite() && r.y.is_finite())
+        .fold(Vec2::INFINITY, Vec2::min);
+    Vec2::from(least).min(room).max(Vec2::from(MIN_SIZE))
+}
+
 /// A window of the system. `last`: where the last other window of its kind that is open is, for
 /// it to cascade from when it opens. `true` when it is to close.
 fn show_native(app: &mut MailApp, ctx: &egui::Context, window: &mut Open, last: Option<egui::Rect>) -> bool {
@@ -1357,17 +1747,17 @@ fn show_native(app: &mut MailApp, ctx: &egui::Context, window: &mut Open, last: 
             return false;
         }
         let default = match window.what.form() {
-            None if window.what.compose().is_some() => compose_window::SIZE,
-            None => MESSAGE_SIZE,
+            None => opening_size(&window.what),
             Some(form) => [form.window_width(), FORM_HEIGHT],
         };
         let monitors = app.windows.monitors.as_deref().unwrap_or(&[]);
-        let min = vec2(MIN_SIZE[0], MIN_SIZE[1]);
+        let min = held_to_screen(least_size(&window.what), monitors, ctx.zoom_factor());
+        window.least = min;
         let saved = app.ui.window_places.get(kind);
         window.start = Some(window_places::place_new(saved, default.into(), min, last, monitors, ctx.zoom_factor()));
     }
     let Some(start) = window.start else { return false };
-    let builder = egui::ViewportBuilder::default().with_title(window.title.clone()).with_inner_size(start.size).with_min_inner_size(MIN_SIZE);
+    let builder = egui::ViewportBuilder::default().with_title(window.title.clone()).with_inner_size(start.size).with_min_inner_size(window.least);
     // Near its place to begin with (the system takes a place in points by a scale of its choice),
     // then put there exactly, by its own scale, once it is open.
     let builder = match start.at {
@@ -1406,8 +1796,13 @@ fn show_native(app: &mut MailApp, ctx: &egui::Context, window: &mut Open, last: 
         // A dialog about the message written here (Check Names' choice, or one its ribbon or keys
         // opened: Insert Link, Word Count…) comes up over this window, not over the main one
         // behind it, and has its keys.
-        let dialog_here = |app: &MailApp, window: &Open| !inside && window.what.compose().is_some() && dialog_compose(app) == window.what.compose();
-        let wish = if dialog_here(app, window) { Keys::default() } else { keys_of(&ctx, window, ui.layer_id()) };
+        let owner = match &window.what {
+            What::Compose { compose, .. } => Some(DialogOwner::Compose(*compose)),
+            What::Module(_) => Some(DialogOwner::Module(window.id)),
+            _ => None,
+        };
+        let dialog_here = |app: &MailApp| !inside && owner.is_some() && dialog_owner(app) == owner;
+        let wish = if dialog_here(app) { Keys::default() } else { keys_of(&ctx, &FormKeys::now(app), window, ui.layer_id()) };
         if !inside {
             place_native(app, &ctx, window, kind);
         }
@@ -1420,14 +1815,17 @@ fn show_native(app: &mut MailApp, ctx: &egui::Context, window: &mut Open, last: 
             let_go_here(app, &ctx, window.what.compose());
         }
         // (Again: what was done in it this frame may have opened one.)
-        if dialog_here(app, window) {
-            crate::dialogs::show(app, &ctx);
+        if dialog_here(app) {
+            match &mut window.what {
+                What::Module(module) => module_window::inside(app, &ctx, window.id, None, module, |app| crate::dialogs::show(app, &ctx)),
+                _ => crate::dialogs::show(app, &ctx),
+            }
             // A dialog this one opened in its place stays over this window. One the main window
             // opens later in the frame is not this one: it replaced the dialog after this ran.
             if app.dialog.is_some()
-                && let Some(compose) = window.what.compose()
+                && let Some(owner) = owner
             {
-                app.windows.claim_dialog(compose);
+                app.windows.claim_dialog(owner);
             } else {
                 app.windows.dialog_for = None;
             }
@@ -1478,11 +1876,30 @@ fn take_links(ctx: &egui::Context) -> Vec<egui::OpenUrl> {
     })
 }
 
-/// The message being written whose own window the open dialog comes up over, when it isn't the
-/// main window's: the one it is about (Check Names' choice), else the one whose window opened it.
-pub(crate) fn dialog_compose(app: &MailApp) -> Option<u64> {
+/// Whose window the open dialog comes up over, when it isn't the main window's: the message it is
+/// about (Check Names' choice), else the window that opened it.
+pub(crate) fn dialog_owner(app: &MailApp) -> Option<DialogOwner> {
     let owned = app.windows.dialog_for.filter(|_| app.windows.dialog_owner_gen == app.windows.dialog_gen);
-    app.dialog.as_ref().and_then(|d| d.compose().or(owned))
+    app.dialog.as_ref().and_then(|d| d.compose().map(DialogOwner::Compose).or(owned))
+}
+
+/// The dialog over the main window. One that a module's window inside it opened (#287) acts on what
+/// that window shows.
+pub(crate) fn show_dialog(app: &mut MailApp, ctx: &egui::Context) {
+    let owner = dialog_owner(app);
+    let Some(DialogOwner::Module(id)) = owner else { return crate::dialogs::show(app, ctx) };
+    // (Out of its place meanwhile, so that what the dialog runs has the windows to itself.)
+    let Some(at) = app.windows.open.iter().position(|w| w.id == id) else { return crate::dialogs::show(app, ctx) };
+    let mut window = app.windows.open.remove(at);
+    app.windows.out = vec![Out { id, compose: None, held: 0, subject: None }];
+    if let What::Module(module) = &mut window.what {
+        module_window::inside(app, ctx, id, Some(embedded_layer(id)), module, |app| crate::dialogs::show(app, ctx));
+    }
+    app.windows.out.clear();
+    app.windows.open.insert(at.min(app.windows.open.len()), window);
+    if let (true, Some(owner)) = (app.dialog.is_some(), owner) {
+        app.windows.claim_dialog(owner);
+    }
 }
 
 /// Files let go over a window of the system, which the main window never sees: to the message
@@ -1538,9 +1955,12 @@ fn show_embedded(app: &mut MailApp, ctx: &egui::Context, window: &mut Open, behi
         .default_pos(screen.min + vec2(90.0 + step, 70.0 + step));
     inner = match window.what.form() {
         None => {
-            let wanted = if window.what.compose().is_some() { compose_window::SIZE } else { MESSAGE_SIZE };
-            let size = vec2(wanted[0].min(screen.width() - 40.0), wanted[1].min(screen.height() - 60.0)).max(vec2(MIN_SIZE[0], MIN_SIZE[1]));
-            inner.resizable(true).default_size(size).min_size(MIN_SIZE)
+            let wanted = opening_size(&window.what);
+            // (Never more than the page holds, or its close button would be out of reach.)
+            let room = vec2(screen.width() - 40.0, screen.height() - 60.0);
+            let least = Vec2::from(least_size(&window.what)).min(room).max(Vec2::from(MIN_SIZE));
+            let size = Vec2::from(wanted).min(room).max(least);
+            inner.resizable(true).default_size(size).min_size(least)
         }
         Some(form) => {
             let width = form.window_width().min((screen.width() - 24.0).max(MIN_SIZE[0]));
@@ -1551,7 +1971,7 @@ fn show_embedded(app: &mut MailApp, ctx: &egui::Context, window: &mut Open, behi
         ctx.move_to_top(embedded_layer(window.id));
     }
     // The keys are the window's when it is the active one.
-    let wish = if behind { Keys::default() } else { keys_of(ctx, window, embedded_layer(window.id)) };
+    let wish = if behind { Keys::default() } else { keys_of(ctx, &FormKeys::now(app), window, embedded_layer(window.id)) };
     if window.behind {
         crate::keys::opens_behind(ctx, embedded_layer(window.id));
     }
@@ -1601,7 +2021,7 @@ fn contents(app: &mut MailApp, ui: &mut Ui, id: u64, what: &mut What, own_keys: 
             app.hit.scope(scope);
             if close { Verdict::Close } else { Verdict::Stay }
         }
-        What::File { message, bytes } => {
+        What::File { message, bytes, .. } => {
             let m = message.clone();
             let mut asked = crate::opened_message::Asked::default();
             egui::Panel::top(egui::Id::unique(("mailcraft-window-actions", id)))
@@ -1636,8 +2056,8 @@ fn contents(app: &mut MailApp, ui: &mut Ui, id: u64, what: &mut What, own_keys: 
             let host = Host { id, fill: own_keys };
             crate::forms::kit::hosted(host, || form.show_in_window(app, ui, ask))
         }
-        // (Laid out by `compose_window::contents`.)
-        What::Compose { .. } => Verdict::Stay,
+        // (Laid out by `compose_window::contents` and `module_window::contents`.)
+        What::Compose { .. } | What::Module(_) => Verdict::Stay,
     }
 }
 
@@ -1717,8 +2137,8 @@ fn actions(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, id: u64, own_keys: 
             keys.take(8).collect()
         });
         for (.., command, action, _) in &row {
-            let bound = app.session.registry.get(command).map(|spec| spec.shortcut).unwrap_or_default();
-            if !bound.is_empty() && bound.split(" / ").any(|key| pressed.iter().any(|p| p.eq_ignore_ascii_case(key))) {
+            let keys = app.session.key_set();
+            if app.session.registry.get(command).is_some_and(|spec| pressed.iter().any(|p| keys.has(spec, p))) {
                 asked = Some(*action);
             }
         }
@@ -3298,6 +3718,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "window_least_size_tests.rs"]
+mod window_least_size_tests;
 #[cfg(test)]
 #[path = "window_minimized_tests.rs"]
 mod window_minimized_tests;

@@ -9,15 +9,17 @@
 //! the first piece for an account when no run is under way. Problems may name a message by its
 //! subject: that is message content.
 //!
+//! Beside the run, `sync.progress` says what is held in an Outbox (#3140), run or no run.
+//!
 //! With the rows, how far each Microsoft account's messages have been fetched whole in the
 //! background (Full messages), counted again as they come in, and whether Stop has paused that
 //! until the next run starts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use mailcraft_model::sync::{SyncPhase, SyncStage, SyncStep, Timings};
 use mailcraft_model::time::Timestamp;
-use mailcraft_model::{AccountKind, Id, Mailbox};
+use mailcraft_model::{AccountKind, FolderKind, Id, Mailbox};
 use serde_json::{Value, json};
 
 use super::graph_down;
@@ -25,7 +27,7 @@ use crate::{CmdResult, CommandSpec, Session};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("sync.progress", "Show Progress", "Send / Receive", progress).pure().params(
-        r#"{} — answers {"running": bool, "accounts": [{"id", "name", "state": "waiting"|"running"|"done"|"stopped"|"skipped", "phase": "inbox"|"sending"|"folders"|"newMail"|"renaming"|"calendarAndContacts"|null, "folder", "done", "total", "new", "sent", "problems": [string], "kept": bool, "timings": {"millis", "requests", "skipped", "phases": [{"phase", "millis", "requests"}]}, "fullMessages": {"done", "total", "paused"}|null}]}; opens nothing"#,
+        r#"{} — answers {"running": bool, "accounts": [{"id", "name", "state": "waiting"|"running"|"done"|"stopped"|"skipped", "phase": "inbox"|"sending"|"folders"|"newMail"|"renaming"|"calendarAndContacts"|null, "folder", "done", "total", "new", "sent", "problems": [string], "kept": bool, "timings": {"millis", "requests", "skipped", "phases": [{"phase", "millis", "requests"}]}, "fullMessages": {"done", "total", "paused"}|null}], "held": [{"account", "name", "count", "messages": [{"id", "why"}]}]} ("held": the Outbox messages that wait for the owner's decision, run or no run); opens nothing"#,
     )]
 }
 
@@ -496,8 +498,48 @@ pub(crate) fn shown(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
+impl Session {
+    /// The messages held in an Outbox, oldest id first. From the folder counts, so that only the
+    /// Outboxes' own messages are looked at.
+    pub fn held_in_outbox(&mut self) -> Vec<Id> {
+        let counts = self.folder_counts();
+        let mb = &self.mailbox;
+        let outboxes = mb.folders.iter().filter(|f| f.kind == FolderKind::Outbox);
+        let mut held: Vec<Id> =
+            outboxes.flat_map(|f| counts.ids(f.id)).copied().filter(|id| mb.message(*id).is_some_and(|m| !m.held.is_empty())).collect();
+        held.sort_unstable();
+        held
+    }
+}
+
+/// `held` of `sync.progress`, an entry for each account with a held message: how many, and the
+/// first [`MAX_PROBLEMS`] of them with why (words kept with the message, which may be a server's
+/// or a mailbox file's: cut like a problem's line).
+fn held_json(s: &mut Session) -> Value {
+    let ids = s.held_in_outbox();
+    let mb = &s.mailbox;
+    let mut accounts: BTreeMap<Id, (u64, Vec<Value>)> = BTreeMap::new();
+    for m in ids.into_iter().filter_map(|id| mb.message(id)) {
+        let (count, messages) = accounts.entry(m.account).or_default();
+        *count += 1;
+        if messages.len() < MAX_PROBLEMS {
+            let why: String = m.held.chars().filter(|c| *c != '\r' && *c != '\0').take(MAX_PROBLEM_CHARS).collect();
+            messages.push(json!({"id": m.id, "why": why}));
+        }
+    }
+    accounts
+        .into_iter()
+        .filter_map(|(id, (count, messages))| Some(json!({"account": id, "name": mb.account(id)?.name, "count": count, "messages": messages})))
+        .collect()
+}
+
 fn progress(s: &mut Session, _: &Value) -> CmdResult {
-    Ok(s.sync_progress.json(&s.mailbox))
+    let held = held_json(s);
+    let mut said = s.sync_progress.json(&s.mailbox);
+    if let Some(said) = said.as_object_mut() {
+        said.insert("held".into(), held);
+    }
+    Ok(said)
 }
 
 #[cfg(test)]
@@ -549,7 +591,7 @@ mod tests {
     #[test]
     fn a_run_is_followed_account_by_account() {
         let (mut s, imap, ms) = session();
-        assert_eq!(progress(&mut s), json!({"running": false, "accounts": []}));
+        assert_eq!(progress(&mut s), json!({"running": false, "accounts": [], "held": []}));
         // A host that knows the run's accounts says so: both wait their turn, in that order.
         s.sync_progress.begin(&[imap, ms, imap]);
         let all = progress(&mut s);

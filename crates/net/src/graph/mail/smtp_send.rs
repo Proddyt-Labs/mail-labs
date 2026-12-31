@@ -33,6 +33,16 @@ use crate::transport::Patience;
 const OUTLOOK_SMTP: &str = "smtp-mail.outlook.com";
 const OUTLOOK_SMTP_PORT: u16 = 587;
 
+/// [`OUTLOOK_SMTP`], always. (Only a test may have a fake server on this machine answer in its
+/// place, on its own thread: `standin::route_smtp`.)
+fn outlook_server() -> Server {
+    #[cfg(any(test, feature = "stand-in"))]
+    if let Some(port) = super::super::standin::routed_smtp() {
+        return Server { host: "127.0.0.1".into(), port, security: Security::None };
+    }
+    Server { host: OUTLOOK_SMTP.into(), port: OUTLOOK_SMTP_PORT, security: Security::StartTls }
+}
+
 /// How a run sends a personal Microsoft account's Outbox over SMTP: the account (whose address
 /// the mail is from and whose name signs in) and a token for `SMTP.Send`. The token is never shown
 /// in `Debug`, an error or a log line.
@@ -51,7 +61,7 @@ impl std::fmt::Debug for SmtpRoute {
 impl SmtpRoute {
     /// Through Microsoft's own server for personal accounts, with `token` (for `SMTP.Send`).
     pub fn outlook(account: &Account, token: &str) -> SmtpRoute {
-        SmtpRoute::at(account, token, Server { host: OUTLOOK_SMTP.into(), port: OUTLOOK_SMTP_PORT, security: Security::StartTls })
+        SmtpRoute::at(account, token, outlook_server())
     }
 
     /// Through `server` (a test's own on this computer; a Microsoft sign-in's token goes nowhere
@@ -87,7 +97,7 @@ pub(super) fn sends(
         // the account, or the account may not send. Held with the server's words (or, for SMTP AUTH
         // turned off, in plain ones; the run's error keeps the server's), never tried through
         // Graph; Send Again puts it back once that is mended.
-        Err(e @ NetError::Proto(ProtoError::Auth(_))) => {
+        Err(e @ NetError::Proto(ProtoError::Auth(_) | ProtoError::Unsent(_))) => {
             let e = e.without(token);
             log::info!("graph sending over SMTP: the server refused the sign-in; what waits is held");
             let said = e.said().to_string();

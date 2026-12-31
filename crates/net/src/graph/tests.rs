@@ -2069,7 +2069,7 @@ fn one_occurrence_of_a_series_is_found_by_its_time() {
     let request = server.request(0);
     assert!(
         request.starts_with(
-            "GET /v1.0/me/events/s%2F1%3D/instances?startDateTime=2026-10-18T13%3A00%3A00Z&endDateTime=2026-10-20T13%3A00%3A00Z&%24top=50&%24select=id%2Cstart%2CoriginalStart%2CisAllDay HTTP/1.1\r\n"
+            "GET /v1.0/me/events/s%2F1%3D/instances?startDateTime=2026-10-18T13%3A00%3A00Z&endDateTime=2026-10-20T13%3A00%3A00Z&%24top=50&%24select=id%2Cstart%2CoriginalStart%2CoriginalStartTimeZone%2CisAllDay HTTP/1.1\r\n"
         ),
         "{request}"
     );

@@ -150,7 +150,7 @@ fn the_reminders_window_shows_a_raised_message_reminder_and_dismiss_ends_it() {
 }
 
 #[test]
-fn an_agent_cannot_dismiss_or_snooze_the_owners_message_reminders_through_the_ui_commands() {
+fn an_agent_cannot_dismiss_or_snooze_the_owners_reminders_through_the_ui_commands() {
     let mut r = rig();
     r.app.execute("mail.reminder", json!({"ids": [r.got], "at": NOW + 60})).unwrap();
     r.app.session.clock.now = Some(NOW + 120);
@@ -159,12 +159,12 @@ fn an_agent_cannot_dismiss_or_snooze_the_owners_message_reminders_through_the_ui
         pass(&ctx, &mut r.app, &mut time);
     }
     assert_eq!(r.app.reminders.mail.len(), 1);
-    // As the MCP bridge sends them: both are allowed to an agent for the calendar's reminders.
+    // As the MCP bridge sends them: refused, as for the calendar's reminders (#2860).
     for (command, params) in [("ui.dismissReminder", json!({"all": true})), ("ui.snoozeReminders", json!({"minutes": 10}))] {
         let (request, _answer) = crate::ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
         let request = request.from_agent(Vec::new());
         let Some(crate::control::Outcome::Done(reply)) = crate::agent_gate::screen(&mut r.app, &request, &[]) else { panic!("settled by the gate") };
-        assert_eq!(reply["ok"], true, "{command}: {reply}");
+        assert_ne!(reply["ok"], true, "{command}: {reply}");
         let f = r.app.session.mailbox.message(r.got).unwrap().follow_up.unwrap();
         assert!(!f.dismissed && f.postponed_until.is_none(), "{command}: the owner's reminder is untouched");
         assert_eq!(r.app.reminders.mail.len(), 1, "{command}");

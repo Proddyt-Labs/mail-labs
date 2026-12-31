@@ -255,8 +255,16 @@ fn owner_and_shared(server: &StandIn) -> (Session, Id, Id) {
 
 #[test]
 fn mail_written_in_a_shared_mailbox_is_kept_in_its_drafts_and_sent_through_it_and_the_owners_drafts_and_sent_items_stay_as_they_were() {
+    // The server files a sent draft under the id it had, or under a new one (#1175).
+    for new_id in [false, true] {
+        written_and_sent_in_a_shared_mailbox(new_id);
+    }
+}
+
+fn written_and_sent_in_a_shared_mailbox(new_id: bool) {
     let server = StandIn::start().unwrap();
     server.state().add_other(SHARED, true);
+    server.state().new_id_on_send = new_id;
     // Both mailboxes have the same ids: three in the Inbox each, and the owner three more in his
     // Drafts and three in his Sent Items, under the ids the shared mailbox's next ones will have.
     // A draft made or sent at `/me` would land on (or beside) his.

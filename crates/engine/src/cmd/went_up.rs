@@ -40,7 +40,13 @@ pub(super) fn take_in(s: &mut Session, account: Id, up: &WentUp, taken: &mut Tak
     // The changes of messages (R3.3): a refusal is said once per kind of change and reason, and
     // the status says it at the end of the run.
     let mut refusals = Refusals::default();
-    for done in up.messages {
+    // (Deletes for good that were carried out are taken in together: there can be many, #3700.)
+    let deleted = graph_up::deletes_done(&mut s.mailbox, account, up.messages);
+    if deleted > 0 {
+        taken.pushed += deleted;
+        s.graph_index = Default::default();
+    }
+    for done in up.messages.iter().filter(|done| !graph_up::delete_is_done(done)) {
         if graph_up::message_done(&mut s.mailbox, account, done, &mut refusals) {
             made_or_put_back(s, &done.outcome, taken);
         }

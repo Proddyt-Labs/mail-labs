@@ -10,12 +10,14 @@
 //! valid names the SRV answer gave, or a host the owner agreed to; and a request carries the
 //! password only after the same origin answered a request without it with a 401 that said it is a
 //! calendar server (a `DAV` header, on that answer or on its `OPTIONS`), except for the host the
-//! owner typed, which a bare Basic 401 is enough for.
+//! owner typed, which a bare Basic or Digest 401 is enough for.
 #![no_main]
 
 use mailcraft_dav::discovery::{Discovery, MAX_REQUESTS, Outcome, SrvAnswer, Step};
-use mailcraft_dav::http::{HttpResponse, Method, Secret, TransportError};
+use mailcraft_dav::http::{HttpResponse, Method, TransportError};
+use mailcraft_dav::login::Login;
 use mailcraft_dav::request::Kind;
+use mailcraft_dav::status::challenges;
 use mailcraft_model::{is_exchange_online, is_google_host};
 
 /// Statuses a hostile server uses, picked by a byte: most are the ones the machine acts on.
@@ -47,8 +49,18 @@ fn valid_name(word: &str) -> bool {
         })
 }
 
-libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    let Ok(mut search) = Discovery::new("ada@example.org", Secret::new("Basic ZnV6ejpmdXp6"), true, true) else { return };
+/// Whether a `WWW-Authenticate` value offers Basic or Digest: by its schemes, not by a word in it.
+fn offers(www: &str) -> bool {
+    let response = HttpResponse::new(401, Vec::new()).with_field("WWW-Authenticate", www);
+    challenges(&response).iter().any(|scheme| matches!(scheme.as_str(), "basic" | "digest"))
+}
+
+libfuzzer_sys::fuzz_target!(init: {
+    assert!(offers("Negotiate, Digest realm=\"x\"") && offers("BASIC"));
+    assert!(!offers("Bearer realm=\"digest\"") && !offers("Bearer realm=basic"));
+}, |data: &[u8]| {
+    let Ok(login) = Login::new("fuzz", "fuzz", [0; 16]) else { return };
+    let Ok(mut search) = Discovery::new("ada@example.org", login, true, true) else { return };
     search = search.mail_host("imap.example.org");
     let typed = data.first().is_some_and(|byte| byte % 2 == 1);
     if typed {
@@ -72,7 +84,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     // Origins that answered a request without the password in a way that says they are calendar
     // servers; and the hosts the owner agreed to.
     let mut evidenced: Vec<String> = Vec::new();
-    // Origins that answered a request without the password with a Basic challenge.
+    // Origins that answered a request without the password with a Basic or Digest challenge.
     let mut challenged: Vec<String> = Vec::new();
     let mut agreed: Vec<String> = Vec::new();
     let mut requests = 0usize;
@@ -141,7 +153,13 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 ];
                 let place = if kind % 4 == 0 { PLACES[usize::from(kind / 4) % PLACES.len()] } else { rest.as_str() };
                 let mut response = HttpResponse::new(status, body).with_field("Location", place);
-                let www = if kind % 2 == 0 { "Basic realm=\"x\"" } else { rest.as_str() };
+                // (A nonce that is another one each time, and always too old.)
+                let digest = format!("Digest realm=\"x\", qop=\"auth\", nonce=\"{requests}\", stale=true");
+                let www = match kind % 4 {
+                    0 | 2 => "Basic realm=\"x\"",
+                    1 => digest.as_str(),
+                    _ => rest.as_str(),
+                };
                 response = response.with_field("WWW-Authenticate", www);
                 let dav_header = if dav_ok { "1, calendar-access, addressbook" } else { rest.as_str() };
                 response = response.with_field("DAV", dav_header);
@@ -152,7 +170,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 // Only an answer that arrived counts.
                 let arrived = !matches!(kind, 0xfe | 0xfd);
                 if arrived && !carries {
-                    if status == 401 && www.to_ascii_lowercase().contains("basic") {
+                    if status == 401 && offers(www) {
                         challenged.push(origin.clone());
                     }
                     if names_service && ((status == 401) || (options && matches!(status, 200 | 204))) {

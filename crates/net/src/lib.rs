@@ -252,6 +252,8 @@ mod native {
                     P::Protocol(text) => P::Protocol(blank(text)),
                     P::Rejected(text) => P::Rejected(blank(text)),
                     P::Auth(text) => P::Auth(blank(text)),
+                    P::Unsent(text) => P::Unsent(blank(text)),
+                    P::SignInEnded(text) => P::SignInEnded(blank(text)),
                     P::NotSignedIn(text) => P::NotSignedIn(blank(text)),
                     P::SignInBusy(text) => P::SignInBusy(blank(text)),
                 }),
@@ -271,7 +273,10 @@ mod native {
 
         /// Whether the other side refused the sign-in itself (a wrong password, a token or refresh
         /// token it no longer takes), as against trouble reaching it: only then is asking the
-        /// owner to sign in again the cure.
+        /// owner to sign in again the cure. A sign-in that never went out (a password with a NUL, a
+        /// token the server takes no way: `ProtoError::Unsent`) is no refusal: signing in again
+        /// wouldn't mend it (#1556 review). Nor is one that didn't say the password is wrong
+        /// ([`Self::unclear_sign_in`]).
         pub fn is_refused_sign_in(&self) -> bool {
             matches!(self, NetError::Proto(mailcraft_proto::ProtoError::Auth(_)))
         }
@@ -294,6 +299,14 @@ mod native {
             matches!(self, NetError::Proto(e) if e.is_scope_missing())
         }
 
+        /// The server let go of a sign-in part-way through a session (#1556): Microsoft ends it with
+        /// `BYE … AccessTokenExpired`, and a server may answer a command with the RFC 5530
+        /// `AUTHENTICATIONFAILED` code. Known by what the protocol reader saw (that code, that
+        /// `BYE`), never by the words of an error, which may repeat ours (a recipient's address).
+        pub fn is_spent_token(&self) -> bool {
+            matches!(self, NetError::Proto(mailcraft_proto::ProtoError::SignInEnded(_)))
+        }
+
         /// A Google refresh grant was explicitly revoked or expired; a transient failure
         /// or a denied browser consent must never make us erase an otherwise usable token.
         pub fn is_revoked_google_refresh(&self) -> bool {
@@ -311,7 +324,9 @@ mod native {
             use mailcraft_proto::ProtoError as P;
             !matches!(
                 self,
-                NetError::Proto(P::Rejected(_) | P::Auth(_) | P::NotSignedIn(_) | P::SignInBusy(_)) | NetError::Config(_) | NetError::Refused { .. }
+                NetError::Proto(P::Rejected(_) | P::Auth(_) | P::Unsent(_) | P::NotSignedIn(_) | P::SignInBusy(_))
+                    | NetError::Config(_)
+                    | NetError::Refused { .. }
             )
         }
 

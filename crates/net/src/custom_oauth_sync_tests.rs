@@ -103,7 +103,8 @@ fn a_mechanism_the_server_doesnt_offer_is_an_error_and_the_token_never_goes() {
         }
         let a = account(&imap, &smtp, choice);
         let error = test_account(&a, TOKEN).unwrap_err();
-        assert!(matches!(error, NetError::Proto(mailcraft_proto::ProtoError::Auth(_))), "{choice:?}: {error:?}");
+        assert!(matches!(error, NetError::Proto(mailcraft_proto::ProtoError::Unsent(_))), "{choice:?}: {error:?}");
+        assert!(!error.is_refused_sign_in(), "no server turned it down: {choice:?}");
         assert!(!imap.world().log.iter().any(|l| l.contains("AUTHENTICATE")), "{choice:?}: {:?}", imap.world().log);
         let error = send(&a, TOKEN, &hello()).unwrap_err();
         assert!(!format!("{error:?}").contains(TOKEN));

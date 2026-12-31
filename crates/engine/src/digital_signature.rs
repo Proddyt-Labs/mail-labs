@@ -26,6 +26,10 @@
 //! certificate is; a copy of a key kept already, merged with it, brings its revocations whatever
 //! the result.
 
+pub(crate) mod background;
+#[cfg(test)]
+mod background_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -54,6 +58,11 @@ pub(crate) struct SignatureChecks {
     pub(crate) anchors: Arc<mailcraft_smime::Anchors>,
     /// What was found of each message, with what it was worked out from ([`Basis`]).
     kept: HashMap<Id, (Basis, Found)>,
+    /// The checks under way on a thread of the front end's ([`Session::begin_signature_check`]),
+    /// each with what it rests on (`None`: something else is trusted, or shown, since, so that its
+    /// result won't count) and its token, and the last token given.
+    pending: HashMap<Id, (Option<Basis>, u64)>,
+    tokens: u64,
     /// Whether the host has handed in its authorities yet (`None`: not yet).
     anchors_read: Option<bool>,
     /// Signers' certificates to keep for their addresses at the next command.
@@ -434,9 +443,19 @@ fn is_signature_file(a: &mailcraft_model::Attachment) -> bool {
 }
 
 impl SignatureChecks {
+    /// Something else is trusted now: every result is worked out again. One of a check still under
+    /// way won't count, but the revocations it finds do ([`Session::finish_signature_check`]).
+    fn work_out_again(&mut self) {
+        self.kept.clear();
+        for (rests_on, _) in self.pending.values_mut() {
+            *rests_on = None;
+        }
+    }
+
     /// Another mailbox took the place of the one these were worked out for.
     pub(crate) fn forget_messages(&mut self) {
         self.kept.clear();
+        self.pending.clear();
         self.to_keep.clear();
         self.to_read_again.clear();
     }
@@ -464,7 +483,7 @@ impl Session {
     {
         self.signatures.anchors = Arc::new(mailcraft_smime::Anchors::new(ders));
         self.signatures.anchors_read = Some(!self.signatures.anchors.is_empty());
-        self.signatures.kept.clear();
+        self.signatures.work_out_again();
     }
 
     /// Whether the host has handed in its authorities yet, and whether any could be read.
@@ -510,6 +529,9 @@ impl Session {
     pub(crate) fn forget_signatures<'a>(&mut self, ids: impl IntoIterator<Item = &'a Id>) {
         for id in ids {
             self.signatures.kept.remove(id);
+            if let Some((rests_on, _)) = self.signatures.pending.get_mut(id) {
+                *rests_on = None;
+            }
         }
     }
 
@@ -522,11 +544,18 @@ impl Session {
             return found.clone();
         }
         let found = self.check_signature(&m);
+        self.keep_found(id, basis, found.clone());
+        found
+    }
+
+    /// Keep what was `found` of message `id`, which rests on `basis`; a check of it still under
+    /// way is waited for no longer.
+    fn keep_found(&mut self, id: Id, basis: Basis, found: Found) {
         if self.signatures.kept.len() >= MAX_KEPT {
             self.signatures.kept.clear();
         }
-        self.signatures.kept.insert(id, (basis, found.clone()));
-        found
+        self.signatures.pending.remove(&id);
+        self.signatures.kept.insert(id, (basis, found));
     }
 
     /// What was found of message `id` already, when it still holds (nothing it rests on changed).
@@ -568,7 +597,7 @@ impl Session {
         }
         self.signatures.gnupg = valid;
         self.signatures.gnupg_revision = self.signatures.gnupg_revision.wrapping_add(1);
-        self.signatures.kept.clear();
+        self.signatures.work_out_again();
     }
 
     /// Say that the key `fingerprint` of `format` kept for `address` is the one to encrypt to when
@@ -1023,7 +1052,7 @@ impl Session {
             return;
         }
         let mut changed = false;
-        for (address, key) in std::mem::take(&mut self.signatures.to_keep) {
+        for (address, mut key) in std::mem::take(&mut self.signatures.to_keep) {
             // (For one of the owner's own addresses, only a copy of a key kept for it already.)
             if self.mailbox.is_own_address(&address) && !self.mailbox.public_keys.of(&address).iter().any(|k| k.fingerprint == key.fingerprint) {
                 continue;
@@ -1047,6 +1076,16 @@ impl Session {
                     let merged = merged_kept(&other, &key);
                     if merged.fingerprint == other.fingerprint {
                         changed |= self.mailbox.public_keys.add(&at, PublicKey { seen: other.seen, ..merged });
+                    }
+                }
+                // And the one kept for this address, which may have changed since this copy was
+                // found: a check away from the window's thread kept a revocation (#3328).
+                if let Some(kept) = self.mailbox.public_keys.of(&address).iter().find(|k| k.format == key.format && k.fingerprint == key.fingerprint)
+                    && kept.data != key.data
+                {
+                    let merged = merged_kept(kept, &key);
+                    if merged.fingerprint == key.fingerprint {
+                        key = PublicKey { seen: key.seen, ..merged };
                     }
                 }
             }

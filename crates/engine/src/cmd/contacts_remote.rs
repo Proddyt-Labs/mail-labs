@@ -17,8 +17,9 @@
 //!
 //! **Changed in both places.** A download merges field by field: the fields the owner changed
 //! stay as they are here (and still go up), every other field is the server's. A contact the
-//! server deleted that was changed here is made again; one deleted here and still listed there is
-//! left out until the deletion is through.
+//! server deleted that was changed here is made again (a contacts server's isn't: the owner's
+//! version is kept on this computer, #209); one deleted here and still listed there is left out
+//! until the deletion is through.
 //!
 //! **Kept only here.** What a server has no place for (another mobile number, a fourth address)
 //! stays on this computer. When the server lets a place go, an entry kept here takes it and goes
@@ -41,7 +42,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mailcraft_model::contact_sync::{
     ContactChange, ContactChangeKind, ContactField, ContactFolder, ContactOp, ContactResult, ContactsUpload, ContactsUploaded, EWS_CONTACT_READER,
-    LONGEST_WAIT, MAX_CONTACT_CHANGES, MAX_CONTACT_OPS, RemoteContactFolder, delta, keep_unsent, wait_after, waiting_of, with_addresses_that_came,
+    LONGEST_WAIT, MAX_CONTACT_CHANGES, MAX_CONTACT_OPS, RemoteContactFolder, addresses_merged, delta, in_their_order, keep_unsent, same_value,
+    wait_after, waiting_of, with_addresses_that_came,
 };
 use mailcraft_model::remote::{ContactsDownload, MAX_CONTACTS, RemoteContact, clean_key};
 use mailcraft_model::sync::JmapContactPlace;
@@ -272,6 +274,13 @@ fn put_note(mailbox: &mut Mailbox, at: Option<usize>, change: Option<ContactChan
 /// for want of room and for a folder that may only be read.
 pub(crate) fn after_undo(mailbox: &mut Mailbox, now: &Mailbox, touched: &crate::undo::Touched) -> (usize, usize) {
     mailbox.contact_folders.clone_from(&now.contact_folders);
+    // (Those of a contacts server may only be read at once where the undo took the owner's yes to it
+    // away, [`crate::undo::dav_sending_stays`].)
+    let no_yes = |a: &mailcraft_model::Account| a.contacts_in_dav() && a.dav.as_ref().is_some_and(|d| d.send_contacts != Some(true));
+    let shut: Vec<Id> = mailbox.account_rows().iter().map(|r| r.account()).filter(|a| no_yes(a)).map(|a| a.id).collect();
+    for folder in mailbox.contact_folders.iter_mut().filter(|f| shut.contains(&f.account)) {
+        folder.writable = false;
+    }
     // (The touched contacts' notes stay where they are and are worked out again in place, so
     // what was sent of them is remembered.)
     mailbox.contact_changes.clone_from(&now.contact_changes);
@@ -299,6 +308,13 @@ pub(crate) fn after_undo(mailbox: &mut Mailbox, now: &Mailbox, touched: &crate::
             if !touched.moved_contact(*id) {
                 (c.origin, c.folder, c.moved_from, c.unlisted) = (cur.origin.clone(), cur.folder, cur.moved_from, cur.unlisted);
             }
+        }
+        // One the step only changed, which its contacts server deleted since (outside any step), stays
+        // deleted: it isn't made there again for an undo. What the owner had written is kept apart.
+        let in_dav = |c: &Contact| mailbox.account(c.origin.account).is_some_and(mailcraft_model::Account::contacts_in_dav);
+        if touched.contact_fields(*id).is_some() && now.contact(*id).is_none() && mailbox.contact(*id).is_some_and(in_dav) {
+            keep(mailbox, *id);
+            continue;
         }
         // In a folder that may only be read now, with nothing waiting for it (which would be
         // held, as any change there is): its server can't be told, so it stays as it is now.
@@ -343,9 +359,9 @@ pub(crate) fn after_undo(mailbox: &mut Mailbox, now: &Mailbox, touched: &crate::
 /// The folder a new contact goes into when the command doesn't say (C8), without making
 /// anything: the folder the list shows alone, when a contact can go there; else with one account
 /// that keeps contacts, its main folder; with more, the account the list shows (On this computer
-/// when it shows that), else the folder last used, else that of the first account down the
-/// folder pane that has one to write to. `Err(account)` is that account's main folder, not made
-/// yet.
+/// when it shows that), else the folder last used, while its account still keeps contacts, else
+/// that of the first account down the folder pane that has one to write to. `Err(account)` is
+/// that account's main folder, not made yet.
 pub fn default_contact_folder(s: &Session) -> Result<Id, Id> {
     let usable = |f: Id| f == 0 || home(&s.mailbox, f).is_some_and(|f| f.writable);
     if let Some(folder) = super::people::shown_folder(s).filter(|f| usable(*f)) {
@@ -369,7 +385,7 @@ pub fn default_contact_folder(s: &Session) -> Result<Id, Id> {
         ([one], _) => place(*one).unwrap_or(Ok(0)),
         (_, AccountChoice::Account(shown)) => place(shown).unwrap_or(Ok(0)),
         ([], _) | (_, AccountChoice::Here) => Ok(0),
-        _ => match s.mailbox.contact_place.filter(|f| usable(*f)) {
+        _ => match s.mailbox.contact_place.filter(|f| *f == 0 || home(&s.mailbox, *f).is_some_and(|f| f.writable && accounts.contains(&f.account))) {
             Some(last) => Ok(last),
             None => accounts.iter().find_map(|a| place(*a)).unwrap_or(Ok(0)),
         },
@@ -403,6 +419,8 @@ fn keep_local(fresh: &mut Contact, old: &Contact, categories: bool) {
     fresh.id = old.id;
     fresh.favorite = old.favorite;
     fresh.keys.clone_from(&old.keys);
+    // A server is neither asked for a contact's picture nor sent it yet: the one here stays.
+    fresh.picture.clone_from(&old.picture);
     fresh.uid.clone_from(&old.uid);
     fresh.imported.clone_from(&old.imported);
     fresh.imported_from.clone_from(&old.imported_from);
@@ -450,15 +468,33 @@ fn take_folder(mailbox: &mut Mailbox, account: Id, listed: Option<&RemoteContact
     }
 }
 
+/// The folder `listed` is here ([`take_folder`]), if it is; `None` for the account's main one.
+pub(super) fn folder_of(mailbox: &Mailbox, account: Id, listed: Option<&RemoteContactFolder>) -> Option<Id> {
+    match listed {
+        Some(listed) => mailbox.contact_folder_named(account, &listed.owner, &clean_key(&listed.id)),
+        None => mailbox.main_contact_folder(account),
+    }
+}
+
 /// Two contacts are the same person for taking in one made here whose answer was lost.
 fn same_person(a: &Contact, b: &Contact) -> bool {
     a.name() == b.name() && a.primary_email() == b.primary_email()
 }
 
+/// Whether `theirs`, as the server gives it, is the same person as `sent`, what it was sent. An
+/// Exchange server gives the e-mail addresses in the order of its own keys, so another than the
+/// first sent may come first: there, all it was sent have to be the same (#2302), as one address
+/// may be two people's.
+fn same_as_sent(sent: &Contact, theirs: &Contact, ews: bool) -> bool {
+    // (The first address stands for the name of somebody with none: not the same one there.)
+    let name = |c: &Contact| Contact { emails: Vec::new(), ..c.clone() }.name();
+    same_person(sent, theirs) || ews && name(sent) == name(theirs) && mailcraft_model::contact_sync::same_ews_emails(sent, theirs)
+}
+
 /// A new contact here that was sent and whose answer may have been lost, matching `fresh`:
 /// matched against what was sent (the owner may have changed it since). One whose address was
 /// chosen here is the one at that address, and no other.
-fn twin(mailbox: &Mailbox, account: Id, folder: Id, fresh: &Contact) -> Option<Id> {
+fn twin(mailbox: &Mailbox, account: Id, folder: Id, fresh: &Contact, ews: bool) -> Option<Id> {
     mailbox
         .contact_changes
         .iter()
@@ -467,7 +503,7 @@ fn twin(mailbox: &Mailbox, account: Id, folder: Id, fresh: &Contact) -> Option<I
             if !c.place.is_empty() {
                 return c.place == fresh.origin.id;
             }
-            c.base.as_deref().or_else(|| mailbox.contact(c.contact)).is_some_and(|sent| same_person(sent, fresh))
+            c.base.as_deref().or_else(|| mailbox.contact(c.contact)).is_some_and(|sent| same_as_sent(sent, fresh, ews))
         })
         // One still here first: rather taken in than deleted there when it can't be told which.
         .min_by_key(|c| !c.wanted(mailbox))
@@ -482,14 +518,19 @@ fn settled(mailbox: &mut Mailbox, id: Id) {
 }
 
 /// A new contact, here as `here`, turns out to be on the server as `theirs`: what wasn't changed
-/// here since it was sent is the server's.
-fn take_made(mailbox: &mut Mailbox, here: &Contact, theirs: &Contact) {
+/// here since it was sent is the server's, and so is what somebody else changed there since
+/// ([`changed_on_both`]).
+fn take_made(mailbox: &mut Mailbox, merged: &mut Merged, here: &Contact, theirs: &Contact) {
     let note = mailbox.contact_changes.iter().find(|c| c.contact == here.id);
-    if let Some(fields) = note.filter(|c| c.unsure.as_deref().is_some_and(|u| u.sent.is_some())).map(|c| c.stands(here, theirs).0)
-        && let Ok(c) = mailbox.contact_mut(here.id)
-    {
-        let new = ContactField::merged(here, theirs, &fields);
-        *c = new;
+    let note = note.filter(|c| c.unsure.as_deref().is_some_and(|u| u.sent.is_some()));
+    if let Some((mut fields, there)) = note.map(|c| (c.stands(here, theirs).0, changed_on_both(c, here, theirs))) {
+        if !there.is_disjoint(&fields) {
+            kept_beside(mailbox, merged, here);
+            fields.retain(|f| !there.contains(f));
+        }
+        if let Ok(c) = mailbox.contact_mut(here.id) {
+            *c = ContactField::merged(here, theirs, &fields);
+        }
     }
     settled(mailbox, here.id);
 }
@@ -500,6 +541,51 @@ fn changed_there(merged: &mut Merged, c: &Contact) {
     if merged.messages.len() < MAX_MESSAGES {
         merged.messages.push(said!("{name} was changed on the server as well as here: it is as the server has it.", name).to_string());
     }
+}
+
+/// The fields of a contact on a contacts server that the owner changed (`here`) and somebody else
+/// changed there since (`theirs`), another way: neither what the change was made on nor what was
+/// sent of it. (A card's addresses have no key to merge them by: the list is one field.)
+fn changed_on_both(note: &ContactChange, here: &Contact, theirs: &Contact) -> BTreeSet<ContactField> {
+    // (Of a new one, what was sent of it is all the server can have had from here.)
+    let base = note.base.as_deref().filter(|_| note.kind == ContactChangeKind::Change);
+    let sent = note.unsure.as_deref().and_then(|u| u.card.as_deref());
+    if base.is_none() && sent.is_none() {
+        return BTreeSet::new();
+    }
+    let news = |f: &ContactField, known: Option<&Contact>| known.is_none_or(|known| f.differs(known, theirs));
+    let both = |f: &ContactField| news(f, base) && news(f, sent) && f.differs(here, theirs);
+    ContactField::ALL.into_iter().filter(both).collect()
+}
+
+/// The contact `c` as the owner has it stays, as a contact of its own on this computer, as its
+/// server keeps another version of it (#209); and the owner is told.
+fn kept_beside(mailbox: &mut Mailbox, merged: &mut Merged, c: &Contact) {
+    let name = called(Some(c));
+    keep_copy(mailbox, c);
+    if merged.messages.len() < MAX_MESSAGES {
+        merged.messages.push(
+            said!("{name} was changed on the server as well as here: it is as the server has it, and your version is kept as a contact on this computer.", name)
+                .to_string(),
+        );
+    }
+}
+
+/// A contact of its own on this computer that says what `c` does.
+pub(super) fn keep_copy(mailbox: &mut Mailbox, c: &Contact) {
+    mailbox.add_contact(Contact {
+        id: 0,
+        folder: 0,
+        origin: Origin::default(),
+        moved_from: 0,
+        unlisted: 0,
+        waiting: Default::default(),
+        favorite: false,
+        uid: String::new(),
+        imported: String::new(),
+        imported_from: String::new(),
+        ..c.clone()
+    });
 }
 
 /// The server took the card of contact `id` and has none of it: made again it could be there twice
@@ -540,7 +626,7 @@ fn retry_state(change: &ContactChange) -> (u32, i64, bool, String) {
 ///   by field when a change to it waits); one it doesn't have is added, or is a contact made here
 ///   whose answer was lost.
 /// - A contact the download says is gone (`gone`, or not listed in a complete download of its
-///   folder) goes, unless it was changed here: then it is made again.
+///   folder) goes, unless it was changed here: then it is made again (a contacts server's is not: the owner's version is kept on this computer).
 /// - Contacts of other folders, of other accounts and of this computer are not looked at. Doing
 ///   it twice changes nothing the second time. Nothing is changed when this returns an error.
 pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Result<Merged, CmdError> {
@@ -557,7 +643,10 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
     let mut extra: Vec<Id> = Vec::new();
     // (Only this folder's: what another folder of the account lists, or says is gone, is not this one's.)
     for c in mailbox.contacts.values().filter(|c| c.origin.account == account && !c.origin.id.is_empty() && c.folder == folder) {
-        extra.extend(known.insert(c.origin.id.clone(), c.id));
+        // (Of two under one id, the older is the one made here, with what only it has.)
+        if *known.entry(c.origin.id.clone()).or_insert(c.id) != c.id {
+            extra.push(c.id);
+        }
     }
     // Deleted here and not told yet: still listed there, and not brought back. (With the server's
     // mark of the version that was deleted.)
@@ -571,15 +660,41 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
     let unread = mailbox.contact_folder(folder).is_none_or(|f| f.read_as == 0);
     let mut newer_passed_over = false;
     let mut seen: HashSet<String> = HashSet::new();
+    // (The ids taken in for merging, kept apart from the ids seen: a row with nothing to show
+    // still says the id stands — `seen` guards a pending Delete from the whole-list sweep — but
+    // it reserves nothing, so a later row that names the same id can still bring the card in
+    // (#1270 review round 40).)
+    let mut accepted: HashSet<String> = HashSet::new();
     for remote in download.contacts.iter().take(MAX_CONTACTS) {
         let mut remote = remote.clone();
         remote.tidy();
         let mut fresh = contact_from_remote(&remote);
-        // Somebody with no name, company or address would be an empty line in the list.
-        if remote.id.is_empty() || fresh.name().is_empty() || !seen.insert(remote.id.clone()) {
+        if remote.id.is_empty() {
             merged.skipped += 1;
             continue;
         }
+        // Somebody with no name, company or address would be an empty line in the list — yet
+        // the server answered this id with a body, so the id is known to stand: for a Delete
+        // queued here it joins `seen`, or a whole list would drop the Delete without the server
+        // ever having been told (#1270 review round 37). Nothing else: a card shown here whose
+        // server copy lost every name goes with the whole list's sweep, as before, rather than
+        // keep showing what the server no longer says (CodeRabbit on #3093). It reserves no
+        // merge slot, so a later row that names the id is no duplicate of it (#1270 review
+        // round 40).
+        if fresh.name().is_empty() {
+            // (A newer version of it is passed over here too, below.)
+            if let Some(deleted) = deleting.get(&remote.id) {
+                newer_passed_over |= *deleted != remote.change_key;
+                seen.insert(remote.id.clone());
+            }
+            merged.skipped += 1;
+            continue;
+        }
+        if !accepted.insert(remote.id.clone()) {
+            merged.skipped += 1;
+            continue;
+        }
+        seen.insert(remote.id.clone());
         if let Some(deleted) = deleting.get(&remote.id) {
             newer_passed_over |= *deleted != remote.change_key;
             merged.unchanged += 1;
@@ -590,7 +705,7 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
         // (An Exchange server is given the full name of one made here with name parts alone, and
         // says it back (#2747): no name the owner gave it.)
         if ews && fresh.display_name == mailcraft_model::full_name(&fresh.first, &fresh.middle, &fresh.last) {
-            let here = known.get(&remote.id).copied().or_else(|| twin(mailbox, account, folder, &fresh));
+            let here = known.get(&remote.id).copied().or_else(|| twin(mailbox, account, folder, &fresh, ews));
             if here.and_then(|id| mailbox.contact(id)).is_some_and(|c| c.display_name.is_empty()) {
                 fresh.display_name.clear();
             }
@@ -599,8 +714,16 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
             Some(old) => {
                 let waiting = mailbox.contact_changes.iter().find(|c| c.contact == old.id);
                 // (What was sent of it and may have arrived is settled by this.)
-                let mine = waiting.map(|c| c.stands(&old, &fresh));
-                if mine.as_ref().is_some_and(|(_, told)| *told) {
+                let mut mine = waiting.map(|c| c.stands(&old, &fresh));
+                // (On a contacts server, a field changed there too since the owner saw it is never
+                // written over: it is the server's, and the owner's version stays as a contact of its own.)
+                if owner_in_dav && let (Some((fields, told)), Some(note)) = (mine.as_mut(), waiting) {
+                    let there = changed_on_both(note, &old, &fresh);
+                    *told |= !there.is_disjoint(fields);
+                    fields.retain(|f| !there.contains(f));
+                }
+                let both = mine.as_ref().is_some_and(|(_, told)| *told);
+                if both && !owner_in_dav {
                     changed_there(&mut merged, &old);
                 }
                 let base = waiting.and_then(|c| c.base.as_deref());
@@ -626,15 +749,27 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
                 let new = match &mine {
                     Some(fields) => {
                         let mut new = ContactField::merged(&old, &fresh, fields);
-                        if fields.contains(&ContactField::Addresses)
-                            && let Some(base) = waiting.and_then(|c| c.base.as_deref())
-                        {
-                            new.addresses = with_addresses_that_came(&old.addresses, &base.addresses, &fresh.addresses);
+                        if let Some(base) = waiting.and_then(|c| c.base.as_deref()) {
+                            // (After a lost answer the server's order may be one sent from here: the
+                            // owner's stands.)
+                            let sure = waiting.is_some_and(|c| c.unsure.is_none());
+                            if fields.contains(&ContactField::Addresses) {
+                                let merged = if sure { addresses_merged } else { with_addresses_that_came };
+                                new.addresses = merged(&old.addresses, &base.addresses, &fresh.addresses);
+                            }
+                            // (Where they aren't the owner's, they are the server's, in its order.)
+                            if sure {
+                                in_their_order(&mut new.emails, &base.emails, &fresh.emails, same_value);
+                                in_their_order(&mut new.phones, &base.phones, &fresh.phones, same_value);
+                            }
                         }
                         new
                     }
                     None => fresh.clone(),
                 };
+                if both && owner_in_dav {
+                    kept_beside(mailbox, &mut merged, &old);
+                }
                 if new == old {
                     merged.unchanged += 1;
                 } else if let Ok(c) = mailbox.contact_mut(old.id) {
@@ -660,7 +795,7 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
                     }
                 }
             }
-            None => match twin(mailbox, account, folder, &fresh).inspect(|twin| {
+            None => match twin(mailbox, account, folder, &fresh, ews).inspect(|twin| {
                 // A server that didn't say what its categories are has those that were sent.
                 if remote.categories.is_none() {
                     let sent = mailbox
@@ -701,7 +836,7 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
                         Some(here) if ews => mailcraft_model::contact_sync::keep_ews_overflow(&mut fresh, &here, unread),
                         Some(here) if owner_in_dav => {
                             keep_local(&mut fresh, &here, false);
-                            take_made(mailbox, &here, &fresh);
+                            take_made(mailbox, &mut merged, &here, &fresh);
                         }
                         _ => {}
                     }
@@ -776,6 +911,31 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
             continue;
         }
         mailbox.contact_changes.retain(|c| !nothing_waits(c));
+        // Deleted there by somebody else, and changed here: it stays deleted, as an appointment
+        // does, and what the owner wrote stays as a contact of this computer's. (One the owner
+        // deleted from here and wants back after all is made again.)
+        let deleted_here = |c: &ContactChange| c.unsure.as_deref().is_some_and(|u| u.deleted);
+        let theirs = |c: &ContactChange| c.contact == id && c.kind == ContactChangeKind::Change && !c.fields.is_empty() && !deleted_here(c);
+        if owner_in_dav && mailbox.contact_changes.iter().any(theirs) {
+            mailbox.contact_changes.retain(|c| c.contact != id);
+            if let Some(here) = mailbox.contact(id).cloned() {
+                let name = called(Some(&here));
+                keep_copy(mailbox, &here);
+                if merged.messages.len() < MAX_MESSAGES {
+                    merged.messages.push(
+                        said!(
+                            "{name} was deleted on the server after it was changed here: your version is kept as a contact on this computer.",
+                            name
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+            if mailbox.remove_contact(id).is_ok() {
+                merged.removed += 1;
+            }
+            continue;
+        }
         settled(mailbox, id);
         if waits(mailbox, id) {
             // Changed here: made again rather than lost.
@@ -793,6 +953,7 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
         }
     }
     let position = delta(&download.delta);
+    let position_unsaid = position.is_empty();
     // (A whole list with no position, a folder the server has nothing in, drops one it no longer
     // has: the next read is whole again, not from a position it forgot. While a newer version of a
     // contact deleted here was passed over, the position stays where it is: the server lists that
@@ -815,9 +976,48 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
             merged.checked = true;
         }
     }
+    // (What an Exchange server's folder brought without a position, a read not to its end, is
+    // newer than the position kept: one taken in and gone again from the server since is no change
+    // since that, and the folder would be found unchanged with it still here. So it is read again
+    // until a whole read stands, #3093 with #3027. The word of when is said away, not of which
+    // reader: with no reader, the merge takes a value kept only here for one never sent and sends
+    // it up again (#3444).)
+    if ews
+        && !download.complete
+        && position_unsaid
+        && !download.contacts.is_empty()
+        && let Some(f) = mailbox.contact_folders.iter_mut().find(|f| f.id == folder && f.read_at != 0)
+    {
+        f.read_at = 0;
+        merged.checked = true;
+    }
     note_waiting(mailbox);
     merged.checked |= mailbox.contact_changes != queue;
     Ok(merged)
+}
+
+/// How long a new contact whose answer was lost waits for a read to say whether it was made (seconds).
+const UNCONFIRMED_FOR: i64 = 86_400;
+
+/// A new contact of `account` whose answer was lost waits for a whole read of its book to say
+/// whether it was made; a book too big to be read whole ([`MAX_CONTACTS`]), or one whose
+/// listing leaves out more held contacts than a refresh can ask about one by one, never says.
+/// After a day it goes up again. Answers whether one did.
+/// `books`: only those going into one of these folders, and sent before the moment it was read, for
+/// a server whose read says which of its books were read through; one whose book was not may well be
+/// there, unseen (benandez on #3093).
+/// lean: it may then be made twice; a stable uid per contact, looked up first, is the upgrade.
+pub(super) fn release_unconfirmed(s: &mut Session, account: Id, books: Option<&HashMap<Id, i64>>) -> bool {
+    let now = s.now();
+    let mut released = false;
+    for c in s.mailbox.contact_changes.iter_mut().filter(|c| books.is_none_or(|books| books.get(&c.folder).is_some_and(|read| *read > c.unconfirmed)))
+    {
+        if c.account == account && c.kind == ContactChangeKind::Create && c.unconfirmed != 0 && now.saturating_sub(c.unconfirmed) > UNCONFIRMED_FOR {
+            c.unconfirmed = 0;
+            released = true;
+        }
+    }
+    released
 }
 
 /// What `account`'s server is to be told now: the changes that are due, oldest first,
@@ -852,6 +1052,8 @@ pub fn contact_upload(s: &Session, account: Id) -> Result<ContactsUpload, CmdErr
             }
             _ => continue,
         };
+        // What the server was last known to have of a list that goes up.
+        let known = |field| change.base.as_deref().filter(|_| change.kind == ContactChangeKind::Change && change.fields.contains(&field));
         ops.push(ContactOp {
             kind: change.kind,
             contact: change.contact,
@@ -860,11 +1062,9 @@ pub fn contact_upload(s: &Session, account: Id) -> Result<ContactsUpload, CmdErr
             owner: folder.owner.clone(),
             fields,
             values,
-            known_addresses: change
-                .base
-                .as_deref()
-                .filter(|_| change.kind == ContactChangeKind::Change && change.fields.contains(&ContactField::Addresses))
-                .map(|base| base.addresses.clone()),
+            known_addresses: known(ContactField::Addresses).map(|base| base.addresses.clone()),
+            known_emails: known(ContactField::Emails).map(|base| base.emails.clone()).unwrap_or_default(),
+            known_phones: known(ContactField::Phones).map(|base| base.phones.clone()).unwrap_or_default(),
         });
     }
     Ok(ContactsUpload { ops, ..Default::default() }.for_account(owner))
@@ -1002,7 +1202,10 @@ pub fn apply_contact_outcomes(s: &mut Session, uploaded: &ContactsUploaded) -> R
         // (Made, but under what name wasn't said, or it is somebody else's here, which linking both
         // to it would lose one of: tried again, as for a failure.)
         let others = |c: &Contact| {
-            c.id != id && c.origin.account == account && c.origin.id == outcome.remote && !same_person(c, &contact_from_remote(&outcome.op.values))
+            c.id != id
+                && c.origin.account == account
+                && c.origin.id == outcome.remote
+                && !same_as_sent(&contact_from_remote(&outcome.op.values), c, in_ews)
         };
         let unnamed = outcome.result == ContactResult::Done
             && kind == ContactChangeKind::Create

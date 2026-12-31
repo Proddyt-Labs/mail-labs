@@ -95,8 +95,7 @@ impl Twins {
         self.by_key.get(&key).is_some_and(|all| all.contains(&MailIdentity::of(m)))
     }
 
-    /// Whether mail with the key `key` may be here (no message to compare it whole with: a count
-    /// for a preview alone).
+    /// Whether mail with the key `key` may be here (no message to compare it whole with).
     pub fn may_hold(&self, key: &Key) -> bool {
         self.by_key.contains_key(key)
     }
@@ -110,11 +109,6 @@ impl Twins {
                 all.push(id);
             }
         }
-    }
-
-    /// Only the key of a message (a preview, which keeps no messages).
-    pub fn add_key(&mut self, key: Key) {
-        self.by_key.entry(key).or_default();
     }
 }
 

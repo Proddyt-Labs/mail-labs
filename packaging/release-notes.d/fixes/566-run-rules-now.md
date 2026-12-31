@@ -1,0 +1,1 @@
+- In the Rules window, the tip of Run Rules Now says whose folder the rules run over, such as "Inbox - name@example.org": it named the folder alone, so with several accounts one account's Inbox could be taken for another's ([#566](https://github.com/GITHUB_REPOSITORY/issues/566)).

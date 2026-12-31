@@ -111,6 +111,8 @@ pub fn apply_imap_fetch(s: &mut Session, mut result: GraphFetchResult) -> CmdRes
     if s.file_is_current() {
         s.note_saved();
     }
+    // (A draft whose own text is there again takes no other, #3255.)
+    s.words_back(Some(account));
     // Only one that is still the server's message under its key, and still not whole: one moved,
     // numbered anew or fetched by other means meanwhile stays as it is, and so does one edited or
     // queued to be sent since it was asked for (AU3-16, [`super::graph_down::still_to_fetch`]).

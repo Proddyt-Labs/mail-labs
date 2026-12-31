@@ -1779,6 +1779,7 @@ dependencies = [
  "mailcraft-link",
  "mailcraft-model",
  "mailcraft-names",
+ "md-5 0.11.0",
  "quick-xml",
 ]
 
@@ -1811,6 +1812,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "sysinfo",
  "thiserror",
  "unicode-general-category",
@@ -1978,12 +1980,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "unicode-segmentation",
  "zeroize",
 ]
 
 [[package]]
 name = "mailcraft-names"
 version = "0.20.0-rc.1"
+dependencies = [
+ "unicode-segmentation",
+]
 
 [[package]]
 name = "mailcraft-net"

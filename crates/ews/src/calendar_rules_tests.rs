@@ -338,6 +338,135 @@ fn a_calendar_is_listed_then_read_whole_and_an_item_that_fails_fails_alone() {
     assert!(asked.get(2).is_some_and(|sent| sent.contains("<m:GetItem") && sent.contains("item:Body") && sent.contains(r#"Id="a-2""#)), "{asked:?}");
 }
 
+/// A row of a batch that fails alone and is then read one at a time gives the item: the read is
+/// whole, and its removals count. Only a row that fails again — or is never asked again — leaves
+/// the calendar not whole (CodeRabbit on #3093).
+#[test]
+fn a_batch_row_recovered_by_its_own_read_leaves_the_calendar_whole() {
+    let single = |id: &str| {
+        format!(
+            r#"<t:CalendarItem><t:ItemId Id="{id}" ChangeKey="k"/><t:Subject>{id}</t:Subject><t:Body BodyType="Text">Notes</t:Body><t:Start>2026-10-14T09:00:00Z</t:Start><t:End>2026-10-14T10:00:00Z</t:End><t:CalendarItemType>Single</t:CalendarItemType></t:CalendarItem>"#
+        )
+    };
+    let listed = format!("{}{}", single("a-1"), single("a-2"));
+    let read_with = |answers: &[String]| {
+        let server = Script::new(answers);
+        let client = crate::Client::new("http://127.0.0.1/EWS/Exchange.asmx", crate::Secret::new("test")).unwrap();
+        let mut run = test_run(&client, &server);
+        let Some(Ok(read)) = crate::standin::block_on(run.read_events(
+            &calendar_folder(),
+            "",
+            0,
+            2_000_000_000,
+            false,
+            &[],
+            &mut crate::directory_run::EventsRoom::new(),
+        )) else {
+            panic!("not read")
+        };
+        (read.events.iter().map(|e| e.id.clone()).collect::<Vec<_>>(), read.complete)
+    };
+    let (ids, complete) = read_with(&[view(""), view(&listed), whole(&[Some(single("a-1")), None]), whole(&[Some(single("a-2"))])]);
+    assert_eq!(ids, ["a-1", "a-2"], "the recovered row is kept");
+    assert!(complete, "every row was recovered: the read is whole");
+    let (ids, complete) = read_with(&[view(""), view(&listed), whole(&[Some(single("a-1")), None]), whole(&[None])]);
+    assert_eq!(ids, ["a-1"]);
+    assert!(!complete, "a row that fails again leaves the read not whole");
+    // (An answer with an item nobody asked for: the asked ones are read again and succeed, but
+    // the stranger — maybe a listed-out item that still stands — is settled by nobody.)
+    let (ids, complete) = read_with(&[
+        view(""),
+        view(&listed),
+        whole(&[Some(single("a-1")), Some(single("a-2")), Some(single("a-3"))]),
+        whole(&[Some(single("a-1"))]),
+        whole(&[Some(single("a-2"))]),
+    ]);
+    assert_eq!(ids, ["a-1", "a-2"], "the asked items are kept, the stranger is not");
+    assert!(!complete, "an answer that carried a stranger leaves the read not whole");
+}
+
+/// An appointment the server always refuses takes nothing from what the calendars after its own and
+/// the address books have for reading one at a time: a row that failed there, and a batch of
+/// contacts that can't be used, are still read so (CodeRabbit on #3093).
+#[test]
+fn a_refused_appointment_leaves_the_others_their_reads_one_at_a_time() {
+    let single = |id: &str| {
+        format!(
+            r#"<t:CalendarItem><t:ItemId Id="{id}" ChangeKey="k"/><t:Subject>{id}</t:Subject><t:Start>2026-10-14T09:00:00Z</t:Start><t:End>2026-10-14T10:00:00Z</t:End><t:CalendarItemType>Single</t:CalendarItemType></t:CalendarItem>"#
+        )
+    };
+    let contact =
+        |id: &str| whole(&[Some(format!(r#"<t:Contact><t:ItemId Id="{id}" ChangeKey="k"/><t:DisplayName>{id}</t:DisplayName></t:Contact>"#))]);
+    // (Not "not found", which is an answer when it is said of one item alone.)
+    let refused = |items: &[Option<String>]| whole(items).replace("ErrorItemNotFound", "ErrorAccessDenied");
+    let listed = format!("{}{}", single("a-1"), single("a-2"));
+    let server = Script::new(&[
+        view(""),
+        view(&listed),
+        refused(&[Some(single("a-1")), None]),
+        refused(&[None]),
+        // (Another calendar, whose failed row is there when it is asked for by itself.)
+        view(""),
+        view(&listed),
+        whole(&[Some(single("a-1")), None]),
+        whole(&[Some(single("a-2"))]),
+        // (An answer to something else for the batch of contacts, and then each.)
+        view(""),
+        contact("c-1"),
+        contact("c-2"),
+    ]);
+    let client = crate::Client::new("http://127.0.0.1/EWS/Exchange.asmx", crate::Secret::new("test")).unwrap();
+    let mut run = test_run(&client, &server);
+    let mut events = crate::directory_run::EventsRoom::new();
+    let folder = calendar_folder();
+    let mut calendar = || {
+        let read = run.read_events(&folder, "", 0, 2_000_000_000, false, &[], &mut events);
+        let Some(Ok(read)) = crate::standin::block_on(read) else { panic!("not read") };
+        (read.events.len(), read.complete)
+    };
+    assert_eq!(calendar(), (1, false), "the appointment was refused again");
+    assert_eq!(calendar(), (2, true), "the next calendar's was read by itself");
+    let ids = ["c-1", "c-2"].map(|id| (id.to_owned(), String::new()));
+    let mut room = crate::directory_run::ContactsRoom::new();
+    let (mut gone, mut stood, mut partial, mut walked) = (Vec::new(), Vec::new(), Vec::new(), 0);
+    let read = run.read_contacts_whole_reporting(&ids, &mut room, false, false, &mut gone, &mut stood, &mut partial, &mut walked);
+    let Some(Ok((contacts, ..))) = crate::standin::block_on(read) else { panic!("not read") };
+    assert_eq!(contacts.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c-1", "c-2"]);
+}
+
+/// Nor does it keep a series asked about by name, in a later batch of the same calendar, from being
+/// asked for by itself: only that answer says that it is gone (#3093 review).
+#[test]
+fn a_refused_series_leaves_one_asked_about_by_name_its_own_read() {
+    let series = |id: &str| {
+        format!(
+            r#"<t:CalendarItem><t:ItemId Id="{id}" ChangeKey="k"/><t:Subject>{id}</t:Subject><t:Start>2026-10-14T09:00:00Z</t:Start><t:End>2026-10-14T10:00:00Z</t:End><t:CalendarItemType>RecurringMaster</t:CalendarItemType></t:CalendarItem>"#
+        )
+    };
+    let listed: Vec<String> = (0..crate::directory::GET_BATCH).map(|n| series(&format!("s-{n}"))).collect();
+    let mut batch: Vec<Option<String>> = listed.iter().cloned().map(Some).collect();
+    batch[0] = None;
+    let refused = |items: &[Option<String>]| whole(items).replace("ErrorItemNotFound", "ErrorAccessDenied");
+    let server = Script::new(&[
+        view(&listed.concat()),
+        refused(&batch),
+        refused(&[None]),
+        // (The two asked about by name: one is there, and the other gone.)
+        whole(&[Some(series("kept")), None]),
+        whole(&[None]),
+        view(""),
+    ]);
+    let client = crate::Client::new("http://127.0.0.1/EWS/Exchange.asmx", crate::Secret::new("test")).unwrap();
+    let mut run = test_run(&client, &server);
+    let (folder, known) = (calendar_folder(), ["kept".to_owned(), "gone".to_owned()]);
+    let mut events = crate::directory_run::EventsRoom::new();
+    let Some(Ok(read)) = crate::standin::block_on(run.read_events(&folder, "", 0, 2_000_000_000, false, &known, &mut events)) else {
+        panic!("not read")
+    };
+    assert_eq!(read.gone, ["gone"]);
+    assert_eq!((read.events.len(), read.complete), (crate::directory::GET_BATCH, false), "one series was refused");
+}
+
 /// Send `ops` up through `server`, in one run: their outcomes.
 fn push_all(server: &Script, ops: Vec<EventOp>) -> Vec<EventOutcome> {
     let client = crate::Client::new("http://127.0.0.1/EWS/Exchange.asmx", crate::Secret::new("test")).unwrap();
@@ -539,14 +668,19 @@ fn notes_or_people_not_kept_whole_are_never_written_back() {
 }
 
 /// A series the mailbox has that the server no longer has goes: asked for by name, and gone only
-/// when the server says there is no such item, never for any other answer.
+/// when the server says there is no such item, never for any other answer. A batch answered by
+/// nothing but errors identifies no item by its rows, so both series are read again one at a
+/// time — where a "not found" is the asked series' own word (#1270 review round 20).
 #[test]
 fn a_series_deleted_on_the_server_goes_here() {
     let refused_one = response(
         "GetItem",
         r#"<m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><m:Items/></m:GetItemResponseMessage><m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorAccessDenied</m:ResponseCode><m:Items/></m:GetItemResponseMessage>"#,
     );
-    let server = Script::new(&[view(""), refused_one, view("")]);
+    // (Series list, the batch of nothing but errors, the two one-item confirmations, the empty
+    // stretch view. The "not found" at s-gone's place may be s-unsure's — only s-gone's own
+    // answer settles it; s-unsure stays.)
+    let server = Script::new(&[view(""), refused_one, whole(&[None]), refused("GetItem", "ErrorAccessDenied"), view("")]);
     let client = crate::Client::new("http://127.0.0.1/EWS/Exchange.asmx", crate::Secret::new("test")).unwrap();
     let mut run = test_run(&client, &server);
     let known = ["s-gone".to_owned(), "s-unsure".to_owned()];
@@ -561,7 +695,39 @@ fn a_series_deleted_on_the_server_goes_here() {
     )) else {
         panic!("not read")
     };
-    assert_eq!(read.gone, ["s-gone"]);
+    assert_eq!(read.gone, ["s-gone"], "only the series whose own one-item answer says gone goes");
+}
+
+/// A batch asked for S and T answers T's "not found" at S's place and S's refusal at T's: an
+/// answer of nothing but errors identifies nothing, so no row is anybody's word — read apart,
+/// S comes back alive and only T's own answer sends it away. The positional reading would have
+/// taken the living S for gone (#1270 review round 20).
+#[test]
+fn an_answer_of_nothing_but_errors_settles_no_removal_before_the_items_are_read_apart() {
+    let known = ["s".to_owned(), "t".to_owned()];
+    let batch = response(
+        "GetItem",
+        r#"<m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><m:Items/></m:GetItemResponseMessage><m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorAccessDenied</m:ResponseCode><m:Items/></m:GetItemResponseMessage>"#,
+    );
+    let alive = r#"<t:CalendarItem><t:ItemId Id="s" ChangeKey="ck-1"/><t:Subject>s</t:Subject><t:Start>2026-10-14T09:00:00Z</t:Start><t:End>2026-10-14T10:00:00Z</t:End><t:CalendarItemType>RecurringMaster</t:CalendarItemType></t:CalendarItem>"#;
+    // (Series list, the batch of nothing but errors, s alive on its own, t gone on its own, the
+    // empty stretch view.)
+    let server = Script::new(&[view(""), batch, whole(&[Some(alive.to_owned())]), whole(&[None]), view("")]);
+    let client = crate::Client::new("http://127.0.0.1/EWS/Exchange.asmx", crate::Secret::new("test")).unwrap();
+    let mut run = test_run(&client, &server);
+    let Some(Ok(read)) = crate::standin::block_on(run.read_events(
+        &calendar_folder(),
+        "",
+        0,
+        2_000_000_000,
+        false,
+        &known,
+        &mut crate::directory_run::EventsRoom::new(),
+    )) else {
+        panic!("not read")
+    };
+    assert_eq!(read.gone, ["t"], "the removal rides on t's own answer, not on the batch's place: {:?}", read.gone);
+    assert_eq!(read.events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["s"], "the living series stands: {:?}", read.events);
 }
 
 fn calendar_folder() -> crate::folder::FolderInfo {
@@ -594,6 +760,8 @@ fn test_run<'a>(client: &'a crate::Client, server: &'a Script) -> crate::run::Ru
         needs_change_key: false,
         recipients_unsaid: false,
         one_at_a_time: crate::run::ONE_AT_A_TIME,
+        rows_at_a_time: crate::run::ONE_AT_A_TIME,
+        confirm_at_a_time: crate::run::CONFIRM_ONE_AT_A_TIME,
         page: crate::run::PAGE,
         page_said: false,
         waits: 0,

@@ -34,7 +34,7 @@ fn strings_comments_and_line_breaks_neither_hide_a_read_nor_make_one() {
 #[test]
 fn a_file_reads_as_often_as_listed() {
     let list = "# why\ncrates/a.rs 2  # storage\n\ncrates/b.rs 1 # sizes\n";
-    let listed = parse_list(list).unwrap();
+    let listed = parse_list(super::LIST, list).unwrap();
     assert_eq!(listed, vec![("crates/a.rs", 2), ("crates/b.rs", 1)]);
     assert!(problems(&[("crates/a.rs".into(), 2), ("crates/b.rs".into(), 1)], &listed).is_empty());
     // A new reader, one more read, one fewer, one gone: each is said.
@@ -45,7 +45,7 @@ fn a_file_reads_as_often_as_listed() {
     assert!(said.iter().any(|p| p.contains("crates/a.rs") && p.contains("2 listed")));
     assert!(said.iter().any(|p| p.contains("crates/b.rs") && p.contains("take it off")));
     assert!(problems(&[("crates/a.rs".into(), 1), ("crates/b.rs".into(), 1)], &listed)[0].contains("lower the count"));
-    assert!(parse_list("crates/a.rs\n").is_err() && parse_list("crates/a.rs two\n").is_err());
+    assert!(parse_list(super::LIST, "crates/a.rs\n").is_err() && parse_list(super::LIST, "crates/a.rs two\n").is_err());
 }
 
 #[test]

@@ -25,8 +25,8 @@
 //!
 //! Switched off ([`mailcraft_engine::Session::dav_enabled`]) it does nothing.
 
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::mpsc::Receiver;
 
@@ -34,6 +34,7 @@ use mailcraft_engine::sync_driver::SignInFor;
 use mailcraft_model::{DavAsk, DavDownload, DavProblem, Id};
 use serde_json::{Value, json};
 
+use crate::dav_contacts_job::messages;
 use crate::{MailApp, now_ms};
 
 /// How long between two jobs when all is well, and the longest wait after trouble (milliseconds).
@@ -88,6 +89,13 @@ pub(crate) struct DavSync {
     /// While an account has more to come (of its calendars, or of its contacts), jobs for that come
     /// before the next that any account may have: when that one is due. (`next` at 0, for what the owner just set, is for any.)
     pub(crate) turn: f64,
+    /// What the owner was asked about in this session, of changes going to servers (`dav_asked_about`,
+    /// and whether of contacts: another server, sign-in or kind of the same account is asked about), and
+    /// the mailbox as it was when nobody was left to ask (`dav_settings.rs`).
+    pub(crate) put_off: HashSet<(String, bool)>,
+    pub(crate) looked: Option<(u64, u64)>,
+    /// The mailbox whose kept words are among the problems (`dav_contacts_job.rs`).
+    pub(crate) said_for: Option<u64>,
     /// For each account: jobs in a row that came to trouble, and when it may be asked again
     /// (milliseconds). One account's trouble holds up that account alone.
     pub(crate) trouble: HashMap<Id, (u32, f64)>,
@@ -436,27 +444,34 @@ impl MailApp {
             }
         };
         // New events the server wouldn't take are kept on this computer (D6): the owner is told.
-        let refused: Vec<&str> =
-            applied.get("refused").and_then(Value::as_array).map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        if let Some(first) = refused.first() {
-            let text = tln!(
-                refused.len(),
-                "The calendar server didn't take \"{title}\": it is kept in a calendar on this computer.",
-                "The calendar server didn't take {n} new events: they are kept in a calendar on this computer."
-            );
-            self.status(crate::i18n::fmt(&text, &[("title", first)]));
+        // (Each by its title, in words that stay: [`MailApp::say_dav`].)
+        let titles = |key: &str| applied.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut lines: Vec<String> = Vec::new();
+        for title in titles("refused").iter().filter_map(Value::as_str) {
+            let text = tl!("The calendar server didn't take \"{title}\": it is kept in a calendar on this computer.");
+            lines.push(crate::i18n::fmt(text, &[("title", title)]));
         }
         // Events changed or deleted here that the server kept (changed there since, or refused): they come
-        // back with the next read, and the owner is told why.
-        let kept: Vec<&str> = applied.get("kept").and_then(Value::as_array).map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        if let Some(first) = kept.first() {
-            let text = tln!(
-                kept.len(),
-                "The calendar server kept \"{title}\": it was changed there, or can't be changed or deleted from here. It is shown again.",
-                "The calendar server kept {n} events: they were changed there, or can't be changed or deleted from here. They are shown again."
-            );
-            self.status(crate::i18n::fmt(&text, &[("title", first)]));
+        // back with the next read, and the owner is told why, and where their own version is.
+        let copies = titles("copies");
+        for (at, title) in titles("kept").iter().enumerate() {
+            let Some(title) = title.as_str() else { continue };
+            let line = match copies.get(at).and_then(Value::as_str) {
+                Some(calendar) => crate::i18n::fmt(
+                    tl!(
+                        "The calendar server kept its own \"{title}\": it was changed or deleted there, or can't be changed from here. Your version is in the calendar \"{calendar}\" on this computer."
+                    ),
+                    &[("title", title), ("calendar", calendar)],
+                ),
+                None => crate::i18n::fmt(
+                    tl!("The calendar server kept \"{title}\": it was changed there, or can't be changed or deleted from here. It is shown again."),
+                    &[("title", title)],
+                ),
+            };
+            lines.push(line);
         }
+        lines.extend(messages(&applied));
+        self.say_dav(account, lines);
         // A password the server took is held for the session (the one that was sent, not what
         // would be found now), and remembered when the owner lets it be, unless it is the mail
         // password: that one is looked up at every job, by the rule as it stands.
@@ -525,7 +540,6 @@ impl MailApp {
             }
         }
         let wait = applied.get("wait").and_then(Value::as_f64).unwrap_or(0.0) * 1000.0;
-        self.say_dav_messages(&applied);
         // What is left comes soon (but for trouble, which holds up the other of the two as well
         // where they share a server).
         // A job that sent changes read nothing: what was to come still is.

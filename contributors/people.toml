@@ -89,3 +89,7 @@ sync_github_name = true
 [people.smoore100]
 real_name = "Simon Moore"
 sync_github_name = true
+
+[people.claudius-kienle]
+real_name = "Claudius Kienle"
+display_name = "Claudius Kienle"

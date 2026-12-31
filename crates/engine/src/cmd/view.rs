@@ -17,6 +17,8 @@ use crate::{CalView, CmdResult, CommandSpec, Filter, Module, Pane, Scope, Sessio
 
 pub mod display;
 #[cfg(test)]
+mod new_window_tests;
+#[cfg(test)]
 mod week_range_tests;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -24,6 +26,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("view.reminders", "Reminders Window", "View › Window", reminders)
             .pure()
             .params("{} — answers the reminders that are due now: events inside their reminder time, or that ended less than a day ago"),
+        CommandSpec::new("view.newWindow", "Open in New Window", "View › Window", new_window).reads().params(
+            r#"{"module"?: "calendar"|"people" (default: People when it is in view, else the calendar)} — a window of its own with that module, beside what the main window shows: it goes to other days, views and contacts by itself. Answers {"module", "window"}; without a window to open one from (the CLI, headless MCP), {"module"}"#,
+        ),
         CommandSpec::new("view.mail", "Mail", "Navigation", mail).reads().key("Mod+1"),
         CommandSpec::new("view.calendar", "Calendar", "Navigation", calendar).reads().key("Mod+2"),
         CommandSpec::new("view.people", "People", "Navigation", people).reads().key("Mod+3"),
@@ -122,6 +127,20 @@ fn module(s: &mut Session, m: Module) -> CmdResult {
     // Mail, Calendar, People or Tasks leaves the Folders view (#2727).
     s.view.folder_list = false;
     Ok(json!({"module": m}))
+}
+
+/// Which module gets a window of its own (#287): the front end opens it.
+fn new_window(s: &mut Session, v: &Value) -> CmdResult {
+    let module = match v.get("module").filter(|m| !m.is_null()) {
+        Some(m) => m
+            .as_str()
+            .and_then(parse_enum::<Module>)
+            .filter(|m| matches!(m, Module::Calendar | Module::People))
+            .ok_or_else(|| bad("`module` is calendar or people"))?,
+        None if s.view.module == Module::People => Module::People,
+        None => Module::Calendar,
+    };
+    Ok(json!({"module": module}))
 }
 
 fn mail(s: &mut Session, _: &Value) -> CmdResult {
@@ -499,8 +518,7 @@ fn named_group(s: &mut Session, v: &Value) -> Result<String, crate::CmdError> {
         let id = p::id(v, "id").ok_or_else(|| bad("`id` is a message of the list"))?;
         let rows = s.rows();
         let row = rows.iter().find(|r| r.id == id || r.members.contains(&id)).ok_or_else(|| bad("`id` is a message of the list"))?;
-        let of = row.under.unwrap_or(row.id);
-        return crate::list::group_of(s, of).ok_or_else(|| bad("the message is in no group"));
+        return crate::list::group_of_row(s, &rows, row).ok_or_else(|| bad("the message is in no group"));
     }
     if let Some(group) = v.get("group") {
         let group = group.as_str().map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad("`group` is a heading of the list"))?;
@@ -516,7 +534,7 @@ fn named_group(s: &mut Session, v: &Value) -> Result<String, crate::CmdError> {
     let rows = s.rows();
     let at = s.sel.focus_in(&rows).ok_or_else(|| bad("select a message in a group first, or name the `group`"))?;
     let row = rows.get(at).ok_or_else(|| bad("select a message in a group first, or name the `group`"))?;
-    crate::list::group_of(s, row.under.unwrap_or(row.id)).ok_or_else(|| bad("the message selected is in no group"))
+    crate::list::group_of_row(s, &rows, row).ok_or_else(|| bad("the message selected is in no group"))
 }
 
 /// The group headed `heading` in the list in view, as it is kept (#2289): the first group of the

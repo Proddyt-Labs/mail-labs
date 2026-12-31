@@ -384,7 +384,13 @@ impl Mail {
     /// `m` as a new message, under a new immutable id: that id.
     pub(super) fn put(&mut self, mut m: Message) -> String {
         let (id, _) = self.new_id();
-        m.id = id.clone();
+        m.id = id;
+        self.put_back(m)
+    }
+
+    /// Put `m` in under the id it has: its id.
+    pub(super) fn put_back(&mut self, mut m: Message) -> String {
+        let id = m.id.clone();
         m.changed = self.change();
         self.gone.remove(&(m.folder.clone(), id.clone()));
         self.messages.insert(id.clone(), m);

@@ -17,7 +17,8 @@
 //!   one thing when it is checked and another when it is used;
 //! - follows at most [`MAX_REDIRECTS`] redirects, each new address checked in the same way;
 //! - takes at most [`MAX_BYTES`] for a picture, the answers of the redirects on the way counted
-//!   in and whatever it unpacks to as well, and gives the whole of it [`PATIENCE`]. A server
+//!   in and whatever it unpacks to as well, and gives the whole of it [`PATIENCE`] (twice that at
+//!   most with [`fetch_unencrypted`]). A server
 //!   that says "not now" (429, 503) is asked once more after a moment; nothing else is tried
 //!   twice.
 //!
@@ -56,7 +57,8 @@ use crate::http::{self, Url};
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Most redirects followed on the way to one picture.
 pub const MAX_REDIRECTS: usize = 5;
-/// How long one picture may take, from looking its host up to its last byte, redirects included.
+/// How long one picture may take, from looking its host up to its last byte, redirects included. With
+/// [`fetch_unencrypted`] what servers without `https` cost in waiting is given back, up to as much again.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 /// How long connecting to one address may take.
 const CONNECT: Duration = Duration::from_secs(8);
@@ -151,7 +153,8 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, PictureError> {
 /// [`fetch`], but over plain `http` from a server that has no `https`: whoever is on the way sees
 /// which picture is asked for, and may change what comes. Only for a picture that [`fetch`] couldn't
 /// get, once the owner was told that and said yes. Each server on the way to it, the first and any a
-/// redirect leads to, is asked over `https` first: the yes is for those that don't answer there.
+/// redirect leads to, is asked over `https` first: the yes is for those that don't answer there. It
+/// blocks for twice [`PATIENCE`] at most.
 pub fn fetch_unencrypted(url: &str) -> Result<Vec<u8>, PictureError> {
     fetch_unencrypted_with(url, &Reach::web())
 }
@@ -961,7 +964,14 @@ pub(crate) fn ask_with(
         (port, _) => port,
     };
     let addresses = addresses(&url.host, port, reach, deadline, cancel)?;
+    // (From here on: the looking up of its name is no time that the server had.)
+    let begun = Instant::now();
+    let had = deadline.saturating_duration_since(begun);
     let unencrypted = |e: PictureError| match e {
+        // A server that had only a rest of the time says nothing of its `https` by not answering.
+        PictureError::Net(_) | PictureError::TimedOut if sent.upgraded && limits.or_plain && had < limits.fair && begun.elapsed() + SLICE >= had => {
+            PictureError::TimedOut
+        }
         PictureError::Net(_) | PictureError::TimedOut if sent.upgraded => PictureError::NoHttps,
         e => e,
     };
@@ -1028,12 +1038,7 @@ fn fetch_loop(url: &str, reach: &Reach<'_>, limits: &Limits, cancel: &Cancel) ->
     // addresses once more without `https`: the turns are counted.
     loop {
         let begun = Instant::now();
-        // A server that had only a rest of the time says nothing of its `https` by not answering.
-        let had = deadline.saturating_duration_since(begun);
         let answer = match ask_with(&at, reach, limits, left, deadline, None, &Sent { upgraded, ..PICTURE }, cancel) {
-            Err(PictureError::NoHttps) if limits.or_plain && upgraded && had < limits.fair && begun.elapsed() + SLICE >= had => {
-                return Err(PictureError::TimedOut);
-            }
             // (Once for each address: it is asked for as it stands from here on.)
             Err(PictureError::NoHttps) if limits.or_plain && upgraded => {
                 deadline = (deadline + begun.elapsed()).min(latest);

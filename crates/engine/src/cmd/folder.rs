@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"value"?: bool (default: toggle), "id"?: number} | {"value"?: bool (default: toggle), "allAccounts": "inbox"|"drafts"|"sent"|"deleted"|"archive"} — refused for a folder of an account whose Favorites come from its server (Outlook's list, which is changed in Outlook; `view.favorites` says which accounts those are). A shared mailbox's folders are favourites kept in MailCraft, whatever the account it is opened through has: nothing is written to any server for them. With `allAccounts`, that row of All Accounts (#625; All Inboxes for `inbox`) instead (#2904): listed under Favorites after the saved searches, it opens every account's folder of that kind as the row does (`view.allAccounts`). It is kept in the mailbox alone and never written to a server, whoever's Favorites come from Outlook; added only with two mailboxes at least, and hidden while there is one. Answers {"allAccounts", "favorite"}"#,
         ),
         CommandSpec::new("folder.reorder", "Move Folder Up or Down", "Folder Pane", reorder).params(
-            r#"{"id": number, "before"?: number | null} — puts the folder in another place among the folders that share its parent, as dragging it there in the folder pane does (#1514): right before the folder `before` names, which has the same parent, or last among them without one. Inbox, Drafts, Sent Items and Deleted Items lead an account's top level and stay there: they aren't moved, nor named as `before`. The order is kept in the mailbox, never sent to a server, and followed by the folder pane and folder.list; a folder put under another parent, or added since, goes among those placed by its name (#1960). Answers {"moved": bool, "order": [id] (the folders beside it, it among them, as the pane lists them)}"#,
+            r#"{"id": number, "before"?: number | null} — puts the folder in another place among the folders that share its parent, as dragging it there in the folder pane does (#1514): right before the folder `before` names, which has the same parent, or last among them without one. Inbox, Drafts, Sent Items and Deleted Items lead an account's top level until they are moved, or a folder is put before one of them: they move, and are named as `before`, like any other. The order is kept in the mailbox, never sent to a server, and followed by the folder pane and folder.list; a folder put under another parent, or added since, goes among those placed by its name (#1960). Answers {"moved": bool, "order": [id] (the folders beside it, it among them, as the pane lists them)}"#,
         ),
         CommandSpec::new("folder.reorderFavorite", "Move Favorite Up or Down", "Folder Pane", reorder_favorite).params(
             r#"{"id": number, "before"?: number | null} — puts a favourite kept in MailCraft in another place under Favorites, as dragging it there does (#1514): right before the favourite `before` names, or last without one. Refused for the Favorites of an account whose Favorites come from its server (Outlook's list, in Outlook's order, changed in Outlook; `view.favorites` says which accounts those are), as `id` or as `before`. The order is kept in the mailbox, never sent to a server; a folder taken off Favorites and put back goes last. Answers {"moved": bool, "favorites": [id] (what the pane lists under Favorites, in its order)}"#,
@@ -108,17 +108,8 @@ fn opt_id(v: &Value, key: &str) -> Result<Option<Id>, CmdError> {
 fn reorder(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::req_id(v, "id")?;
     let before = opt_id(v, "before")?;
-    for named in std::iter::once(Some(id)).chain([before]).flatten() {
-        if let Some(f) = s.mailbox.folder(named).filter(|f| mailcraft_model::leads(f)) {
-            return Err(failed!("{name} stays at the top of its account's folders", name = f.name.as_str()));
-        }
-    }
     let moved = s.mailbox.reorder_folder(id, before)?;
-    let (account, parent) = s.mailbox.folder(id).map(|f| (f.account, f.parent)).unwrap_or_default();
-    let mut siblings: Vec<&Folder> = s.mailbox.folders.iter().filter(|f| f.account == account && f.parent == parent).collect();
-    sort_as_listed(&mut siblings, parent.is_none());
-    let order: Vec<Id> = siblings.into_iter().map(|f| f.id).collect();
-    Ok(json!({"moved": moved, "order": order}))
+    Ok(json!({"moved": moved, "order": s.mailbox.reorder_siblings(id)}))
 }
 
 /// Put a favourite kept in MailCraft in another place among the others (#1514).
@@ -195,7 +186,8 @@ pub const FROM_OUTLOOK: &str =
 /// (Not refused here while every account's folder of a kind is in view, #625: `folder.empty` that
 /// names its folder empties it then too, and one that names none is refused by [`target`].)
 fn can_empty(s: &Session) -> Option<&'static str> {
-    if s.mailbox.count(s.view.folder) == 0 {
+    // (Folders alone in Deleted Items are something to empty too, #3342.)
+    if s.mailbox.count(s.view.folder) == 0 && emptied_folders(s, s.view.folder).is_empty() {
         return Some("the folder is already empty");
     }
     // Not of a folder holding what a JMAP account's server has (M6): the next run would bring it
@@ -511,8 +503,8 @@ fn move_folder(s: &mut Session, v: &Value) -> CmdResult {
             let id = b;
             failed!("no folder with id {id}", id)
         })?;
-        if b == id || Some(bf.account) != account || bf.parent != parent || mailcraft_model::leads(bf) {
-            return Err(bad("`before` is one of the folders it goes among, other than itself and Inbox, Drafts, Sent Items and Deleted Items"));
+        if b == id || Some(bf.account) != account || bf.parent != parent {
+            return Err(bad("`before` is one of the folders it goes among, other than itself"));
         }
     }
     s.mailbox.move_folder(id, parent)?;
@@ -581,12 +573,13 @@ fn favorite_all_accounts(s: &mut Session, code: &str, value: Option<bool>) -> Cm
 
 /// The folders that go with a folder when it is emptied: those deleted into Deleted Items, when it
 /// is Deleted Items. (Not one of the server's own that an earlier version put there, #756: it
-/// can't be deleted, and the next listing puts it back where the server has it.)
+/// can't be deleted, and the next listing puts it back where the server has it. Nor a standard one,
+/// Archive say, that its server has there: it can't be deleted either.)
 fn emptied_folders(s: &Session, id: Id) -> Vec<Id> {
     if s.mailbox.folder(id).map(|f| f.kind) != Some(FolderKind::Deleted) {
         return Vec::new();
     }
-    s.mailbox.folders.iter().filter(|f| f.parent == Some(id) && !f.server_owned()).map(|f| f.id).collect()
+    s.mailbox.folders.iter().filter(|f| f.parent == Some(id) && f.kind == FolderKind::Custom && !f.server_owned()).map(|f| f.id).collect()
 }
 
 /// The messages in `folders` and in every folder under them.
@@ -608,6 +601,30 @@ pub fn emptied_with(s: &Session, id: Id) -> Vec<Id> {
     emptied_folders(s, id).into_iter().flat_map(|c| s.mailbox.subtree(c)).collect()
 }
 
+/// The folders in `id` that stay when `folder.empty` empties it for good, with mail in them (or in
+/// a folder under them): in Deleted Items a standard folder its server keeps there, Archive say, or
+/// one of the server's own ([`emptied_folders`] leaves them); in Junk E-mail every folder. Not of a
+/// folder whose mail goes to Deleted Items, and not those with no mail: there is none to tell of. (`folder.delete` takes a folder's whole subtree,
+/// so nothing stays there.)
+pub fn kept_with_mail(s: &Session, id: Id) -> Vec<Id> {
+    if !empties_for_good(s, id) {
+        return Vec::new();
+    }
+    let going = emptied_folders(s, id);
+    s.mailbox
+        .folders
+        .iter()
+        .filter(|f| f.parent == Some(id) && !going.contains(&f.id))
+        .filter(|f| s.mailbox.subtree(f.id).iter().any(|g| s.mailbox.messages_in(*g).next().is_some()))
+        .map(|f| f.id)
+        .collect()
+}
+
+/// Whether `folder.empty` of `id` is for good, rather than a move to Deleted Items (#3363).
+pub fn empties_for_good(s: &Session, id: Id) -> bool {
+    s.mailbox.folder(id).is_some_and(|f| f.kind == FolderKind::Junk) || s.mailbox.folder_delete_destination(id).is_none()
+}
+
 /// The messages `folder.delete` of `id` takes with the folder: those in it and under it.
 pub fn deleted_with(s: &Session, id: Id) -> Vec<Id> {
     held_under(s, &[id])
@@ -615,8 +632,8 @@ pub fn deleted_with(s: &Session, id: Id) -> Vec<Id> {
 
 fn empty(s: &mut Session, v: &Value) -> CmdResult {
     let id = target(s, v)?;
-    let kind = s.mailbox.folder(id).map(|f| f.kind);
-    // On the owner's yes to an agent's question, only what the question showed goes
+    let for_good = empties_for_good(s, id);
+    // On the owner's yes to a question, only what the question showed goes
     // (`Session::only_shown`): what came in meanwhile stays.
     let only = s.only_shown.clone();
     let shown = |m: &Id| only.as_ref().is_none_or(|o| o.messages.contains(m));
@@ -628,9 +645,12 @@ fn empty(s: &mut Session, v: &Value) -> CmdResult {
         .into_iter()
         .filter(|c| s.mailbox.subtree(*c).iter().all(folder_shown) && held_under(s, &[*c]).iter().all(shown))
         .collect();
+    // The mail and the folders that go with those (#3342).
+    let removed = ids.len().saturating_add(held_under(s, &children).len());
+    let folders: usize = children.iter().map(|c| s.mailbox.subtree(*c).len()).sum();
     // Emptying Deleted Items or Junk removes for good; any other folder goes to Deleted Items. All
     // of it in one go (#1037): one at a time, a folder of 200,000 took an hour.
-    if matches!(kind, Some(FolderKind::Deleted | FolderKind::Junk)) {
+    if for_good {
         s.mailbox.remove_messages(&ids)?;
     } else {
         s.mailbox.delete_messages(&ids)?;
@@ -639,7 +659,7 @@ fn empty(s: &mut Session, v: &Value) -> CmdResult {
         s.mailbox.delete_folder(c)?;
     }
     s.sel.messages.clear();
-    Ok(json!({"removed": ids.len()}))
+    Ok(json!({"removed": removed, "folders": folders, "permanently": for_good}))
 }
 
 /// Most rows `folder.properties` answers, and how deep it follows subfolders (the folder pane's

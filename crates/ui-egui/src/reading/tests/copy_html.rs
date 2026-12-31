@@ -224,3 +224,13 @@ fn a_selection_of_only_a_picture_has_html_and_no_text() {
     assert!(text.trim().is_empty(), "{text:?}");
     assert!(copy.is_some_and(|c| c.starts_with("<img src=\"data:image/png")), "the picture alone can be copied");
 }
+
+#[test]
+fn a_copy_keeps_superscript_and_subscript() {
+    let (html, text) = copy_all("<p>the 5<sup>th</sup> and H<sub>2</sub>O</p>");
+    assert_eq!(text, "the 5th and H2O");
+    let html = html.expect("a raised text is a look");
+    assert!(html.contains("vertical-align:super;") && html.contains("vertical-align:sub;"), "{html}");
+    let rises: Vec<i8> = parse_text(&html).iter().flat_map(|b| &b.spans).map(|s| s.rise).collect();
+    assert_eq!(rises, [0, 33, 0, -20, 0]);
+}

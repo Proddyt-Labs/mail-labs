@@ -128,9 +128,18 @@ fn changing(s: &Session, v: &Value) -> Result<Event, CmdError> {
 /// document kept here (no mailbox file, too large, let go of for room, or cleared), a change could
 /// never go up, so it is refused, and the document asked for with the next read. One just made here, waiting for the read that brings its document
 /// and its ETag, is not: its change waits for that read. Nor is it deleted (`deleting`): only the
-/// document tells whether it holds more than the event shows ([`remote::dav_shown`]).
+/// document tells whether it holds more than the event shows ([`remote::dav_shown`]). Nor is one
+/// whose server doesn't say which version of it it has ([`super::dav_sync::untagged`]).
 pub(super) fn document_kept(s: &Session, e: &Event, deleting: bool) -> Result<(), CmdError> {
-    if e.origin.id.is_empty() || e.origin.change_key.is_empty() || !remote::dav_addable(&s.mailbox, e.calendar) {
+    if e.origin.id.is_empty() || !remote::dav_addable(&s.mailbox, e.calendar) {
+        return Ok(());
+    }
+    if super::dav_sync::untagged(s, e) {
+        return Err(fail(
+            "The calendar server doesn't say which version of this appointment it has, so changing or deleting it from here could undo somebody else's change: do that on the server.",
+        ));
+    }
+    if e.origin.change_key.is_empty() {
         return Ok(());
     }
     if s.path.as_deref().is_some_and(|file| super::dav_sync::raw::has(file, e.origin.account, &e.origin.id, &e.origin.change_key)) {
@@ -164,20 +173,23 @@ pub fn may_alter(s: &Session, e: &Event) -> Result<(), CmdError> {
 }
 
 /// The event to delete when it is in a calendar of a calendar server that may be written to (#209
-/// D6): a whole event or series, not one day of it, and not a meeting (its server could send the
-/// cancellations by itself). `None` for any other event, and while nothing goes up
-/// ([`Session::dav_writes_on`]): [`changing`] looks at those.
+/// D6): a whole event or series, or one day of a series (which the series then skips: a change of
+/// it, as `changed` notes it), not a day changed on its own, and not a meeting (its server could
+/// send the cancellations by itself). `None` for any other event, and while nothing goes up
+/// ([`Session::sends_calendar_changes`]): [`changing`] looks at those.
 fn dav_deleting(s: &Session, v: &Value) -> Result<Option<Event>, CmdError> {
     let id = target(s, v)?;
-    let Some(e) = s.mailbox.event(id).filter(|e| s.dav_writes_on() && remote::dav_addable(&s.mailbox, e.calendar)).cloned() else {
+    let Some(e) = s.mailbox.event(id).filter(|e| s.sends_calendar_changes(e.origin.account) && remote::dav_addable(&s.mailbox, e.calendar)).cloned()
+    else {
         return Ok(None);
     };
     // (The day may be the selected one: `"scope": "occurrence"` alone means that.)
-    if p::date(v, "occurrence")?.is_some() || !e.origin.series.is_empty() || part(s, &e, v)? != Part::Series {
+    if !e.origin.series.is_empty() {
         return Err(fail(
-            "One day of a series on a calendar server can't be deleted from here yet: delete the whole series, or that day on the server.",
+            "A day of a series on a calendar server that was changed on its own can't be deleted from here yet: delete it on the server.",
         ));
     }
+    part(s, &e, v)?;
     if !e.attendees.is_empty() || e.origin.guest {
         return Err(fail("A meeting on a calendar server can't be deleted from here yet: the server could send cancellations by itself."));
     }
@@ -189,7 +201,77 @@ fn dav_deleting(s: &Session, v: &Value) -> Result<Option<Event>, CmdError> {
 /// The change to an event that was `before` is made: its server is told, when it has one.
 fn changed(s: &mut Session, before: &Event) -> Result<(), CmdError> {
     let offset_at = remote::offset_of(s);
-    remote::note_changed(&mut s.mailbox, before, &offset_at)
+    remote::note_changed(&mut s.mailbox, before, &offset_at)?;
+    super::dav_sync::takes(s, before.id)
+}
+
+/// The day `e` starts on by its own clock, which the rule of a series goes by.
+pub(super) fn start_there(e: &Event, here: mailcraft_model::zoned::OffsetAt) -> Date {
+    e.zone().filter(|_| !e.all_day).map_or(e.start.date, |zone| zone.wall(e.instants(here).0).date)
+}
+
+/// The series `before` was moved as `e`: the days it skips go along, so that the same occurrences
+/// are skipped (one that falls on the same days as before keeps the days it skips), and so does the
+/// day it ends on unless it was given (`ends`). A series that names other weekdays than its start's
+/// stays on those. (Not for Microsoft's servers, which do that themselves.)
+fn days_follow(s: &Session, before: &Event, e: &mut Event, ends: bool) {
+    let (Some(old), Some(new)) = (&before.recurrence, &e.recurrence) else { return };
+    if kept_by(s, before).is_some() && !remote::dav_addable(&s.mailbox, before.calendar) {
+        return;
+    }
+    let here = remote::offset_of(s);
+    // (Skipped days are named by the day here, the rule goes by the series' own clock.)
+    let (from, to) = (start_there(before, &here), start_there(e, &here));
+    let (shown, by) = (before.start.date.days_until(e.start.date), from.days_until(to));
+    let alike = (old.freq, old.interval.max(1)) == (new.freq, new.interval.max(1));
+    let goes = alike && old.on_every_weekday() == new.on_every_weekday() && old.goes_by(from) && new.goes_by(to);
+    let until = old.until_moved(from, new, to).filter(|_| alike && ends && by != 0);
+    if let Some(last) = before.exceptions.iter().max().filter(|_| shown != 0 || by != 0) {
+        // The same occurrence by its number: a month can lack the day.
+        let (off_was, off_is) = (from.days_until(before.start.date), to.days_until(e.start.date));
+        let last = last.add_days(-off_was);
+        let was: Vec<Date> = if goes { old.days(from).take_while(|day| *day <= last).collect() } else { Vec::new() };
+        // Moved by whole weeks, say, it falls on the days it fell on: it only starts so many
+        // occurrences later (`fewer`) or sooner (`more`), and the days skipped stay the days they are.
+        let nth =
+            |rule: &Recurrence, start: Date, day: Date| rule.days(start).take_while(|d| *d <= day).enumerate().last().filter(|(_, d)| *d == day);
+        let onto_itself = |off_was: i64, off_is: i64| {
+            let first_was = old.days(from).next()?.add_days(off_was);
+            let first_is = new.days(to).next()?.add_days(off_is);
+            if first_is >= first_was {
+                nth(old, from, first_is.add_days(-off_was)).map(|(n, _)| (n, 0))
+            } else {
+                nth(new, to, first_was.add_days(-off_is)).map(|(n, _)| (0, n))
+            }
+        };
+        // (By the days here, or else by the series' own clock, which can be other days here now.)
+        let by_its_clock = || Some((onto_itself(0, 0)?, off_is - off_was));
+        let same_days = if goes { onto_itself(off_was, off_is).map(|n| (n, 0)).or_else(by_its_clock) } else { None };
+        let ((fewer, more), kept) = same_days.unwrap_or_default();
+        let is: Vec<Date> = new.days(to).take(was.len().saturating_add(more)).collect();
+        // One that names its weekdays stays on them by its own clock, and so do the days it skips;
+        // at another time on the same day here, they stay the days they are if it shows them all
+        // (but those before its start).
+        let stays = || {
+            let on: Vec<Date> = new.days(to).map(|day| day.add_days(off_is)).take_while(|day| *day <= last.add_days(off_was)).collect();
+            before.exceptions.iter().all(|day| *day < e.start.date || on.binary_search(day).is_ok())
+        };
+        let apart = if goes || (shown == 0 && stays()) { shown } else { shown.saturating_sub(by) };
+        let follows = |day: &Date| {
+            let n = was.binary_search(&day.add_days(-off_was)).ok();
+            match n.and_then(|n| is.get(n.checked_sub(fewer)?.saturating_add(more))) {
+                Some(same) => same.add_days(off_is),
+                // (One before the start, the old or the new, stays for when it starts sooner again.)
+                None if same_days.is_some() => day.add_days(kept),
+                None => day.add_days(apart),
+            }
+        };
+        let moved = before.exceptions.iter().map(follows).collect();
+        e.exceptions = moved;
+    }
+    if let (Some(_), Some(rule)) = (until, e.recurrence.as_mut()) {
+        rule.until = until;
+    }
 }
 
 /// Whose server keeps an event, in words; `None` for one of the mailbox's own.
@@ -419,7 +501,7 @@ pub(crate) fn next_color(mailbox: &mailcraft_model::Mailbox) -> Rgb {
 
 /// The rule `v` says. How the rule that was there (`before`) counts its days, which most callers
 /// know nothing of and don't say, stays as it was while the event repeats as often.
-fn parse_recurrence(v: &Value, before: Option<&Recurrence>) -> Result<Recurrence, CmdError> {
+pub(super) fn parse_recurrence(v: &Value, before: Option<&Recurrence>) -> Result<Recurrence, CmdError> {
     let freq = Freq::parse(p::req_str(v, "freq")?).ok_or_else(|| bad("`freq` is daily, weekly, monthly or yearly"))?;
     let mut by_day = Vec::new();
     for d in p::strings(v, "byDay").unwrap_or_default() {
@@ -706,6 +788,11 @@ fn change_one(s: &mut Session, v: &Value, series: &Event, day: Date, changed: Ev
     if kept && series.origin.id.is_empty() {
         return Err(fail("This series is still on its way to the account's server. Change one of its days once it is there (in a moment)."));
     }
+    if remote::dav_addable(&s.mailbox, series.calendar) {
+        return Err(fail(
+            "One day of a series on a calendar server can't be changed on its own from here yet: change the whole series, or that day on the server.",
+        ));
+    }
     let apart = series.start.date.days_until(day);
     let origin = if kept {
         mailcraft_model::Origin {
@@ -902,6 +989,8 @@ fn edit(s: &mut Session, v: &Value) -> CmdResult {
     if let Part::One(day) = one {
         return change_one(s, v, &before, day, e);
     }
+    // (A rule that is given says itself when it ends.)
+    days_follow(s, &before, &mut e, v.get("recurrence").is_none());
     let kept = kept_by(s, &before);
     let moved = e.calendar != before.calendar;
     if moved && remote::dav_addable(&s.mailbox, before.calendar) && !before.origin.id.is_empty() {
@@ -965,6 +1054,7 @@ fn move_event(s: &mut Session, v: &Value) -> CmdResult {
     if let Part::One(day) = part(s, &before, v)? {
         return change_one(s, v, &before, day, e);
     }
+    days_follow(s, &before, &mut e, true);
     let send = may_change(s, v, &before, &e)?;
     *s.mailbox.event_mut(id)? = e;
     changed(s, &before)?;
@@ -1048,8 +1138,10 @@ fn delete(s: &mut Session, v: &Value) -> CmdResult {
         let send = if decline { tell } else { may_send(v, people, TELLS_CANCEL)? };
         s.mailbox.event_mut(id)?.exceptions.push(day);
         // Its server is to delete (or decline) that occurrence too; a series that isn't there
-        // yet arrives without it.
-        if kept && !before.origin.id.is_empty() {
+        // yet arrives without it. (A calendar server's series skips it: the series is changed there.)
+        if kept && remote::dav_addable(&s.mailbox, before.calendar) {
+            changed(s, &before)?;
+        } else if kept && !before.origin.id.is_empty() {
             let response = if decline { Response::Declined } else { Response::None };
             remote::note_occurrence_gone(s, &before, day, response, send, &note)?;
         }

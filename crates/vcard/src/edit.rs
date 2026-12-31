@@ -131,7 +131,8 @@ pub fn new_card(c: &Contact, uid: &str, v4: bool) -> Result<String, CannotEdit> 
     let all = ContactField::ALL.into_iter().collect();
     whole(c, &tidy(c), &all)?;
     as_written(c, &all)?;
-    let raw = one_card(&Contact { uid: uid.to_string(), keys: Vec::new(), favorite: false, ..c.clone() }, v4);
+    // A picture is this computer's: no server is sent one yet (#2996).
+    let raw = one_card(&Contact { uid: uid.to_string(), keys: Vec::new(), favorite: false, picture: None, ..c.clone() }, v4);
     if raw.len() <= MAX_CARD { Ok(raw) } else { Err(CannotEdit) }
 }
 

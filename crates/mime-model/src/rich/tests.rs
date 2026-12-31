@@ -843,6 +843,56 @@ fn characters_rich_text_cleans_do_not_make_a_short_original_too_large() {
     assert!(paragraphs_fit(&[Paragraph::new(vec![run], ListKind::None)]));
 }
 
+/// Superscript and subscript that are pasted, or in a draft, go out as they came in.
+#[test]
+fn superscript_and_subscript_survive_the_round_trip() {
+    use mailcraft_model::rich::Raised;
+    let text =
+        from_html("<p>the 5<sup>th</sup>, H<sub>2</sub>O, <a href=\"https://example.org\">x<span style=\"vertical-align:super\">1</span></a></p>");
+    assert_eq!(text.to_plain().lines().next().unwrap().split(',').next(), Some("the 5th"));
+    let raised: Vec<(&str, Option<Raised>)> = text.paragraphs()[0].runs.iter().map(|r| (r.text.as_str(), r.style.raised)).collect();
+    assert_eq!(
+        raised,
+        [
+            ("the 5", None),
+            ("th", Some(Raised::Super)),
+            (", H", None),
+            ("2", Some(Raised::Sub)),
+            ("O, ", None),
+            ("x", None),
+            ("1", Some(Raised::Super))
+        ]
+    );
+    let html = to_html(&text);
+    assert!(html.contains("the 5<sup><span style=\"font-size:8pt\">th</span></sup>") && html.contains("<sub>"), "{html}");
+    let back = from_html_with_pictures(&html, &mut |_| None);
+    assert_eq!(back, text, "a draft reopens as it was");
+    // A heading is bold text of the ordinary size here: what is raised in it is smaller than that.
+    let heading = from_html("<h1>The 5<sup>th</sup></h1><p>a <span style=\"font-size:32px\">5<sup>th</sup></span></p>");
+    let sizes: Vec<Option<u8>> =
+        heading.paragraphs().iter().flat_map(|p| &p.runs).filter(|r| r.style.raised.is_some()).map(|r| r.style.size).collect();
+    assert_eq!(sizes, [Some(8), Some(17)]);
+    // In a table's cell too.
+    let table = from_html_for_compose("<table border=1><tr><td>m<sup>2</sup></td><td>b</td></tr></table>");
+    assert!(to_html(&table).contains("m<sup>"), "{}", to_html(&table));
+}
+
+/// A superscript of a size of its own keeps it, pasted and when its draft is opened again.
+#[test]
+fn a_superscript_keeps_the_size_it_was_given() {
+    use mailcraft_model::rich::Raised;
+    let sizes = |text: &RichText| -> Vec<Option<u8>> {
+        text.paragraphs().iter().flat_map(|p| &p.runs).filter(|r| r.style.raised.is_some()).map(|r| r.style.size).collect()
+    };
+    assert_eq!(sizes(&from_html("<p>x<sup style=\"font-size:24px\">n</sup></p>")), [Some(18)]);
+    assert_eq!(sizes(&from_html("<h1>x<sup style=\"font-size:24px\">n</sup></h1>")), [Some(18)]);
+    let large = Style { raised: Some(Raised::Super), size: Some(18), ..Style::default() };
+    let own = Style { raised: Some(Raised::Sub), ..Style::default() };
+    let runs = vec![Run::new("x", Style::default()), Run::new("n", large), Run::new("y", Style::default()), Run::new("2", own)];
+    let text = RichText::from_paragraphs(vec![Paragraph::new(runs, ListKind::None)]);
+    assert_eq!(from_html_with_pictures(&to_html(&text), &mut |_| None), text, "{}", to_html(&text));
+}
+
 #[test]
 fn a_horizontal_line_stays_a_line_and_one_in_a_kept_table_leaves_no_character_behind() {
     let html = r#"<div>a</div><hr><div style="border-bottom:2px solid red">b</div><div>c</div>"#;

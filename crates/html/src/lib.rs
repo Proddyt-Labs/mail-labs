@@ -10,7 +10,8 @@
 //! [`text_preview`] give the first words of a message on one line, for a message list.
 //! [`quotable`] writes a message's HTML out again for the original under a reply or forward: its
 //! look, without anything that runs, embeds or tracks; [`quotable_with_pictures`] with the
-//! pictures written into it, each to go as a part of its own.
+//! pictures written into it, each to go as a part of its own. [`link_addresses`] makes links of the
+//! web and e-mail addresses written as ordinary text, for a message that is being read.
 //!
 //! There is no CSS engine here. A short whitelist of presentational facts is read from inline
 //! `style` attributes and old-style attributes (`style.rs`): text and background colour, bold,
@@ -34,6 +35,7 @@ pub mod corpus;
 mod data;
 mod entities;
 pub mod fonts;
+mod found;
 mod grid;
 mod imgs;
 mod look;
@@ -59,6 +61,7 @@ pub use blocks::{
 pub use copied::{COPIED_CELL_MARK, CopiedCells, copied_cells};
 pub use data::{MAX_DATA_PICTURE_BYTES, MAX_DATA_PICTURES, MAX_DATA_PICTURES_BYTES, Picture, looks_like_svg};
 pub use entities::{escape, unescape};
+pub use found::{MAX_FOUND_LINKS, link_addresses};
 pub use grid::{Grid, Place, grid};
 pub use imgs::{ImgTag, TextImg, img_tags, text_imgs};
 pub use media::{Env, MAX_ENVS as MAX_MEDIA_ENVS, envs as media_envs, verdicts as media_verdicts};
@@ -70,7 +73,7 @@ pub fn media_lists(html: &str) -> Vec<String> {
     sheet::media_lists(html)
 }
 pub use preview::{MAX_PREVIEW_CHARS, preview, text_preview};
-pub use quote::{WrittenPicture, quotable, quotable_in, quotable_with_pictures, signature_html, split_draft_quote};
+pub use quote::{WrittenPicture, quotable, quotable_in, quotable_with_pictures, signature_file_picture, signature_html, split_draft_quote};
 pub use shown::{MAX_PICTURES, MAX_STAND_IN_CHARS, Shown, Withheld, is_offered, shown, shown_counted, shown_text, shows_html, stand_in_label};
 pub use style::{MAX_FAMILIES, MAX_FONT_PX};
 pub use text::{autolink, blocks_to_text, from_text, quote_to_text, text_and_hidden, text_blocks, to_text};
@@ -123,6 +126,10 @@ pub const MAX_ROW_SPAN: u16 = 200;
 /// The smallest font size a message can ask for, in CSS pixels. Smaller text is shown at this
 /// size (text of 2 pixels or less is a hiding trick and is not shown at all).
 pub const MIN_FONT_PX: u8 = 10;
+
+/// The furthest a message can raise or lower text ([`Span::rise`]), in hundredths of the size of
+/// the text round it, however deep its superscripts nest.
+pub const MAX_RISE: i8 = 60;
 
 /// A colour a message asks for (sRGB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -279,6 +286,14 @@ pub struct Span {
     /// browser; `underline` is a line the message asks for whether or not it is a link.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bare: bool,
+    /// The link is MailCraft's own, made of an address that stands in the message as ordinary text
+    /// ([`link_addresses`]): it leads where its text says, and the sender made no link there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub found: bool,
+    /// The span goes on the one before it, which [`link_addresses`] cut where an address starts or
+    /// ends: the two were one span of the message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
     /// The text colour the message asks for. A UI checks it against the background it really
     /// paints on before using it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +312,15 @@ pub struct Span {
     /// into the composer keeps the first, when it is one of the few the composer knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
+    /// How far the text is raised above the line it stands in (superscript), or below 0 lowered
+    /// (subscript), in hundredths of the size of the text on that line: at most [`MAX_RISE`] either
+    /// way, 0 for ordinary text. A UI makes no line taller for it.
+    #[serde(default, skip_serializing_if = "is_zero_i8")]
+    pub rise: i8,
+}
+
+fn is_zero_i8(n: &i8) -> bool {
+    *n == 0
 }
 
 impl Span {
@@ -849,6 +873,8 @@ mod data_tests;
 #[cfg(test)]
 mod float_tests;
 #[cfg(test)]
+mod found_tests;
+#[cfg(test)]
 mod grid_tests;
 #[cfg(test)]
 mod imgs_tests;
@@ -867,6 +893,8 @@ mod text_link_tests;
 #[cfg(test)]
 mod two_column_tests;
 
+#[cfg(test)]
+mod rise_tests;
 #[cfg(test)]
 mod url_tests;
 

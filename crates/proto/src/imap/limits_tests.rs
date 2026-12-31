@@ -9,7 +9,7 @@ use crate::script::Script;
 /// A session whose open mailbox has `exists` messages and the next UID `uid_next`.
 fn opened(s: &mut Script, exists: u32, uid_next: u32) -> Imap<&mut Script> {
     let mut imap = Imap::resume(s);
-    imap.selected = Selected { exists, uid_validity: 1, uid_next };
+    imap.selected = Selected { exists, uid_validity: 1, uid_next, ..Default::default() };
     imap
 }
 

@@ -1,0 +1,1 @@
+| 2026-12-28 | minor | #209: what is written to a calendar or contacts server needs the owner's yes for that account, which an agent, an undo or a mailbox from a file can't give; what a server doesn't take is kept |

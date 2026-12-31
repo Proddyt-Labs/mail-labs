@@ -196,6 +196,14 @@ fn a_rule_puts_its_category_on_the_list_of_an_account_with_its_own() {
     mb.message_mut(m).unwrap().subject = "Weekly".into();
     mb.apply_rules(m, &clock);
     assert_eq!(mb.categories_of(a), [tagged("From a rule", RED), tagged("Unknown", GREY_CATEGORY)]);
+    // One the message came with, now given by a rule, goes to its server: the rule did something.
+    let (sale, rule) = (crate::keywords::keyword_of("Sale").unwrap(), mb.rules.len() as Id + 9000);
+    let conditions = vec![Condition::SubjectContains(vec!["Weekly".into()])];
+    mb.rules.push(Rule { id: rule, enabled: true, conditions, actions: vec![Action::Categorize("Sale".into())], ..Default::default() });
+    let came = message_of(&mut mb, a, &["Sale"]);
+    let m = mb.message_mut(came).unwrap();
+    (m.subject, m.keywords.came_with) = ("Weekly".into(), vec![sale]);
+    assert_eq!([mb.run_rule(came, rule, &clock), mb.run_rule(came, rule, &clock)], [true, false]);
     // Mail that uses the shared list has it take the name too, in grey (#2171).
     assert!(mb.category("Unknown").is_none());
     let m = message_of(&mut mb, here, &[]);
@@ -470,6 +478,28 @@ fn a_rename_on_the_shared_list_leaves_a_microsoft_accounts_mail_as_it_was() {
     assert!(weekly_arrives(&mut mb, a, &[]), "A's new mail deleted after a rename on another list; the rules are now {:?}", mb.rules);
 }
 
+/// A rule for every account's mail (from before rules had accounts) puts "Red" on new mail, and
+/// Microsoft account A's own list has Red too (#633 started it from the shared list). The owner
+/// renames Red to Crimson on the list IMAP accounts and this computer share: A's list keeps Red,
+/// and so does the rule's Categorize, so A's new mail still gets Red (#566).
+#[test]
+fn a_rename_on_the_shared_list_leaves_an_every_account_rules_red_on_a_microsoft_accounts_mail() {
+    let (mut mb, a, _) = two_accounts();
+    mb.categories = vec![tagged("Red", RED)];
+    mb.account_categories.insert(a, vec![tagged("Red", RED)]);
+    let mut tag = weekly_rule(&mut mb, "Tag", 0);
+    tag.actions = vec![Action::Categorize("Red".into())];
+    mb.rules = vec![tag];
+    let shared = mb.accounts.iter().find(|x| mb.category_list_owner(x.id).is_none()).map(|x| x.id).unwrap();
+    mb.rename_category(shared, "Red", "Crimson").unwrap();
+    assert!(mb.category_of(a, "Red").is_some(), "A's own list keeps Red");
+    assert_eq!(mb.rules[0].actions, [Action::Categorize("Red".into())]);
+    let m = message_of(&mut mb, a, &[]);
+    mb.message_mut(m).unwrap().subject = "Weekly".into();
+    mb.apply_rules(m, &weekly_clock());
+    assert_eq!(mb.message(m).unwrap().categories, ["Red"]);
+}
+
 /// The same every-account rule. A's own rule files mail with the category Red and stops the
 /// rules after it; a later rule of A deletes "Weekly". The owner renames Red to
 /// Urgent on A's own list: the every-account rule still puts Red on A's mail, and A's rule looks
@@ -557,8 +587,9 @@ fn a_rename_on_the_shared_list_doesnt_make_an_every_account_rule_take_a_microsof
 }
 
 /// A rule for every account's mail puts Red on new mail "Weekly"; Microsoft account A's own list
-/// has Red and a category of its own, Archive, and A's rule deletes "Weekly" with Archive. The owner renames Red to Important on A's list, then Red to Archive on the shared
-/// list: that one is refused, else A's new "Weekly" would get A's own Archive and be deleted.
+/// has Red and a category of its own, Archive, and A's rule deletes "Weekly" with Archive. The
+/// owner renames Red to Important on A's list, then Red to Archive on the shared list: that one is
+/// refused, else A's new "Weekly" would get A's own Archive and be deleted.
 #[test]
 fn a_rename_on_the_shared_list_doesnt_tag_a_microsoft_accounts_mail_into_its_own_other_category() {
     let (mut mb, a, _) = two_accounts();
@@ -598,6 +629,20 @@ fn a_rename_into_another_categorys_case_outside_a_to_z_is_refused() {
     // A category's own case changes, in any script, as before.
     mb.categories = vec![tagged("Spam", RED), tagged("büro", WINE)];
     assert!(mb.rename_category(a, "büro", "BÜRO").is_ok());
+}
+
+/// A category a message's sender wrote is still the sender's when the owner changes its letters
+/// alone, in any script (#3355).
+#[test]
+fn a_senders_category_in_other_letters_is_still_the_senders() {
+    let mut mb = Mailbox::with_local_account("", "");
+    let a = mb.add_account(Account { email: "a@example.org".into(), kind: AccountKind::Imap, ..Default::default() });
+    mb.categories = vec![tagged("Café", RED)];
+    let id = message_of(&mut mb, a, &["Café"]);
+    crate::keywords::arrived(mb.message_mut(id).unwrap(), &[], |_| None);
+    mb.rename_category(a, "Café", "CAFÉ").unwrap();
+    let m = mb.message(id).unwrap();
+    assert_eq!((m.categories.clone(), crate::keywords::changes(m, |_| true)), (vec!["CAFÉ".to_string()], Default::default()));
 }
 
 /// An IMAP account's rule puts Red on its mail and moves it into a folder of Microsoft account A,

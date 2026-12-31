@@ -239,6 +239,7 @@ impl MailApp {
             cancel: Some(tl!("Not Now").to_string()),
             tick: None,
             focus_action: false,
+            permanent: false,
             calendar: None,
             cut: None,
             listing: None,
@@ -375,11 +376,7 @@ impl MailApp {
             Ok(tokens) if self.signed_in_as_other(account, &tokens) => {
                 // (What `signed_in_as_other` said is said to whoever waited for the answer.)
                 let said = self.status_msg.as_ref().map(|(said, _)| said.clone()).unwrap_or_default();
-                self.sync_waits_again(account, &said);
-                if let Some(shared) = read.filter(|r| self.shared_checking.contains(r)) {
-                    self.finish_shared_check(shared, Err(said));
-                }
-                return;
+                return self.sync_page_for_nobody(account, said, read);
             }
             Ok(tokens) => {
                 if !tokens.refresh.is_empty() {
@@ -504,6 +501,17 @@ impl MailApp {
             self.categories_sync_refused(account, &said);
             self.shared_sync_refused(account, &said, kind);
             not_read(self, said);
+        }
+    }
+
+    /// What the page brought is not this account's (somebody else signed in, or the settings
+    /// changed while it was open), as `said`: what waited waits as it did, and a shared mailbox
+    /// that was to be read (`read`) isn't left being checked.
+    pub(crate) fn sync_page_for_nobody(&mut self, account: Id, said: String, read: Option<Id>) {
+        self.sync_asking.remove(&account);
+        self.sync_waits_again(account, &said);
+        if let Some(shared) = read.filter(|r| self.shared_checking.contains(r)) {
+            self.finish_shared_check(shared, Err(said));
         }
     }
 

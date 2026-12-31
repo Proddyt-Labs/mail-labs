@@ -9,14 +9,15 @@
 //! Either way the bytes are hostile, so everything is capped: how large a file is looked at, how
 //! large a picture is decoded, how much memory decoding may take, how large a texture is made,
 //! how many are kept. A picture that is too large, damaged or of a kind that isn't decoded (PNG,
-//! JPEG, GIF and WebP are; one that moves shows its first frame; an SVG drawing is drawn, by
+//! JPEG, GIF and WebP are; one that moves shows its first frame, a GIF until it is played,
+//! [`super::gif`]; an SVG drawing is drawn, by
 //! [`super::svg`], with nothing it refers to loaded, on a thread of its own) is a placeholder,
 //! not an error.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::svg;
+use super::{gif, svg};
 
 /// Largest attached picture that is looked at, in bytes.
 pub const MAX_PICTURE_BYTES: usize = mailcraft_model::shown::MAX_PICTURE_BYTES;
@@ -93,6 +94,13 @@ const ICON_KINDS: &[image::ImageFormat] =
 
 /// The reader of a picture's bytes, when they are one of `kinds` and within the caps.
 fn reader<'a>(data: &'a [u8], kinds: &[image::ImageFormat]) -> Option<image::ImageReader<std::io::Cursor<&'a [u8]>>> {
+    reader_within(data, kinds, MAX_PICTURE_SIDE, MAX_DECODE_BYTES)
+}
+
+/// [`reader`] with caps of the caller's: no side over `side`, and the decoder may take no more
+/// than `room` bytes for all it allocates. The second is what holds for a picture whose header
+/// says less than it holds (a GIF's frame may be far larger than the screen its header names).
+fn reader_within<'a>(data: &'a [u8], kinds: &[image::ImageFormat], side: u32, room: u64) -> Option<image::ImageReader<std::io::Cursor<&'a [u8]>>> {
     if data.len() > MAX_PICTURE_BYTES {
         return None;
     }
@@ -102,9 +110,9 @@ fn reader<'a>(data: &'a [u8], kinds: &[image::ImageFormat]) -> Option<image::Ima
         return None;
     }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_PICTURE_SIDE);
-    limits.max_image_height = Some(MAX_PICTURE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_image_width = Some(side.min(MAX_PICTURE_SIDE));
+    limits.max_image_height = Some(side.min(MAX_PICTURE_SIDE));
+    limits.max_alloc = Some(room.min(MAX_DECODE_BYTES));
     reader.limits(limits);
     Some(reader)
 }
@@ -139,8 +147,14 @@ pub fn probe_icon(data: &[u8]) -> Option<[u32; 2]> {
 }
 
 fn probe_as(data: &[u8], kinds: &[image::ImageFormat]) -> Option<[u32; 2]> {
+    probe_within(data, kinds, MAX_PICTURE_SIDE, MAX_DECODE_BYTES)
+}
+
+/// [`probe_as`] with the caps of [`reader_within`]: what comes before a picture's pixels (a PNG's
+/// colour profile) may be large unpacked, and is read for its size already.
+fn probe_within(data: &[u8], kinds: &[image::ImageFormat], side: u32, room: u64) -> Option<[u32; 2]> {
     // A decoder is somebody else's code reading hostile bytes: should it panic, that is a damaged picture.
-    let size = std::panic::catch_unwind(|| reader(data, kinds).and_then(|r| r.into_dimensions().ok())).ok().flatten()?;
+    let size = std::panic::catch_unwind(|| reader_within(data, kinds, side, room).and_then(|r| r.into_dimensions().ok())).ok().flatten()?;
     let (w, h) = size;
     let within = w >= 1 && h >= 1 && w <= MAX_PICTURE_SIDE && h <= MAX_PICTURE_SIDE && u64::from(w) * u64::from(h) <= MAX_PICTURE_PIXELS;
     within.then_some([w, h])
@@ -174,9 +188,23 @@ pub fn decode_icon(data: &[u8], max_side: u32) -> Option<egui::ColorImage> {
     decode_as(data, max_side, max_side, ICON_KINDS)
 }
 
+/// [`decode_raster`] for a small picture decoded on the window's thread (a contact's): `None`
+/// for one with a side over `source_side`, by its header **and by what decoding it takes**. The
+/// decoder gets room for two pictures of that size and no more, so a GIF with a small screen and
+/// a huge frame is left out instead of being decoded whole.
+pub fn decode_raster_within(data: &[u8], source_side: u32, max_side: u32, max_width: u32) -> Option<egui::ColorImage> {
+    let side = u64::from(source_side);
+    let room = side.saturating_mul(side).saturating_mul(8);
+    decode_within(data, max_side, max_width, KINDS, source_side, room)
+}
+
 fn decode_as(data: &[u8], max_side: u32, max_width: u32, kinds: &[image::ImageFormat]) -> Option<egui::ColorImage> {
-    let size = probe_as(data, kinds)?;
-    let decoded = std::panic::catch_unwind(|| reader(data, kinds).and_then(|r| r.decode().ok())).ok().flatten()?;
+    decode_within(data, max_side, max_width, kinds, MAX_PICTURE_SIDE, MAX_DECODE_BYTES)
+}
+
+fn decode_within(data: &[u8], max_side: u32, max_width: u32, kinds: &[image::ImageFormat], side: u32, room: u64) -> Option<egui::ColorImage> {
+    let size = probe_within(data, kinds, side, room).filter(|[w, h]| *w <= side && *h <= side)?;
+    let decoded = std::panic::catch_unwind(|| reader_within(data, kinds, side, room).and_then(|r| r.decode().ok())).ok().flatten()?;
     let rgba = decoded.into_rgba8();
     let [w, h] = kept_size(size, max_side, max_width);
     let rgba = if [w, h] == [rgba.width(), rgba.height()] { rgba } else { image::imageops::thumbnail(&rgba, w, h) };
@@ -220,6 +248,9 @@ struct Entry {
     failed: bool,
     /// The frame it was last asked for.
     used: u64,
+    /// It is a GIF that moves, and while it plays, what plays it.
+    moves: bool,
+    player: Option<gif::Player>,
     /// The first and the last of the frames in a row it was shown in, lately.
     shown: Option<(u64, u64)>,
     /// A wider texture is wanted than the one it has: how wide, since when (egui's time, in
@@ -229,7 +260,8 @@ struct Entry {
 
 impl Entry {
     fn bytes(&self) -> usize {
-        self.texture.as_ref().map_or(0, |t| t.size().iter().product::<usize>().saturating_mul(4))
+        let still = self.texture.as_ref().map_or(0, |t| t.size().iter().product::<usize>().saturating_mul(4));
+        still.saturating_add(self.player.as_ref().map_or(0, gif::Player::bytes))
     }
 
     /// Whether it is on screen at `frame`, as far as can be told before all of the frame is drawn:
@@ -408,6 +440,7 @@ impl Pictures {
                     // picture's header.
                     let unread = svg::is_svg(data);
                     let size = if unread { None } else { probe(data) };
+                    let moves = size.is_some_and(|size| gif::moves(data, size));
                     self.entries.push(Entry {
                         data: data.clone(),
                         size,
@@ -416,6 +449,8 @@ impl Pictures {
                         texture: None,
                         failed: false,
                         used: frame,
+                        moves,
+                        player: None,
                         shown: None,
                         wider: None,
                     });
@@ -518,7 +553,76 @@ impl Pictures {
     /// [`CACHE_BYTES`], the texture is smaller than that and the picture less sharp; it stays that
     /// one, never another from one frame to the next, until the whole or one of twice the pixels
     /// fits. One past [`CACHE_PICTURES`] on screen is not made: the picture is a stand-in.
+    /// While a GIF plays, it is the frame of now.
     pub fn texture(&mut self, ctx: &egui::Context, data: &Arc<Vec<u8>>, shown: egui::Vec2) -> Picture {
+        let still = self.still(ctx, data, shown);
+        let now = ctx.input(|i| i.time);
+        let Some(entry) = self.entries.iter_mut().find(|e| Arc::ptr_eq(&e.data, data)) else { return still };
+        let Some(player) = entry.player.as_mut() else { return still };
+        let Some((frame, wait)) = player.frame(ctx, now) else {
+            // (It didn't go round once: damaged past its first frame, it is a still picture.)
+            entry.player = None;
+            entry.moves = false;
+            return still;
+        };
+        crate::software::repaint_after(ctx, std::time::Duration::from_secs_f64(wait));
+        frame.map_or(still, Picture::Ready)
+    }
+
+    /// Whether a picture is a GIF that moves, and then whether it plays now.
+    pub fn plays(&self, data: &Arc<Vec<u8>>) -> Option<bool> {
+        self.entries.iter().find(|e| Arc::ptr_eq(&e.data, data)).filter(|e| e.moves && !e.failed).map(|e| e.player.is_some())
+    }
+
+    /// Play a GIF that is still, or stop one that plays: the owner clicked it.
+    pub fn play_or_stop(&mut self, ctx: &egui::Context, data: &Arc<Vec<u8>>) {
+        let now = ctx.input(|i| i.time);
+        // (By its bytes too: the same GIF shown twice has one entry, which holds the bytes of
+        // whichever was drawn last.)
+        let same = |e: &Entry| Arc::ptr_eq(&e.data, data) || (e.data.len() == data.len() && e.data == *data);
+        let Some(entry) = self.entries.iter_mut().find(|e| e.moves && same(e)) else { return };
+        ctx.request_repaint();
+        if entry.player.take().is_some() {
+            return;
+        }
+        // (As large as it is drawn still.)
+        let Some(size) = entry.texture.as_ref().map(|t| t.size()) else { return };
+        self.trim(frame(ctx));
+        // It has the room of what is not on screen, as any texture has (beside its own still).
+        let Some(index) = self.entries.iter().position(same) else { return };
+        let still = self.entries.get(index).map_or(0, Entry::bytes);
+        self.make_room(index, gif::Player::bytes_of(size).saturating_add(still), frame(ctx));
+        // It counts like any texture: what the stills leave of [`CACHE_BYTES`] is for those that play.
+        let cost = gif::Player::bytes_of(size);
+        let players = |all: &[Entry]| all.iter().filter_map(|e| e.player.as_ref()).map(gif::Player::bytes).fold(0, usize::saturating_add);
+        let all = self.entries.iter().map(Entry::bytes).fold(0, usize::saturating_add);
+        if all.saturating_sub(players(&self.entries)).saturating_add(cost) > CACHE_BYTES {
+            return;
+        }
+        // One that can't begin leaves the others on screen as they are.
+        let Some(player) = self.entries.get(index).and_then(|e| gif::Player::start(&e.data, size, now)) else { return };
+        // Those that have played longest stop until there is room for it.
+        loop {
+            let playing = self.entries.iter().filter(|e| e.player.is_some()).count();
+            let all = self.entries.iter().map(Entry::bytes).fold(0, usize::saturating_add);
+            if playing < gif::MAX_PLAYING && all.saturating_add(cost) <= CACHE_BYTES {
+                break;
+            }
+            let began = |e: &Entry| e.player.as_ref().map(|p| p.began);
+            let first =
+                self.entries.iter_mut().filter(|e| e.player.is_some()).min_by(|a, b| began(a).unwrap_or(now).total_cmp(&began(b).unwrap_or(now)));
+            match first {
+                Some(first) => first.player = None,
+                None => break,
+            }
+        }
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.player = Some(player);
+        }
+    }
+
+    /// [`Pictures::texture`], as it is drawn while it doesn't play.
+    fn still(&mut self, ctx: &egui::Context, data: &Arc<Vec<u8>>, shown: egui::Vec2) -> Picture {
         let frame = frame(ctx);
         self.asked_at = Some(ctx.input(|i| i.time));
         self.settle(ctx);
@@ -561,7 +665,9 @@ impl Pictures {
         let Some(index) = self.entries.iter().position(|e| Arc::ptr_eq(&e.data, data)) else { return Picture::Failed };
         // The room what is on screen leaves: the rest is let go of for this one (`make_room`).
         let (textures, bytes) = self.taken(index, |e| e.on_screen(frame));
-        let room = CACHE_BYTES.saturating_sub(bytes);
+        // (And what this one takes while it plays, beside its still.)
+        let own = self.entries.get(index).and_then(|e| e.player.as_ref()).map_or(0, gif::Player::bytes);
+        let room = CACHE_BYTES.saturating_sub(bytes).saturating_sub(own);
         let full = have.is_none() && textures >= CACHE_PICTURES;
         let (mut wanted, mut size) = (wanted, whole);
         if full || cost(whole) > room / 2 {
@@ -589,7 +695,7 @@ impl Pictures {
         if drawing.is_none() && busy {
             return have.map_or(Picture::Pending, Picture::Ready);
         }
-        self.make_room(index, cost(size), frame);
+        self.make_room(index, cost(size).saturating_add(own), frame);
         if drawing.is_some() {
             return self.draw_apart(ctx, index, max_side, wanted, cost(size), have);
         }
@@ -716,11 +822,10 @@ impl Pictures {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
         let data = drawn.data;
-        let entry = match self.entries.iter().position(|e| Arc::ptr_eq(&e.data, &data)) {
-            Some(index) => self.entries.get_mut(index),
-            None => self.entries.iter_mut().find(|e| e.data.len() == data.len() && e.data == data),
-        };
-        let Some(entry) = entry else { return };
+        let index = self.entries.iter().position(|e| Arc::ptr_eq(&e.data, &data));
+        let Some(index) = index.or_else(|| self.entries.iter().position(|e| e.data.len() == data.len() && e.data == data)) else { return };
+        let others = self.entries.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, e)| e.bytes()).fold(0, usize::saturating_add);
+        let Some(entry) = self.entries.get_mut(index) else { return };
         match done {
             Some(Done::Read(read)) => {
                 // What it is, or that it is not shown.
@@ -730,6 +835,9 @@ impl Pictures {
                 entry.failed = read.is_none();
                 self.reads += 1;
             }
+            // What there was room for when it was begun may have been taken since (by a GIF that
+            // plays, or another picture): then it is let go, and drawn again once there is room.
+            Some(Done::Drawn(Some(image))) if others.saturating_add(image.size.iter().product::<usize>().saturating_mul(4)) > CACHE_BYTES => {}
             Some(Done::Drawn(Some(image))) => entry.texture = Some(ctx.load_texture("mailcraft-inline-picture", image, egui::TextureOptions::LINEAR)),
             // It can't be drawn, or its thread took too long or is gone (a drawing not read by
             // then is not shown either).
@@ -754,11 +862,20 @@ impl Pictures {
         if self.release_at(now) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(IDLE_SECONDS + 1.0));
         }
+        // A GIF that has just gone out of view stops when its time is up, not when it is next
+        // looked at: that would only find it playing.
+        for left in self.entries.iter().filter_map(|e| e.player.as_ref()?.unseen_in(now)) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.05));
+        }
     }
 
     /// [`Pictures::release_unseen`] at the time `now`; whether textures are still held.
     fn release_at(&mut self, now: f64) -> bool {
         self.forget_unheld();
+        // A GIF that is not in view any more doesn't go on.
+        for entry in &mut self.entries {
+            entry.player.take_if(|p| p.unseen(now));
+        }
         let idle = self.asked_at.is_none_or(|at| now - at > IDLE_SECONDS);
         if idle {
             for entry in &mut self.entries {
@@ -800,6 +917,7 @@ impl Pictures {
             let others = self.entries.iter_mut().enumerate().filter(|(i, e)| *i != index && e.texture.is_some() && !e.on_screen(frame));
             let Some((_, oldest)) = others.min_by_key(|(_, e)| e.shown.map(|(_, last)| last)) else { return };
             oldest.texture = None;
+            oldest.player = None;
         }
     }
 
@@ -819,6 +937,12 @@ impl Pictures {
                 None => return,
             }
         }
+    }
+
+    /// What all the textures take.
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        self.entries.iter().map(Entry::bytes).sum()
     }
 
     /// How many pictures are kept, and how many of them are decoded.

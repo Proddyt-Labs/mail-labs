@@ -1105,6 +1105,28 @@ fn the_look_finds_a_moved_message_as_the_server_has_it() {
     }
 }
 
+/// #3392 review: the message a moved one's Message-ID finds is deleted from another program before
+/// it is read: it is no mail of the folder's there.
+#[test]
+fn a_message_deleted_while_the_look_is_made_says_nothing_of_whose_the_mailbox_is() {
+    let mut world = world();
+    world.mailboxes[0].messages = vec![on_server(1, "Report")];
+    let mut r = Rig::with(world);
+    let report = r.s.mailbox.messages.values().find(|m| m.subject == "Report").unwrap().id;
+    let made = r.made_at_top("Junk");
+    r.s.run("mail.move", &json!({"ids": [report], "folder": made})).unwrap();
+    r.lost_run();
+    {
+        let mut world = r.imap.world();
+        world.mailbox("Junk").flags = "\\HasNoChildren \\Junk".into();
+        world.meanwhile = vec![("BODY.PEEK[HEADER]".into(), Box::new(|world| world.mailbox("Junk").messages[0].flags.push_str(" \\Deleted")))];
+    }
+    let junk = r.s.mailbox.folder_of_kind(r.account, FolderKind::Junk).unwrap();
+    run_in_pieces(&mut r.s, r.account);
+    assert!(r.imap.world().meanwhile.is_empty());
+    assert_eq!(r.following("Junk"), [junk]);
+}
+
 #[test]
 fn a_connection_lost_while_the_look_is_made_hands_nothing_over_and_the_next_run_decides() {
     // As in `a_mailbox_a_lost_run_made_that_the_server_then_flags_for_a_job_is_the_folders`,
@@ -1141,6 +1163,28 @@ fn a_connection_lost_while_the_look_is_made_hands_nothing_over_and_the_next_run_
             assert_eq!(r.where_is("Report"), [made], "cut at {cut_at}");
         }
     }
+}
+
+/// #3392 review: a server that always breaks the connection when asked for a mailbox's newest
+/// messages: whose the mailbox is goes by its search alone, and the run goes on to the new mail.
+#[test]
+fn a_look_at_the_newest_messages_that_breaks_the_connection_keeps_no_new_mail_away() {
+    let mut world = world();
+    world.mailboxes[0].messages = vec![on_server(1, "Report")];
+    let mut r = Rig::with(world);
+    let made = r.made_at_top("Junk");
+    let report = r.s.mailbox.messages.values().find(|m| m.subject == "Report").map(|m| m.id).unwrap();
+    r.s.run("mail.move", &json!({"ids": [report], "folder": made})).unwrap();
+    r.lost_run();
+    {
+        let mut world = r.imap.world();
+        world.mailbox("Junk").flags = "\\HasNoChildren \\Junk".into();
+        world.search_blind_to = vec!["Message-ID".into()];
+        world.hang_up_on = Some("HEADER.FIELDS".into());
+        world.mailbox("INBOX").messages.push(on_server(9, "Fresh"));
+    }
+    let said = run_in_pieces(&mut r.s, r.account);
+    assert_eq!(r.where_is("Fresh").len(), 1, "{said:?}");
 }
 
 /// What the three other mailboxes are to the look, in

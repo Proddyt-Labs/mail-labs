@@ -24,7 +24,7 @@ pub const LABEL_H: f32 = 22.0;
 
 /// Shortcut text for a command (`⌘R` on macOS, `Ctrl+R` elsewhere): its first key.
 pub fn shortcut_text(app: &MailApp, id: &str) -> String {
-    let key = app.session.registry.get(id).and_then(|s| s.shortcut.split(" / ").next()).filter(|k| !k.is_empty());
+    let key = app.session.registry.get(id).and_then(|s| app.session.key_set().each(s).next());
     // The keys the body of a message being written has for its formatting.
     key.or_else(|| crate::compose::editor::key_of(id)).map(key_text).unwrap_or_default()
 }
@@ -234,6 +234,26 @@ pub fn mi(ui: &mut Ui, app: &mut MailApp, label: &str, id: &str, params: Value) 
     }
 }
 
+/// A menu's items, `add`, scrolled where they are taller than the window: a menu doesn't scroll by
+/// itself, and its last items would be off the screen. One the keyboard comes to is brought into
+/// sight.
+pub(crate) fn tall_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    // (The menu's own frame and a little of the window round it.)
+    let most = (ui.ctx().content_rect().height() - 24.0).max(64.0);
+    // The bar, where there is one, beside the shortcuts rather than over them.
+    let scroll = &mut ui.spacing_mut().scroll;
+    if scroll.floating {
+        scroll.floating_allocated_width = scroll.bar_width + scroll.bar_outer_margin;
+    }
+    egui::ScrollArea::vertical().max_height(most).min_scrolled_height(most).show(ui, |ui| {
+        add(ui);
+        let focused = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id));
+        if let Some(item) = focused.filter(|item| item.gained_focus() && item.layer_id == ui.layer_id()) {
+            ui.scroll_to_rect(item.rect, None);
+        }
+    });
+}
+
 /// A menu item with a check mark when `checked` (the current choice of several).
 pub fn mi_check(ui: &mut Ui, app: &mut MailApp, label: &str, checked: bool, id: &str, params: Value) {
     // An invisible mark keeps the unchecked labels aligned with the checked one.
@@ -340,6 +360,31 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     ui.painter().text(r.center(), Align2::CENTER_CENTER, label, crate::theme::medium(12.5), if enabled { t.on_accent } else { t.text_disabled });
     // (Named for screen readers, as a button.)
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    resp
+}
+
+/// A button of a question whose yes deletes for good: red, to stress that it can't be undone.
+/// As big as the ordinary button (`min_size`, as `egui::Button` takes it), named as one, and with a
+/// ring in the text's colour round it while it has the keyboard.
+pub fn danger_button(ui: &mut Ui, label: &str, min_size: egui::Vec2) -> Response {
+    let t = Tokens::get(ui.ctx());
+    let before = ui.visuals().widgets.clone();
+    {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = t.danger;
+        w.hovered.weak_bg_fill = t.danger_hover;
+        w.active.weak_bg_fill = t.danger_hover;
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            state.bg_fill = state.weak_bg_fill;
+            state.fg_stroke.color = t.on_danger;
+            state.bg_stroke = Stroke::NONE;
+        }
+    }
+    let resp = ui.add(egui::Button::new(label).min_size(min_size));
+    ui.visuals_mut().widgets = before;
+    if resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect.expand(1.0), 6.0, Stroke::new(2.0, t.text), egui::StrokeKind::Outside);
+    }
     resp
 }
 

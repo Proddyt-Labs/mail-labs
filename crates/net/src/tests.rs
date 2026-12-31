@@ -153,6 +153,8 @@ fn applied(before: &[FolderState], result: &SyncResult) -> Vec<FolderState> {
         if let Some(gaps) = &delta.uid_gaps {
             folder.uid_gaps.clone_from(gaps);
         }
+        // (For an hour, which no test here takes.)
+        folder.gmail_sorted = delta.gmail_sorted.unwrap_or(folder.gmail_sorted) && !anew;
         folder.known_uids.retain(|uid| !anew && !delta.removed.contains(uid));
         // (A message that came down to be matched with one already here has its UID now too.)
         folder.known_uids.extend(delta.new.iter().map(|m| m.uid));
@@ -760,19 +762,21 @@ fn a_server_that_takes_no_tokens_is_not_shown_one() {
     let imap = Fake::imap(ImapWorld { user: "ada@example.org".into(), ..imap_world() });
     let smtp = Fake::smtp(SmtpWorld { user: "ada@example.org".into(), ..smtp_world() });
     let error = test_account(&oauth_account(Some(&imap), None), TOKEN).unwrap_err();
-    assert_eq!(error, NetError::Proto(ProtoError::Auth("[CANNOT] no such way to sign in".into())));
+    // (The server's words come with how it said them, for the log, so the English is what is compared.)
+    assert!(matches!(&error, NetError::Proto(ProtoError::Auth(_))), "{error:?}");
+    assert_eq!(error.to_string(), "sign-in failed: [CANNOT] no such way to sign in");
     // Not even one that would take anything with the command.
     imap.world().sasl_ir = true;
     assert!(matches!(test_account(&oauth_account(Some(&imap), None), TOKEN), Err(NetError::Proto(ProtoError::Auth(_)))));
     assert_eq!(imap.world().log, ["A0001 AUTHENTICATE XOAUTH2", "A0001 AUTHENTICATE XOAUTH2"]);
 
     let error = send(&oauth_account(None, Some(&smtp)), TOKEN, &hello()).unwrap_err();
-    assert_eq!(error, NetError::Proto(ProtoError::Auth(mailcraft_i18n::said!("the server offers no way to sign in with an access token"))));
+    assert_eq!(error, NetError::Proto(ProtoError::Unsent(mailcraft_i18n::said!("the server offers no way to sign in with an access token"))));
     // Nor is the mail sent unsigned, or with the token as if it were a password.
     assert_eq!(smtp.world().log, ["EHLO [127.0.0.1]"]);
     // A server that asks for no sign-in at all is no place for an account that needs one.
     let open = Fake::smtp(SmtpWorld { auth: false, ..smtp_world() });
-    assert!(matches!(send(&oauth_account(None, Some(&open)), TOKEN, &hello()), Err(NetError::Proto(ProtoError::Auth(_)))));
+    assert!(matches!(send(&oauth_account(None, Some(&open)), TOKEN, &hello()), Err(NetError::Proto(ProtoError::Unsent(_)))));
     assert!(open.world().delivered.is_empty());
 }
 
@@ -2928,7 +2932,11 @@ fn a_run_that_is_called_off_stops_before_the_next_command_and_says_goodbye() {
     with_mail.outbox = vec![hello()];
     with_mail.ops = vec![flags("INBOX", 1, Some(true), None, None)];
     sync_as(&with_mail, batches_of(50), Host::default(), &cancel, &mut |piece| all.push(piece));
-    assert_eq!(all, [SyncResult { account: 7, email: "ada@example.org".into(), auth_refused: Some(false), stopped: true, ..Default::default() }]);
+    let server = with_mail.account.sign_in_server(false);
+    assert_eq!(
+        all,
+        [SyncResult { account: 7, email: "ada@example.org".into(), server, auth_refused: Some(false), stopped: true, ..Default::default() }]
+    );
     assert_eq!((imap.world().connections, smtp.world().connections), (2, 0));
 
     // Called off while mail goes out: the next message waits, and nothing else is begun. But a

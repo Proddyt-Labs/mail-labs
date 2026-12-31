@@ -10,8 +10,10 @@
 //!
 //! Only what a span says is written: its bold, italic, underline and strike-through, its colour,
 //! highlight, size and font, and its link when that is one a message may have (`http`, `https`,
-//! `mailto`, `tel`). What stands between two texts (line breaks, tabs) is written as the plain
-//! copy writes it. A picture that is shown, whole in the selection, goes as an `<img>` that carries
+//! `mailto`, `tel`) and the sender made it: one MailCraft made of an address in the text to read
+//! by ([`Span::found`]) is not carried into what the owner writes. What stands between two texts
+//! (line breaks, tabs) is written as the plain copy writes it.
+//! A picture that is shown, whole in the selection, goes as an `<img>` that carries
 //! its own bytes (`data:`, its own bytes checked to be a picture, at most [`MAX_HTML`] all told): a
 //! signature or a message it is pasted into keeps it (`edit.paste`, `cmd::pasted_pictures`). Nothing
 //! of a message is ever run or followed for it, and everything is escaped.
@@ -20,6 +22,7 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use mailcraft_html::Span;
+use mailcraft_model::rich::Raised;
 
 use mailcraft_model::pictures::picture_mime;
 
@@ -203,7 +206,7 @@ fn spans_html(out: &mut String, spans: &[Span], part: Range<usize>, space: &mut 
 /// One span's text as HTML. Whether it has a look.
 fn span_html(out: &mut String, span: &Span, text: &str, space: &mut bool) -> bool {
     let css = style(span);
-    let link = span.link.as_deref().filter(|url| safe_link(url));
+    let link = span.link.as_deref().filter(|url| !span.found && safe_link(url));
     if let Some(url) = link {
         out.push_str("<a href=\"");
         push_attr(out, url);
@@ -241,6 +244,11 @@ fn style(span: &Span) -> String {
     }
     if let Some(px) = span.size {
         let _ = write!(css, "font-size:{px}px;");
+    }
+    match Raised::of(span.rise) {
+        Some(Raised::Super) => css.push_str("vertical-align:super;"),
+        Some(Raised::Sub) => css.push_str("vertical-align:sub;"),
+        None => {}
     }
     if span.code {
         css.push_str("font-family:monospace;");

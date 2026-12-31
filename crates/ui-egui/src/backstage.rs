@@ -3,6 +3,7 @@
 //! Backstage (File): accounts and the mailbox, opening and exporting, options, About.
 
 use egui::{Rect, Sense, Stroke, Ui, pos2, vec2};
+use mailcraft_engine::date_format::{DATE_FORMAT_MAX, DateFormat, DateFormatError};
 use mailcraft_model::{AccountKind, Security};
 use mailcraft_time::Weekday;
 use serde_json::json;
@@ -18,6 +19,9 @@ pub const PAGES: &[(&str, &str, &str)] = &[
     ("signatures", "Signatures", "signature"),
     ("about", "About", "help"),
 ];
+
+/// The height of the Exit footer at the foot of the column.
+const EXIT_FOOT: f32 = 46.0;
 
 pub fn show(app: &mut MailApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
@@ -46,30 +50,87 @@ pub fn show(app: &mut MailApp, ui: &mut Ui) {
             let _ = app.run("ui.backstage", json!({"value": false}));
         }
         ui.add_space(10.0);
-        for (code, label, icon) in PAGES {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-            let active = app.ui.backstage_page == *code;
-            if active {
-                ui.painter().rect_filled(r.shrink2(vec2(8.0, 2.0)), 6.0, t.accent_soft);
-            } else if resp.hovered() {
-                ui.painter().rect_filled(r.shrink2(vec2(8.0, 2.0)), 6.0, t.hover);
+        // The pages stand above the Exit footer, 36 points a row; when the column is too short for
+        // them (the smallest window at a large interface size) the rows come closer, and below
+        // that the list scrolls, so the footer is never covered (#3375). Exit is added after them,
+        // so Tab reaches Back and the pages before it.
+        let foot = if cfg!(target_arch = "wasm32") { 0.0 } else { EXIT_FOOT + 2.0 };
+        let pages_h = (ui.available_height() - foot).max(0.0);
+        let n = PAGES.len() as f32;
+        let row_h = ((pages_h - 2.0 * (n - 1.0)) / n).clamp(26.0, 36.0);
+        egui::ScrollArea::vertical().max_height(pages_h).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            for (code, label, icon) in PAGES {
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                if resp.gained_focus() {
+                    resp.scroll_to_me(None);
+                }
+                // Where the item is, for the window's own clicking and the tests (#3375): only the
+                // part the scroll viewport shows, so a row scrolled out of sight is not recorded
+                // with a centre that lands on the Exit footer and quits the app when clicked by name.
+                let visible = r.intersect(ui.clip_rect());
+                if visible.is_positive() {
+                    app.hit.add_key(format!("backstagePage_{code}"), visible);
+                }
+                let active = app.ui.backstage_page == *code;
+                if active {
+                    ui.painter().rect_filled(r.shrink2(vec2(8.0, 2.0)), 6.0, t.accent_soft);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(r.shrink2(vec2(8.0, 2.0)), 6.0, t.hover);
+                }
+                let ink = if active { t.accent_soft_text } else { ink };
+                if active {
+                    let mark = if crate::rtl::is_rtl() { r.max.x - 11.0 } else { r.min.x + 8.0 };
+                    ui.painter().rect_filled(Rect::from_min_size(pos2(mark, r.center().y - 9.0), vec2(3.0, 18.0)), 1.5, t.backstage_mark);
+                }
+                icons::paint(ui.painter(), Rect::from_center_size(pos2(crate::rtl::x_at(r, 28.0), r.center().y), vec2(16.0, 16.0)), icon, ink, ink);
+                ui.painter().text(
+                    pos2(crate::rtl::x_at(r, 48.0), r.center().y),
+                    crate::rtl::anchor(),
+                    tl!(label),
+                    if active { semibold(13.0) } else { regular(13.0) },
+                    ink,
+                );
+                if resp.clicked() {
+                    let _ = app.run("ui.backstage", json!({"value": true, "page": code}));
+                }
             }
-            let ink = if active { t.accent_soft_text } else { ink };
-            if active {
-                let mark = if crate::rtl::is_rtl() { r.max.x - 11.0 } else { r.min.x + 8.0 };
-                ui.painter().rect_filled(Rect::from_min_size(pos2(mark, r.center().y - 9.0), vec2(3.0, 18.0)), 1.5, t.backstage_mark);
-            }
-            icons::paint(ui.painter(), Rect::from_center_size(pos2(crate::rtl::x_at(r, 28.0), r.center().y), vec2(16.0, 16.0)), icon, ink, ink);
-            ui.painter().text(
-                pos2(crate::rtl::x_at(r, 48.0), r.center().y),
-                crate::rtl::anchor(),
-                tl!(label),
-                if active { semibold(13.0) } else { regular(13.0) },
-                ink,
+        });
+        // Exit at the foot of the column, as Outlook's File has it (#3375): it quits MailCraft,
+        // where the close button hides it to the system tray when that is on, so leaving no longer
+        // means finding the tray icon. A browser page has no app to quit, so the browser build
+        // has no Exit item.
+        if !cfg!(target_arch = "wasm32") {
+            egui::Panel::bottom("backstage_exit").exact_size(EXIT_FOOT).resizable(false).show_separator_line(false).frame(egui::Frame::NONE).show(
+                ui,
+                |ui| {
+                    ui.add_space(8.0);
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r.shrink2(vec2(8.0, 2.0)), 5.0, ink.linear_multiply(0.14));
+                    }
+                    if resp.has_focus() {
+                        ui.painter().rect_stroke(r.shrink2(vec2(8.0, 2.0)), 5.0, Stroke::new(2.0, t.focus_ring), egui::StrokeKind::Inside);
+                    }
+                    icons::paint(
+                        ui.painter(),
+                        Rect::from_center_size(pos2(crate::rtl::x_at(r, 28.0), r.center().y), vec2(16.0, 16.0)),
+                        "exit",
+                        ink,
+                        ink,
+                    );
+                    ui.painter().text(pos2(crate::rtl::x_at(r, 48.0), r.center().y), crate::rtl::anchor(), tl!("Exit"), semibold(13.0), ink);
+                    // For tests and the window's own clicking: where the item stands (#3375).
+                    app.hit.add("backstageExit", 0, r);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Exit")));
+                    if resp.clicked() {
+                        // The app's own quit, as the tray icon's Quit and the control channel's
+                        // `app.quit` ask it: through the questions about what is being written,
+                        // and never a hide to the tray.
+                        app.quit_requested = true;
+                    }
+                },
             );
-            if resp.clicked() {
-                let _ = app.run("ui.backstage", json!({"value": true, "page": code}));
-            }
         }
     });
     egui::CentralPanel::default()
@@ -350,6 +411,32 @@ fn info(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
                 });
                 ui.add_space(4.0);
             }
+        }
+        // How much of its room on the server is left, where the server says it (#2089).
+        if let Some(quota) = a.quota.filter(|quota| quota.limit > 0) {
+            let size = |bytes| mailcraft_model::size_label_in(crate::i18n::current(), bytes);
+            let left = crate::i18n::fmt(
+                tl!("{free} free of {limit} on the server"),
+                &[("free", &size(quota.limit.saturating_sub(quota.used))), ("limit", &size(quota.limit))],
+            );
+            let share = (quota.used as f64 / quota.limit as f64).clamp(0.0, 1.0) as f32;
+            let full = quota.nearly_full();
+            let row = crate::rtl::line(ui, |ui| {
+                ui.add_space(36.0);
+                // (Drawn here: a `ProgressBar`'s empty part can't be told from the page.)
+                let (bar, _) = ui.allocate_exact_size(vec2(140.0, 6.0), Sense::hover());
+                let mut taken = bar;
+                if crate::rtl::is_rtl() {
+                    taken.min.x = bar.max.x - bar.width() * share;
+                } else {
+                    taken.max.x = bar.min.x + bar.width() * share;
+                }
+                ui.painter().rect_filled(bar, 3.0, t.border);
+                ui.painter().rect_filled(taken, 3.0, if full { t.orange } else { t.accent });
+                ui.label(egui::RichText::new(left).font(regular(11.5)).color(if full { t.orange } else { t.text_dim }));
+            });
+            app.hit.add("accountQuota", a.id, row.response.rect);
+            ui.add_space(4.0);
         }
         // Whether the owner's permission for a shared mailbox's calendars was given (#70); Ask
         // again is on the line of the account it is opened through.
@@ -810,6 +897,71 @@ fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// The field for the format of one's own dates in the message list (#2868), with how a sample
+/// message's date looks, what is wrong with a format that can't be used (the last one that can
+/// stays), and the letters.
+fn date_format_field(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
+    let stored = app.session.prefs.list_date_format.clone();
+    // What is typed and not yet taken; one typed over a format since changed from elsewhere
+    // shows anew.
+    let mut draft = app.date_format_draft.take().filter(|(_, over)| *over == stored).map_or_else(|| stored.clone(), |(draft, _)| draft);
+    row(ui, tl!("Date format"), |ui| {
+        let width = ui.available_width().clamp(120.0, 280.0);
+        let edit = ui.add(egui::TextEdit::singleline(&mut draft).desired_width(width).char_limit(200));
+        edit.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, true, tl!("Date format"));
+            info.current_text_value = Some(draft.clone());
+            info
+        });
+        // Escape in a field with something typed brings the kept format back, and File stays
+        // open; with nothing typed it closes File, as anywhere.
+        let typed = draft != stored;
+        ui.memory_mut(|m| {
+            let keys = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: typed };
+            m.set_focus_lock_filter(edit.id, keys);
+        });
+        if typed && edit.has_focus() && crate::keys::take_escape_in(ui.ctx(), ui.layer_id(), edit.id) {
+            draft.clone_from(&stored);
+        }
+        // Taken when the field is left (Enter leaves it too), so that a half-typed format is never
+        // the one kept. File going from under the field takes it too (`keep_date_format`).
+        if edit.lost_focus() && draft != stored && DateFormat::parse(&draft).is_ok() {
+            let _ = app.run("file.options", json!({"listDateFormat": draft}));
+        }
+    });
+    let now = app.session.prefs.list_date_format.clone();
+    app.date_format_draft = Some((draft.clone(), now));
+    match DateFormat::parse(&draft) {
+        Ok(format) => {
+            // A day and a month of one digit and an afternoon, so the letters differ.
+            if let Some(sample) = mailcraft_time::Date::new(2026, 9, 5).and_then(|day| mailcraft_time::DateTime::new(day, 15, 7, 0)) {
+                let said = format.write(&crate::i18n::dated(), sample);
+                ui.add(egui::Label::new(crate::i18n::fmt(tl!("Looks like: {example}"), &[("example", &said)])).wrap());
+            }
+        }
+        Err(e) => {
+            let said = match e {
+                DateFormatError::Empty => tl!("Type a format.").to_string(),
+                DateFormatError::TooLong => {
+                    crate::i18n::fmt(tl!("The format is longer than {n} characters."), &[("n", &DATE_FORMAT_MAX.to_string())])
+                }
+                DateFormatError::Character => tl!("The format can't have control or direction characters.").to_string(),
+                DateFormatError::Letters(run) => {
+                    crate::i18n::fmt(tl!("“{letters}” isn't one of the letters below. Put other text in quotes."), &[("letters", &run)])
+                }
+                DateFormatError::Quote => tl!("A quote is opened and not closed.").to_string(),
+                DateFormatError::NoDayMonth => tl!("The format needs the day (d) and the month (M).").to_string(),
+            };
+            let shown = ui.add(egui::Label::new(egui::RichText::new(said).color(t.red)).wrap());
+            ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+    }
+    let letters = tl!(
+        "d, dd: day · ddd, dddd: the day's name · M, MM: month · MMM, MMMM: the month's name · yy, yyyy: year · h, hh: hour (1–12) · H, HH: hour (0–23) · mm: minutes · tt: AM or PM"
+    );
+    ui.add(egui::Label::new(egui::RichText::new(letters).font(regular(11.5)).color(t.text_dim)).wrap());
+}
+
 /// The accent choices: five swatches — four named and one of the owner's own colour, which opens a
 /// picker under it — the one in use marked with a ring and a tick, each reachable and pressable
 /// from the keyboard.
@@ -1053,6 +1205,37 @@ fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
             }
         });
     });
+    row(ui, tl!("Dates in the message list"), |ui| {
+        use mailcraft_engine::ListDates;
+        let (cur, today) = (app.session.prefs.list_dates, app.session.local_now());
+        let example = |what: &str, shown: String| crate::i18n::fmt(what, &[("example", &shown)]);
+        let day = crate::dates::numeric(today.date);
+        let time = crate::dates::clock(today, app.session.prefs.twelve_hour);
+        let name = |d: ListDates| match d {
+            ListDates::Auto => tl!("Automatic (as short as possible)").to_string(),
+            ListDates::Date => example(tl!("Whole date ({example})"), day.clone()),
+            ListDates::DateTime => example(tl!("Whole date and time ({example})"), format!("{day} {time}")),
+            // (Its sample is under the field.)
+            ListDates::Custom => tl!("Custom").to_string(),
+        };
+        let combo = egui::ComboBox::from_id_salt("opt_list_dates").selected_text(name(cur)).show_ui(ui, |ui| {
+            for (d, code) in [(ListDates::Auto, "auto"), (ListDates::Date, "date"), (ListDates::DateTime, "dateTime"), (ListDates::Custom, "custom")]
+            {
+                if ui.selectable_label(d == cur, name(d)).clicked() {
+                    let _ = app.run("file.options", json!({"listDates": code}));
+                }
+            }
+        });
+        // (Its name for a screen reader, as in `choice_row`.)
+        combo.response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, true, tl!("Dates in the message list"));
+            info.current_text_value = Some(name(cur));
+            info
+        });
+    });
+    if app.session.prefs.list_dates == mailcraft_engine::ListDates::Custom {
+        date_format_field(app, ui, t);
+    }
     row(ui, tl!("Interface theme"), |ui| {
         let cur = app.ui.theme;
         egui::ComboBox::from_id_salt("opt_theme").selected_text(tl!(cur.label())).show_ui(ui, |ui| {
@@ -1238,6 +1421,14 @@ fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
     if switch.changed() {
         let _ = app.run("ui.repliesInWindow", json!({"value": in_window}));
     }
+    let mut tidy = app.ui.remove_tracking_codes;
+    let switch = ui.checkbox(&mut tidy, tl!("Remove tracking codes from links I open or copy")).on_hover_text(tl!(
+        "Takes the known codes, such as utm_source, fbclid and gclid, off a link. A tracking link that goes through the sender's own server, or a security service's, still tells them of your click."
+    ));
+    app.hit.add("optionRemoveTrackingCodes", 0, switch.rect);
+    if switch.changed() {
+        let _ = app.run("ui.removeTrackingCodes", json!({"value": tidy}));
+    }
     row(ui, tl!("Preview lines in the message list"), |ui| {
         egui::ComboBox::from_id_salt("opt_preview").selected_text(prefs.preview_lines.to_string()).show_ui(ui, |ui| {
             for n in 0u8..=3 {
@@ -1282,6 +1473,7 @@ fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
     });
     // (Whose Favorites the folder pane shows, for an account that signs in with Microsoft.)
     crate::favorites_sync::options(app, ui, t);
+    crate::organisation::options(app, ui, t);
     section(ui, tl!("Spelling"), t);
     spelling_options(app, ui, t);
     // Where the system can show them (not in the browser).

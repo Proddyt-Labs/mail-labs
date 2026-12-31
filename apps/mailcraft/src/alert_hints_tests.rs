@@ -22,7 +22,7 @@ fn a_reminder_asks_for_the_alarm_sound_and_nothing_names_a_file() {
     assert!(reminder.contains(&("desktop-entry", "io.github.billsecond.mailcraft")));
     assert!(reminder.contains(&("sound-name", "alarm-clock-elapsed")));
     assert!(!reminder.iter().any(|(name, _)| *name == "category"), "the specification has no category for a reminder");
-    for kind in [AlertKind::Mail, AlertKind::Reminder] {
+    for kind in [AlertKind::Mail, AlertKind::Reminder, AlertKind::Outbox] {
         assert!(!hints(kind).iter().any(|(name, _)| *name == "sound-file" || *name == "suppress-sound"), "{kind:?}");
     }
 }

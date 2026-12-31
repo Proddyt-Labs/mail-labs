@@ -6,7 +6,7 @@ use pgp::packet::{Subpacket, SubpacketData};
 use pgp::types::{KeyDetails, Password, Timestamp};
 
 use crate::public_lock::{Expected, PublicKind, VERSION, bound_bytes, inspect, open, seal};
-use crate::tests::{CREATED, key, rng};
+use crate::tests::{CREATED, key, rng, side_by_side};
 use crate::{Error, Fingerprint, Limits, MessageRefusal, Profile, PublicKey, SecretKey, check_public_key, check_secret_key};
 
 const MAILBOX: &str = "kit@example.org";
@@ -229,7 +229,11 @@ fn only_a_canonical_signature_opens() {
     // The control: the same signature, built here, opens.
     let good = signed(&t, head, message);
     open(&good, expected(&t, 3), &t.recipient, roster(&t.signer), r).unwrap();
-    for (hashed, unhashed) in [
+    // (Each signature is made on a thread of its own: they are most of this test.)
+    let refused = |lock: Vec<u8>, what: &str| {
+        assert_eq!(open(&lock, expected(&t, 3), &t.recipient, roster(&t.signer), &mut rng(338)).unwrap_err(), Error::LockSignature, "{what}");
+    };
+    let wrong = vec![
         (vec![created(), ours.clone()], vec![theirs.clone()]),
         (vec![created(), ours.clone()], vec![ours.clone()]),
         (vec![created(), ours.clone()], vec![created()]),
@@ -242,23 +246,22 @@ fn only_a_canonical_signature_opens() {
         (vec![ours.clone(), created()], vec![]),
         (vec![created(), ours.clone(), SubpacketData::SignatureExpirationTime(pgp::types::Duration::from_secs(1))], vec![]),
         (vec![created(), ours.clone(), SubpacketData::Experimental(100, vec![0].into())], vec![]),
-    ] {
-        let lock = signed_with(&t, head, message, hashed.clone(), unhashed.clone());
-        assert_eq!(open(&lock, expected(&t, 3), &t.recipient, roster(&t.signer), r).unwrap_err(), Error::LockSignature, "{hashed:?} {unhashed:?}");
-    }
+    ];
+    assert_eq!(wrong.len(), 12);
+    side_by_side(wrong, |(hashed, unhashed)| {
+        let what = format!("{hashed:?} {unhashed:?}");
+        refused(signed_with(&t, head, message, hashed, unhashed), &what);
+    });
     // The right two, but one marked critical, or with its length written in five octets.
-    for nth in [0, 1] {
-        for critical in [true, false] {
-            let mut hashed = [created(), ours.clone()].map(|d| Subpacket::regular(d).unwrap());
-            if critical {
-                hashed[nth].is_critical = true;
-            } else {
-                hashed[nth].len = pgp::packet::SubpacketLength::Five(hashed[nth].len.len() as u32);
-            }
-            let lock = signed_raw(&t, head, message, hashed.to_vec(), vec![]);
-            assert_eq!(open(&lock, expected(&t, 3), &t.recipient, roster(&t.signer), r).unwrap_err(), Error::LockSignature, "{nth} {critical}");
+    side_by_side(vec![(0, true), (0, false), (1, true), (1, false)], |(nth, critical): (usize, bool)| {
+        let mut hashed = [created(), ours.clone()].map(|d| Subpacket::regular(d).unwrap());
+        if critical {
+            hashed[nth].is_critical = true;
+        } else {
+            hashed[nth].len = pgp::packet::SubpacketLength::Five(hashed[nth].len.len() as u32);
         }
-    }
+        refused(signed_raw(&t, head, message, hashed.to_vec(), vec![]), &format!("{nth} {critical}"));
+    });
     // The stored lock's own signature with an octet more in its packet, which nobody signs.
     let at = head.len() + 4 + message_len;
     let (_, mut body, _) = crate::tests::split(&lock[at + 2..])[0].clone();

@@ -15,6 +15,25 @@ use serde_json::{Value, json};
 
 use crate::{MailApp, now_ms};
 
+/// Where the Send/Receive problems keep what a calendar and contacts server made of the changes of
+/// `account` ([`MailApp::say_dav`]): apart from the account's own lines, which its next mail run
+/// without trouble takes away. (No account has such an id.)
+fn said_of(account: Id) -> Id {
+    Id::MAX - account.min(SAID)
+}
+
+/// The highest id an account has.
+const SAID: Id = 1 << 53;
+
+fn is_said(account: Id) -> bool {
+    account >= Id::MAX - SAID
+}
+
+/// The lines for the owner in an answer of the engine's.
+pub(crate) fn messages(answer: &Value) -> Vec<String> {
+    answer.get("messages").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
 /// What the window remembers of the contacts' jobs; as the same names in
 /// [`crate::dav_job::DavSync`] for the calendars'.
 #[derive(Default)]
@@ -76,7 +95,7 @@ impl MailApp {
         for contacts in [first, !first] {
             let skip = if contacts { held.as_slice() } else { skip.as_slice() };
             let Ok(asked) = self.session.run("sync.davRequest", &json!({"skip": skip, "contacts": contacts})) else { continue };
-            self.say_dav_messages(&asked);
+            self.say_dav(asked.pointer("/ask/account").and_then(Value::as_u64).unwrap_or_default(), messages(&asked));
             if let Some(ask) = asked.get("ask").and_then(|ask| serde_json::from_value::<DavAsk>(ask.clone()).ok()) {
                 self.dav.contacts.last = contacts;
                 if !between {
@@ -94,12 +113,59 @@ impl MailApp {
         mailcraft_engine::cmd::dav_contacts_up::waiting(&self.session).any(|account| !held.contains(&account))
     }
 
-    /// Says what an answer of the engine's has for the owner, in one go: the status bar holds one.
-    pub(crate) fn say_dav_messages(&mut self, answer: &Value) {
-        let lines: Vec<&str> = answer.get("messages").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-        if !lines.is_empty() {
-            self.status(lines.join(" "));
+    /// Says what became of changes of the owner's that a server didn't take, in one go (the status bar
+    /// holds one line), and keeps it among the Send/Receive problems, where no later run takes it
+    /// away, nor a restart: they are saved with the mailbox, until the owner clears them (#209).
+    pub(crate) fn say_dav(&mut self, account: Id, lines: Vec<String>) {
+        if lines.is_empty() {
+            return;
         }
+        // (After what was said before this start, which "Clear" would take away unread.)
+        self.dav_said_tick();
+        self.show_dav_said(account, &lines);
+        mailcraft_engine::cmd::dav_account::keep_said(&mut self.session, account, &lines);
+        self.status(lines.join(" "));
+    }
+
+    fn show_dav_said(&mut self, account: Id, lines: &[String]) {
+        let name = self.session.mailbox.account(account).map(crate::nav::account_title).unwrap_or_default();
+        let key = said_of(account);
+        self.keep_sync_problems(key, lines);
+        if let Some((_, at, ..)) = self.sync_problems.iter_mut().find(|(a, ..)| *a == key) {
+            *at = crate::i18n::fmt(tl!("{account}: calendars and contacts"), &[("account", &name)]);
+        }
+    }
+
+    /// Once for each mailbox opened, what was kept with it before and not cleared is among the
+    /// problems again. (Not a file's from elsewhere before its owner confirmed it: its words aren't
+    /// MailCraft's.)
+    pub(crate) fn dav_said_tick(&mut self) {
+        let opening = self.session.openings();
+        if self.unconfirmed || self.dav.said_for == Some(opening) {
+            return;
+        }
+        self.dav.said_for = Some(opening);
+        // (All that is said is kept, what was said before this too.)
+        self.forget_dav_said();
+        for (account, lines) in mailcraft_engine::cmd::dav_account::said_before(&self.session) {
+            self.show_dav_said(account, &lines);
+        }
+    }
+
+    /// Another mailbox is here: what [`MailApp::say_dav`] kept of the last one is no longer shown.
+    pub(crate) fn forget_dav_said(&mut self) {
+        self.sync_problems.retain(|(a, ..)| !is_said(*a));
+    }
+
+    /// The owner has read what [`MailApp::say_dav`] kept: it is gone from the mailbox too.
+    pub(crate) fn clear_dav_said(&mut self) {
+        self.forget_dav_said();
+        mailcraft_engine::cmd::dav_account::forget_said(&mut self.session);
+    }
+
+    /// Whether [`MailApp::say_dav`] kept anything.
+    pub(crate) fn has_dav_said(&self) -> bool {
+        self.sync_problems.iter().any(|(a, ..)| is_said(*a))
     }
 
     /// Whether the account's contacts homes are all on servers its calendars aren't on.

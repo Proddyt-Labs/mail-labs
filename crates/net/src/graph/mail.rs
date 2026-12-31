@@ -103,6 +103,12 @@ pub fn sync_folders(token: &str, request: &GraphMailRequest) -> GraphMailResult 
     sync_folders_with(&graph_base(), token, request, Gate::for_mailbox(&request.email), Retry::STANDARD)
 }
 
+/// [`sync_folders`], with `smtp` for what a personal account sends over SMTP (#2856), as
+/// [`sync_mail_routed`] has it: without it, what such an account has to send waits.
+pub fn sync_folders_routed(token: &str, smtp: Option<&SmtpRoute>, request: &GraphMailRequest) -> GraphMailResult {
+    folders_with(&graph_base(), token, &Bearer::new(token, None), smtp, request, Gate::for_mailbox(&request.email), Retry::STANDARD)
+}
+
 /// A whole run for a Microsoft account (R3.1, R3.2): the folders as [`sync_folders`] has them,
 /// then every folder's mail ([`down`]). It comes in pieces through `emit`, each to be taken in as
 /// it comes (the folders first, then a page at a time); the last has [`GraphMailResult::partial`]
@@ -120,7 +126,7 @@ pub fn sync_mail_renewing(token: &str, renew: Renew<'_>, request: &GraphMailRequ
 
 /// [`sync_mail_renewing`], with `smtp` for what a personal account sends over SMTP (#2603,
 /// [`GraphMailRequest::send_by_smtp`]). Without it, what such an account has to send waits: it
-/// never goes through Graph.
+/// never goes through Graph. Answers whether Graph turned the renewed token down as well (#1556).
 pub fn sync_mail_routed(
     token: &str,
     renew: Renew<'_>,
@@ -128,9 +134,9 @@ pub fn sync_mail_routed(
     request: &GraphMailRequest,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(GraphMailResult),
-) {
+) -> bool {
     let gate = Gate::for_mailbox(&request.email);
-    sync_mail_renewing_with(&graph_base(), token, Some(renew), smtp, request, gate, Retry::STANDARD, cancel, emit);
+    sync_mail_renewing_with(&graph_base(), token, Some(renew), smtp, request, gate, Retry::STANDARD, cancel, emit)
 }
 
 /// [`sync_mail`] at `base`, through `gate`, asking again as `retry` says.
@@ -147,7 +153,7 @@ pub(crate) fn sync_mail_with(
 }
 
 /// [`sync_mail_with`], renewing the token once with `renew` when there is one, and sending over
-/// `smtp` what is to go that way.
+/// `smtp` what is to go that way. Answers as [`sync_mail_routed`] does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_mail_renewing_with(
     base: &str,
@@ -159,17 +165,21 @@ pub(crate) fn sync_mail_renewing_with(
     retry: Retry,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(GraphMailResult),
-) {
+) -> bool {
     let bearer = Bearer::new(token, renew);
     // The Inbox pass (#276): the Inbox's delta alone, before anything else of the run.
     if let Some(inbox) = &request.inbox_pass {
-        return inbox_pass(base, token, &bearer, request, inbox, gate, retry, cancel, emit);
+        inbox_pass(base, token, &bearer, request, inbox, gate, retry, cancel, emit);
+        return bearer.new_refused.get();
     }
     let mut folders = folders_with(base, token, &bearer, smtp, request, gate.clone(), retry);
     // No listing, or a server that wants to be left alone: that is the run.
     let (listed, complete) = match &folders.listing {
         Some(listing) if folders.busy_for.is_none() => (listing.folders.clone(), listing.complete),
-        _ => return emit(folders),
+        _ => {
+            emit(folders);
+            return bearer.new_refused.get();
+        }
     };
     folders.partial = true;
     emit(folders);
@@ -197,6 +207,7 @@ pub(crate) fn sync_mail_renewing_with(
     // one of them, so the run isn't whole and nothing is removed for being gone (#305).
     last.whole &= complete;
     emit(last);
+    bearer.new_refused.get()
 }
 
 /// The Inbox pass of a run (#276): the delta of `inbox` from its stored link, a page at a time

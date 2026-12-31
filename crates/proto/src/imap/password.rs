@@ -32,19 +32,19 @@ impl<S: Read + Write> Imap<S> {
     pub fn authenticate_password_with(&mut self, user: &str, password: &str, login_fallback: bool) -> Result<(), ProtoError> {
         (self.password_refused, self.password_sent) = (false, false);
         if password.is_empty() {
-            return Err(ProtoError::Auth(said!("enter a password to sign in")));
+            return Err(ProtoError::Unsent(said!("enter a password to sign in")));
         }
         if user.is_empty() {
-            return Err(ProtoError::Auth(said!("enter a user name to sign in")));
+            return Err(ProtoError::Unsent(said!("enter a user name to sign in")));
         }
         if !self.password_uses_plain()? {
             return self.login(user, password);
         }
         if user.contains('\0') || password.contains('\0') {
-            return Err(ProtoError::Auth(said!("PLAIN needs a user name and password without NUL characters")));
+            return Err(ProtoError::Unsent(said!("PLAIN needs a user name and password without NUL characters")));
         }
         if user.len().saturating_add(password.len()) > 32 * 1024 {
-            return Err(ProtoError::Auth(said!("the user name or password is too long")));
+            return Err(ProtoError::Unsent(said!("the user name or password is too long")));
         }
         // Empty authorization identity: the server derives it from the authentication identity.
         let response = mailcraft_charset::base64::STANDARD.encode(format!("\0{user}\0{password}").as_bytes());

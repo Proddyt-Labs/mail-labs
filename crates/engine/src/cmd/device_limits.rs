@@ -158,17 +158,18 @@ fn waiting_to_go(s: &Session) -> HashSet<Id> {
             }
         }
     }
-    let imap = s.mailbox.messages.values().filter(|m| m.synced.is_some_and(|base| super::account::flag_changes(m, base).is_some()));
+    let waits = |m: &Message, base| super::account::flag_changes(m, base).is_some() || super::account::keyword_changes(&s.mailbox, m).is_some();
+    let imap = s.mailbox.messages.values().filter(|m| m.synced.is_some_and(|base| waits(m, base)));
     ids.extend(imap.map(|m| m.id));
     ids.extend(s.mailbox.messages.values().filter(|m| m.gmail_move_waiting().is_some()).map(|m| m.id));
     // What the owner gave a message that no server is told of goes with it for good: a pin, a snooze
-    // and a reminder, and on an IMAP account categories and a due date too.
+    // and a reminder, and on an IMAP account a due date, and categories its server hasn't.
     // lean: such mail counts against the caps and never leaves; a rule that gives every message a
-    // category would fill them, which wants the categories kept apart from the mail.
+    // category its server doesn't keep would fill them, which wants the categories kept apart from the mail.
     let on_imap: HashSet<Id> = s.mailbox.accounts.iter().filter(|a| a.kind == AccountKind::Imap).map(|a| a.id).collect();
     let only_here = |m: &Message| {
         let kept = m.pinned || m.snooze.is_some() || m.follow_up.is_some();
-        kept || (on_imap.contains(&m.account) && (!m.categories.is_empty() || m.flag_due.is_some()))
+        kept || (on_imap.contains(&m.account) && (mailcraft_model::keywords::only_here(m, |_| true) || m.flag_due.is_some()))
     };
     ids.extend(s.mailbox.messages.values().filter(|m| only_here(m)).map(|m| m.id));
     for q in &s.mailbox.queued {

@@ -128,6 +128,8 @@ pub(crate) struct Info {
     reply: Option<Person>,
     conflicts: Vec<Slot>,
     adjacent: Vec<Slot>,
+    /// For a whole series: how many of its times in the next 12 months are taken.
+    series: Option<Series>,
     day: Vec<Slot>,
     /// Another time may be proposed with an answer: the organizer takes proposals, and the
     /// answer can be sent.
@@ -140,6 +142,15 @@ pub(crate) struct Info {
     event: Option<Id>,
     /// The owner organizes the meeting.
     mine: bool,
+}
+
+/// How often a series takes place in the next 12 months, and at how many of those times something
+/// else is on the owner's calendar (#2088).
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default)]
+struct Series {
+    times: usize,
+    taken: usize,
 }
 
 /// The time a message proposes, as the engine writes it.
@@ -453,6 +464,7 @@ pub(crate) fn question(app: &mut MailApp, id: &str, params: &Value) -> Option<Op
         cancel: None,
         tick: None,
         focus_action: false,
+        permanent: false,
         calendar: None,
         cut: None,
         listing: None,
@@ -1072,7 +1084,8 @@ fn details(app: &MailApp, ui: &mut Ui, t: &Tokens, info: &Info, when: Option<&Wh
     let taking: Vec<&Slot> = info.conflicts.iter().filter(|slot| slot.show_as != ShowAs::Free).collect();
     let beside: Vec<&Slot> = info.adjacent.iter().filter(|slot| slot.show_as != ShowAs::Free).collect();
     ui.add_space(2.0);
-    if taking.is_empty() && beside.is_empty() {
+    let series = info.series.filter(|series| series.taken > 0);
+    if taking.is_empty() && beside.is_empty() && series.is_none() {
         row(ui, t, tl!("Calendar"), tl!("Nothing else is on your calendar at that time."), 1, width);
     }
     if !taking.is_empty() {
@@ -1083,6 +1096,15 @@ fn details(app: &MailApp, ui: &mut Ui, t: &Tokens, info: &Info, when: Option<&Wh
         let name = if taking.is_empty() { tl!("Calendar") } else { "" };
         let said = crate::i18n::fmt(tl!("Right before or after: {items}"), &[("items", &listed(&beside, twelve_hour))]);
         row(ui, t, name, &said, 2, width);
+    }
+    if let Some(series) = series {
+        let name = if taking.is_empty() && beside.is_empty() { tl!("Calendar") } else { "" };
+        let said = tln!(
+            series.taken,
+            "{n} of its {times} times in the next 12 months conflicts with something on your calendar",
+            "{n} of its {times} times in the next 12 months conflict with something on your calendar"
+        );
+        row(ui, t, name, &crate::i18n::fmt(&said, &[("times", &series.times.to_string())]), 2, width);
     }
 }
 

@@ -17,7 +17,7 @@ use crate::zones::{FileZones, MAX_NOTES, Source};
 /// Most events and to-dos read from one text.
 const MAX_COMPONENTS: usize = 20_000;
 const MAX_ATTENDEES: usize = 500;
-const MAX_EXDATES: usize = 5_000;
+pub(crate) const MAX_EXDATES: usize = 5_000;
 const MAX_CATEGORIES: usize = 500;
 /// Most alarms looked at per event or to-do.
 const MAX_ALARMS: usize = 16;

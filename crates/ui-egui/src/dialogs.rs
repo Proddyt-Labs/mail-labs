@@ -30,6 +30,16 @@ pub enum FolderMode {
     },
 }
 
+/// A dialog that waits for the owner's answer about the form it is to take the place of
+/// ([`MailApp::set_dialog`]).
+pub(crate) struct Next {
+    pub(crate) dialog: Dialog,
+    /// The window that opened it.
+    pub(crate) owner: Option<crate::windows::DialogOwner>,
+    /// The form's window has come forward with the question.
+    pub(crate) asked: bool,
+}
+
 pub enum Dialog {
     /// File › Print (#32): the printer and how to print, then the messages go to it.
     Print(Box<crate::printing::PrintDialog>),
@@ -63,6 +73,8 @@ pub enum Dialog {
     /// Delay Delivery, Send Later and Change Send Time (#950): a date and a time; runs
     /// `compose.delay`, `compose.sendLater` or `mail.setSendTime`.
     SendLater(crate::send_later::Ask),
+    /// Snooze › Choose a date and time… (#949); runs `mail.snooze`.
+    Snooze(crate::snooze::Ask),
     /// The password of an account's calendar servers (#209).
     DavPassword(Box<crate::dav_password_ask::DavPasswordAsk>),
     /// Where an account's calendars and contacts are kept (#209).
@@ -182,6 +194,9 @@ pub enum Dialog {
     AutomaticReplies(Box<crate::auto_replies::Draft>),
     /// What is in a folder of mbox files, before it is imported ([`crate::import_tree`]).
     ImportTree(Box<crate::import_tree::ImportTree>),
+    /// A large mbox file while it is read ([`crate::import_mbox`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    ImportMbox(Box<crate::import_mbox::ImportMbox>),
     /// A .pst file, before and while its mail is imported ([`crate::import_pst`]).
     ImportPst(Box<crate::import_pst::ImportPst>),
     /// People › Merge Duplicates (#506, [`crate::merge_contacts`]): it only collects what to
@@ -268,12 +283,16 @@ pub struct Question {
     /// Whether the action gets the keyboard when it is first drawn. Kept with the question, so
     /// later frames don't take the keyboard back after the owner moves on.
     pub(crate) focus_action: bool,
+    /// Going ahead deletes for good: the button that does is red (#3342). Set where the question
+    /// is made, never read from its text.
+    pub(crate) permanent: bool,
     /// A batch of calendar items, or the one event a legacy Move, Edit or Delete names: what the
     /// question showed, kept with the question itself and never in its parameters, so that the
     /// owner's yes reaches exactly that set or event ([`crate::dialogs::bind_calendar`], U-2). A
     /// member that went or changed meanwhile, or another mailbox in view, refuses the whole batch
     /// rather than acting on a smaller or another one; a replaced event refuses the yes rather than
-    /// reaching the one that took its id. `None` for every other question.
+    /// reaching the one that took its id. Emptying or deleting a folder is held to what was counted
+    /// the same way (#3342). `None` for every other question.
     pub(crate) calendar: Option<mailcraft_engine::agent::bind::Shown>,
     /// A cut whose paste asked this question: the calendar's clipboard as it was then, kept with
     /// the question so that the yes which moves the items is the one that takes it off, and a
@@ -306,6 +325,7 @@ impl Question {
             cancel: None,
             tick: None,
             focus_action: false,
+            permanent: false,
             calendar: None,
             cut: None,
             listing: None,
@@ -315,6 +335,12 @@ impl Question {
     /// The action gets the keyboard when it is first drawn.
     fn focus_action(mut self) -> Question {
         self.focus_action = true;
+        self
+    }
+
+    /// Going ahead deletes for good: its button is red.
+    pub(crate) fn permanent(mut self) -> Question {
+        self.permanent = true;
         self
     }
 
@@ -359,6 +385,7 @@ impl Dialog {
             Dialog::AddReminder(d) => d.name(),
             Dialog::ReplyTo { .. } => "replyTo",
             Dialog::SendLater(d) => d.name(),
+            Dialog::Snooze(d) => d.name(),
             Dialog::DavPassword(d) => d.name(),
             Dialog::DavSettings(d) => d.name(),
             Dialog::SharedMailbox { .. } => "sharedMailbox",
@@ -382,6 +409,8 @@ impl Dialog {
             Dialog::FolderProperties(_) => "folderProperties",
             Dialog::AutomaticReplies(_) => "automaticReplies",
             Dialog::ImportTree(_) => "importTree",
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::ImportMbox(_) => "importMbox",
             Dialog::ImportPst(_) => "importPst",
             Dialog::MergeContacts(_) => "mergeContacts",
             Dialog::Senders(_) => "senders",
@@ -409,8 +438,19 @@ impl Dialog {
         }
     }
 
+    /// The layer of the window it is shown in: where its Escape and Enter are asked for, and the
+    /// modal layer while it is open. Rules is a window the owner moves and sizes, of its own
+    /// ([`sized_window`]); the rest share one.
+    pub(crate) fn layer(&self) -> egui::LayerId {
+        match self {
+            Dialog::Form(Form::Rules(_)) => sized_layer("rules"),
+            _ => crate::keys::dialog_layer(),
+        }
+    }
+
     /// Whether it has something of its own open over it, which gets Escape and Enter before it
-    /// does ([`crate::keys`]): the recurrence editor of an appointment, Folder Size.
+    /// does ([`crate::keys`]): the recurrence editor of an appointment, Folder Size, Delete Rule's
+    /// question.
     pub(crate) fn inner_open(&self) -> bool {
         match self {
             Dialog::Form(form) => form.modal(),
@@ -544,6 +584,10 @@ impl Dialog {
 /// a meeting (`proposeTime`, `forwardMeeting`, `proposals`) and Folder Properties
 /// (`folderProperties`).
 pub(crate) fn open_dialog(app: &mut MailApp, name: &str, params: &Value) -> Option<Dialog> {
+    // (Its own way in: what Snooze acts on is worked out from the list.)
+    if name == "snooze" {
+        return crate::snooze::Ask::open(app).map(Dialog::Snooze);
+    }
     if name == "folderProperties" {
         return crate::folder_properties::FolderProperties::open(app, params).map(|d| Dialog::FolderProperties(Box::new(d)));
     }
@@ -675,10 +719,19 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
         // (Several messages' question asks the engine what goes: `MailApp::run` asks it.)
         // An Office file with macros, or a web page, from a message (#126).
         // The yes is bound to the file asked about: one removed before it meanwhile opens nothing.
-        "mail.openAttachment" | "mail.openAttachmentWith" => crate::attachment_open::question(app, params),
+        "mail.openAttachment" | "mail.openAttachmentWith" => crate::attachment_open::question(app, id, params),
         crate::attachment_open::OPEN_DRAFT => crate::attachment_open::draft_question(app, params),
         // A picture of an Encrypted message: opening it leaves a decrypted copy on disk (#288).
         crate::attachment_open::OPEN_PICTURE => crate::attachment_open::picture_question(app, params),
+        // A file of a message-file window's message (#3112): asked about as the mailbox's are. An
+        // attached message opens in MailCraft's own window and asks nothing.
+        "ui.openWindowAttachment" => {
+            let (window, message, index) = crate::windows::file_attachment(app, params).ok()?;
+            let a = message.attachments.get(index).filter(|a| !mailcraft_engine::cmd::mail::attached::is_attached_message(a))?;
+            let (title, text, action) = crate::attachment_open::warning(&a.name)?;
+            // (The yes is for that window's file, whichever is in front when it is given.)
+            Some(Question::new(&title, text, &action, json!({"confirmed": true, "window": window})))
+        }
         "mail.delete" | "mail.deletePermanently" => {
             // What the selection stands for: a conversation's row, every message of it the list
             // shows (#503); a collapsed group's row, nothing (#929). As the command takes it.
@@ -725,7 +778,7 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
             };
             // It goes ahead with what it counted, not with what the selection stands for when the
             // owner says yes: a message that came into the conversation meanwhile wasn't counted (#503).
-            Some(Question::new(tl!("Delete Permanently"), text, tl!("Delete"), pinned(mb, &ids, "confirmed")).focus_action())
+            Some(Question::new(tl!("Delete Permanently"), text, tl!("Delete"), pinned(mb, &ids, "confirmed")).permanent().focus_action())
         }
         // A contact has no Deleted Items to go to: deleting one is for good (#186). One the
         // account may only read can't be deleted here, and the command says so without asking.
@@ -741,22 +794,41 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
             } else {
                 crate::i18n::fmt(tl!("\"{name}\" will be permanently deleted."), &[("name", &name)])
             };
-            question(tl!("Delete Contact"), format!("{what} {}", tl!("Contacts don't go to Deleted Items.")), tl!("Delete"))
+            question(tl!("Delete Contact"), format!("{what} {}", tl!("Contacts don't go to Deleted Items.")), tl!("Delete")).map(Question::permanent)
         }
         "folder.empty" => {
             let f = folder("id")?;
-            if mb.count(f.id) == 0 {
+            // Whatever goes is asked about, folders alone too (#3342), and said as it goes (#3363).
+            let going = mailcraft_engine::cmd::folder::emptied(&app.session, f.id);
+            let messages = going.len();
+            let folders = mailcraft_engine::cmd::folder::emptied_with(&app.session, f.id).len();
+            if messages == 0 && folders == 0 {
                 return None;
             }
-            let everything =
-                crate::i18n::fmt(tl!("Everything in \"{folder}\" will be permanently deleted."), &[("folder", crate::nav::folder_name(f))]);
+            let name = crate::nav::folder_name(f);
+            if !mailcraft_engine::cmd::folder::empties_for_good(&app.session, f.id) {
+                let text = tln!(messages, "The {n} message in \"{folder}\" goes to Deleted Items.", "The {n} messages in \"{folder}\" go to Deleted Items.");
+                let text = crate::i18n::fmt(&text, &[("folder", name)]);
+                return question(tl!("Empty Folder"), text, tl!("Empty")).map(|ask| held_to_shown(app, id, f.id, ask));
+            }
+            let everything = crate::i18n::fmt(
+                tl!("Everything in \"{folder}\" will be permanently deleted: {what}."),
+                &[("folder", name), ("what", &messages_and_folders(messages, folders))],
+            );
             // (Of a JMAP account, only when its server has some of it: what is this computer's
             // alone, a draft or mail brought in from a file, is removed nowhere else.)
             let jmap = mb.account(f.account).is_some_and(|a| a.kind == mailcraft_model::AccountKind::Jmap);
-            let going = mb.subtree(f.id);
-            let theirs = || mb.messages.values().any(|m| m.server.is_some() && going.contains(&m.folder));
-            let text = format!("{everything}{}", server_too(on_server(f.account) && (!jmap || theirs())));
-            question(tl!("Empty Folder"), text, tl!("Empty"))
+            let theirs = || going.iter().any(|m| mb.message(*m).is_some_and(|m| m.server.is_some()));
+            // (An IMAP server isn't told of a folder that goes, nor of the mail in it: #2664. Of a
+            // JMAP account only folders its server doesn't have can go, and its mail goes there.)
+            let told = folders == 0 || mb.queues_deletions(f.account);
+            let mut text = format!("{everything}{}", server_too(on_server(f.account) && told && (!jmap || theirs())));
+            // What stays: a standard folder its server keeps in Deleted Items, or any in Junk E-mail.
+            for kept in mailcraft_engine::cmd::folder::kept_with_mail(&app.session, f.id).into_iter().filter_map(|k| mb.folder(k)) {
+                text.push(' ');
+                text.push_str(&crate::i18n::fmt(tl!("\"{folder}\" and the mail in it stay."), &[("folder", crate::nav::folder_name(kept))]));
+            }
+            question(tl!("Empty Folder"), text, tl!("Empty")).map(|ask| held_to_shown(app, id, f.id, ask.permanent()))
         }
         // Copies only this computer has of mail its server has (#1401): what goes is counted first.
         // None found: the command runs and says so.
@@ -789,10 +861,26 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
         }
         "folder.delete" => {
             let f = folder("id")?;
-            let text =
-                crate::i18n::fmt(tl!("The folder \"{folder}\" and everything in it will be deleted."), &[("folder", crate::nav::folder_name(f))]);
-            question(tl!("Delete Folder"), text, tl!("Delete"))
+            let name = crate::nav::folder_name(f);
+            let messages = mailcraft_engine::cmd::folder::deleted_with(&app.session, f.id).len();
+            let folders = mb.subtree(f.id).len().saturating_sub(1);
+            let text = if mb.folder_delete_destination(f.id).is_some() {
+                crate::i18n::fmt(tl!("The folder \"{folder}\" and everything in it will be deleted."), &[("folder", name)])
+            } else if messages == 0 && folders == 0 {
+                crate::i18n::fmt(tl!("\"{name}\" will be permanently deleted."), &[("name", name)])
+            } else {
+                crate::i18n::fmt(
+                    tl!("The folder \"{folder}\" and everything in it will be permanently deleted: {what}."),
+                    &[("folder", name), ("what", &messages_and_folders(messages, folders))],
+                )
+            };
+            let ask = question(tl!("Delete Folder"), text, tl!("Delete"))?;
+            // (Red only when it goes for good: not to Deleted Items.)
+            let ask = if mb.folder_delete_destination(f.id).is_none() { ask.permanent() } else { ask };
+            Some(held_to_shown(app, id, f.id, ask))
         }
+        // Changes that still wait for the servers the owner stops using.
+        "account.davOff" => crate::dav_settings::stop_question(app, mb.account(params.get("id").and_then(Value::as_u64)?)?),
         // (The placeholder of an empty mailbox isn't removed, and the command says so.)
         "account.remove" => {
             let a = mb.account(params.get("id").and_then(Value::as_u64)?).filter(|a| mb.placeholder() != Some(a.id))?;
@@ -839,6 +927,19 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
                 format!("{text} {}", tl!("MailCraft will have no account afterwards: File › Add Account sets one up again."))
             } else {
                 text
+            };
+            // (Changes its calendar and contacts servers still wait for, #209.)
+            let (events, contacts) = mailcraft_engine::cmd::dav_sync::waiting(&app.session, a.id, None);
+            let text = match events.saturating_add(contacts) {
+                0 => text,
+                n => format!(
+                    "{text} {}",
+                    tln!(
+                        n,
+                        "{n} change made here hasn't reached the server and will be lost.",
+                        "{n} changes made here haven't reached the server and will be lost."
+                    )
+                ),
             };
             question(tl!("Remove Account"), text, tl!("Remove"))
         }
@@ -1083,6 +1184,19 @@ fn conversation_question(app: &MailApp, ids: &[u64]) -> Option<Question> {
     // It goes ahead with what it counted, asked again only if one of them would now go for good.
     let ask = Question::new(tl!("Delete Conversation"), text, tl!("Delete"), pinned(mb, ids, "conversation"));
     Some(if settable { ask.ticked(tick, then) } else { ask })
+}
+
+/// How much goes with a folder: `2 messages, 1 folder`.
+fn messages_and_folders(messages: usize, folders: usize) -> String {
+    let messages = tln!(messages, "{n} message", "{n} messages");
+    if folders == 0 { messages } else { format!("{messages}, {}", tln!(folders, "{n} folder", "{n} folders")) }
+}
+
+/// `ask`, about running `id` on `folder`, held to what is in the folder now: the yes takes nothing
+/// that wasn't counted, and nothing for good that was to go to Deleted Items (#3342).
+fn held_to_shown(app: &MailApp, id: &str, folder: Id, mut ask: Question) -> Question {
+    ask.calendar = mailcraft_engine::agent::bind::Shown::new(&app.session, id, &json!({"id": folder}), "");
+    ask
 }
 
 /// What a Delete goes ahead with on the owner's yes, noted as `said`: the messages its question
@@ -2289,6 +2403,7 @@ pub fn input_dialog(id: &str, params: &Value) -> Option<&'static str> {
         "people.moveToFolder" if !has("folder") => Some("moveContacts"),
         "tasks.new" if !has("title") => Some("task"),
         "tasks.edit" if empty => Some("editTask"),
+        "tasks.recurrence" if !params.as_object().is_some_and(|m| m.contains_key("recurrence")) => Some("taskRecurrence"),
         "view.goToDate" if !has("date") => Some("goToDate"),
         // The printer and how to print are asked first; with a path it writes the PDF.
         "file.print" if !has("path") => Some("print"),
@@ -2296,6 +2411,7 @@ pub fn input_dialog(id: &str, params: &Value) -> Option<&'static str> {
         // (#1176).
         // The dialog moves the selection, so a call that names messages (`id`, `ids`, even as
         // null) isn't sent there: it runs, and is refused for want of a folder.
+        "mail.snooze" if !has("until") && !names_messages => Some("snooze"),
         "mail.move" if !has("folder") && !names_messages => Some("moveItems"),
         "mail.copy" if !has("folder") && !names_messages => Some("copyItems"),
         "compose.attachItem" if !has("id") => Some("attachItem"),
@@ -2528,6 +2644,101 @@ fn window_put(
     open
 }
 
+/// The smallest a dialog the owner sizes ([`sized_window`]) is made, and the largest kept.
+pub(crate) const SIZED_MIN: [f32; 2] = [560.0, 360.0];
+const SIZED_MAX: [f32; 2] = [2400.0, 1600.0];
+
+/// A size kept for a dialog the owner sizes: within bounds, or 0 (its own) for one that isn't a
+/// size.
+pub(crate) fn sane_size(width: f32, height: f32) -> (f32, f32) {
+    let one = |v: f32, min: f32, max: f32| if v.is_finite() && v > 0.0 { v.clamp(min, max) } else { 0.0 };
+    (one(width, SIZED_MIN[0], SIZED_MAX[0]), one(height, SIZED_MIN[1], SIZED_MAX[1]))
+}
+
+/// The layer of a dialog the owner sizes ([`sized_window`]), where its keys are asked for: it is
+/// a window of its own, not [`crate::keys::dialog_layer`].
+pub(crate) fn sized_layer(name: &str) -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("sized_dialog", name)))
+}
+
+/// A dialog the owner moves by its title and makes larger or smaller by its edges and corners
+/// (Rules, as Outlook's Rules and Alerts is): it opens in the middle at `size` (0 for `own`, and
+/// never larger than the window), and what it holds fills it ([`crate::forms::kit::Host`]).
+/// Returns whether it is still open, and the size to keep when the owner has just made it
+/// another by an edge or a corner: what is shown on a side they dragged, and `size` on a side they
+/// didn't, or dragged back to where it was (which the window may have made smaller to fit).
+pub(crate) fn sized_window(
+    ctx: &egui::Context,
+    title: &str,
+    name: &str,
+    (size, own): (egui::Vec2, egui::Vec2),
+    add: impl FnOnce(&mut Ui),
+) -> (bool, Option<egui::Vec2>) {
+    let mut open = true;
+    let layer = sized_layer(name);
+    let id = layer.id;
+    let kept = size;
+    ctx.move_to_top(layer);
+    let screen = ctx.content_rect();
+    let min = vec2(SIZED_MIN[0], SIZED_MIN[1]).min(screen.size() - vec2(24.0, 24.0)).max(vec2(240.0, 160.0));
+    let wanted = vec2(if size.x > 0.0 { size.x } else { own.x }, if size.y > 0.0 { size.y } else { own.y });
+    let size = wanted.min(screen.size() - vec2(24.0, 48.0)).max(min);
+    let shown = egui::Window::new(egui::RichText::new(title).font(semibold(14.0)))
+        .id(id)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .constrain(true)
+        .pivot(Align2::CENTER_CENTER)
+        .default_pos(screen.center() - vec2(0.0, 20.0))
+        .default_size(size)
+        .min_size(min)
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            crate::forms::kit::hosted(crate::forms::kit::Host { id: 0, fill: true }, || add(ui));
+        });
+    let outer = shown.map(|r| r.response.rect.size());
+    // The owner's size is one they made by dragging one of egui's handles on the dialog's edges and
+    // corners: while one is dragged, or in the frame it is let go (egui shows a drag's last step a
+    // frame late), and as long as MailCraft's window keeps its size. It is measured from where the
+    // drag started, so a slow drag adds up, and on each side apart: a width or a height that ends
+    // more than half a point from where it started is theirs, and one that doesn't (the side not
+    // dragged, or dragged back) keeps the size kept for it before the drag. One the window forced
+    // on it (made smaller to fit, or left so when the window grew), or one a page opened by a click
+    // grew it to, is not theirs, and isn't kept. (The handles' names are egui's,
+    // `do_resize_interaction`: the tests that drag a corner pin the bottom right one's.) egui runs
+    // some frames twice and gives the events, and so the handle let go, to the first pass only:
+    // what the frame's first call decides holds for the rest of it.
+    let handles = egui::Id::unique(layer).with("edge_drag");
+    let on_edge = |dragged: Option<egui::Id>| {
+        dragged.is_some_and(|d| {
+            ["right", "left", "bottom", "top", "right_bottom", "right_top", "left_bottom", "left_top"].iter().any(|side| handles.with(side) == d)
+        })
+    };
+    // Where a drag starts: the size shown, the size kept, and the window's size. Taken afresh on
+    // every pass where no handle sizes the dialog.
+    let start_id = id.with("drag_start");
+    let start: Option<(egui::Vec2, egui::Vec2, egui::Vec2)> = ctx.data(|d| d.get_temp(start_id));
+    let steady = start.is_some_and(|(_, _, on)| on == screen.size());
+    let frame = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let frame_id = id.with("sizing_frame");
+    let sizing = match ctx.data(|d| d.get_temp::<((egui::ViewportId, u64), bool)>(frame_id)) {
+        Some((decided, sizing)) if decided == frame => sizing && steady,
+        _ => steady && (on_edge(ctx.dragged_id()) || on_edge(ctx.drag_stopped_id())),
+    };
+    ctx.data_mut(|d| d.insert_temp(frame_id, (frame, sizing)));
+    let side = |now: f32, from: f32, before: f32| if (now - from).abs() > 0.5 { now } else { before };
+    let resized = outer
+        .zip(start)
+        .filter(|_| sizing)
+        .map(|(now, (from, before, _))| vec2(side(now.x, from.x, before.x), side(now.y, from.y, before.y)))
+        .filter(|size| *size != kept);
+    if let Some(now) = outer.filter(|_| !sizing) {
+        ctx.data_mut(|d| d.insert_temp(start_id, (now, kept, screen.size())));
+    }
+    (open, resized)
+}
+
 /// A row of buttons along the right edge, one button high and no more. (A right-to-left layout
 /// that centres its buttons otherwise takes all the height that is left, which leaves a gap
 /// above and below them in a dialog that has room to spare.)
@@ -2593,13 +2804,20 @@ fn answers_one_under_the_other(ui: &Ui, action: &str, more: &[(String, Value)], 
 
 pub fn show(app: &mut MailApp, ctx: &egui::Context) {
     let Some(mut dialog) = app.dialog.take() else { return };
+    if std::mem::take(&mut app.windows.dialog_front) {
+        // (A request for the focus alone doesn't bring back a minimized window.)
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
     // Escape and Enter are the dialog's when it is on top: not while a list in it is open, or
     // something of its own over it, which get them first (#406). A held key is one press (#393):
     // its repeats don't close the dialog or press OK. (Enter's repeats are still in the input for
     // the boxes of several lines that type them.)
-    let layer = crate::keys::dialog_layer();
-    let escape = crate::keys::escape(ctx, layer);
-    let enter = crate::keys::enter(ctx, layer);
+    let layer = dialog.layer();
+    // (While another dialog waits to take its place, they are the question's about that.)
+    let asking = app.dialog_next.is_some();
+    let escape = !asking && crate::keys::escape(ctx, layer);
+    let enter = !asking && crate::keys::enter(ctx, layer);
     let t = Tokens::get(ctx);
     // A scrim: what is behind the dialog is out of reach until it is answered.
     scrim(ctx, &t, scrim_layer());
@@ -2774,6 +2992,11 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
         }
         Dialog::SendLater(d) => {
             if matches!(crate::send_later::show(ctx, d, app, &t, enter), crate::send_later::Outcome::Close) {
+                close = true;
+            }
+        }
+        Dialog::Snooze(d) => {
+            if matches!(crate::snooze::show(ctx, d, app, &t, enter), crate::snooze::Outcome::Close) {
                 close = true;
             }
         }
@@ -3207,7 +3430,7 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
                     // scrolls, so that the owner's buttons stay in reach (U-2).
                     ui.label(listing.summary.as_str());
                     listing_ui(ui, &t, listing);
-                } else if ask.calendar.is_some() {
+                } else if ask.calendar.is_some() && !command.starts_with("folder.") {
                     // The one event a legacy question names, whose text can still be long: it
                     // scrolls in a box of its own, so that the owner's buttons stay in reach.
                     egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -3240,7 +3463,12 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
                     // behind — the smallest window's mixed Delete did.)
                     let answers = std::iter::once((&ask.action, &ask.with)).chain(ask.more.iter().map(|(label, with)| (label, with)));
                     for (i, (label, with)) in answers.enumerate() {
-                        let answer = ui.add(egui::Button::new(label.as_str()).min_size(vec2(ui.available_width(), 28.0)));
+                        let size = vec2(ui.available_width(), 28.0);
+                        let answer = if i == 0 && ask.permanent {
+                            crate::widgets::danger_button(ui, label.as_str(), size)
+                        } else {
+                            ui.add(egui::Button::new(label.as_str()).min_size(size))
+                        };
                         if i == 0 {
                             app.hit.add("questionAction", 0, answer.rect);
                             if std::mem::take(&mut ask.focus_action) {
@@ -3274,7 +3502,11 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
                                 picked = Some(with.clone());
                             }
                         }
-                        let action = ui.add(egui::Button::new(ask.action.as_str()).min_size(vec2(72.0, 26.0)));
+                        let action = if ask.permanent {
+                            crate::widgets::danger_button(ui, ask.action.as_str(), vec2(72.0, 26.0))
+                        } else {
+                            ui.add(egui::Button::new(ask.action.as_str()).min_size(vec2(72.0, 26.0)))
+                        };
                         app.hit.add("questionAction", 0, action.rect);
                         if std::mem::take(&mut ask.focus_action) {
                             action.request_focus();
@@ -3325,7 +3557,12 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
                         Some(receipt) => receipt.instead(command, params),
                         None => (command, params),
                     };
+                    // Of a folder, only what was counted: what came in meanwhile stays.
+                    if let Some(Ok(mailcraft_engine::agent::bind::Reach::Only(only))) = reach {
+                        app.session.only_shown = Some(only);
+                    }
                     let ran = go_ahead(app, &command, params);
+                    app.session.only_shown = None;
                     // A cut is used up by the paste that went through — and by nothing else: a
                     // refusal, a cancelled question or a paste that asks something more leaves it.
                     if let Some(receipt) = cut {
@@ -3436,6 +3673,28 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
             // (Escape doesn't answer it: closed with its close button, it is asked again next time.)
             close = crate::graph_switch::show(app, ctx, account);
         }
+        // Rules: moved and sized by the owner, and kept at that size. Escape on the New rule page
+        // goes back to the lists, as Cancel does (as Escape in Outlook's Rules Wizard goes back
+        // to Rules and Alerts); on the lists it closes the dialog.
+        Dialog::Form(form) if matches!(form, Form::Rules(_)) => {
+            let title = form.title();
+            let mut done = false;
+            let kept = vec2(app.ui.rules_width, app.ui.rules_height);
+            let (open, sized) = sized_window(ctx, &title, "rules", (kept, vec2(form.width(), 640.0)), |ui| done = form.show(app, ui));
+            if let Some(size) = sized {
+                (app.ui.rules_width, app.ui.rules_height) = sane_size(size.x, size.y);
+            }
+            if !open {
+                form.closed(app);
+            }
+            let escaped = escape
+                && match form {
+                    // (Delete Rule's question over the lists takes it first.)
+                    Form::Rules(f) => !f.asking() && !f.back(),
+                    _ => true,
+                };
+            close = !open || done || escaped;
+        }
         Dialog::Form(form) => {
             let title = form.title();
             let mut done = false;
@@ -3444,6 +3703,23 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
                 form.closed(app);
             }
             close |= !open || done;
+            // (Saved or closed in this frame, the form has nothing left to ask about.)
+            if let Some(next) = app.dialog_next.as_mut().filter(|_| !close) {
+                // The click that opened the other one was in another window.
+                if !std::mem::replace(&mut next.asked, true) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                let title = form.unsaved().and_then(|u| u.get("title").and_then(Value::as_str).map(str::to_string)).filter(|t| !t.is_empty());
+                match leave_form(ctx, &mut app.hit, &title.unwrap_or_else(|| form.title())) {
+                    None => {}
+                    // The one that waits comes up on the next frame ([`crate::windows::show`]).
+                    Some(true) => {
+                        close = true;
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    Some(false) => app.dialog_next = None,
+                }
+            }
         }
         // (Enter is nobody's in this one either: it has boxes of several lines.)
         Dialog::ReportProblem(draft) => {
@@ -3566,7 +3842,15 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
         Dialog::ImportTree(dialog) => {
             let mut done = false;
             let open = window(ctx, tl!("Import a Folder of Mailboxes"), crate::import_tree::WIDTH, |ui| done = dialog.show(app, ui, enter));
-            close |= !open || done;
+            // (Called off, what has just been read doesn't come in.)
+            close = close || !open || done || dialog.poll(app);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::ImportMbox(dialog) => {
+            let mut done = false;
+            let open = window(ctx, tl!("Import Mail"), crate::import_mbox::WIDTH, |ui| done = dialog.show(ui, enter));
+            // (Called off, what has just been read doesn't come in.)
+            close = close || !open || done || dialog.poll(app);
         }
         Dialog::ImportPst(dialog) => {
             let mut done = false;
@@ -3611,7 +3895,7 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
         // While it stays open the dialog is a modal layer: egui keeps the keyboard and the pointer
         // from what is under it (#406), and it is in front of a window that opened meanwhile.
         // (What it has open over itself is a modal layer of its own, then.)
-        if !dialog.inner_open() {
+        if !dialog.inner_open() && app.dialog_next.is_none() {
             ctx.memory_mut(|m| m.set_modal_layer(layer));
         }
         ctx.move_to_top(layer);
@@ -3670,14 +3954,27 @@ pub(crate) enum Unsaved {
 /// goes into `hit` (`unsavedSave`, `unsavedDiscard`, `unsavedCancel`, by the window's number).
 /// Enter saves, Escape stays. `None` until there is an answer.
 pub(crate) fn unsaved_changes(ctx: &egui::Context, hit: &mut crate::control::HitMap, window: u64, name: &str) -> Option<Unsaved> {
-    let t = Tokens::get(ctx);
-    let mut answer = None;
     let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
     let text = if name.trim().is_empty() {
         tl!("This item has changes that aren't saved. Save them?").to_string()
     } else {
         crate::i18n::fmt(tl!("\"{name}\" has changes that aren't saved. Save them?"), &[("name", name.trim())])
     };
+    ask_unsaved(ctx, hit, window, text, true)
+}
+
+/// Another dialog is to take the place of a form called `name` with changes that aren't saved:
+/// whether they may go. `None` until there is an answer; Escape keeps the form.
+fn leave_form(ctx: &egui::Context, hit: &mut crate::control::HitMap, name: &str) -> Option<bool> {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+    let text = crate::i18n::fmt(tl!("\"{name}\" has changes that aren't saved. Continue without saving them?"), &[("name", name.trim())]);
+    ask_unsaved(ctx, hit, 0, text, false).map(|said| said == Unsaved::Discard)
+}
+
+/// The question itself. `save`: Save is one of the answers.
+fn ask_unsaved(ctx: &egui::Context, hit: &mut crate::control::HitMap, window: u64, text: String, save: bool) -> Option<Unsaved> {
+    let t = Tokens::get(ctx);
+    let mut answer = None;
     let frame = egui::Frame::window(&ctx.global_style()).fill(t.surface).inner_margin(egui::Margin::same(16));
     let width = (ctx.content_rect().width() - 48.0).clamp(120.0, 420.0);
     // Saving is what Enter means, staying what Escape means, whatever has the keyboard in it;
@@ -3694,9 +3991,10 @@ pub(crate) fn unsaved_changes(ctx: &egui::Context, hit: &mut crate::control::Hit
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let cancel = ui.add(egui::Button::new(tl!("Cancel")).min_size(vec2(72.0, 26.0)));
             let discard = ui.add(egui::Button::new(tl!("Don't Save")).min_size(vec2(72.0, 26.0)));
-            let save = primary_button(ui, tl!("Save"), true);
+            let save = save.then(|| primary_button(ui, tl!("Save"), true));
+            let save = save.as_ref().map(|save| ("unsavedSave", save, Unsaved::Save));
             for (kind, button, said) in
-                [("unsavedCancel", &cancel, Unsaved::Cancel), ("unsavedDiscard", &discard, Unsaved::Discard), ("unsavedSave", &save, Unsaved::Save)]
+                [("unsavedCancel", &cancel, Unsaved::Cancel), ("unsavedDiscard", &discard, Unsaved::Discard)].into_iter().chain(save)
             {
                 hit.add(kind, window, button.rect);
                 if button.clicked() {
@@ -3707,7 +4005,7 @@ pub(crate) fn unsaved_changes(ctx: &egui::Context, hit: &mut crate::control::Hit
     });
     answer.or(if escape {
         Some(Unsaved::Cancel)
-    } else if enter {
+    } else if enter && save {
         Some(Unsaved::Save)
     } else {
         None

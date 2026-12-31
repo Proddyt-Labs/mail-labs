@@ -414,7 +414,7 @@ impl FindFolder {
                 }
             }
         }
-        page.last = root.attribute("IncludesLastItemInRange").is_none_or(|last| !last.trim().eq_ignore_ascii_case("false"));
+        page.last = crate::reply::includes_last(root.attribute("IncludesLastItemInRange"));
         Ok(page)
     }
 }

@@ -164,6 +164,9 @@ fn always_move_messages_from_this_sender_adds_the_rule_only_when_asked_then_runs
     // Then the rules ran over the Inbox, as the menu said: the message is there now.
     assert_eq!(mb.message(m).unwrap().folder, to);
     assert_eq!(h.state().dialog.as_ref().map(Dialog::name), Some("rules"));
+    // And the lists are back, with the new rule among them.
+    let name = rule.name.clone();
+    assert!(h.query_by_label("Add Rule").is_none() && h.query_by_label(&name).is_some(), "{name}");
 }
 
 #[test]
@@ -389,19 +392,64 @@ fn the_accounts_are_listed_in_the_owners_order() {
     assert_eq!(ids(&s), [other, first]);
 }
 
-/// #702: with a shared mailbox's folder in view (it has no rules of its own), the dialog opens
-/// on the first account added, wherever the owner moved the accounts.
+/// #566: with a shared mailbox's folder in view (it has no rules of its own), the dialog opens on
+/// the account it is opened through, whose rules a new one made there is for, as `rules.add`
+/// makes it; #702: with none in view, on the first account added, wherever the owner moved the
+/// accounts.
 #[test]
-fn with_no_account_in_view_the_dialog_opens_on_the_first_added() {
+fn with_a_shared_mailbox_in_view_the_dialog_opens_on_its_owner_and_with_none_on_the_first_added() {
     let mut s = session();
     let first = s.mailbox.accounts[0].id;
     let work = s.run("account.add", &serde_json::json!({"email": "work@example.org", "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
     let team =
         s.run("account.addSharedMailbox", &serde_json::json!({"account": work, "address": "team@example.org"})).unwrap()["id"].as_u64().unwrap();
     s.view.folder = s.mailbox.folders.iter().find(|f| f.account == team).unwrap().id;
+    // Its owner, though listed after the first account.
+    assert_eq!(account_in_view(&s), work);
     s.run("account.move", &serde_json::json!({"id": work, "before": first})).unwrap();
     assert_eq!(rule_accounts(&s.mailbox).first().map(|(id, _)| *id), Some(work), "listed first");
+    assert_eq!(account_in_view(&s), work);
+    s.view.folder = 0;
     assert_eq!(account_in_view(&s), first);
+}
+
+/// #566, #1818: an online archive has no rules of its own, so with one of its folders in view
+/// the dialog opens on its owner, whose rules a new one there is for, as `rules.add` makes it.
+/// Run Rules Now's tip and a rule's words name a folder of the archive as the folder pane names
+/// the archive, never as its owner's.
+#[test]
+fn with_an_online_archive_in_view_the_dialog_opens_on_its_owner_and_names_its_folders_apart() {
+    let mut s = session();
+    let ews = serde_json::json!({"url": "https://mail.corp.example/EWS/Exchange.asmx"});
+    let owner =
+        s.run("account.add", &serde_json::json!({"email": "ada@corp.example", "kind": "exchange", "ews": ews})).unwrap()["id"].as_u64().unwrap();
+    let archive = s.mailbox.add_archive(owner).unwrap();
+    let (old, kept) = (s.mailbox.add_folder(archive, None, "2019").unwrap(), s.mailbox.add_folder(owner, None, "2019").unwrap());
+    s.view.folder = old;
+    assert_eq!(account_in_view(&s), owner);
+    assert_eq!(over_name(&s.mailbox, kept), "2019 - ada@corp.example");
+    assert_eq!(over_name(&s.mailbox, old), "2019 - Online Archive \u{2013} ada@corp.example");
+    let r = Rule { account: s.mailbox.accounts[0].id, actions: vec![Action::MoveTo(old)], ..Default::default() };
+    assert_eq!(actions_said(&s.mailbox, &r), ["move it to 2019 - Online Archive \u{2013} ada@corp.example"]);
+}
+
+/// #566, #454: the rules' words name an account with no address as the rest of MailCraft shows
+/// its name: format characters left out, and not named at all when its name shows nothing.
+#[test]
+fn an_account_with_no_address_is_named_in_the_rules_words_as_its_name_is_shown() {
+    let mut s = session();
+    let inbox = s.mailbox.folders.iter().find(|f| f.kind == FolderKind::Inbox).unwrap().id;
+    let id = s.mailbox.folder(inbox).unwrap().account;
+    let path = crate::nav::folder_path(&s.mailbox, inbox);
+    let name = |s: &mut Session, name: &str| {
+        let a = s.mailbox.accounts.iter_mut().find(|a| a.id == id).unwrap();
+        a.email.clear();
+        a.name = name.into();
+    };
+    name(&mut s, "Home\u{202e}Mail");
+    assert_eq!(over_name(&s.mailbox, inbox), format!("{path} - HomeMail"));
+    name(&mut s, "\u{200b}\u{202e}");
+    assert_eq!(over_name(&s.mailbox, inbox), path);
 }
 
 /// With "Rules for" switched to another account, Run Rules Now runs the rules shown, over that
@@ -507,20 +555,19 @@ fn always_move_keeps_a_semicolon_in_the_senders_text() {
     );
 }
 
-/// With a shared mailbox's folder in view, the Rules dialog shows the rules of the first account
-/// added (a shared mailbox's rules are its own), and its Run Rules Now runs them over that
-/// account's Inbox, as its hover says: the shared mailbox's mail is left alone.
+/// With a shared mailbox's folder in view, the Rules dialog shows the rules of its owner's account
+/// (a shared mailbox's rules are its own), and its Run Rules Now runs them over that account's
+/// Inbox, as its hover says: the shared mailbox's mail is left alone.
 #[test]
 fn run_rules_now_with_a_shared_mailboxs_folder_in_view_runs_over_the_accounts_own_inbox() {
     use mailcraft_model::{Address, Message};
     let mut a = app();
     let work = a.session.run("account.add", &json!({"email": "work@example.org", "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
     let team = a.session.run("account.addSharedMailbox", &json!({"account": work, "address": "team@example.org"})).unwrap()["id"].as_u64().unwrap();
-    let first = a.session.mailbox.accounts[0].id;
     a.session
         .run(
             "rules.add",
-            &json!({"name": "Read", "account": first, "server": false,
+            &json!({"name": "Read", "account": work, "server": false,
                 "conditions": [{"type": "fromContains", "value": "news@club.example"}], "actions": [{"type": "markRead"}]}),
         )
         .unwrap();
@@ -529,7 +576,7 @@ fn run_rules_now_with_a_shared_mailboxs_folder_in_view_runs_over_the_accounts_ow
         let m = Message { folder, account, from: Address::new("", "news@club.example"), subject: "Club news".into(), ..Default::default() };
         a.session.mailbox.add_message(m).unwrap()
     };
-    let (ours, theirs) = (news(&mut a, first), news(&mut a, team));
+    let (ours, theirs) = (news(&mut a, work), news(&mut a, team));
     a.session.view.folder = a.session.mailbox.folder_of_kind(team, FolderKind::Inbox).unwrap();
     a.execute("ui.dialog", json!({"name": "rules"})).unwrap();
     let mut h = window(a);
@@ -610,4 +657,37 @@ fn saving_an_edit_the_server_cant_keep_never_takes_the_rule_off_it_unasked() {
     s.run(command, &params).unwrap();
     let rule = s.mailbox.rules.iter().find(|r| r.id == id).unwrap();
     assert!(!rule.on_server() && rule.keep == Keep::Here);
+}
+
+/// Delete Rule's question says that the server's rule goes too, and when, only for a rule its
+/// server has; it asks nothing about a rule the server doesn't let be changed (#786).
+#[test]
+fn delete_rules_question_says_the_server_too_only_for_a_rule_it_has() {
+    let mut s = session();
+    let noor = s.run("account.add", &json!({"email": "noor@example.org", "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
+    let made = s
+        .run("rules.add", &json!({"name": "Club", "account": noor, "conditions": [{"type": "fromContains", "value": "news@club.example"}], "actions": [{"type": "markRead"}]}))
+        .unwrap();
+    let id = made["id"].as_u64().unwrap();
+    let mut app = MailApp::new(s, Services::default());
+    app.autosave = false;
+    // Still to go to the server: deleted here, it never goes.
+    assert_eq!(RulesForm::delete_said(&app, id).as_deref(), Some("The rule \"Club\" will be deleted."));
+    let rule = app.session.mailbox.rules.iter_mut().find(|r| r.id == id).unwrap();
+    rule.server = Some(mailcraft_model::ServerRule { id: "R1".into(), ..Default::default() });
+    assert_eq!(
+        RulesForm::delete_said(&app, id).as_deref(),
+        Some("The rule \"Club\" will be deleted. It is deleted on the server of noor@example.org too.")
+    );
+    // While MailCraft may not change the server's rules, the server keeps it till then.
+    app.session.driver.rules.perm.insert(noor, crate::rule_sync::Permission::Needed);
+    assert_eq!(
+        RulesForm::delete_said(&app, id).as_deref(),
+        Some(
+            "The rule \"Club\" will be deleted. It is deleted on the server of noor@example.org too, once MailCraft may change the server's rules (File › Info › Ask again)."
+        )
+    );
+    let fixed = app.session.mailbox.rules.iter_mut().find(|r| r.id == id).unwrap().server.as_mut().unwrap();
+    fixed.read_only = true;
+    assert_eq!(RulesForm::delete_said(&app, id), None);
 }

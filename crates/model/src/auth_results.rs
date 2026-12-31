@@ -30,7 +30,7 @@
 //! Everything is bounded: so many headers looked through, so many characters of the value, so
 //! many clauses.
 
-use crate::{Account, AccountKind, Message, provider, sender_warnings};
+use crate::{Account, AccountKind, Id, Mailbox, Message, provider, sender_warnings};
 
 /// How many of a message's headers are looked through for the server's verdict, and how many
 /// clauses and characters of it are read.
@@ -336,6 +336,29 @@ fn incoming_host(account: &Account) -> Option<String> {
     account.incoming.as_ref().map(|server| server.host.trim().trim_end_matches('.').to_ascii_lowercase())
 }
 
+/// Who a message came to: the account, whose server's word on it is read, and the mailbox that is
+/// in, whose owner's organisation may have more domains than the account's address says. What is
+/// told to an owner asks with both ([`Mailbox::receiver`]).
+#[derive(Clone, Copy, Default)]
+pub struct Receiver<'a> {
+    account: Option<&'a Account>,
+    mailbox: Option<&'a Mailbox>,
+}
+
+/// An account by itself: its organisation is the one its address names.
+impl<'a> From<Option<&'a Account>> for Receiver<'a> {
+    fn from(account: Option<&'a Account>) -> Self {
+        Receiver { account, mailbox: None }
+    }
+}
+
+impl Mailbox {
+    /// Who a message of account `id` came to, for [`vouched`], [`failed_check`] and [`summary`].
+    pub fn receiver(&self, id: Id) -> Receiver<'_> {
+        Receiver { account: self.account(id), mailbox: Some(self) }
+    }
+}
+
 /// Whether Exchange Online says `m` came from inside the owner's own organisation: the account is
 /// on Exchange Online and has its own domain (not a consumer one such as `outlook.com`), `m` is on
 /// the server, every [`AUTH_AS`] header of it says `Internal` (there is at least one, and fewer
@@ -602,12 +625,14 @@ fn result(words: &[String]) -> Option<(String, String)> {
 /// A header the sender could have written is not read. The sender's address must be plain ASCII.
 /// Mail Exchange Online says came from inside the owner's own organisation ([`internal`]) is
 /// vouched for too, unless the server says it failed its checks ([`failed_check`]).
-pub fn vouched(account: Option<&Account>, m: &Message) -> bool {
+pub fn vouched<'a>(to: impl Into<Receiver<'a>>, m: &Message) -> bool {
+    let to = to.into();
+    let account = to.account;
     if internal(account, m) {
         // An organisation's connector may call a partner's mail internal: the server's word wins,
         // and a word cut short, or a header line left out, may have hidden a failure.
         return !m.headers_cut
-            && failed_check(account, m).is_none()
+            && failed_check(to, m).is_none()
             && own_results(account, m, true).is_none_or(|results| results.first().is_none_or(|v| clauses(v).1));
     }
     let Some(block) = own_block(account, m, false) else { return false };
@@ -615,7 +640,7 @@ pub fn vouched(account: Option<&Account>, m: &Message) -> bool {
     // (Two of the server's headers that don't agree on DMARC: the failure counts. An SPF failure
     // in one beside a signature in another is no disagreement, as in one header: forwarded mail
     // looks so, and the signature is what makes DMARC pass.)
-    if block.len() > 1 && matches!(failed_check(account, m), Some(Failed::Dmarc | Failed::DmarcPolicyNone)) {
+    if block.len() > 1 && matches!(failed_check(to, m), Some(Failed::Dmarc | Failed::DmarcPolicyNone)) {
         return false;
     }
     let Some(sender_domain) = sender(&m.from.email).and_then(|address| domain(&address)) else { return false };
@@ -712,10 +737,12 @@ fn result_word(word: &str) -> Option<String> {
 /// the sender could have written. `None` when there is no such header or it says nothing of the
 /// three: nothing is guessed. Of a message with header lines left out ([`Message::headers_cut`])
 /// only the failure that is warned about is told ([`failed_check`]).
-pub fn summary(account: Option<&Account>, m: &Message) -> Option<Summary> {
+pub fn summary<'a>(to: impl Into<Receiver<'a>>, m: &Message) -> Option<Summary> {
+    let to = to.into();
+    let account = to.account;
     if m.headers_cut {
         let fail = Some("fail".to_string());
-        return failed_check(account, m).map(|failed| match failed {
+        return failed_check(to, m).map(|failed| match failed {
             Failed::Dmarc | Failed::DmarcPolicyNone => Summary { dmarc: fail, ..Summary::default() },
             Failed::Spf => Summary { spf: fail, ..Summary::default() },
         });
@@ -739,7 +766,7 @@ pub fn summary(account: Option<&Account>, m: &Message) -> Option<Summary> {
         dkim: if signed.is_some() { Some("pass".into()) } else { first_of("dkim") },
         dkim_domain: signed.filter(|d| d.len() <= MAX_SUMMARY_DOMAIN),
         // As [`failed_check`] tells it: of two the server's headers don't agree on, the failure.
-        dmarc: match failed_check(account, m) {
+        dmarc: match failed_check(to, m) {
             Some(Failed::Dmarc | Failed::DmarcPolicyNone) => Some("fail".into()),
             _ => first_of("dmarc"),
         },
@@ -789,14 +816,16 @@ impl Failed {
 /// [`Failed::DmarcPolicyNone`]. A server that says nothing, or says it of another domain, gives `None`,
 /// and so does Exchange Online's `compauth=pass` for the sender, which is its last word, and its
 /// `compauth=none reason=905`, which says it didn't enforce DMARC because the mail came through
-/// another service first ([`complex_routing`]), for a sender outside the account's own domain
+/// another service first ([`complex_routing`]), for a sender outside the owner's organisation
 /// ([`own_organisation`]).
 ///
 /// The server's headers are read as one. Where they are told from a sender's by the hop below
 /// them and header lines were left out ([`Message::headers_cut`]), that hop may be missing and a
 /// lower one a sender's: each is then read by itself, so that no word in one takes back a failure
 /// in another.
-pub fn failed_check(account: Option<&Account>, m: &Message) -> Option<Failed> {
+pub fn failed_check<'a>(to: impl Into<Receiver<'a>>, m: &Message) -> Option<Failed> {
+    let to = to.into();
+    let account = to.account;
     let block = own_block(account, m, true)?;
     // (Several under one id: a provider's block has an id of its own for each.)
     let by_the_hop = matches!(block.as_slice(), [first, second, ..] if authserv_id(first) == authserv_id(second));
@@ -804,14 +833,14 @@ pub fn failed_check(account: Option<&Account>, m: &Message) -> Option<Failed> {
         // (The topmost is the server's: with a DMARC verdict there, an SPF failure below is no failure, as
         // when they are read as one. Of the failures left, the gravest is told.)
         let judged = block.first().is_some_and(|top| clauses(top).0.iter().filter_map(|words| result(words)).any(|(method, _)| method == "dmarc"));
-        let failures = block.iter().filter_map(|value| failed_in(account, m, &clauses(value).0));
+        let failures = block.iter().filter_map(|value| failed_in(to, m, &clauses(value).0));
         return failures.filter(|failed| !judged || *failed != Failed::Spf).min();
     }
-    failed_in(account, m, &block.iter().flat_map(|value| clauses(value).0).collect::<Vec<_>>())
+    failed_in(to, m, &block.iter().flat_map(|value| clauses(value).0).collect::<Vec<_>>())
 }
 
 /// What [`failed_check`] makes of these clauses.
-fn failed_in(account: Option<&Account>, m: &Message, clauses: &[Vec<String>]) -> Option<Failed> {
+fn failed_in(to: Receiver<'_>, m: &Message, clauses: &[Vec<String>]) -> Option<Failed> {
     // Unlike `vouched`, any address is read: a sender whose name is written in other letters
     // (`itd\u{435}sk@lumen.example`) must not slip by for it. Domains compare as letters, with
     // `xn--` labels read back into them, so `header.from` may be written either way.
@@ -820,11 +849,10 @@ fn failed_in(account: Option<&Account>, m: &Message, clauses: &[Vec<String>]) ->
         |words: &[String], key: &str| property(words, key).map(|v| sender_warnings::sender_domain(v).or_else(|| sender_warnings::normal_domain(v)));
     let of_sender = |words: &[String]| judged(words, "header.from").is_none_or(|j| j.is_some_and(|j| judged_for(&j, &sender_domain)));
     // Exchange Online's composite verdict overrides a DMARC failure it chose to let through, and
-    // so does its word that it didn't enforce DMARC because of the route, but not for the owner's
-    // own domain: Exchange says that of everything a tenant behind a gateway gets, a spoof of a
+    // so does its word that it didn't enforce DMARC because of the route, but not for a domain of
+    // the owner's organisation: Exchange says that of everything a tenant behind a gateway gets, a spoof of a
     // colleague sent straight to Microsoft 365 past the gateway among it.
-    let outside = !own_organisation(account, &sender_domain);
-    let routed = |words: &[String]| outside && complex_routing(words);
+    let routed = |words: &[String]| complex_routing(words) && !own_organisation(to, &sender_domain);
     if clauses.iter().any(|words| {
         result(words).is_some_and(|(method, outcome)| method == "compauth" && (outcome == "pass" || (outcome == "none" && routed(words))))
             && of_sender(words)
@@ -859,7 +887,7 @@ fn failed_in(account: Option<&Account>, m: &Message, clauses: &[Vec<String>]) ->
 /// the sender's signature (a rewritten link, a banner, a tag on the subject), so `dmarc` and
 /// `spf` fail for senders who are who they say. Exchange gives the code from how the tenant's
 /// mail is routed, not from the message: it says it too of mail sent straight to Microsoft 365
-/// past the gateway, which is why it doesn't count for the owner's own domain
+/// past the gateway, which is why it doesn't count for the owner's own domains
 /// ([`own_organisation`]). Only that one code: the other codes of `compauth=none` (an
 /// administrator's allow list, among others) let mail by for reasons that say nothing of the
 /// checks, which then still stand.
@@ -872,12 +900,14 @@ fn complex_routing(words: &[String]) -> bool {
 /// is that of the account's domain, so `hr.lumen.example` and `lumen.example` are one, and
 /// `lumen.example.org` is not. The account's address is read as the sender's is: lower case,
 /// `xn--` labels as the letters they stand for, no dot at the end. No account, or no domain in
-/// its address, has no own domain. Another domain the organisation has, which the account's
-/// address isn't at, is not known to be its.
-fn own_organisation(account: Option<&Account>, sender_domain: &str) -> bool {
-    account
+/// its address, has no own domain. Of the mailbox the account is in, every domain that is the
+/// organisation's ([`crate::organisation`]) is as good: mail from one is not tagged External, so
+/// a failure not told of would leave a forgery with no mark at all (#3005 review).
+fn own_organisation(to: Receiver<'_>, sender_domain: &str) -> bool {
+    to.account
         .and_then(|account| sender_warnings::sender_domain(&account.email))
         .is_some_and(|own| sender_warnings::registrable(&own) == sender_warnings::registrable(sender_domain))
+        || to.mailbox.is_some_and(|mailbox| mailbox.is_of_organisation(sender_domain))
 }
 
 /// Whether a `dmarc` clause says the domain's policy is `none`: in the server's comment

@@ -16,19 +16,21 @@
 //! depends on the session too (rules held for what couldn't be read of it) is asked of the few
 //! messages found, at each look.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use mailcraft_model::messages::Chunk;
 use mailcraft_model::{Id, Messages};
+use mailcraft_time::Timestamp;
 
 #[derive(Default)]
 pub(crate) struct RulesDue {
     /// Per chunk: the chunk as it was looked into, held weakly, and its messages here whole whose
     /// rules wait, in order of id.
     chunks: BTreeMap<Id, (Weak<Chunk>, Vec<Id>)>,
-    /// The chunks of those above that hold a message with a snooze, waiting or come back.
-    snoozed: BTreeSet<Id>,
+    /// The chunks of those above that hold a message with a snooze, waiting or come back, each with
+    /// the Return times of those that wait.
+    snoozed: BTreeMap<Id, Vec<Timestamp>>,
     /// How many messages were looked at ([`crate::Session::rules_due_checks`]).
     checked: u64,
 }
@@ -53,6 +55,12 @@ impl RulesDue {
         !self.snoozed.is_empty()
     }
 
+    /// The earliest Return time later than `after` that a message waits for, as of the last
+    /// [`RulesDue::update`].
+    pub(crate) fn next_return(&self, after: Timestamp) -> Option<Timestamp> {
+        self.snoozed.values().flatten().filter(|at| **at > after).min().copied()
+    }
+
     /// How many messages were looked at, in all.
     pub(crate) fn checked(&self) -> u64 {
         self.checked
@@ -62,14 +70,15 @@ impl RulesDue {
     pub(crate) fn update(&mut self, messages: &Messages) {
         let chunks = messages.chunks();
         self.chunks.retain(|key, _| chunks.contains_key(key));
-        self.snoozed.retain(|key| chunks.contains_key(key));
+        self.snoozed.retain(|key, _| chunks.contains_key(key));
         for (key, chunk) in chunks {
             if self.chunks.get(key).is_some_and(|(seen, _)| std::ptr::eq(seen.as_ptr(), Arc::as_ptr(chunk))) {
                 continue;
             }
             let due = chunk.iter().filter(|(_, m)| m.rules_due()).map(|(id, _)| *id).collect();
-            if chunk.values().any(|m| m.snooze.is_some()) {
-                self.snoozed.insert(*key);
+            let mut snoozes = chunk.values().filter_map(|m| m.snooze).peekable();
+            if snoozes.peek().is_some() {
+                self.snoozed.insert(*key, snoozes.filter(|z| z.waiting()).map(|z| z.until).collect());
             } else {
                 self.snoozed.remove(key);
             }

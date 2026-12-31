@@ -286,6 +286,286 @@ fn another_address_is_added_with_the_button() {
     assert!(w.query_by_label("Add another address").is_none());
 }
 
+type Window = crate::people_view::testing::Window;
+
+const HANDLE: &str = "Move: drag, or press Up or Down";
+
+/// Lin Zhao's form open on the e-mail addresses `a`, `b`, `c` (as many as `mails` says), two phone
+/// numbers and two postal addresses.
+fn open_with(w: &mut Window, mails: usize, phones: usize, addresses: usize) -> Id {
+    w.state_mut().execute("ui.dismissReminder", json!({"all": true})).unwrap();
+    let lin = contact_id(&w.state().session, "Lin Zhao");
+    let mails: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .take(mails)
+        .zip(["work", "home", "other"])
+        .map(|(n, l)| json!({"label": l, "value": format!("{n}@example.org")}))
+        .collect();
+    let phones: Vec<_> = ["111", "222"].iter().take(phones).zip(["mobile", "work"]).map(|(n, l)| json!({"label": l, "value": n})).collect();
+    w.state_mut().execute("people.edit", json!({"id": lin, "emails": mails, "phones": phones})).unwrap();
+    let places = ["1 Hill Street", "2 Dale Road"];
+    w.state_mut().session.mailbox.contact_mut(lin).unwrap().addresses = places
+        .iter()
+        .take(addresses)
+        .map(|s| PostalAddress { label: "home".into(), street: (*s).into(), city: "Riverton".into(), ..Default::default() })
+        .collect();
+    w.state_mut().execute("ui.dialog", json!({"name": "editContact", "id": lin})).unwrap();
+    w.run_steps(5);
+    lin
+}
+
+fn form(w: &Window) -> &ContactForm {
+    match &w.state().dialog {
+        Some(crate::dialogs::Dialog::Form(crate::forms::Form::Contact(f))) => f,
+        _ => panic!("no contact form"),
+    }
+}
+
+fn mails(w: &Window) -> Vec<String> {
+    form(w).emails.iter().map(|e| e.value.split('@').next().unwrap().to_string()).collect()
+}
+
+fn streets(w: &Window) -> Vec<String> {
+    form(w).addresses.iter().map(|a| a.street.clone()).collect()
+}
+
+/// The handle `n` of the form, top to bottom (e-mail rows, phone rows, then addresses). The
+/// window is tall enough for the whole form ([`tall`]), so nothing scrolls between two of them.
+fn handle(w: &mut Window, n: usize) -> egui::Rect {
+    use egui_kittest::kittest::Queryable as _;
+    w.get_all_by_label(HANDLE).nth(n).unwrap().rect()
+}
+
+/// The People window, tall enough that the whole contact form shows.
+fn tall() -> Window {
+    let mut w = crate::people_view::testing::window("view.people");
+    w.set_size(egui::vec2(1280.0, 1600.0));
+    w.run_steps(3);
+    w
+}
+
+fn pointer(w: &mut Window, at: egui::Pos2, down: Option<bool>) {
+    w.event(egui::Event::PointerMoved(at));
+    if let Some(pressed) = down {
+        w.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+    }
+    w.step();
+}
+
+/// The handle `n` pressed and moved to `to` a step a frame, still held.
+fn drag(w: &mut Window, n: usize, to: egui::Pos2) {
+    let from = handle(w, n).center();
+    pointer(w, from, None);
+    pointer(w, from, Some(true));
+    for k in 1..=8 {
+        pointer(w, from + (to - from) * (k as f32 / 8.0), None);
+    }
+}
+
+fn let_go(w: &mut Window, at: egui::Pos2) {
+    pointer(w, at, Some(false));
+    w.run_steps(3);
+}
+
+fn save(w: &mut Window) {
+    use egui_kittest::kittest::Queryable as _;
+    w.get_by_label("Save").click();
+    w.run_steps(5);
+}
+
+/// A point below the middle of the handle `n`'s row: letting go there puts a dragged row after it.
+fn below(w: &mut Window, n: usize) -> egui::Pos2 {
+    handle(w, n).center() + egui::vec2(0.0, 9.0)
+}
+
+/// A point above the middle of the handle `n`'s row: a row dragged there goes before it.
+fn above(w: &mut Window, n: usize) -> egui::Pos2 {
+    handle(w, n).center() - egui::vec2(0.0, 9.0)
+}
+
+/// A row is dragged by its handle, down or up, within its own list; the line shows where it lands (#3041).
+#[test]
+fn a_row_is_dragged_down_and_up_by_its_handle() {
+    let mut w = tall();
+    let lin = open_with(&mut w, 3, 2, 2);
+    // Down: the first goes after the last, with its label.
+    let to = below(&mut w, 2);
+    drag(&mut w, 0, to);
+    // (On the way, a line says where it lands; nothing has moved yet.)
+    assert_eq!(mails(&w), ["a", "b", "c"]);
+    let_go(&mut w, to);
+    assert_eq!(mails(&w), ["b", "c", "a"]);
+    assert_eq!(form(&w).emails[2].label, "work");
+    // Up: the last goes before the first.
+    let to = above(&mut w, 0);
+    drag(&mut w, 2, to);
+    let_go(&mut w, to);
+    assert_eq!(mails(&w), ["a", "b", "c"]);
+    // Dragged to the middle.
+    let to = below(&mut w, 1);
+    drag(&mut w, 0, to);
+    let_go(&mut w, to);
+    assert_eq!(mails(&w), ["b", "a", "c"]);
+    // The phone numbers are a list of their own.
+    let to = below(&mut w, 4);
+    drag(&mut w, 3, to);
+    let_go(&mut w, to);
+    assert_eq!(form(&w).phones.iter().map(|p| p.value.as_str()).collect::<Vec<_>>(), ["222", "111"]);
+    assert_eq!(mails(&w), ["b", "a", "c"]);
+    // Saving keeps the order, and the first e-mail address is the one mail goes to.
+    save(&mut w);
+    let c = w.state().session.mailbox.contact(lin).unwrap();
+    assert_eq!(c.emails.iter().map(|e| e.value.as_str()).collect::<Vec<_>>(), ["b@example.org", "a@example.org", "c@example.org"]);
+    assert_eq!(c.address().map(|a| a.email), Some("b@example.org".to_string()));
+    assert_eq!(c.phones.iter().map(|p| p.value.as_str()).collect::<Vec<_>>(), ["222", "111"]);
+}
+
+/// A row let go outside its list, or called off with Escape, stays where it was; so does one let go where it is.
+#[test]
+fn a_drop_outside_the_list_or_escape_changes_nothing() {
+    let mut w = tall();
+    open_with(&mut w, 3, 2, 2);
+    // Over the phone numbers: another list.
+    let to = below(&mut w, 4);
+    drag(&mut w, 0, to);
+    let_go(&mut w, to);
+    assert_eq!(mails(&w), ["a", "b", "c"]);
+    assert_eq!(form(&w).phones.len(), 2);
+    // Where it is.
+    let at = handle(&mut w, 1).center();
+    drag(&mut w, 1, at);
+    let_go(&mut w, at);
+    assert_eq!(mails(&w), ["a", "b", "c"]);
+    // Escape on the way: the form stays open, and letting go moves nothing.
+    let to = below(&mut w, 2);
+    drag(&mut w, 0, to);
+    w.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+    w.step();
+    let_go(&mut w, to);
+    assert_eq!(mails(&w), ["a", "b", "c"]);
+    assert!(w.state().dialog.is_some());
+    // And out of the window.
+    let to = below(&mut w, 2);
+    drag(&mut w, 0, to);
+    let out = egui::pos2(-40.0, -40.0);
+    pointer(&mut w, out, None);
+    let_go(&mut w, out);
+    assert_eq!(mails(&w), ["a", "b", "c"]);
+}
+
+/// The handle takes the keyboard: Up and Down move the row and the focus goes with it (#3041).
+#[test]
+fn the_arrow_keys_move_a_row_by_its_handle() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut w = tall();
+    let lin = open_with(&mut w, 3, 0, 0);
+    w.get_all_by_label(HANDLE).next().unwrap().focus();
+    w.run_steps(2);
+    for (key, now) in [
+        (egui::Key::ArrowDown, ["b", "a", "c"]),
+        (egui::Key::ArrowDown, ["b", "c", "a"]),
+        // At the end it stays.
+        (egui::Key::ArrowDown, ["b", "c", "a"]),
+        (egui::Key::ArrowUp, ["b", "a", "c"]),
+    ] {
+        w.key_press(key);
+        w.run_steps(4);
+        assert_eq!(mails(&w), now);
+    }
+    // Held, the key goes on moving it.
+    w.key_press(egui::Key::ArrowUp);
+    w.run_steps(4);
+    assert_eq!(mails(&w), ["a", "b", "c"]);
+    save(&mut w);
+    assert_eq!(w.state().session.mailbox.contact(lin).unwrap().primary_email(), Some("a@example.org"));
+}
+
+/// A star makes the row the first, which is the primary; the first row's star is filled and stays (#3041).
+#[test]
+fn a_star_makes_a_row_the_primary_one() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut w = tall();
+    let lin = open_with(&mut w, 3, 2, 0);
+    // One "Primary" for each list, the rest "Make primary".
+    assert_eq!((w.get_all_by_label("Primary").count(), w.get_all_by_label("Make primary").count()), (2, 3));
+    w.get_all_by_label("Make primary").nth(1).unwrap().click();
+    w.run_steps(4);
+    assert_eq!(mails(&w), ["c", "a", "b"]);
+    // The first row's star turns nothing off.
+    w.get_all_by_label("Primary").next().unwrap().click();
+    w.run_steps(4);
+    assert_eq!(mails(&w), ["c", "a", "b"]);
+    assert_eq!(w.get_all_by_label("Primary").count(), 2);
+    // By the keyboard the focus goes with the row, on its handle.
+    w.get_all_by_label("Make primary").next().unwrap().focus();
+    w.run_steps(2);
+    w.key_press(egui::Key::Enter);
+    w.run_steps(4);
+    assert_eq!(mails(&w), ["a", "c", "b"]);
+    // Dragging another row to the top moves the star with it.
+    let to = above(&mut w, 0);
+    drag(&mut w, 2, to);
+    let_go(&mut w, to);
+    assert_eq!(mails(&w), ["b", "a", "c"]);
+    save(&mut w);
+    assert_eq!(w.state().session.mailbox.contact(lin).unwrap().primary_email(), Some("b@example.org"));
+}
+
+/// A postal address moves as a whole, with all of its fields, within the addresses (#3041).
+#[test]
+fn an_address_block_moves_by_its_handle() {
+    let mut w = tall();
+    let lin = open_with(&mut w, 2, 1, 2);
+    // (Two e-mail addresses, one phone number: two handles, then the two of the addresses.)
+    let to = above(&mut w, 2);
+    drag(&mut w, 3, to);
+    let_go(&mut w, to);
+    assert_eq!(streets(&w), ["2 Dale Road", "1 Hill Street"]);
+    assert_eq!(mails(&w), ["a", "b"]);
+    save(&mut w);
+    let c = w.state().session.mailbox.contact(lin).unwrap();
+    assert_eq!(
+        c.addresses.iter().map(|a| (a.street.as_str(), a.city.as_str())).collect::<Vec<_>>(),
+        [("2 Dale Road", "Riverton"), ("1 Hill Street", "Riverton")]
+    );
+}
+
+/// A list of one row has no handle and no star, but its fields line up with those of a list of several.
+#[test]
+fn a_list_of_one_row_has_no_handle_and_keeps_its_room() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut w = tall();
+    open_with(&mut w, 1, 1, 1);
+    assert!(w.query_by_label(HANDLE).is_none() && w.query_by_label("Primary").is_none() && w.query_by_label("Make primary").is_none());
+    let left = |w: &Window| w.ctx.read_response(field_id(("email", 0usize))).unwrap().rect.min.x;
+    let one = left(&w);
+    w.state_mut().execute("ui.closeDialog", json!({})).unwrap();
+    open_with(&mut w, 2, 1, 1);
+    assert_eq!(left(&w), one);
+}
+
+/// Undo in a field of a row that moved doesn't bring back what the other row said (#3041).
+#[test]
+fn undo_after_a_move_keeps_both_entries() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut w = tall();
+    open_with(&mut w, 2, 0, 0);
+    let id = field_id(("email", 0usize));
+    w.ctx.memory_mut(|m| m.request_focus(id));
+    w.run_steps(3);
+    w.key_press(egui::Key::End);
+    w.event(egui::Event::Text("x".into()));
+    w.run_steps(3);
+    assert_eq!(form(&w).emails[0].value, "a@example.orgx");
+    w.get_all_by_label("Make primary").next().unwrap().click();
+    w.run_steps(5);
+    w.ctx.memory_mut(|m| m.request_focus(id));
+    w.run_steps(3);
+    w.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    w.run_steps(3);
+    assert_eq!(form(&w).emails.iter().map(|e| e.value.as_str()).collect::<Vec<_>>(), ["b@example.org", "a@example.orgx"]);
+}
+
 #[test]
 fn ok_waits_for_someone_to_save() {
     let mut f = ContactForm::new(&json!({}));

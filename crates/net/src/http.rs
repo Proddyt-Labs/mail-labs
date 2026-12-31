@@ -333,7 +333,7 @@ pub(crate) fn get_public(url: &Url, headers: &[(&str, &str)], patience: Duration
     let server = Server { host: url.host.clone(), port: url.port, security: if url.secure { Security::Tls } else { Security::None } };
     let reach = if transport::is_loopback(&url.host) { transport::Reach::Any } else { transport::Reach::Public };
     let waits = transport::Patience { connect: patience, io: patience, handshake: patience, ..Default::default() };
-    let (mut stream, _) = transport::open_reaching(&server, Service::Http, &waits, None, reach)?;
+    let (mut stream, _) = transport::open_reaching(&server, Service::Http, &waits, None, reach, None)?;
     let request = Request { method: "GET", headers, body: None, patience, max_body: MAX_BODY };
     let (reply, _) = exchange(&mut stream, url, &request, false)?;
     Ok(Answer { status: reply.status, body: reply.body })
@@ -377,6 +377,24 @@ pub(crate) fn request_with(url: &Url, request: &Request<'_>, tls: Option<std::sy
     exchange(&mut stream, url, request, false).map(|(reply, _)| reply)
 }
 
+/// [`request_with`] for a large answer, which its caller can call off: `ready` and `stop` are as for
+/// [`exchange_heard`].
+pub(crate) fn request_heard(
+    url: &Url,
+    request: &Request<'_>,
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    ready: &dyn Fn() -> bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<Reply, NetError> {
+    check_method(request.method)?;
+    if stop() {
+        return Err(listen::stopped());
+    }
+    let mut stream = connect_with(url, request.patience, tls)?;
+    let quiet = request.patience.min(transport::IO_TIMEOUT);
+    exchange_heard(&mut stream, url, request, false, quiet, ready, stop).map(|(reply, _)| reply)
+}
+
 /// A method is a short word in capitals, and nothing else is sent as one.
 pub(crate) fn check_method(method: &str) -> Result<(), NetError> {
     if method.is_empty() || method.len() > 10 || !method.bytes().all(|b| b.is_ascii_uppercase()) {
@@ -403,6 +421,21 @@ pub(crate) fn connect_with(
     Ok(stream)
 }
 
+/// [`connect_with`] for a caller that can stop it: connecting and the handshake together are over
+/// by `until`, and once `abort` is set no other address is tried and the handshake is given up.
+pub(crate) fn connect_until(
+    url: &Url,
+    until: Instant,
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    abort: &std::sync::atomic::AtomicBool,
+) -> Result<transport::Stream<'static>, NetError> {
+    let server = Server { host: url.host.clone(), port: url.port, security: if url.secure { Security::Tls } else { Security::None } };
+    let left = until.saturating_duration_since(Instant::now());
+    let patience = transport::Patience { connect: left, io: left, until: Some(until), ..Default::default() };
+    let (stream, _) = transport::open_reaching(&server, Service::Http, &patience, tls, transport::Reach::Any, Some(abort))?;
+    Ok(stream)
+}
+
 /// Send `request` on `stream` and read its answer, whatever its status. With `keep` the
 /// request asks for the connection to stay open ([`crate::kept`]), and what comes back says,
 /// beside the answer, whether it may carry another request: only when the answer said where
@@ -412,6 +445,55 @@ pub(crate) fn connect_with(
 pub(crate) fn exchange<S: Read + Write>(stream: &mut S, url: &Url, request: &Request<'_>, keep: bool) -> Result<(Reply, bool), NetError> {
     let (started, patience) = write_request(stream, url, request, keep)?;
     let (reply, reusable) = read_reply_kept(stream, started, patience, request.max_body.min(MAX_LARGE_BODY))?;
+    log::debug!("{} answered {} ({} bytes)", url.host, reply.status, reply.body.len());
+    Ok((reply, keep && reusable))
+}
+
+/// A connection whose answer is read until `stop` says otherwise, also in the middle of a TLS record
+/// ([`transport::Stream::read_heard`]). The socket gives up a little at a time ([`listen::LOOK`]), so it
+/// is here that one read has all of `quiet`.
+struct Heard<'a, 's> {
+    stream: &'a mut transport::Stream<'s>,
+    quiet: Duration,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl Read for Heard<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let (began, quiet, stop) = (Instant::now(), self.quiet, self.stop);
+        self.stream.read_heard(buf, &mut || !stop() && began.elapsed() < quiet)
+    }
+}
+
+/// [`exchange`] for a large answer, which its caller can call off. While it is waited for (no more than
+/// `quiet` for any one read), `stop` is looked at a few times a second, and once it says so the exchange
+/// ends ([`listen::is_stopped`]); the connection, with an answer half read on it, is then good for
+/// nothing, and is for the caller to close.
+///
+/// `ready` is asked once, right before the request goes, and may take its time (a caller who asks for
+/// only so many large answers at once waits there): the time the answer has begins after it. When it
+/// says no, the request doesn't go, as if `stop` had said so.
+pub(crate) fn exchange_heard(
+    stream: &mut transport::Stream<'_>,
+    url: &Url,
+    request: &Request<'_>,
+    keep: bool,
+    quiet: Duration,
+    ready: &dyn Fn() -> bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<(Reply, bool), NetError> {
+    // (A stop heard while connecting or signing in: the request doesn't go.)
+    if stop() || !ready() {
+        return Err(listen::stopped());
+    }
+    stream.begin();
+    let (started, patience) = write_request(stream, url, request, keep)?;
+    stream.look_every(listen::LOOK).map_err(|e| NetError::Config(format!("the connection can't wait: {e}").into()))?;
+    let mut heard = Heard { stream, quiet, stop };
+    let (reply, reusable) = match read_reply_kept(&mut heard, started, patience, request.max_body.min(MAX_LARGE_BODY)) {
+        Err(_) if stop() => return Err(listen::stopped()),
+        other => other?,
+    };
     log::debug!("{} answered {} ({} bytes)", url.host, reply.status, reply.body.len());
     Ok((reply, keep && reusable))
 }

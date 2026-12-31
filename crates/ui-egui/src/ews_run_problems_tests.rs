@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What a Send/Receive of an Exchange server account said went wrong (a folder that came back, say)
 //! stays in its problems once the run is over, until a whole run that has nothing to say (#3303):
-//! for the first run and for one beside it. Every name and id is invented.
+//! for the first run and for one beside it. A run that only goes up says nothing of an online
+//! archive's reads (#3486). Every name and id is invented.
 
-use mailcraft_model::sync::{ChangeOutcome, EwsMailResult, FolderChange, FolderChangeDone, Shown};
+use mailcraft_engine::cmd::ews_mail::apply_ews_mail;
+use mailcraft_model::FolderKind;
+use mailcraft_model::sync::{ChangeOutcome, EwsFolderDeltas, EwsMailResult, FolderChange, FolderChangeDone, GraphFolder, Shown};
 use serde_json::json;
 
 use crate::MailApp;
@@ -194,4 +197,81 @@ fn a_clean_archive_run_beside_the_first_takes_away_what_the_last_said() {
     assert!(started.iter().any(|(who, _)| *who == archive), "{started:?}");
     bring(&mut a, &pipes, archive, vec![EwsMailResult { partial: false, ..piece(archive, ADA) }]);
     assert_eq!(a.account_problem_lines(archive), [""; 0]);
+}
+
+/// The online archive of `owner`, read before, with a folder renamed here: that waits to go up.
+fn archive_with_a_change(a: &mut MailApp, owner: u64, email: &str) -> u64 {
+    let archive = a.session.mailbox.add_archive(owner).unwrap();
+    let folder = GraphFolder { id: "A1".into(), name: "2019".into(), kind: FolderKind::Custom, ..Default::default() };
+    let folders = Some(EwsFolderDeltas { changed: vec![folder], afresh: true, ..Default::default() });
+    apply_ews_mail(&mut a.session, EwsMailResult { folders, hierarchy: "H1".into(), ..piece(archive, email) }).unwrap();
+    apply_ews_mail(&mut a.session, whole(archive, email)).unwrap();
+    let id = a.session.mailbox.folder_by_server(archive, "A1").unwrap();
+    a.execute("folder.rename", json!({"id": id, "name": "2019 old"})).unwrap();
+    archive
+}
+
+/// The last piece of a run that only goes up, with what went wrong.
+fn went_up(account: u64, email: &str, errors: &[&str]) -> EwsMailResult {
+    EwsMailResult { partial: false, errors: errors.iter().map(|e| (*e).to_string()).collect(), ..piece(account, email) }
+}
+
+/// #3486: beside another account's read, a change made in the archive goes up in a run of its own.
+/// It reads nothing: a read that failed before is still a failed one, and what it said stays.
+#[test]
+fn an_upload_that_went_well_is_no_read_of_the_archive() {
+    let (mut a, jobs, pipes) = app();
+    let reading = account(&mut a, ADA, "M1");
+    let owner = account(&mut a, BO, "M2");
+    let archive = archive_with_a_change(&mut a, owner, BO);
+    a.archive_failed.insert(archive);
+    a.note_sync_problems(archive, &["The archive's own line".into()], false);
+    a.execute("ui.sync", json!({"account": reading})).unwrap();
+    a.auto_sync();
+    assert_eq!(*jobs.lock().unwrap(), [(reading, false), (archive, true)]);
+    bring(&mut a, &pipes, archive, vec![went_up(archive, BO, &[])]);
+    assert!(a.ews_extra.is_empty());
+    assert!(a.archive_read_failed(archive), "nothing was read since");
+    assert_eq!(a.account_problem_lines(archive), ["The archive's own line"]);
+}
+
+/// #3486: nor is one that failed a failed read, after which the archive isn't read by itself. What
+/// went wrong is said all the same.
+#[test]
+fn an_upload_that_failed_is_no_failed_read_of_the_archive() {
+    let (mut a, jobs, pipes) = app();
+    let reading = account(&mut a, ADA, "M1");
+    let owner = account(&mut a, BO, "M2");
+    let archive = archive_with_a_change(&mut a, owner, BO);
+    a.execute("ui.sync", json!({"account": reading})).unwrap();
+    a.auto_sync();
+    assert_eq!(*jobs.lock().unwrap(), [(reading, false), (archive, true)]);
+    bring(&mut a, &pipes, archive, vec![went_up(archive, BO, &["The server didn't answer"])]);
+    assert!(a.ews_extra.is_empty());
+    assert!(!a.archive_read_failed(archive), "no read was tried");
+    assert_eq!(a.account_problem_lines(archive), ["The server didn't answer"]);
+}
+
+/// The same of the round's own run, when nothing else is read: whether it failed or its thread
+/// ended early.
+#[test]
+fn the_first_run_that_only_goes_up_is_no_read_of_the_archive_either() {
+    for lost in [false, true] {
+        let (mut a, jobs, pipes) = app();
+        let owner = account(&mut a, BO, "M2");
+        let archive = archive_with_a_change(&mut a, owner, BO);
+        // (The first look puts it in line, the next starts it.)
+        a.auto_sync();
+        a.auto_sync();
+        assert_eq!(*jobs.lock().unwrap(), [(archive, true)]);
+        assert!(a.ews_extra.is_empty() && a.syncing(), "the round's own run");
+        if lost {
+            pipes.lock().unwrap().remove(&archive);
+            a.poll_sync();
+        } else {
+            bring(&mut a, &pipes, archive, vec![went_up(archive, BO, &["The server didn't answer"])]);
+        }
+        assert!(!a.syncing());
+        assert!(!a.archive_read_failed(archive), "no read was tried (lost: {lost})");
+    }
 }

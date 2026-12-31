@@ -58,6 +58,7 @@ fn desk(name: &str) -> Desk {
     let account = json!({"email": USER, "incoming": {"host": "imap.example.org"}, "outgoing": {"host": "smtp.example.org"}});
     let id = s.run("account.add", &account).unwrap()["id"].as_u64().unwrap();
     s.run("account.davSet", &json!({"id": id, "contactHomes": [format!("{ORIGIN}/dav/card/owner/")]})).unwrap();
+    mailcraft_engine::cmd::dav_account::answer_sending(&mut s, id, Some(true), Some(true)).unwrap();
     let mut d = Desk { s, id, server, lose: Cell::new(false), dir };
     d.sync();
     d

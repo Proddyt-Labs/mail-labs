@@ -86,3 +86,35 @@ fn the_seconds_dont_count_under_the_reply_while_another_window_has_the_keyboard(
     at(&ctx, &mut app, 13.1);
     assert!(read(&app, rows[0]));
 }
+
+/// Reply and Delete with replies set to open in a window of their own leaves the reading pane
+/// showing the next message, so it is marked read. When the reply opens in the reading pane, the
+/// next message stays unread until the reply closes.
+#[test]
+fn reply_and_delete_in_its_own_window_marks_the_next_message_read() {
+    let (mut in_window, rows) = app(0);
+    in_window.ui.replies_in_window = true;
+    in_window.run("mail.select", json!({"id": rows[0]})).unwrap();
+    let r = in_window.run("mail.replyAndDelete", json!({})).unwrap();
+    let reply = r["compose"].as_u64().unwrap();
+    assert_eq!(pane_compose(&in_window), None);
+    assert!(in_window.windows.of_compose(reply).is_some());
+    assert_eq!(in_window.session.sel.messages, [rows[1]]);
+    let ctx = egui::Context::default();
+    at(&ctx, &mut in_window, 1.0);
+    assert!(read(&in_window, rows[1]), "the reply is in a window of its own, so the pane shows the next message");
+
+    let (mut in_pane, rows) = app(0);
+    in_pane.ui.replies_in_window = false;
+    in_pane.run("mail.select", json!({"id": rows[0]})).unwrap();
+    let r = in_pane.execute("mail.replyAndDelete", json!({})).unwrap();
+    let reply = r["compose"].as_u64().unwrap();
+    assert_eq!(pane_compose(&in_pane), Some(reply));
+    assert_eq!(in_pane.session.sel.messages, [rows[1]]);
+    let ctx = egui::Context::default();
+    at(&ctx, &mut in_pane, 1.0);
+    assert!(!read(&in_pane, rows[1]), "the reply covers the reading pane");
+    in_pane.run("compose.discard", json!({"compose": reply})).unwrap();
+    at(&ctx, &mut in_pane, 2.0);
+    assert!(read(&in_pane, rows[1]), "once the reply closes, the pane shows the next message");
+}

@@ -66,7 +66,8 @@ fn probes_without_credentials_get_a_401_whose_dav_header_is_the_evidence() {
     let r = run(&s, anon.propfind_principal(&s.root_url()).unwrap());
     assert_eq!(r.status(), 401);
     assert!(!crate::status::is_dav_evidence(&r, s.origin(), &s.root_url()));
-    let wrong = Endpoint::new(TrustedOrigin::from_account_settings("https://dav.example.org").unwrap(), Some(Secret::basic(USER, "wrong").unwrap()));
+    let wrong =
+        Endpoint::new(TrustedOrigin::from_account_settings("https://dav.example.org").unwrap(), Some(Secret::basic(USER, "wrong").unwrap().into()));
     assert_eq!(run(&s, wrong.options(&s.root_url()).unwrap()).status(), 401);
     assert!(s.seen().iter().all(|x| !x.authorized));
 }

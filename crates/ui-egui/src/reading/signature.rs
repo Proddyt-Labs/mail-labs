@@ -6,7 +6,7 @@
 //! dates, and that revocation wasn't checked); and the seal on the message's row in the list.
 //!
 //! What the check finds is the engine's ([`mailcraft_engine::Session::digital_signature`]):
-//! this only shows it. The signer's name and addresses come from the certificate in the message:
+//! this only shows it, or that a large message is still being checked ([`crate::signature_checks`]). The signer's name and addresses come from the certificate in the message:
 //! data, shown cut short, never as ours.
 
 use egui::{Color32, Sense, Ui, vec2};
@@ -18,6 +18,7 @@ use serde_json::json;
 use super::Place;
 use super::remote::notice;
 use super::warnings::{short, short_address, whole};
+use crate::signature_checks::{FOR_A_ROW, FOR_THE_PANE, Signature};
 use crate::theme::{Tokens, regular, semibold};
 use crate::{MailApp, icons};
 
@@ -117,7 +118,11 @@ pub(super) fn bar(app: &mut MailApp, ui: &mut Ui, m: &Message, place: Place, t: 
     if m.id == 0 {
         return;
     }
-    let Some(d) = app.session.digital_signature(m.id) else { return };
+    let d = match app.signature_of(ui.ctx(), m.id, FOR_THE_PANE) {
+        Signature::Checked(Some(d)) => d,
+        Signature::Checked(None) => return,
+        Signature::Checking => return checking(app, ui, m, place, t),
+    };
     let (lead, hue) = lead(&d, t);
     let open = ui.data(|data| data.get_temp::<bool>(open_key(m.id))).unwrap_or(false);
     let mut toggle = false;
@@ -178,6 +183,33 @@ pub(super) fn bar(app: &mut MailApp, ui: &mut Ui, m: &Message, place: Place, t: 
     }
     if let (true, Some((address, fingerprint))) = (verify, to_verify) {
         let _ = app.run("ui.verifyKey", json!({"address": address, "fingerprint": fingerprint}));
+    }
+}
+
+/// The bar while `m` is being checked: a seal without a mark, and a busy indicator; no word of who
+/// signed it, or that anyone did as they say. (An Encrypted message has none: what is signed in it
+/// is known once it is opened.)
+fn checking(app: &mut MailApp, ui: &mut Ui, m: &Message, place: Place, t: &Tokens) {
+    if app.session.encryption_of(m.id).is_some() {
+        return;
+    }
+    let shown = notice(t.text_dim, t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+        ui.horizontal(|ui| {
+            let mut mark = |name: &'static str| {
+                let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name));
+                resp.on_hover_text(name);
+                r
+            };
+            let (seal, busy) = (mark(tl!("Digital Signature")), mark(tl!("Checking…")));
+            icons::paint(ui.painter(), seal, "sealChecking", t.icon, t.accent);
+            crate::software::spinner_at(ui, busy.shrink(2.0), Some(t.text_dim));
+        });
+    });
+    if place == Place::Pane {
+        app.hit.add("digitalSignature", m.id, shown.response.rect);
     }
 }
 
@@ -260,12 +292,17 @@ fn details(app: &mut MailApp, ui: &mut Ui, d: &DigitalSignature, m: &Message, t:
 
 /// The seal on `m`'s row in the list, when its Digital signature was checked: worked out for a
 /// row on screen whose message keeps the bytes it came as, one row a frame (a check may take a
-/// while: the list never waits for many), the rest in the frames after.
-pub(crate) fn row_seal(app: &mut MailApp, m: &Message) -> Option<&'static str> {
+/// while: the list never waits for many), the rest in the frames after. A large one is checked on
+/// a thread, one at a time, and has no seal until then.
+pub(crate) fn row_seal(app: &mut MailApp, ctx: &egui::Context, m: &Message) -> Option<&'static str> {
     if let Some(d) = app.session.digital_signature_known(m.id) {
         return Some(seal(d.verdict));
     }
     if !m.has_original() || app.session.digital_signature_checked(m.id) {
+        return None;
+    }
+    if app.session.digital_signature_waits(m.id) {
+        let _ = app.signature_of(ctx, m.id, FOR_A_ROW);
         return None;
     }
     if app.row_checks_left == 0 {

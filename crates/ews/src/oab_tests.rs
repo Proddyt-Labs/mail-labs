@@ -77,7 +77,7 @@ fn a_file_that_unpacks_past_the_cap_is_refused_from_its_header() {
     for word in [3u32, 1, 0x40000, MAX_UNPACKED as u32 + 1] {
         file.extend_from_slice(&word.to_le_bytes());
     }
-    assert_eq!(address_list(&file).err(), Some(mailcraft_oab::Error::Cap(mailcraft_oab::Cap::OutputSize)));
+    assert_eq!(address_list(&file, ME).err(), Some(mailcraft_oab::Error::Cap(mailcraft_oab::Cap::OutputSize)));
 }
 
 #[test]
@@ -282,7 +282,7 @@ fn a_damaged_file_is_said_and_not_read() {
     let mut file = standin.state().oab_file();
     let last = file.len() - 1;
     file[last] ^= 1;
-    assert!(matches!(crate::oab::address_list(&file), Err(mailcraft_oab::Error::BadChecksum(_))));
+    assert!(matches!(crate::oab::address_list(&file, ME), Err(mailcraft_oab::Error::BadChecksum(_))));
     // The paths the stand-in serves are the ones the tests name.
     assert!(PATH.ends_with('/') && FILE.ends_with(".lzx"));
 }
@@ -320,21 +320,21 @@ fn certificates_come_with_whoever_has_them() {
 #[test]
 fn a_list_past_its_caps_is_cut_and_says_so() {
     let file = organisation().state().oab_file();
-    let whole = address_list(&file).unwrap();
+    let whole = address_list(&file, ME).unwrap();
     assert_eq!(whole.people.len(), 4);
     assert!(!whole.more);
     // The first two entries of the file: Ada Lovelace and All Staff.
-    let two = address_list_within(&file, 2, MAX_VALUES, MAX_KEPT_BYTES).unwrap();
+    let two = address_list_within(&file, ME, 2, MAX_VALUES, MAX_KEPT_BYTES).unwrap();
     assert!(two.more);
     let names: Vec<&str> = two.people.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["Ada Lovelace", "All Staff"]);
     // So few values that only Ada's fit: the header's four and her eleven (two proxy addresses),
     // where All Staff's five more would make twenty.
-    let one = address_list_within(&file, 100, 16, MAX_KEPT_BYTES).unwrap();
+    let one = address_list_within(&file, ME, 100, 16, MAX_KEPT_BYTES).unwrap();
     assert!(one.more);
     assert_eq!(one.people.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Ada Lovelace"]);
     // A header past the cap still refuses the file: it is not an entry to stop before.
-    assert_eq!(address_list_within(&file, 100, MAX_VALUES, 1).err(), Some(mailcraft_oab::Error::Cap(mailcraft_oab::Cap::KeptBytes)));
+    assert_eq!(address_list_within(&file, ME, 100, MAX_VALUES, 1).err(), Some(mailcraft_oab::Error::Cap(mailcraft_oab::Cap::KeptBytes)));
 }
 
 /// The generation held already is not downloaded again: the table of contents is read, and the
@@ -348,4 +348,57 @@ fn the_generation_held_is_not_downloaded_again() {
     let other = block_on(fetch(&standin, URL, ME, &Secret::new(AUTHORIZATION), &AtomicBool::new(false), Some(6))).unwrap().unwrap();
     assert_eq!(other.map(|list| list.sequence), Some(7));
     assert_eq!(operations(&standin), ["Autodiscover", "oab.xml", "Autodiscover", "oab.xml", "OAB file"]);
+}
+
+/// The account's own entry says what its mailbox takes mail at besides its own address: its SMTP
+/// proxy addresses, in lower case, its own left out; never a list's or a contact's that names the
+/// same address.
+#[test]
+fn the_accounts_own_entry_says_what_else_it_takes_mail_at() {
+    let standin = organisation();
+    {
+        let mut state = standin.state();
+        state.directory.push(Person { aliases: vec!["Me@Corvid.example".into(), "me@brightfield.example".into()], ..Person::new("Me", ME) });
+        // A list and a contact that have the owner's address among theirs are not the owner.
+        state.directory.push(Person {
+            kind: "PublicDL".into(),
+            aliases: vec![ME.into(), "list@harbor.example".into()],
+            ..Person::new("List", "list@example.org")
+        });
+        state.directory.push(Person { kind: "Contact".into(), aliases: vec![ME.into()], ..Person::new("Contact", "me@partner.example") });
+    }
+    let list = block_on(fetch(&standin, URL, ME, &Secret::new(AUTHORIZATION), &AtomicBool::new(false), None)).unwrap().unwrap().unwrap();
+    assert_eq!(list.own_addresses, Some(vec!["me@corvid.example".to_string(), "me@brightfield.example".to_string()]));
+    // Never who is in the list or what they take mail at in a log line: how many, at most.
+    assert!(!format!("{list:?}").contains("corvid"));
+    // Found by another of its addresses (an account set up with an alias) too.
+    let file = standin.state().oab_file();
+    let by_alias = address_list(&file, "ME@corvid.example").unwrap();
+    assert_eq!(by_alias.own_addresses, Some(vec![ME.to_string(), "me@brightfield.example".to_string()]));
+}
+
+#[test]
+fn an_account_with_no_entry_of_its_own_gets_no_answer() {
+    let standin = organisation();
+    standin.state().directory.push(Person { kind: "Contact".into(), aliases: vec![ME.into()], ..Person::new("Contact", "me@partner.example") });
+    let file = standin.state().oab_file();
+    assert_eq!(address_list(&file, ME).unwrap().own_addresses, None);
+    assert_eq!(address_list(&file, "").unwrap().own_addresses, None);
+    // Bob's entry has nothing but his own address: what it says is that there is nothing else.
+    assert_eq!(address_list(&file, "bob@example.org").unwrap().own_addresses, Some(Vec::new()));
+}
+
+/// An entry found by an alias whose proxy addresses leave out its main SMTP address: that address
+/// is one the mailbox takes mail at too.
+#[test]
+fn the_entrys_own_smtp_address_counts_with_its_proxies() {
+    use mailcraft_oab::{Record, Value};
+    let entry = Record {
+        values: vec![
+            (0x39FE_001F, Value::Text("primary@lumen.example".into())),
+            (0x800F_101F, Value::Texts(vec!["smtp:alias@corvid.example".into(), "X500:/o=Example/cn=Me".into()])),
+            (0x3900_0003, Value::Integer(0)),
+        ],
+    };
+    assert_eq!(crate::oab::own_addresses(&[entry], "Alias@corvid.example"), Some(vec!["primary@lumen.example".to_string()]));
 }

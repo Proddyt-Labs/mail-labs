@@ -91,12 +91,13 @@ impl<S: Read + Write> Imap<S> {
                     if answered != tag {
                         return Err(ProtoError::Protocol(said!("the server answered a command that wasn't sent")));
                     }
-                    return Err(ProtoError::Rejected(self.refusal(&line)));
+                    return Err(self.refused(&line));
                 }
                 super::Response::Status { tag: None, line } => {
                     if line.status == parse::Status::Bye {
                         self.idle_tag = None;
-                        return Err(ProtoError::Io(said!("the server ended the session: {reason}", reason = Arg::said(self.refusal(&line)))));
+                        let said = said!("the server ended the session: {reason}", reason = Arg::said(self.refusal(&line)));
+                        return Err(self.ended(&line, said));
                     }
                     self.note_status(&line);
                     events.push(IdleEvent::Other);

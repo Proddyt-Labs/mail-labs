@@ -104,6 +104,29 @@ fn a_change_graph_calls_malformed_just_after_the_event_was_made_is_asked_again_o
 }
 
 #[test]
+fn an_upload_waits_once_however_many_of_its_events_have_not_settled() {
+    let server = StandIn::start().unwrap();
+    let id = server.state().add_group(TEAM, "Team", true);
+    let makes = (1..=3).map(|n| made(&format!("Rota {n}"), &format!("0f3c1d2e-aaaa-4bbb-8ccc-00000000001{n}"))).collect();
+    let gone: Vec<EventOp> = push(&server, &id, makes)
+        .into_iter()
+        .map(|made| EventOp { kind: EventChangeKind::Delete, event: 1, remote: made.remote, calendar: opened_id(TEAM), ..Default::default() })
+        .collect();
+    let deletes = |server: &StandIn| writes(server).iter().filter(|line| line.starts_with("DELETE")).count();
+    // None has settled: the first is asked again, the others only once, and all wait for later.
+    for _ in 0..4 {
+        server.state().fail_next.push(("DELETE".into(), 400, "ErrorInvalidIdMalformed".into()));
+    }
+    assert!(push(&server, &id, gone.clone()).iter().all(|outcome| outcome.result == EventResult::Failed));
+    assert_eq!(deletes(&server), 4);
+    // The next upload has a wait of its own, and they go through.
+    server.state().fail_next.push(("DELETE".into(), 400, "ErrorInvalidIdMalformed".into()));
+    assert!(push(&server, &id, gone).iter().all(|outcome| outcome.result == EventResult::Done));
+    assert_eq!(deletes(&server), 8);
+    assert!(titles(&server, &id).is_empty());
+}
+
+#[test]
 fn an_id_that_climbs_the_path_is_never_sent() {
     let server = StandIn::start().unwrap();
     let id = server.state().add_group(TEAM, "Team", true);

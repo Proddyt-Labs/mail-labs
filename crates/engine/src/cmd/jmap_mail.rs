@@ -174,9 +174,6 @@ fn calendars_request(s: &Session, account: Id) -> Option<JmapCalendarsRequest> {
     due.then(|| JmapCalendarsRequest { from: now.saturating_sub(WIDE_BEHIND), to: now.saturating_add(WIDE_AHEAD), zone: s.zone().id() })
 }
 
-/// How long a new contact whose answer was lost waits for a read to say whether it was made (seconds).
-const UNCONFIRMED_FOR: i64 = 86_400;
-
 /// The contacts part of a JMAP run of `account` (#1068, #1076): the changes due to go up, and for
 /// each owner of the account's contacts folders where they were read up to. JMAP keeps one state
 /// for all of an account's cards, so an owner's folders are read from it only when every one of
@@ -395,16 +392,7 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
             Err(e) => refused.push(e.to_string()),
         }
     }
-    // A new contact whose answer was lost waits for a whole read of its book to say whether it was
-    // made; a book too big to be read whole (MAX_CONTACTS) never says. After a day it goes up again.
-    // lean: it may then be made twice; a stable uid per contact, looked up first, is the upgrade.
-    let now = s.now();
-    for c in s.mailbox.contact_changes.iter_mut() {
-        if c.account == account && c.kind == ContactChangeKind::Create && c.unconfirmed != 0 && now.saturating_sub(c.unconfirmed) > UNCONFIRMED_FOR {
-            c.unconfirmed = 0;
-            contacts_changed = true;
-        }
-    }
+    contacts_changed |= super::contacts_remote::release_unconfirmed(s, account, None);
     // The address books gone from the server: their folders go, what waited to go up stays here.
     let (dropped, kept) = super::contacts_remote::drop_gone_folders(&mut s.mailbox, account, &result.contact_listed);
     contacts_changed |= dropped;

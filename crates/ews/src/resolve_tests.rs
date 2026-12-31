@@ -232,3 +232,38 @@ fn only_a_phone_number_that_is_one_is_kept() {
     let (_, office) = with("", &format!("Floor 3&#13;&#10;Room {}", "9".repeat(500)));
     assert!(office.starts_with("Floor 3 Room 9") && office.chars().count() == 128, "{office}");
 }
+
+/// A person's own addresses come with the full contact data: the schema's three entries, the
+/// routing type taken off, other routing types and what is no address left out.
+#[test]
+fn the_addresses_a_person_takes_mail_at_are_read_from_their_contact_data() {
+    let standin = organisation();
+    standin.state().directory[1].aliases = vec!["ab@corvid.example".into(), "ada@brightfield.example".into(), "third@harbor.example".into()];
+    let found = lookup(&standin, "byron").unwrap();
+    let [ada] = found.candidates.as_slice() else { panic!("{found:?}") };
+    assert_eq!(ada.addresses, ["ada.byron@example.org", "ab@corvid.example", "ada@brightfield.example"], "the schema's three");
+    let answer = |entries: &str| {
+        let body = format!(
+            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\"><s:Body>\
+             <m:ResolveNamesResponse><m:ResponseMessages><m:ResolveNamesResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode>\
+             <m:ResolutionSet TotalItemsInView=\"1\" IncludesLastItemInRange=\"true\"><t:Resolution><t:Mailbox><t:Name>Ada</t:Name><t:EmailAddress>ada@example.org</t:EmailAddress>\
+             <t:RoutingType>SMTP</t:RoutingType><t:MailboxType>Mailbox</t:MailboxType></t:Mailbox><t:Contact><t:EmailAddresses>{entries}</t:EmailAddresses></t:Contact></t:Resolution>\
+             </m:ResolutionSet></m:ResolveNamesResponseMessage></m:ResponseMessages></m:ResolveNamesResponse></s:Body></s:Envelope>"
+        );
+        let reply = Reply::judge(&HttpResponse::new(200, body.into_bytes()), 1 << 20).unwrap();
+        ResolveNames::new("x").unwrap().answer(&reply).unwrap().candidates.remove(0).addresses
+    };
+    let entries = [
+        "<t:Entry Key=\"EmailAddress1\">X500:/o=Example/cn=ada</t:Entry>",
+        "<t:Entry Key=\"EmailAddress2\">smtp:a@corvid.example&#13;&#10;Bcc: x@attacker.example</t:Entry>",
+        "<t:Entry Key=\"Other\">smtp:other@corvid.example</t:Entry>",
+        "<t:Entry Key=\"EmailAddress3\">SMTP:ada@example.org</t:Entry>",
+        "<t:Entry Key=\"EmailAddress3\">sip:ada@example.org</t:Entry>",
+        "<t:Entry Key=\"EmailAddress2\">plain@brightfield.example</t:Entry>",
+        "<t:Entry Key=\"EmailAddress1\">SMTP:ADA@example.org</t:Entry>",
+    ]
+    .concat();
+    assert_eq!(answer(&entries), ["ada@example.org", "plain@brightfield.example"]);
+    let many: String = (0..1_000).map(|i| format!("<t:Entry Key=\"EmailAddress1\">smtp:a{i}@corvid.example</t:Entry>")).collect();
+    assert_eq!(answer(&many).len(), 3);
+}

@@ -42,6 +42,23 @@ pub fn refusing_port() -> (u16, (TcpStream, TcpStream)) {
     (near.local_addr().unwrap().port(), (near, far))
 }
 
+/// Two sockets that listen on one port of this machine, at 127.0.0.1 and at ::1, for a server that
+/// is asked for as `localhost`: on Windows that name is ::1 first, and a port nobody listens on
+/// there takes two seconds to say so, at every connection. (Where there is no IPv6, 127.0.0.1 alone.)
+pub fn listen_as_localhost() -> (u16, Vec<TcpListener>) {
+    for _ in 0..50 {
+        let four = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = four.local_addr().unwrap().port();
+        match TcpListener::bind(("::1", port)) {
+            Ok(six) => return (port, vec![four, six]),
+            // Somebody else's port at the other address: another one.
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(_) => return (port, vec![four]),
+        }
+    }
+    panic!("no port is free at both addresses");
+}
+
 /// A fake web server (a token endpoint, a name server that answers over HTTP): each request is
 /// answered with bytes of the test's choosing, and kept for the test to look at.
 pub struct FakeHttp {
@@ -308,6 +325,8 @@ impl FakeMailbox {
 pub trait MailIo: Read + Write {}
 impl<T: Read + Write> MailIo for T {}
 type StartTls = Arc<dyn Fn(Box<dyn MailIo>) -> Box<dyn MailIo> + Send + Sync>;
+/// What another program does on the server while a client's session goes on.
+type Meanwhile = Box<dyn FnOnce(&mut ImapWorld) + Send>;
 
 #[derive(Default)]
 pub struct ImapWorld {
@@ -369,6 +388,16 @@ pub struct ImapWorld {
     pub hang_up_at_uid: Option<u32>,
     /// Answer NO to every command, once signed in, whose line has one of these in it.
     pub refuse: Vec<String>,
+    /// The code [`ImapWorld::refuse`] says NO with; `SERVERBUG` when empty.
+    pub refuse_code: String,
+    /// What a mailbox says it keeps with a message (`PERMANENTFLAGS`); nothing said when `None`.
+    pub permanent_flags: Option<String>,
+    /// Keep keywords in small letters, as a server may.
+    pub small_keywords: bool,
+    /// Say yes to these keywords and keep nothing.
+    pub drops: Vec<String>,
+    /// Say that a message is there, asked for its flags, and nothing of them.
+    pub no_flags: bool,
     /// Answer this many more commands of signed-in sessions; then say NO `[LIMIT]` to one, and
     /// close every session at its next command, as a server that counts a user's commands does.
     pub commands_left: Option<usize>,
@@ -380,6 +409,12 @@ pub struct ImapWorld {
     /// Header fields (by name, any case) taken out of every message put in a mailbox by an
     /// APPEND, as a server that rewrites what it keeps would.
     pub strip_on_append: Vec<String>,
+    /// Header fields (by name, any case) a search doesn't look at: it finds nothing by them and
+    /// says OK, as a server that searches an index without them does.
+    pub search_blind_to: Vec<String>,
+    /// What is done on the server just before a command whose line has the text in it is
+    /// answered: each once, and in this order (the next waits until the one before was done).
+    pub meanwhile: Vec<(String, Meanwhile)>,
     /// Hang up half way through the download of any of these UIDs.
     pub cut_at_uids: Vec<u32>,
     /// Say nothing more, and keep the connection open, from a command whose line has this in it.
@@ -442,12 +477,23 @@ pub struct ImapWorld {
     /// What follows the personal namespace in the `NAMESPACE` answer: the other users' and the
     /// shared namespaces as they stand (`(("shared/" "/")) NIL`); empty for `NIL NIL`.
     pub namespace_others: String,
+    /// Offer QUOTA (RFC 9208) and answer GETQUOTAROOT with this storage, `used limit` in units of
+    /// 1024 bytes; `NO` refuses it, `DROP` closes the connection, `TRICKLE` doesn't finish its answer. Empty: not offered.
+    pub quota: String,
+    /// What [`ImapWorld::quota`] is once messages have been expunged; empty: as before.
+    pub quota_after: String,
     /// Every line received.
     pub log: Vec<String>,
     pub connections: usize,
 }
 
 impl ImapWorld {
+    fn expunged(&mut self) {
+        if !self.quota_after.is_empty() {
+            self.quota = std::mem::take(&mut self.quota_after);
+        }
+    }
+
     /// What the server says it can do.
     fn capabilities(&self, secured: bool) -> String {
         let xoauth2 = match (self.token.is_empty(), self.oauthbearer, self.no_xoauth2) {
@@ -466,8 +512,9 @@ impl ImapWorld {
         let gmail = if self.gmail { " X-GM-EXT-1" } else { "" };
         let idle = if self.idle { " IDLE" } else { "" };
         let namespace = if self.namespace.is_some() { " NAMESPACE" } else { "" };
+        let quota = if self.quota.is_empty() { "" } else { " QUOTA QUOTA=RES-STORAGE" };
         let no_login = if self.login_disabled { " LOGINDISABLED" } else { "" };
-        format!("IMAP4rev1 SPECIAL-USE{xoauth2}{plain}{sasl_ir}{starttls}{can_move}{uidplus}{gmail}{idle}{namespace}{no_login}")
+        format!("IMAP4rev1 SPECIAL-USE{xoauth2}{plain}{sasl_ir}{starttls}{can_move}{uidplus}{gmail}{idle}{namespace}{quota}{no_login}")
     }
 
     pub fn mailbox(&mut self, raw: &str) -> &mut FakeMailbox {
@@ -765,6 +812,10 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
         let (tag, rest) = line.split_once(' ').unwrap_or((&line, ""));
         let (verb, args) = rest.split_once(' ').unwrap_or((rest, ""));
         let mut reply = Vec::new();
+        if world.meanwhile.first().is_some_and(|(text, _)| line.contains(text.as_str())) {
+            let (_, done) = world.meanwhile.remove(0);
+            done(&mut world);
+        }
         if world.hang_up_on.as_ref().is_some_and(|text| line.contains(text.as_str())) {
             return;
         }
@@ -811,8 +862,10 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
             }
         }
         if signed_in && world.refuse.iter().any(|text| line.contains(text.as_str())) {
+            let code = if world.refuse_code.is_empty() { "SERVERBUG" } else { &world.refuse_code };
+            let no = format!("{tag} NO [{code}] that can't be done\r\n");
             drop(world);
-            if reader.get_mut().write_all(format!("{tag} NO [SERVERBUG] that can't be done\r\n").as_bytes()).is_err() {
+            if reader.get_mut().write_all(no.as_bytes()).is_err() {
                 return;
             }
             continue;
@@ -827,6 +880,27 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                     reply.extend(format!("{tag} BAD not offered\r\n").bytes());
                 }
             }
+            "GETQUOTAROOT" => match world.quota.as_str() {
+                "DROP" => return,
+                // Goes on saying something and never finishes, for half a minute at most.
+                "TRICKLE" => {
+                    drop(world);
+                    let _ = reader.get_mut().write_all(&reply);
+                    for _ in 0..120 {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        if reader.get_mut().write_all(b"* OK still looking\r\n").is_err() {
+                            return;
+                        }
+                    }
+                    let _ = reader.get_mut().write_all(format!("{tag} NO no quota here\r\n").as_bytes());
+                    continue;
+                }
+                "" => reply.extend(format!("{tag} BAD not offered\r\n").bytes()),
+                "NO" => reply.extend(format!("{tag} NO no quota here\r\n").bytes()),
+                storage => {
+                    reply.extend(format!("* QUOTAROOT INBOX \"\"\r\n* QUOTA \"\" (STORAGE {storage})\r\n{tag} OK done\r\n").bytes());
+                }
+            },
             "STARTTLS" if world.offer_starttls && world.starttls_good_for == Some(0) => {
                 reply.extend(format!("{tag} NO TLS not available\r\n").bytes())
             }
@@ -987,6 +1061,9 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                             )
                             .bytes(),
                         );
+                        if let Some(kept) = &world.permanent_flags {
+                            reply.extend(format!("* OK [PERMANENTFLAGS ({kept})] kept\r\n").bytes());
+                        }
                         reply.extend(format!("* OK [UIDVALIDITY {}] UIDs valid\r\n* OK [UIDNEXT {next}] next\r\n", mailbox.uid_validity).bytes());
                         reply.extend(format!("{tag} OK [{}] done\r\n", if read_only { "READ-ONLY" } else { "READ-WRITE" }).bytes());
                     }
@@ -1151,10 +1228,37 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
             "EXPUNGE" => match open.filter(|_| !read_only).and_then(|i| world.mailboxes.get_mut(i)) {
                 Some(mailbox) => {
                     mailbox.remove(|m| m.has("\\Deleted"));
+                    world.expunged();
                     reply.extend(format!("{tag} OK gone\r\n").bytes());
                 }
                 None => reply.extend(format!("{tag} NO [READ-ONLY] nothing is open to be changed\r\n").bytes()),
             },
+            // `FETCH <n>:* (UID FLAGS BODY.PEEK[HEADER.FIELDS (...)])`: messages by their place, each
+            // with those lines of its header.
+            "FETCH" if args.contains("BODY.PEEK[HEADER.FIELDS (") => {
+                let (set, items) = args.split_once(' ').unwrap_or((args, ""));
+                let names = items.split_once("FIELDS (").and_then(|(_, rest)| rest.split_once(')')).map_or("", |(names, _)| names);
+                let messages = open.and_then(|i| world.mailboxes.get(i)).map_or(&[][..], |m| &m.messages[..]);
+                for (seq, message) in (1..).zip(messages).filter(|(seq, _)| in_set(set, *seq)) {
+                    let head = String::from_utf8_lossy(&message.body);
+                    let (mut fields, mut asked) = (String::new(), false);
+                    for line in head.split("\r\n").take_while(|line| !line.is_empty()) {
+                        // (A line that starts with a space goes on with the field before it.)
+                        if !line.starts_with([' ', '\t']) {
+                            asked = line.split_once(':').is_some_and(|(name, _)| names.split(' ').any(|n| n.eq_ignore_ascii_case(name)));
+                        }
+                        if asked {
+                            fields.extend([line, "\r\n"]);
+                        }
+                    }
+                    fields.push_str("\r\n");
+                    let (uid, flags, length) = (message.uid, &message.flags, fields.len());
+                    reply.extend(
+                        format!("* {seq} FETCH (UID {uid} FLAGS ({flags}) BODY[HEADER.FIELDS ({names})] {{{length}}}\r\n{fields})\r\n").bytes(),
+                    );
+                }
+                reply.extend(format!("{tag} OK done\r\n").bytes());
+            }
             // `UID SEARCH UNDELETED HEADER <field> <text>`, and Gmail's `UID SEARCH UID <set>
             // UNDELETED X-GM-RAW "category:…"`: the searches asked of a server.
             "UID" if args.to_ascii_uppercase().starts_with("SEARCH ") => {
@@ -1182,6 +1286,7 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                         let found: String = mailbox
                             .messages
                             .iter()
+                            .filter(|_| !world.search_blind_to.iter().any(|field| field.eq_ignore_ascii_case(&said[3])))
                             .filter(|m| !m.has("\\Deleted") && header_has(&m.body, &said[3], &said[4]))
                             .map(|m| format!(" {}", m.uid))
                             .collect();
@@ -1205,7 +1310,13 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                     Some(at) if what == "STORE" => {
                         // `+FLAGS.SILENT (\Seen \Flagged)`
                         let on = rest.starts_with('+');
-                        let flags = rest.split_once('(').and_then(|(_, rest)| rest.split_once(')')).map_or("", |(flags, _)| flags).to_string();
+                        let mut flags = rest.split_once('(').and_then(|(_, rest)| rest.split_once(')')).map_or("", |(flags, _)| flags).to_string();
+                        if world.small_keywords && !flags.contains('\\') {
+                            flags.make_ascii_lowercase();
+                        }
+                        if world.drops.contains(&flags) {
+                            flags.clear();
+                        }
                         for message in world.mailboxes[at].messages.iter_mut().filter(|m| in_set(set, m.uid)) {
                             for flag in flags.split_whitespace() {
                                 message.set(flag, on);
@@ -1215,6 +1326,7 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                     }
                     Some(at) if what == "EXPUNGE" => {
                         world.mailboxes[at].remove(|m| m.has("\\Deleted") && in_set(set, m.uid));
+                        world.expunged();
                         reply.extend(format!("{tag} OK gone\r\n").bytes());
                     }
                     Some(at) => {
@@ -1343,7 +1455,8 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                         };
                         reply.extend(format!("* {seq} FETCH (FLAGS ({flags}) UID {uid}{id}{labels})\r\n").bytes());
                     } else {
-                        reply.extend(format!("* {seq} FETCH (FLAGS ({flags}) UID {uid})\r\n").bytes());
+                        let flags = if world.no_flags { String::new() } else { format!("FLAGS ({flags}) ") };
+                        reply.extend(format!("* {seq} FETCH ({flags}UID {uid})\r\n").bytes());
                     }
                 }
                 let end = if refused { "NO [SERVERBUG] that can't be done" } else { "OK done" };

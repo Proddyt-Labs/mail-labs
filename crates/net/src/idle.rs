@@ -148,7 +148,9 @@ fn session(request: &SyncRequest, stop: &AtomicBool, timing: Timing, reconnected
         // alone waits.
         Err(NetError::Proto(ProtoError::SignInBusy(_))) => return Over::Busy,
         // Nothing to show the server, or the server said no to it: the same again says no again.
-        Err(NetError::Proto(ProtoError::Auth(_) | ProtoError::NotSignedIn(_)) | NetError::Config(_)) => return Over::Refused,
+        Err(NetError::Proto(ProtoError::Auth(_) | ProtoError::NotSignedIn(_) | ProtoError::Unsent(_)) | NetError::Config(_)) => {
+            return Over::Refused;
+        }
         Err(_) => return Over::Dropped { idled: false },
     };
     let over = idle_on(&mut imap, stop, timing, reconnected, note);

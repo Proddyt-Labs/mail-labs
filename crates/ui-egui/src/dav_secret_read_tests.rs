@@ -61,6 +61,7 @@ fn app(store: &Arc<Store>, separate: bool) -> (MailApp, Id, Sent) {
     a.session.dav_enabled = true;
     let id = a.execute("account.add", json!({"email": "ada@example.org", "incoming": {"host": "imap.example.org"}})).unwrap()["id"].as_u64().unwrap();
     a.execute("account.davSet", json!({"id": id, "calendarHomes": [format!("{HOME}/cal/ada/")], "separatePassword": separate})).unwrap();
+    mailcraft_engine::cmd::dav_account::answer_sending(&mut a.session, id, Some(true), Some(true)).unwrap();
     let sent: Sent = Arc::default();
     let seen = sent.clone();
     a.services.dav = Some(Box::new(move |job: DavJob| {

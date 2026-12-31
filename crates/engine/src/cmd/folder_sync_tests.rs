@@ -538,3 +538,41 @@ fn a_folder_list_to_be_read_afresh_is_when_the_run_stopped_first() {
     desk.run(Vec::new(), &[]);
     assert_eq!(ews_mail_request(&desk.s, account, false).unwrap().hierarchy, "H", "once");
 }
+
+/// The server's no to a move or a rename is about the one it was asked for: a newer one, made
+/// while the run was under way, stays and is asked for next (#3530). Refused in its turn, it is
+/// put back to how the server has the folder.
+#[test]
+fn a_refused_change_leaves_a_newer_one_of_the_same_folder() {
+    for kind in KINDS {
+        let mut desk = Desk::new(kind, &[("Projects", ""), ("Clients", ""), ("Work", "")]);
+        let id = desk.id("Work");
+        let name = |desk: &mut Desk, name: &str| drop(desk.s.run("folder.rename", &json!({"id": id, "name": name})).unwrap());
+        // Moved, and moved again.
+        desk.move_to("Work", Some("Projects"));
+        let asks = desk.asks();
+        desk.move_to("Work", Some("Clients"));
+        let said = desk.run(asks.iter().map(refused).collect(), &[]);
+        assert!(said["errors"].to_string().contains("Couldn't move the folder \\\"Work\\\""), "{kind:?}: {said}");
+        assert_eq!((desk.path("Work"), desk.moves()), ("Clients/Work".into(), vec![("Work".into(), "Clients".into())]), "{kind:?}");
+        let asks = desk.asks();
+        desk.run(asks.iter().map(refused).collect(), &[]);
+        assert_eq!((desk.path("Work"), desk.asks().len()), ("Work".into(), 0), "{kind:?}");
+        // Renamed, and renamed again.
+        name(&mut desk, "First");
+        let asks = desk.asks();
+        name(&mut desk, "Second");
+        let said = desk.run(asks.iter().map(refused).collect(), &[]);
+        assert!(said["errors"].to_string().contains("Couldn't rename the folder \\\"First\\\""), "{kind:?}: {said}");
+        let asks = desk.asks();
+        assert!(matches!(asks.as_slice(), [FolderChange::Rename { name, .. }] if name == "Second"), "{kind:?}: {asks:?}");
+        desk.run(asks.iter().map(refused).collect(), &[]);
+        assert_eq!((desk.path("Work"), desk.asks().len()), ("Work".into(), 0), "{kind:?}");
+        // Moved, and then renamed: the move is put back, the name isn't.
+        desk.move_to("Work", Some("Projects"));
+        let asks = desk.asks();
+        name(&mut desk, "Third");
+        desk.run(asks.iter().map(refused).collect(), &[]);
+        assert_eq!((desk.path("Work"), desk.asks().len()), ("Third".into(), 1), "{kind:?}");
+    }
+}

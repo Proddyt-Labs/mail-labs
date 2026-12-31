@@ -351,7 +351,7 @@ fn changed_password_methods_never_downgrade_or_erase_the_first_refusal() {
 }
 
 #[test]
-fn oauth_post_authentication_token_expiry_keeps_the_existing_renewal_verdict() {
+fn oauth_post_authentication_token_expiry_is_a_refusal_the_run_says_itself() {
     let imap = Fake::imap(ImapWorld {
         user: "user@example.org".into(),
         token: "synthetic-token".into(),
@@ -364,10 +364,93 @@ fn oauth_post_authentication_token_expiry_keeps_the_existing_renewal_verdict() {
     ask.access_token = "synthetic-token".into();
     let (result, pieces) = run(&ask, limits(Duration::ZERO), &AtomicBool::new(false), false);
     assert_eq!(imap.world().connections, 1, "OAuth never gains the password retry");
-    assert_eq!(result.auth_refused, None, "provider expiry handling remains authoritative for OAuth");
-    assert!(pieces.iter().all(|piece| piece.auth_refused.is_none()));
+    assert_eq!(result.auth_refused, Some(true), "the run says a token let go of part-way, not the words of its problem");
+    assert!(pieces.iter().all(|piece| piece.auth_refused.is_some()));
     assert!(result.errors.iter().any(|error| error.contains("AccessTokenExpired")), "{:?}", result.errors);
     assert!(!format!("{result:?}").contains("synthetic-token"));
+}
+
+/// A setting that keeps an OAuth run from going (a Microsoft sign-in for a server that isn't
+/// Microsoft's) is no refused sign-in, though its words say "sign-in": the run's verdict is
+/// `Some(false)`, so the window never marks the account for a sign-in that wouldn't help (#1556,
+/// review thread 14). A password account's is the same.
+#[test]
+fn a_setting_that_stops_an_oauth_run_is_no_refused_sign_in() {
+    let mut ask = request(1);
+    ask.account.oauth = Some(OAuth { provider: mailcraft_model::OAuthProvider::Microsoft, ..Default::default() });
+    ask.account.incoming = Some(Server { host: "imap.example.org".into(), port: 993, security: Security::Tls });
+    ask.access_token = "synthetic-token".into();
+    let (result, pieces) = run(&ask, limits(Duration::ZERO), &AtomicBool::new(false), false);
+    assert!(result.errors.iter().any(|error| error.contains("sign-in")), "{:?}", result.errors);
+    assert_eq!(result.auth_refused, Some(false));
+    assert!(pieces.iter().all(|piece| piece.auth_refused == Some(false)), "{pieces:?}");
+    // The same with no token to go with ("sign in to … first"): no server was asked.
+    ask.account.incoming = Some(Server { host: "127.0.0.1".into(), port: 1, security: Security::None });
+    ask.access_token.clear();
+    let (result, _) = run(&ask, limits(Duration::ZERO), &AtomicBool::new(false), false);
+    assert!(result.errors.iter().any(|error| error.contains("sign in")), "{:?}", result.errors);
+    assert_eq!(result.auth_refused, Some(false));
+}
+
+/// Microsoft ends the session with a BYE when the token runs out part-way: a refusal of the run's
+/// own saying for an account signed in on the page; the same words from a password account's
+/// server are not a sign-in turned down.
+#[test]
+fn a_session_ended_for_a_spent_token_is_a_refusal() {
+    let bye = "* BYE Session invalidated - AccessTokenExpired\r\n";
+    let imap = Fake::imap(ImapWorld {
+        user: "user@example.org".into(),
+        token: "synthetic-token".into(),
+        sasl_ir: true,
+        answers: vec![(" LIST ".into(), bye.into())],
+        ..Default::default()
+    });
+    let mut ask = request(imap.port);
+    ask.account.oauth = Some(OAuth::default());
+    ask.access_token = "synthetic-token".into();
+    let (result, _) = run(&ask, limits(Duration::ZERO), &AtomicBool::new(false), false);
+    assert_eq!(result.auth_refused, Some(true), "{:?}", result.errors);
+    // The same BYE, and the same code on a command, from a password account's server: no sign-in
+    // turned down, so its password is kept (#1556 review).
+    for answer in [bye.to_string(), "{tag} NO [AUTHENTICATIONFAILED] AccessTokenExpired\r\n".to_string()] {
+        let imap = Fake::imap(ImapWorld {
+            user: "user@example.org".into(),
+            password: PASSWORD.into(),
+            plain: true,
+            sasl_ir: true,
+            answers: vec![(" LIST ".into(), answer.clone())],
+            ..Default::default()
+        });
+        let (result, _) = run(&request(imap.port), limits(Duration::ZERO), &AtomicBool::new(false), false);
+        assert!(result.errors.iter().any(|error| error.contains("AccessTokenExpired")), "{answer}: {:?}", result.errors);
+        assert_eq!(result.auth_refused, Some(false), "{answer}: {:?}", result.errors);
+    }
+}
+
+/// A token let go of is known by the server's code or its BYE, never by the words of an error:
+/// a recipient refused whose address reads `accesstokenexpired@…`, or a folder the server
+/// refuses with those words but without the code, is no sign-in turned down (#1556 review).
+#[test]
+fn words_that_name_a_spent_token_are_no_refusal() {
+    let rcpt = "accesstokenexpired@example.org";
+    let imap = Fake::imap(ImapWorld {
+        user: "user@example.org".into(),
+        token: "synthetic-token".into(),
+        sasl_ir: true,
+        answers: vec![(" LIST ".into(), "{tag} NO [TRYCREATE] no folder [AUTHENTICATIONFAILED] AccessTokenExpired\r\n".into())],
+        ..Default::default()
+    });
+    let smtp =
+        Fake::smtp(SmtpWorld { user: "user@example.org".into(), token: "synthetic-token".into(), refuse: vec![rcpt.into()], ..Default::default() });
+    let mut ask = request(imap.port);
+    ask.account.oauth = Some(OAuth::default());
+    ask.account.outgoing = Some(Server { host: "127.0.0.1".into(), port: smtp.port, security: Security::None });
+    ask.access_token = "synthetic-token".into();
+    ask.outbox = vec![Message { id: 9, to: vec![Address::new("", rcpt)], subject: "Hello".into(), ..Default::default() }];
+    let (result, _) = run(&ask, limits(Duration::ZERO), &AtomicBool::new(false), false);
+    assert!(result.errors.iter().any(|error| error.contains(rcpt) && error.contains("550")), "{:?}", result.errors);
+    assert!(result.errors.iter().any(|error| error.contains("no folder [AUTHENTICATIONFAILED]")), "{:?}", result.errors);
+    assert_eq!(result.auth_refused, Some(false), "{:?}", result.errors);
 }
 
 /// #2804: a NO that doesn't say the password is wrong is no refusal of it, and isn't answered by

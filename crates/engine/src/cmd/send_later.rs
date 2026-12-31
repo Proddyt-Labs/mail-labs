@@ -159,6 +159,7 @@ fn takeable(s: &Session, id: Id) -> Result<Message, CmdError> {
     if !waits_in_outbox(s, m) && !held_recoverable(s, m) {
         return Err(fail("that message isn't waiting in the Outbox"));
     }
+    super::compose::is_all_here(m)?;
     Ok(Message::clone(m))
 }
 
@@ -194,9 +195,12 @@ pub fn cancel_send(s: &mut Session, id: Id) -> Result<(), CmdError> {
         return Err(failed!("some Bcc recipients have their copy of this message already, so it can't be written again"));
     }
     let drafts = s.mailbox.folder_of_kind(m.account, FolderKind::Drafts).ok_or_else(|| fail("this account has no Drafts folder"))?;
+    // (Kept through the move: only what leaves the Outbox some other way has no more use for it.)
+    let signature = m.signature;
     s.mailbox.move_message(id, drafts)?;
     let now = s.now();
     let m = s.mailbox.message_mut(id)?;
+    m.signature = signature;
     // No time stays on the draft (it can be given one again), and it is dated now.
     m.draft = true;
     // Written again it is an ordinary message, whose text is the emoji (#1544).

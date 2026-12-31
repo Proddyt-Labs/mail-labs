@@ -373,6 +373,8 @@ pub(crate) struct SyncHost {
     pub(crate) tick_queued: AtomicBool,
     /// The mailbox changed since the driver last chose its wait ([`SyncHost::mailbox_changed`]).
     look_again: AtomicBool,
+    /// When the wake for the look after the last change is due (`None`: no change waits for one).
+    look_at: Mutex<Option<Instant>>,
     pub(crate) pacer: Arc<Pacer>,
     /// A fetch is under way or waiting (read by the driver thread, as `busy` is).
     pub(crate) fetch_busy: AtomicBool,
@@ -411,6 +413,7 @@ impl SyncHost {
             notify_primary_only: AtomicBool::new(false),
             tick_queued: AtomicBool::new(false),
             look_again: AtomicBool::new(false),
+            look_at: Mutex::new(None),
             pacer: Arc::default(),
             fetch_busy: AtomicBool::new(false),
             fetch_runner: std::sync::Mutex::new(crate::fetch::default_runner()),
@@ -446,18 +449,31 @@ impl SyncHost {
         self.pacer.poke();
     }
 
-    /// How long the driver waits after a wake: [`SyncHost::next_wait`], and once after a change no
-    /// longer than the time between two looks for something to push. The wake the change itself
-    /// caused may have come too soon after the look before it. While a round is under way the change
-    /// is kept for the wait after it: the round may not carry it, and may end just after a look.
+    /// How long the driver waits after a wake: [`SyncHost::next_wait`], and after a change no longer
+    /// than until the next look for something to push. The wake the change itself caused may have
+    /// come too soon after the look before it. Whatever else wakes the driver meanwhile (a job that
+    /// ended, mail to bring within the phone's limits), that look still comes when it was to. While
+    /// a round is under way the change is kept for the wait after it: the round may not carry it,
+    /// and may end just after a look.
     pub(crate) fn wait_after_wake(&self) -> Duration {
+        self.wait_after_wake_at(Instant::now())
+    }
+
+    /// [`SyncHost::wait_after_wake`] at `now`.
+    pub(crate) fn wait_after_wake_at(&self, now: Instant) -> Duration {
+        let mut look_at = self.look_at.lock().unwrap_or_else(PoisonError::into_inner);
         // (Taken before it is asked whether a round is under way: a change made in one is seen with it.)
-        let again = self.look_again.swap(false, Ordering::AcqRel);
+        if self.look_again.swap(false, Ordering::AcqRel) {
+            *look_at = now.checked_add(LOOK_WAIT);
+        }
         let wait = self.next_wait();
-        if again && wait < LOOK_WAIT {
+        let left = look_at.map(|at| at.saturating_duration_since(now)).filter(|left| !left.is_zero());
+        if left.is_none() {
+            *look_at = None;
+        } else if wait < LOOK_WAIT {
             self.look_again.store(true, Ordering::Release);
         }
-        if again { wait.min(LOOK_WAIT) } else { wait }
+        left.map_or(wait, |left| wait.min(left))
     }
 
     /// Whether something done here waits to go to the server of an account the phone runs (not the

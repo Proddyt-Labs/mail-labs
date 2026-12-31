@@ -39,7 +39,7 @@ pub(super) fn business_card(s: &mut Session, v: &Value) -> CmdResult {
     let id = named(v)?;
     let contact = s.mailbox.contact(id).ok_or_else(|| failed!("no contact with id {id}", id))?;
     let name = crate::opening::export_name_or(&contact.name(), "vcf", "contact");
-    let bytes = mailcraft_vcard::write(&[contact]).into_bytes();
+    let bytes = crate::cmd::people::cards(s, &[contact]).into_bytes();
     add(s, Attachment::new(name, "text/vcard", bytes))
 }
 

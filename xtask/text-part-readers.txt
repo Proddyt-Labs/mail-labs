@@ -15,9 +15,10 @@
 # <path> <reads>  # why
 
 # Storage: the body kept outside memory, brought in, let go of, hashed, written whole.
+crates/engine/src/cmd/check_again.rs 6  # whether a draft's text part is here at all: empty, or the placeholder of one that is missing; its server's body taken in its place
 crates/engine/src/cmd/gone_folders.rs 2  # whether a gone folder's message and its copy are the same: the text part byte for byte or by its kept SHA-256, an unfetched copy's kept preview
 crates/engine/src/lib.rs 1  # whether it is what a message says in place of a text that could not be read (store_placeholder)
-crates/engine/src/session.rs 25  # kept body in and out (text_hash, Part::Text), body sizes; a draft's or signature's rich body lent; a draft's rich body lent to the editor
+crates/engine/src/session.rs 34  # kept body in and out (text_hash, Part::Text), also into a copy of the whole mailbox, body sizes; a draft's or signature's rich body lent; a draft's rich body lent to the editor
 crates/engine/src/store.rs 13  # mailbox file: what is kept on disk, placeholders, text_hash
 crates/engine/src/store_stream.rs 3  # long texts kept on disk
 crates/engine/src/words.rs 4  # fingerprint by the text's SHA-256; the text given to shown_text_of
@@ -36,11 +37,11 @@ crates/engine/src/cmd/file.rs 1  # bytes in memory
 crates/engine/src/cmd/offline.rs 1  # bytes in memory
 crates/engine/src/digital_signature.rs 6  # PGP armour and empty-body tests of a signed message; the text part shown compared with the one that was signed (GHSA-fq73-px8r-vrp4)
 crates/engine/src/decrypt.rs 7  # an Encrypted message told and opened from its stored parts: the empty text part of S/MIME, the PGP armour of an inline block and the text around it, the opened body kept in memory and counted
-crates/engine/src/cmd/graph_down.rs 10  # a character that couldn't be read (repair); inline tests
+crates/engine/src/cmd/graph_down.rs 11  # a character that couldn't be read (repair); the state of a draft's body as its server has it; inline tests
 crates/engine/src/cmd/imap_again.rs 2  # a character that couldn't be read (repair)
 
 # The text part once it is what the reading pane shows (decided by shows_html / as_shown).
-crates/engine/src/cmd/compose.rs 14  # quote as text when the pane showed the text part; stricter HTML choice; own drafts; a draft's body made and paired with its inline signature parts; a mailto link's body
+crates/engine/src/cmd/compose.rs 13  # quote as text when the pane showed the text part; stricter HTML choice; own drafts; a draft's body made and paired with its inline signature parts; a mailto link's body
 crates/engine/src/cmd/item_from_message.rs 1  # the text part when as_shown says the pane showed it
 crates/engine/src/list.rs 2  # preview: no HTML, or the text part that shows_html chose
 crates/ui-egui/src/reading.rs 3  # the MARK check when the text part is shown; a layout key (length)
@@ -57,6 +58,7 @@ crates/engine/examples/mailbox_bench.rs 1  # a benchmark
 crates/engine/src/cmd/calendar/invitation.rs 6  # inline tests
 crates/net/src/sync.rs 8  # inline tests (a too-large note) and the note; fetched bytes (the start of a message kept as its preview, #653)
 crates/ui-egui/src/keep_offline.rs 3  # inline test; test messages made
+crates/ui-egui/src/links.rs 4  # only which addresses the original of the text being written holds, so that they open without tracking codes, and a key to keep them by; nothing of it is shown or said
 
 
 # Not a message's text part read: other things named body, bodies made here, tests (found by the forms around a field read).
@@ -74,7 +76,7 @@ crates/mime/src/message.rs 2  # the type itself; the field's type
 crates/mobile/src/platform.rs 1  # a notification's body (not a message's)
 crates/model/src/search.rs 3  # inline test; a search term's body
 crates/model/src/signature.rs 6  # a signature's rich body; a signature's own body; a signature's text hashed and compared
-crates/net/src/graph/rules.rs 8  # a Graph rule's request body; replies read, including refusals; a rule's change as sent, echoed back
+crates/net/src/graph/rules.rs 10  # a Graph rule's request body; replies read, including refusals (a locked rule's move too); a rule's change as sent, echoed back
 crates/net/src/graph/standin.rs 3  # the Graph stand-in server (a test server); the fake Graph server's bodies; its events' bodies
 crates/net/src/graph/standin/messages.rs 1  # the Graph stand-in server (a test server)
 crates/openpgp/src/armour.rs 5  # an armour reader's own Body type (and an Option of it)
@@ -84,7 +86,7 @@ crates/ui-egui/src/mail_view.rs 8  # inline tests making bodies; test messages m
 crates/ui-egui/src/platform.rs 1  # a notification's body (not a message's)
 crates/ui-egui/src/reading/select.rs 1  # a selection zone named Body (not a message body)
 crates/ui-egui/src/signatures.rs 2  # signature preview bodies, including embedded HTML-signature pictures
-crates/net/src/fake.rs 4  # the fake IMAP server's stored bytes; its messages compared and sent
+crates/net/src/fake.rs 5  # the fake IMAP server's stored bytes; its messages compared and sent
 crates/net/src/gmail/standin.rs 2  # the fake Gmail server's request body; its error reply
 crates/net/src/graph/standin/drafts.rs 5  # the fake Graph server's draft; its drafts made and quoted
 crates/ui-egui/src/compose/editor.rs 2  # a draft's or signature's rich body lent
@@ -108,7 +110,7 @@ crates/model/src/search/advanced.rs 2  # the Advanced Find form's body field (th
 crates/net/src/autoconfig.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
 crates/net/src/dns.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
 crates/net/src/dns_srv.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
-crates/net/src/graph.rs 12  # a Graph request's or reply's body (JSON), not a message's
+crates/net/src/graph.rs 13  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/graph/auto_replies.rs 1  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/graph/categories.rs 1  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/graph/check.rs 2  # a Graph request's or reply's body (JSON), not a message's
@@ -129,7 +131,7 @@ crates/net/src/graph/settings.rs 2  # a Graph request's or reply's body (JSON), 
 crates/net/src/graph/standin/todo.rs 1  # a stand-in server's own bodies (a test server)
 crates/net/src/graph/tasks.rs 3  # a Graph request's or reply's body (JSON), not a message's
 crates/net/src/http.rs 5  # an HTTP request's or reply's bytes, not a message's
-crates/net/src/https.rs 4  # an HTTP request's or reply's bytes, not a message's
+crates/net/src/https.rs 5  # an HTTP request's or reply's bytes, not a message's
 crates/net/src/oauth.rs 1  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
 crates/net/src/oauth/google.rs 2  # an HTTP reply's bytes (picture, update, sign-in, report), not a message's
 crates/net/src/oauth/custom.rs 2  # an identity provider's reply (JSON), not a message's

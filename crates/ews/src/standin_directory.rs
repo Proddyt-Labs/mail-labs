@@ -30,6 +30,10 @@ pub struct Person {
     /// Its S/MIME certificates, in the Offline Address Book only: the first list goes into
     /// `PidTagUserX509Certificate`, the second into `PidTagAddressBookX509Certificate`.
     pub certificates: (Vec<Vec<u8>>, Vec<Vec<u8>>),
+    /// The other addresses its mailbox takes mail at: proxy addresses `smtp:` in the Offline
+    /// Address Book, and the first two after its own in its `Contact`'s `EmailAddresses` (the
+    /// schema's three entries).
+    pub aliases: Vec<String>,
 }
 
 impl Person {
@@ -93,8 +97,9 @@ fn resolution(p: &Person, full: bool) -> String {
     let contact = if full {
         let field = |name: &str, value: &str| if value.is_empty() { String::new() } else { format!("<t:{name}>{}</t:{name}>", escape(value)) };
         format!(
-            "<t:Contact>{}{}{}{}{}{}</t:Contact>",
+            "<t:Contact>{}{}{}{}{}{}{}</t:Contact>",
             field("DisplayName", &p.name),
+            emails(p),
             field("CompanyName", &p.company),
             phones(p),
             field("Department", &p.department),
@@ -105,6 +110,18 @@ fn resolution(p: &Person, full: bool) -> String {
         String::new()
     };
     format!("<t:Resolution>{mailbox}{contact}</t:Resolution>")
+}
+
+/// Its `EmailAddresses`, as Exchange writes a directory entry's: its own address and then its
+/// other addresses, each with its routing type before it, the schema's three keys at most.
+fn emails(p: &Person) -> String {
+    let entries: String = std::iter::once(format!("SMTP:{}", p.email))
+        .chain(p.aliases.iter().map(|a| format!("smtp:{a}")))
+        .take(3)
+        .enumerate()
+        .map(|(i, address)| format!("<t:Entry Key=\"EmailAddress{}\">{}</t:Entry>", i + 1, escape(&address)))
+        .collect();
+    format!("<t:EmailAddresses>{entries}</t:EmailAddresses>")
 }
 
 /// Its `PhoneNumbers`, in the schema's form; none when it has no number.

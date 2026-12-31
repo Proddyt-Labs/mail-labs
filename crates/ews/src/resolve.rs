@@ -82,6 +82,10 @@ pub struct Candidate {
     pub mobile: String,
     /// Where their office is.
     pub office: String,
+    /// The SMTP addresses its contact data lists (`EmailAddresses`: the schema's three at most),
+    /// their routing type taken off, as written. Only an account's own entry is read for them
+    /// (its organisation, [`mailcraft_model::organisation`]).
+    pub addresses: Vec<String>,
 }
 
 impl std::fmt::Debug for Candidate {
@@ -200,7 +204,37 @@ fn candidate(resolution: &Node) -> Option<Candidate> {
         phone: phone_of(contact, "BusinessPhone"),
         mobile: phone_of(contact, "MobilePhone"),
         office: of_contact("OfficeLocation", MAX_DETAIL),
+        addresses: addresses_of(contact),
     })
+}
+
+/// The schema's keys of `EmailAddresses` ([MS-OXWSCDATA] `EmailAddressKeyType`).
+const ADDRESS_KEYS: [&str; 3] = ["EmailAddress1", "EmailAddress2", "EmailAddress3"];
+
+/// The SMTP addresses of the contact's `EmailAddresses`: each entry of one of the schema's keys,
+/// once, an `SMTP:` or `smtp:` before it taken off, one with another routing type (`X500:`,
+/// `SIP:`) left out; each an address ([`is_address`]).
+fn addresses_of(contact: Option<&Node>) -> Vec<String> {
+    let Some(list) = contact.and_then(|c| c.child_in(TYPES, "EmailAddresses")) else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    for entry in list.children.iter().filter(|e| e.is(TYPES, "Entry")) {
+        if out.len() >= ADDRESS_KEYS.len() {
+            break;
+        }
+        if !entry.attribute("Key").is_some_and(|k| ADDRESS_KEYS.contains(&k.trim())) {
+            continue;
+        }
+        let text = entry.text.trim();
+        let address = match text.split_once(':') {
+            Some((routing, rest)) if routing.eq_ignore_ascii_case("smtp") => rest.trim(),
+            Some(_) => continue,
+            None => text,
+        };
+        if is_address(address) && !out.iter().any(|a| a.eq_ignore_ascii_case(address)) {
+            out.push(address.to_owned());
+        }
+    }
+    out
 }
 
 /// The contact's phone number of `key` (`BusinessPhone`, `MobilePhone`): kept only when it is

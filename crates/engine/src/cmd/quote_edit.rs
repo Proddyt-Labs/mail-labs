@@ -183,6 +183,11 @@ fn edit_quote(s: &mut Session, v: &Value) -> CmdResult {
     if opening && pictures_lost_on_open(&quote.html, &parts, &taken, forward, left_out) > 0 {
         return Err(fail("a picture of the original would be left out"));
     }
+    // Its From line, under the line across it starts with, tells where it starts in the text.
+    let from_line = match rich.paragraphs() {
+        [rule, from, ..] if super::compose::is_rule_line(rule) => Some(from.text()),
+        _ => None,
+    };
     // A blank line between the owner's text and the original.
     let mut fragment = RichText::from_paragraphs(vec![Default::default()]);
     fragment.append(&rich).map_err(|e| fail(e.to_string()))?;
@@ -192,6 +197,8 @@ fn edit_quote(s: &mut Session, v: &Value) -> CmdResult {
         c.body.append_marked(&fragment, Mark { picture: QUOTE_STEP, width: None }).map_err(|e| fail(e.to_string()))?;
     }
     (c.pictures, c.picture_seq) = (pictures, seq);
+    c.original_lines = from_line.is_some().then(|| super::compose::original_lines(&rich));
+    c.original_in_text = from_line;
     let files: Vec<Attachment> = taken.iter().filter(|i| **i >= own).filter_map(|i| parts.get(*i).cloned()).collect();
     // Everything on the quote is what a read-only forward sends with it (`attachments_of` sends
     // every `quote.pictures`, and #1632 put there exactly the parts the HTML draws). One the text
@@ -219,6 +226,8 @@ fn remove_quote(s: &mut Session, _: &Value) -> CmdResult {
     let drawn = mailcraft_mime_model::drawn_parts(&quote.html, &parts);
     let files: Vec<Attachment> = parts.into_iter().enumerate().filter(|(i, _)| *i >= own && drawn.contains(i)).map(|(_, a)| a).collect();
     c.body.push_mark(Mark { picture: QUOTE_STEP, width: None });
+    // (Of an Edit Original that was undone: it can't be done again after this step.)
+    (c.original_in_text, c.original_lines) = (None, None);
     take_out(c, quote, files, Vec::new());
     Ok(json!({}))
 }

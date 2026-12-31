@@ -205,12 +205,13 @@ pub(super) fn one(graph: &Graph<'_>, d: &DraftUp, done: &mut DraftDone) -> Resul
     if let Some(up) = &d.attachments {
         done.attachments = attachments(graph, &id, &up.here, &up.synced)?;
     }
-    // Its change key after all of it.
-    let query = http::form(&[("$select", "changeKey,parentFolderId")]);
+    // Its change key after all of it, and the Message-ID it has there.
+    let query = http::form(&[("$select", "changeKey,parentFolderId,internetMessageId")]);
     let reply = graph.call(Kind::Read, &graph.url(&format!("{}/{id}?{query}", messages(graph))), "GET", &[], None, WRITE_TIMEOUT, MAX_PAGE)?;
     if reply.status == 200 {
         let json = serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null);
         done.change_key = change_key(&json);
+        done.message_id = text(&json, "internetMessageId").trim().trim_start_matches('<').trim_end_matches('>').to_string();
         if let Some(folder) = id_of(text(&json, "parentFolderId")) {
             done.folder = folder;
         }

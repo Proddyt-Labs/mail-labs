@@ -43,6 +43,7 @@ const PAIRS: &[Pair] = &[
     ("text_dim on panel", |t| t.text_dim, |t| t.panel, TEXT),
     ("text_dim on window", |t| t.text_dim, |t| t.canvas, TEXT),
     ("text_dim on selection", |t| t.text_dim, |t| t.selection, TEXT),
+    ("text_dim on a folder under the pointer", |t| t.text_dim, |t| t.hover_nav, TEXT),
     ("text_dim on flagged_row", |t| t.text_dim, |t| t.flagged_row, TEXT),
     ("text_disabled on surface", |t| t.text_disabled, |t| t.surface, GRAPHIC),
     ("text_disabled on ribbon", |t| t.text_disabled, |t| t.ribbon, GRAPHIC),

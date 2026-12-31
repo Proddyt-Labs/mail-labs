@@ -34,7 +34,26 @@ fn commands_that_save_over_a_held_mailbox_are_refused() {
     let open = format!("file.open={{\"path\":{named}}}");
     let dotted = dir.join("sub/../m.mailcraft");
     std::fs::create_dir_all(dir.join("sub")).unwrap();
+    // (An import of an mbox file or a folder of them writes content beside the open mailbox.)
+    let mail = dir.join("Mail");
+    std::fs::create_dir_all(&mail).unwrap();
+    std::fs::write(mail.join("Inbox"), "From a@example.org Mon Oct 12 10:00:00 2026\nSubject: Hello\n\nBody\n").unwrap();
+    let import = format!("file.import={{\"path\":{}}}", serde_json::to_string(&mail.join("Inbox")).unwrap());
+    let tree = format!("file.importFolderTree={{\"path\":{}}}", serde_json::to_string(&mail).unwrap());
+    let look = tree.replace('}', ",\"dryRun\":true}");
+    // (Any file by its path: what it is goes by the name the command is given too, and an earlier
+    // command may write it.)
+    std::fs::copy(mail.join("Inbox"), dir.join("archive.eml")).unwrap();
+    let called = format!("file.import={{\"path\":{},\"name\":\"archive.mbox\"}}", serde_json::to_string(&dir.join("archive.eml")).unwrap());
+    let later = serde_json::to_string(&dir.join("later")).unwrap();
+    let (export, import_later) = (format!("file.exportFolder={{\"path\":{later}}}"), format!("file.import={{\"path\":{later}}}"));
+    let message = format!("file.import={{\"path\":{}}}", serde_json::to_string(&dir.join("archive.eml")).unwrap());
     let refused: Vec<Vec<&str>> = vec![
+        vec!["run", "--file", f, "--cmd", &called],
+        vec!["run", "--file", f, "--cmd", &message],
+        vec!["run", "--file", f, "--cmd", &export, "--cmd", &import_later],
+        vec!["run", "--file", f, "--cmd", &import],
+        vec!["run", "--file", f, "--cmd", &tree, "--save", o],
         vec!["sync", f],
         vec!["import", f, "one.eml"],
         vec!["import-pst", f, "old.pst"],
@@ -56,6 +75,8 @@ fn commands_that_save_over_a_held_mailbox_are_refused() {
     // only counting it, the import fails for that alone.)
     for args in [
         vec!["run", "--file", f, "--cmd", "file.info"],
+        vec!["run", "--file", f, "--cmd", &look],
+        vec!["run", "--sample", "--cmd", &import],
         vec!["run", "--file", f, "--save", o],
         vec!["run", "--file", f, "--cmd", "file.saveAs={\"path\":\"elsewhere.mailcraft\"}"],
         vec!["import-pst", "--dry-run", f, "old.pst"],

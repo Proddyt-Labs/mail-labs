@@ -201,85 +201,98 @@ fn categories_are_added_one_after_another() {
     assert_eq!(s.mailbox.categories.len(), 8);
 }
 
-/// Never-crash: every form lays out over a mailbox full of hostile text, small and large.
 #[test]
 fn forms_lay_out_over_hostile_data() {
+    lay_out_over_hostile_data((1280.0, 800.0), "light");
+}
+
+#[test]
+fn forms_lay_out_over_hostile_data_in_a_small_window() {
+    lay_out_over_hostile_data((760.0, 480.0), "dark");
+}
+
+#[test]
+fn forms_lay_out_over_hostile_data_in_a_tiny_window() {
+    lay_out_over_hostile_data((240.0, 160.0), "light");
+}
+
+/// Never-crash: every form lays out over a mailbox full of hostile text, small and large. (A test for
+/// each size: together they are the longest of this crate's tests.)
+fn lay_out_over_hostile_data(size: (f32, f32), theme: &str) {
     use mailcraft_model::{Action, Address, Attendee, Category, Condition, Contact, Event, Labeled, PostalAddress, Recurrence, Rgb, Rule, Task};
     let junk = "\u{0}\u{202e}é\t<b>&amp;\n".repeat(300);
     let lines = |n: usize| vec![Labeled::new(junk.clone(), junk.clone()); n];
-    for (size, theme) in [((1280.0, 800.0), "light"), ((760.0, 480.0), "dark"), ((240.0, 160.0), "light")] {
-        let mut a = app();
-        a.execute("ui.theme", json!({"value": theme})).unwrap();
-        let mb = &mut a.session.mailbox;
-        mb.categories = (0..60).map(|i| Category { name: format!("{i}{junk}"), color: Rgb(i, 0, 255 - i) }).collect();
-        let contact = mb.add_contact(Contact {
-            display_name: junk.clone(),
-            first: junk.clone(),
-            emails: lines(40),
-            phones: lines(40),
-            addresses: vec![PostalAddress { label: junk.clone(), street: junk.clone(), city: junk.clone(), ..Default::default() }],
-            websites: vec![junk.clone()],
-            notes: junk.clone(),
-            categories: vec![junk.clone(); 30],
-            ..Default::default()
-        });
-        let at = |hour| mailcraft_time::DateTime::new(mailcraft_time::Date::new(9999, 12, 31).unwrap(), hour, 59, 59).unwrap();
-        let event = mb
-            .add_event(Event {
-                title: junk.clone(),
-                location: junk.clone(),
-                description: junk.clone(),
-                // It ends before it starts, at the end of time.
-                start: at(23),
-                end: at(1),
-                attendees: vec![Attendee { address: Address::new(junk.clone(), junk.clone()), ..Default::default() }; 50],
-                recurrence: Some(Recurrence {
-                    interval: u32::MAX,
-                    nth: Some(i8::MIN),
-                    count: Some(u32::MAX),
-                    by_day: vec![mailcraft_time::Weekday::Sun; 40],
-                    ..Default::default()
-                }),
-                reminder_minutes: Some(u32::MAX),
-                categories: vec![junk.clone(); 30],
-                calendar: 999_999,
-                ..Default::default()
-            })
-            .unwrap();
-        let task = mb.add_task(Task {
+    let mut a = app();
+    a.execute("ui.theme", json!({"value": theme})).unwrap();
+    let mb = &mut a.session.mailbox;
+    mb.categories = (0..60).map(|i| Category { name: format!("{i}{junk}"), color: Rgb(i, 0, 255 - i) }).collect();
+    let contact = mb.add_contact(Contact {
+        display_name: junk.clone(),
+        first: junk.clone(),
+        emails: lines(40),
+        phones: lines(40),
+        addresses: vec![PostalAddress { label: junk.clone(), street: junk.clone(), city: junk.clone(), ..Default::default() }],
+        websites: vec![junk.clone()],
+        notes: junk.clone(),
+        categories: vec![junk.clone(); 30],
+        ..Default::default()
+    });
+    let at = |hour| mailcraft_time::DateTime::new(mailcraft_time::Date::new(9999, 12, 31).unwrap(), hour, 59, 59).unwrap();
+    let event = mb
+        .add_event(Event {
             title: junk.clone(),
-            notes: junk.clone(),
-            reminder: Some(i64::MAX),
-            completed: Some(i64::MIN),
+            location: junk.clone(),
+            description: junk.clone(),
+            // It ends before it starts, at the end of time.
+            start: at(23),
+            end: at(1),
+            attendees: vec![Attendee { address: Address::new(junk.clone(), junk.clone()), ..Default::default() }; 50],
+            recurrence: Some(Recurrence {
+                interval: u32::MAX,
+                nth: Some(i8::MIN),
+                count: Some(u32::MAX),
+                by_day: vec![mailcraft_time::Weekday::Sun; 40],
+                ..Default::default()
+            }),
+            reminder_minutes: Some(u32::MAX),
             categories: vec![junk.clone(); 30],
+            calendar: 999_999,
+            ..Default::default()
+        })
+        .unwrap();
+    let task = mb.add_task(Task {
+        title: junk.clone(),
+        notes: junk.clone(),
+        reminder: Some(i64::MAX),
+        completed: Some(i64::MIN),
+        categories: vec![junk.clone(); 30],
+        ..Default::default()
+    });
+    for i in 0..40 {
+        mb.rules.push(Rule {
+            id: 500_000 + i,
+            name: junk.clone(),
+            enabled: i % 2 == 0,
+            conditions: vec![Condition::BodyContains(vec![junk.clone()]); 20],
+            actions: vec![Action::MoveTo(i), Action::Categorize(junk.clone())],
+            stop: true,
             ..Default::default()
         });
-        for i in 0..40 {
-            mb.rules.push(Rule {
-                id: 500_000 + i,
-                name: junk.clone(),
-                enabled: i % 2 == 0,
-                conditions: vec![Condition::BodyContains(vec![junk.clone()]); 20],
-                actions: vec![Action::MoveTo(i), Action::Categorize(junk.clone())],
-                stop: true,
-                ..Default::default()
-            });
-        }
-        let p = json!({"title": junk, "first": junk, "email": junk, "start": junk, "attendees": junk, "displayName": junk});
-        for name in ["event", "meeting", "contact", "task", "account", "categories", "rules", "editEvent", "editContact", "editTask"] {
-            let mut b = MailApp::new(Session::at(a.session.mailbox.clone(), NOW, 0), Services::default());
-            b.autosave = false;
-            b.ui = a.ui.clone();
-            (b.session.sel.event, b.session.sel.contact, b.session.sel.task) = (Some(event), Some(contact), Some(task));
-            let mut params = p.clone();
-            params["name"] = json!(name);
-            b.execute("ui.dialog", params).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let mut h = window(b, size);
-            // Keys reach whatever has the keyboard, and nothing falls over.
-            type_text(&mut h, &junk);
-            press(&mut h, egui::Key::Tab);
-            press(&mut h, egui::Key::Enter);
-            assert!(h.state().dialog.is_none() || open_dialog(&h) == Some(name), "{name}");
-        }
+    }
+    let p = json!({"title": junk, "first": junk, "email": junk, "start": junk, "attendees": junk, "displayName": junk});
+    for name in ["event", "meeting", "contact", "task", "account", "categories", "rules", "editEvent", "editContact", "editTask"] {
+        let mut b = MailApp::new(Session::at(a.session.mailbox.clone(), NOW, 0), Services::default());
+        b.autosave = false;
+        b.ui = a.ui.clone();
+        (b.session.sel.event, b.session.sel.contact, b.session.sel.task) = (Some(event), Some(contact), Some(task));
+        let mut params = p.clone();
+        params["name"] = json!(name);
+        b.execute("ui.dialog", params).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut h = window(b, size);
+        // Keys reach whatever has the keyboard, and nothing falls over.
+        type_text(&mut h, &junk);
+        press(&mut h, egui::Key::Tab);
+        press(&mut h, egui::Key::Enter);
+        assert!(h.state().dialog.is_none() || open_dialog(&h) == Some(name), "{name}");
     }
 }

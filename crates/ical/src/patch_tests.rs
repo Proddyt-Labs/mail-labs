@@ -245,3 +245,118 @@ fn the_reminder_is_found_by_the_owners_clock() {
     let out = patch_event(&raw, &moved_fresh(), &TIMES, 1440, &|_| 540).unwrap();
     assert!(out.contains("20261124T230000Z") && out.contains("TRIGGER:-P1D") && !out.contains("-PT20M"), "{out}");
 }
+
+/// Which rules say the same when MailCraft writes them anew.
+#[test]
+fn a_rule_is_held_only_when_all_of_it_is_written_back() {
+    let with = |rule: &str| RAW.replace("SUMMARY:Alt\r\n", &format!("SUMMARY:Alt\r\nRRULE:{rule}\r\n"));
+    assert!(rule_held(RAW), "no rule");
+    // (It starts on Tuesday 1 December 2026.)
+    for held in [
+        "FREQ=DAILY",
+        "FREQ=WEEKLY;BYDAY=TU,FR;INTERVAL=1;WKST=SU",
+        "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU;WKST=MO",
+        "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU;WKST=SU",
+        "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,SU;WKST=SU",
+        "FREQ=MONTHLY;BYMONTHDAY=1;COUNT=4",
+        "FREQ=MONTHLY;BYDAY=+1TU;UNTIL=20270501T080000Z",
+        "FREQ=MONTHLY;BYDAY=-1FR",
+        "FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=1",
+        "freq=yearly;bymonth=12;byday=1tu",
+    ] {
+        assert!(rule_held(&with(held)), "{held}");
+    }
+    for part in [
+        "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+        "FREQ=MONTHLY;BYMONTHDAY=1,15",
+        "FREQ=MONTHLY;BYMONTHDAY=15",
+        "FREQ=MONTHLY;BYDAY=1MO,3MO",
+        "FREQ=MONTHLY;BYDAY=TU",
+        "FREQ=WEEKLY;BYDAY=TU;BYMONTH=12",
+        "FREQ=DAILY;BYHOUR=9,15",
+        "FREQ=YEARLY;BYDAY=20MO",
+        "FREQ=YEARLY;BYDAY=1TU",
+        "FREQ=YEARLY;BYMONTHDAY=1",
+        "FREQ=HOURLY",
+        "FREQ=DAILY;FREQ=DAILY",
+    ] {
+        assert!(!rule_held(&with(part)), "{part}");
+    }
+}
+
+/// An end that comes before the series' time of day leaves that day out: the one before is the last.
+#[test]
+fn a_rule_that_ends_before_the_time_of_day_ends_a_day_earlier() {
+    let until = |end: &str| {
+        let raw = RAW.replace("SUMMARY:Alt\r\n", &format!("SUMMARY:Alt\r\nRRULE:FREQ=WEEKLY;UNTIL={end}\r\n"));
+        crate::parse(&raw, &|_| 0).events[0].recurrence.as_ref().and_then(|r| r.until).unwrap().iso()
+    };
+    // (It starts at 10:00 in Berlin.)
+    for (end, last) in [
+        ("20261215T000000Z", "2026-12-14"),
+        ("20261215T085959Z", "2026-12-14"),
+        ("20261215T090000Z", "2026-12-15"),
+        ("20261214T235959Z", "2026-12-14"),
+        ("20261215T095959", "2026-12-14"),
+        // Its first day is an occurrence whatever the end says.
+        ("20261201T000000Z", "2026-12-01"),
+        ("20261215", "2026-12-15"),
+        ("20261215T235959", "2026-12-15"),
+    ] {
+        assert_eq!(until(end), last, "{end}");
+    }
+}
+
+/// A time without a zone is read by the clock here, as its occurrences are: of a time the clocks
+/// show twice the first counts, and one they skip that day is not too late.
+#[test]
+fn a_rule_that_ends_as_the_clocks_change_ends_that_day() {
+    let until = |zone: &str, start: &str, end: &str| {
+        let zone = mailcraft_time::Zone::named(zone).unwrap();
+        let raw = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:{start}\r\nRRULE:FREQ=WEEKLY;UNTIL={end}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        crate::parse(&raw, &|at| zone.offset_at(at)).events[0].recurrence.as_ref().and_then(|r| r.until).unwrap().iso()
+    };
+    for (end, last) in [
+        // 02:30 on 25 October is 00:30Z, and 01:30Z again.
+        ("20261025T002959Z", "2026-10-24"),
+        ("20261025T003000Z", "2026-10-25"),
+        ("20261025T005900Z", "2026-10-25"),
+        ("20261025T010000Z", "2026-10-25"),
+        ("20261025T013000Z", "2026-10-25"),
+    ] {
+        assert_eq!(until("Europe/Berlin", "20261018T023000", end), last, "{end}");
+    }
+    // The clocks in Nuuk go from 23:00 to midnight on 27 March.
+    assert_eq!(until("America/Nuuk", "20270320T233000", "20270328T005959Z"), "2027-03-27");
+}
+
+#[test]
+fn a_day_skipped_no_longer_is_taken_out_and_the_rest_named_anew() {
+    let d = |day| mailcraft_time::Date::new(2026, 12, day).unwrap();
+    let raw = RAW.replace("SUMMARY:Alt\r\n", "SUMMARY:Alt\r\nRRULE:FREQ=DAILY\r\nEXDATE:20261202T090000Z,20261203T090000Z\r\n");
+    let more = skip_days(&raw, d(1), &[d(2), d(3)], &[d(2), d(3), d(5)]).unwrap();
+    assert!(more.contains("EXDATE:20261202T090000Z,20261203T090000Z\r\n") && more.matches("EXDATE").count() == 2, "{more}");
+    let less = skip_days(&more, d(1), &[d(2), d(3), d(5)], &[d(5)]).unwrap();
+    assert!(less.matches("EXDATE").count() == 1 && less.contains("EXDATE;TZID=Europe/Berlin:20261205T"), "{less}");
+    assert_eq!(skip_days("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", d(1), &[], &[d(2)]), None);
+    // More than are read: one more is added, but they aren't all named anew.
+    let held = |many: usize| raw.replace("EXDATE:", &format!("EXDATE:{}", "20261202T090000Z,".repeat(many - 2)));
+    let many = held(crate::read::MAX_EXDATES + 1);
+    assert!(rule_held(&held(crate::read::MAX_EXDATES)) && !rule_held(&many));
+    assert!(skip_days(&many, d(1), &[d(2), d(3)], &[d(2), d(3), d(5)]).is_some());
+    assert_eq!(skip_days(&many, d(1), &[d(2), d(3)], &[d(3)]), None);
+}
+
+proptest! {
+    #[test]
+    fn any_rule_and_any_start_is_looked_at_without_a_panic(rule in "\\PC{0,60}", start in "\\PC{0,40}", from in -800_000i64..3_000_000, to in -800_000i64..3_000_000) {
+        let raw = format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART{start}\r\nRRULE:{rule}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        let _ = rule_held(&raw);
+        let day = |n| mailcraft_time::Date::new(2026, 1, 1).unwrap().add_days(n);
+        for doc in [raw.clone(), RAW.replace("SUMMARY:Alt\r\n", &format!("RRULE:{rule}\r\n"))] {
+            let _ = (rule_held(&doc), skip_days(&doc, day(from), &[], &[day(to)]));
+        }
+    }
+}

@@ -132,7 +132,7 @@ struct Build {
 /// at a time, on several threads, instead of one file after another.
 #[derive(Default)]
 struct Pending {
-    items: Vec<(Ref, Vec<u8>)>,
+    items: Vec<(Ref, Arc<Vec<u8>>)>,
     seen: HashSet<Ref>,
     bytes: usize,
 }
@@ -160,7 +160,7 @@ fn batch_limits() -> (usize, usize) {
 /// 1 GB; where it can, a quarter of the memory not in use (at least 512 MB, at most 4 GB), and
 /// never less than the file's length (up to 4 GB), so that a mailbox the log form could hold is not
 /// refused by moving to it alone. 24 MB for both floors under test.
-fn kept_cap(len: u64) -> u64 {
+pub(super) fn kept_cap(len: u64) -> u64 {
     let (floor, measured_floor) = if cfg!(test) { (24 << 20, 24 << 20) } else { (1u64 << 30, 512u64 << 20) };
     let own = len.saturating_add(len / 4);
     match available_memory() {
@@ -241,7 +241,7 @@ impl Build {
     }
 
     /// Content to be written to the content folder; its name.
-    fn queue(&mut self, bytes: Vec<u8>) -> Result<ContentRef, String> {
+    fn queue(&mut self, bytes: Arc<Vec<u8>>) -> Result<ContentRef, String> {
         let r = Ref::of(&bytes);
         self.moved = self.moved.saturating_add(1);
         if self.pending.seen.insert(r) {
@@ -291,57 +291,109 @@ impl Build {
         }
         Ok(())
     }
+}
 
-    /// Move the content of `m` over [`INLINE_MAX`] to the content folder, and leave in its place
-    /// what a message opened from the form with a log of records has ([`fill`]). With how many
-    /// bytes of the message's JSON that no longer stay in memory.
-    fn move_out(&mut self, mut m: Message) -> Result<(Message, u64), String> {
-        let mut gone = 0u64;
-        let mut kept = KeptBody::default();
-        if m.body.text.len() > INLINE_MAX {
-            let text = std::mem::take(&mut m.body.text);
-            gone = gone.saturating_add(text.len() as u64);
-            kept.text = Some(self.queue(text.into_bytes())?);
-        }
-        if m.body.html.as_ref().is_some_and(|h| h.len() > INLINE_MAX)
-            && let Some(html) = m.body.html.take()
-        {
-            gone = gone.saturating_add(html.len() as u64);
-            kept.html = Some(self.queue(html.into_bytes())?);
-        }
-        // (More than a hidden text can be stays where it is, as in a mailbox opened the old way.)
-        if m.hidden_text.len() > INLINE_MAX && m.hidden_text.len() <= mailcraft_model::MAX_HIDDEN_TEXT {
-            let hidden = std::mem::take(&mut m.hidden_text);
-            gone = gone.saturating_add(hidden.len() as u64);
-            kept.hidden = Some(self.queue(hidden.into_bytes())?);
-        }
-        // (A log of records names no more attachments of a message than this.)
-        for a in m.attachments.iter_mut().take(MAX_PARTS) {
-            if a.data.len() > INLINE_MAX {
-                crate::store::note_kept_meeting(a);
-                let data = std::mem::take(&mut a.data);
-                gone = gone.saturating_add((data.len() as u64).div_ceil(3).saturating_mul(4));
-                let bytes = Arc::try_unwrap(data).unwrap_or_else(|shared| shared.to_vec());
-                a.kept = Some(self.queue(bytes)?);
-            }
-        }
-        // The bytes a Digitally signed or Encrypted message came as (#30), as an attachment.
-        if let Some(o) = m.original.as_mut().filter(|o| o.data.len() > INLINE_MAX) {
-            let data = std::mem::take(&mut o.data);
+/// Hand the content of `m` over [`INLINE_MAX`] to `keep`, which puts it in the content folder, and
+/// leave in its place what a message opened from the form with a log of records has ([`fill`]).
+/// With how many bytes of the message's JSON that no longer stay in memory.
+fn move_out(mut m: Message, keep: &mut dyn FnMut(Arc<Vec<u8>>) -> Result<ContentRef, String>) -> Result<(Message, u64), String> {
+    let mut gone = 0u64;
+    let mut kept = KeptBody::default();
+    if m.body.text.len() > INLINE_MAX {
+        let text = std::mem::take(&mut m.body.text);
+        gone = gone.saturating_add(text.len() as u64);
+        kept.text = Some(keep(Arc::new(text.into_bytes()))?);
+    }
+    if m.body.html.as_ref().is_some_and(|h| h.len() > INLINE_MAX)
+        && let Some(html) = m.body.html.take()
+    {
+        gone = gone.saturating_add(html.len() as u64);
+        kept.html = Some(keep(Arc::new(html.into_bytes()))?);
+    }
+    // (More than a hidden text can be stays where it is, as in a mailbox opened the old way.)
+    if m.hidden_text.len() > INLINE_MAX && m.hidden_text.len() <= mailcraft_model::MAX_HIDDEN_TEXT {
+        let hidden = std::mem::take(&mut m.hidden_text);
+        gone = gone.saturating_add(hidden.len() as u64);
+        kept.hidden = Some(keep(Arc::new(hidden.into_bytes()))?);
+    }
+    // (A log of records names no more attachments of a message than this.)
+    for a in m.attachments.iter_mut().take(MAX_PARTS) {
+        if a.data.len() > INLINE_MAX {
+            crate::store::note_kept_meeting(a);
+            let data = std::mem::take(&mut a.data);
             gone = gone.saturating_add((data.len() as u64).div_ceil(3).saturating_mul(4));
-            let bytes = Arc::try_unwrap(data).unwrap_or_else(|shared| shared.to_vec());
-            o.kept = Some(self.queue(bytes)?);
+            a.kept = Some(keep(data)?);
         }
-        // The header lines nothing reads by name (HS), as an attachment.
-        if m.header_block.data.len() > INLINE_MAX {
-            let data = std::mem::take(&mut m.header_block.data);
-            gone = gone.saturating_add(data.len() as u64);
-            let bytes = Arc::try_unwrap(data).unwrap_or_else(|shared| shared.to_vec());
-            m.header_block.kept = Some(self.queue(bytes)?);
+    }
+    // The bytes a Digitally signed or Encrypted message came as (#30), as an attachment.
+    if let Some(o) = m.original.as_mut().filter(|o| o.data.len() > INLINE_MAX) {
+        let data = std::mem::take(&mut o.data);
+        gone = gone.saturating_add((data.len() as u64).div_ceil(3).saturating_mul(4));
+        o.kept = Some(keep(data)?);
+    }
+    // The header lines nothing reads by name (HS), as an attachment.
+    if m.header_block.data.len() > INLINE_MAX {
+        let data = std::mem::take(&mut m.header_block.data);
+        gone = gone.saturating_add(data.len() as u64);
+        m.header_block.kept = Some(keep(data)?);
+    }
+    kept.text_hash = mailcraft_model::text_hash(&m.body.text);
+    m.kept = (!kept.is_empty()).then(|| Box::new(kept));
+    Ok((m, gone))
+}
+
+/// The content of `messages`, which no mailbox file names yet, written ahead of a save into the
+/// content folder of the mailbox file at `path` (made when it isn't there), on several threads, and
+/// named on them instead of held (#3366: an import larger than memory). Each file is protected from
+/// every sweep as [`stash`] says, and held for as long as the messages are. A message of which a
+/// virus scanner refuses a part keeps all of its content in memory, as a save would leave the part
+/// out. After an error the messages are as they were. `written` keeps what was written here.
+pub(crate) fn stash_messages(written: &Written, messages: &mut [Arc<Message>]) -> Result<(), String> {
+    let path = written.path.as_path();
+    let file = resolve(path);
+    let done = while_form_stays(|| {
+        vault_of(&file)?;
+        let dir = blob_dir(&file);
+        make_blob_dir(&dir)?;
+        Ok::<_, String>(fan_out(messages.len(), |i| {
+            let mut refused = false;
+            let moved = move_out(Message::clone(messages.get(i)?), &mut |bytes| {
+                let r = Ref::of(&bytes);
+                written.put(&dir, &r, &bytes).map_err(|e| {
+                    refused = refused_by_scanner(&dir, &r, &e);
+                    format!("{}: {e}", dir.display())
+                })?;
+                Ok(r.to_model())
+            });
+            Some(match moved {
+                Ok((m, _)) => Ok(Some(Arc::new(m))),
+                Err(e) if refused => {
+                    log::warn!("a virus scanner refused a part of a message as it was written ({e}); the message is held in memory");
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            })
+        }))
+    })?;
+    let done = done.into_iter().map(|one| one.flatten().unwrap_or_else(|| Err("the content couldn't be written".into())));
+    let lean: Vec<Option<Arc<Message>>> = done.collect::<Result<_, String>>()?;
+    for (m, lean) in messages.iter_mut().zip(lean) {
+        if let Some(lean) = lean {
+            *m = lean;
         }
-        kept.text_hash = mailcraft_model::text_hash(&m.body.text);
-        m.kept = (!kept.is_empty()).then(|| Box::new(kept));
-        Ok((m, gone))
+    }
+    keep_held(path, &*messages);
+    Ok(())
+}
+
+/// What [`stash_messages`] leaves of `messages`, with nothing written: their content is let go of,
+/// and what stands for it names none (a look at what an import would bring).
+pub(crate) fn lighten(messages: &mut [Arc<Message>]) {
+    for m in messages {
+        let named = &mut |bytes: Arc<Vec<u8>>| Ok(ContentRef { sha256: [0; 32], len: bytes.len() as u64 });
+        if let Ok((lean, _)) = move_out(Message::clone(m), named) {
+            *m = Arc::new(lean);
+        }
     }
 }
 
@@ -387,7 +439,7 @@ impl<'de> Visitor<'de> for Collection<'_> {
                 Kind::Messages => {
                     let mut m: Message = map.next_value_seed(load_limit::Counted::default())?;
                     m.split_headers();
-                    match build.move_out(m) {
+                    match move_out(m, &mut |bytes| build.queue(bytes)) {
                         Ok((m, gone)) => {
                             build.keep::<A::Error>(build.taken_since(start).saturating_sub(gone))?;
                             build.messages.insert(id, Arc::new(m));

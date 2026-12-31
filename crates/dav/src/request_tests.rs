@@ -3,11 +3,12 @@
 use super::*;
 use crate::href::TrustedOrigin;
 use crate::http::Method;
+use crate::http::Secret;
 
 const COLL: &str = "https://dav.example.org/cal/owner/work/";
 
 fn ep() -> Endpoint {
-    Endpoint::new(TrustedOrigin::from_account_settings("https://dav.example.org").unwrap(), Some(Secret::basic("u", "p").unwrap()))
+    Endpoint::new(TrustedOrigin::from_account_settings("https://dav.example.org").unwrap(), Some(Secret::basic("u", "p").unwrap().into()))
 }
 fn body(r: &HttpRequest) -> String {
     String::from_utf8(r.body().to_vec()).unwrap()

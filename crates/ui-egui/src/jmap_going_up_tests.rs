@@ -316,6 +316,9 @@ fn emptying_a_folder_says_the_server_is_told_only_when_the_server_has_some_of_it
     app.execute("mail.delete", json!({"ids": [one]})).unwrap();
     assert_eq!(app.session.mailbox.message(one).map(|m| m.folder), Some(trash));
     assert!(asks(&app).contains("They are removed from the mail server too."), "{}", asks(&app));
+    // Nor is that left out because a folder only this computer has goes along (#3342).
+    app.session.mailbox.add_folder(ada, Some(trash), "Mine").unwrap();
+    assert!(asks(&app).ends_with("2 messages, 1 folder. They are removed from the mail server too."), "{}", asks(&app));
 }
 
 #[test]
@@ -355,4 +358,58 @@ fn a_mark_made_while_another_mark_of_the_message_goes_up_has_a_run_of_its_own_at
     app.auto_sync();
     app.auto_sync();
     assert!(taken(&jobs).is_empty());
+}
+
+/// What is done while a run is under way that ends before the next look at it goes with a run at
+/// the next look (#3543), and once only: what that run left undone waits.
+#[test]
+fn what_is_done_just_before_a_run_ends_goes_at_the_next_look() {
+    for what in ["a message", "a flag"] {
+        let (mut app, accounts, jobs) = window(&["ada@example.org"]);
+        let ada = accounts[0];
+        let one = with_mail(&mut app, ada, &jobs);
+        app.session.driver.set_auto_sync(true);
+        app.session.prefs.sync_minutes = 0;
+        app.execute("ui.sync", json!({"account": ada})).unwrap();
+        if what == "a message" {
+            written(&mut app, ada, "Lunch");
+        } else {
+            app.execute("mail.flag", json!({"ids": [one]})).unwrap();
+        }
+        for left in [1, 0] {
+            let [(job, tx)]: [_; 1] = taken(&jobs).try_into().ok().unwrap();
+            tx.send(last(&job, JmapMailResult { whole: true, ..Default::default() })).unwrap();
+            app.poll_sync();
+            assert!(!app.syncing());
+            assert_eq!(app.waiting_to_go(ada), 1);
+            for _ in 0..3 {
+                app.session.driver.round.push_checked = 0.0;
+                app.auto_sync();
+            }
+            assert_eq!(jobs.lock().unwrap().len(), left, "{what}");
+        }
+    }
+}
+
+/// The same for a run whose task ended early (#3543 review).
+#[test]
+fn a_run_that_breaks_off_isnt_followed_by_one_at_every_look() {
+    let (mut app, accounts, jobs) = window(&["ada@example.org"]);
+    let ada = accounts[0];
+    let one = with_mail(&mut app, ada, &jobs);
+    app.session.driver.set_auto_sync(true);
+    app.session.prefs.sync_minutes = 0;
+    app.execute("ui.sync", json!({"account": ada})).unwrap();
+    app.execute("mail.flag", json!({"ids": [one]})).unwrap();
+    for follows in [1, 0] {
+        drop(taken(&jobs));
+        app.poll_sync();
+        assert!(!app.syncing());
+        assert_eq!(app.waiting_to_go(ada), 1);
+        for _ in 0..3 {
+            app.session.driver.round.push_checked = 0.0;
+            app.auto_sync();
+        }
+        assert_eq!(jobs.lock().unwrap().len(), follows);
+    }
 }

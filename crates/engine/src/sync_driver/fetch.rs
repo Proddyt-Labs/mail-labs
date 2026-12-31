@@ -41,6 +41,9 @@ pub struct FetchDriver {
     pub tried: Option<Vec<Id>>,
     /// The message last asked for when it was opened (not asked again while it stays open).
     pub opened: Option<Id>,
+    /// The owner stopped the download of the message that is open: it is asked for again when it is
+    /// opened again, or once a Send/Receive lets the downloads go on.
+    pub stopped: bool,
     /// The server's copy of a message asked for for Save Message As, and what came (#1561,
     /// [`super::as_received`]): held until the save writes it.
     pub for_save: Option<super::as_received::ForSave>,
@@ -99,6 +102,7 @@ impl FetchDriver {
         self.stuck.clear();
         (self.idle_until, self.offline) = (0.0, false);
         (self.then, self.held, self.tried, self.opened, self.for_save) = (None, None, None, None, None);
+        self.stopped = false;
     }
 
     /// Whether the background is to wait at `now`: it found nothing to fetch a moment ago.

@@ -60,9 +60,9 @@ internal fun TextBlock(
     mono: Boolean = false,
     fill: Boolean = true,
 ) {
-    val text = styled(block.spans, paper, env.links)
-    if (text.text.isEmpty()) return
     val base = if (heading > 0) headingSize(heading) else BASE_SIZE
+    val text = styled(block.spans, paper, env.links, base)
+    if (text.text.isEmpty()) return
     val style = TextStyle(
         color = composeColor(paper.ink),
         fontSize = base.sp,

@@ -506,6 +506,7 @@ pub fn keep_twice(mb: &mut Mailbox, here: Id, there: Option<Message>) -> Option<
     let tag = mb.draft_tag();
     let m = mb.message_mut(here).ok()?;
     let key = m.server.as_ref().map(|s| s.change_key.clone()).unwrap_or_default();
+    super::mail::check_again::no_words_come(m);
     m.server = None;
     if let Some(sd) = m.server_draft.as_mut() {
         sd.synced = None;

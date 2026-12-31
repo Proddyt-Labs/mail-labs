@@ -150,6 +150,8 @@ impl MailApp {
             cancel.store(true, Ordering::Relaxed);
         }
         if let Some((account, _, _, opening, job)) = self.graph_rx.take() {
+            // (What it signed in as goes with it: the next Graph job sets its own, #1556 review.)
+            self.graph_signer = None;
             // (With the sign-in it was started with: its answer's tokens are kept only for that.)
             let started = self.take_job_sign_in(crate::jobs::JobKind::Graph, account);
             self.inbox_check.gave_way.push((account, opening, started, job));
@@ -157,7 +159,7 @@ impl MailApp {
         }
         self.graph_pieces = None;
         self.inbox_run = None;
-        self.graph_pieces_taken = 0;
+        (self.graph_pieces_taken, self.graph_answered) = (0, false);
         self.graph_problems.clear();
     }
 
@@ -248,12 +250,13 @@ impl MailApp {
         self.left_with_changes.remove(&account);
         self.graph_pieces = Some(taken);
         self.graph_problems.clear();
-        self.graph_pieces_taken = 0;
+        (self.graph_pieces_taken, self.graph_answered) = (0, false);
         self.inbox_run = Some(account);
         if check {
             // Quiet: no row of Send/Receive Progress, no word in the status line.
             (self.inbox_check.running, self.inbox_check.cancel) = (Some(account), Some(cancel));
             self.graph_rx = Some((account, true, false, opening, job));
+            self.graph_signer = self.signer(account);
             self.note_job_sign_in(crate::jobs::JobKind::Graph, account);
             return Some(json!({"started": true, "account": account, "graph": true, "inbox": true, "check": true}));
         }
@@ -261,6 +264,7 @@ impl MailApp {
         self.sync_run = None;
         self.session.sync_progress.phase(account, mailcraft_model::sync::SyncPhase::Inbox);
         self.graph_rx = Some((account, quiet, false, opening, job));
+        self.graph_signer = self.signer(account);
         self.note_job_sign_in(crate::jobs::JobKind::Graph, account);
         self.session.sync_status = tl!("Sending and receiving…").to_string();
         Some(json!({"started": true, "account": account, "graph": true, "inbox": true}))
@@ -311,12 +315,26 @@ impl MailApp {
     /// The Inbox pass's job came back (its pieces are in already): keep the tokens it got and
     /// let the account wait for the rest of its run. Whatever went wrong is the run's to meet
     /// again, and to ask about.
-    pub(crate) fn finish_inbox_pass(&mut self, account: Id, result: GraphResult) {
+    /// `answered`: Graph answered the pass
+    /// ([`GraphMailResult::answered`](mailcraft_model::sync::GraphMailResult::answered)); `signer`:
+    /// who the account signed in as when it started ([`MailApp::signer`]).
+    pub(crate) fn finish_inbox_pass(&mut self, account: Id, result: GraphResult, answered: bool, signer: Option<&str>) {
         // (Its last piece let go of what the account had, unless the job ended without it.)
         self.session.end_run_unfinished(account);
         let check = self.inbox_check.running.take() == Some(account);
         self.inbox_check.cancel = None;
         self.keep_inbox_tokens(account, &result);
+        // A sign-in turned down in it is said as a whole run's is (#1556), the quiet check's too:
+        // the round may end before another run of the account's says it. (A permission still to
+        // be given is no sign-in that ran out.)
+        // An answer of Graph's with no refusal on its way is a sign-in that went through, as a whole
+        // run's is; a failed or called-off check says nothing of it. Either only for the
+        // sign-in the pass started with (an address edited meanwhile is another's).
+        if result.sign_in_refused && !result.consent_needed {
+            self.note_sign_in_needed_as(account, signer, true);
+        } else if answered && !result.consent_needed {
+            self.note_sign_in_needed_as(account, signer, false);
+        }
         let problems: Vec<String> = std::mem::take(&mut self.graph_problems).into_iter().chain(result.errors).collect();
         if check && problems.is_empty() {
             self.inbox_check.failing.remove(&account);

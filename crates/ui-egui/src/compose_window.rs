@@ -27,7 +27,7 @@ use egui::{Key, Ui};
 use mailcraft_model::Id;
 use serde_json::{Value, json};
 
-use super::{Open, Opens, What, embedded_layer, viewport_of};
+use super::{DialogOwner, Open, Opens, What, embedded_layer, viewport_of};
 use crate::forms::Verdict;
 use crate::{MailApp, theme::Tokens};
 
@@ -523,9 +523,8 @@ fn run_keys(app: &mut MailApp, ctx: &egui::Context) {
             continue;
         }
         let combo = crate::keys::combo(modifiers, name);
-        let bound = |c: &&mailcraft_engine::CommandSpec| {
-            c.writing && !c.shortcut.is_empty() && c.shortcut.split(" / ").any(|k| k.eq_ignore_ascii_case(&combo) && k != "Escape")
-        };
+        let keys = app.session.key_set();
+        let bound = |c: &&mailcraft_engine::CommandSpec| c.writing && combo != "Escape" && keys.has(c, &combo);
         let found = app.session.registry.all().iter().filter(bound).find(|c| (c.enabled)(&app.session).is_none()).map(|c| c.id);
         if let Some(id) = found {
             ctx.input_mut(|i| {
@@ -551,6 +550,7 @@ pub(super) fn contents(app: &mut MailApp, ui: &mut Ui, window: &mut Open, keyboa
     let before: Vec<u64> = app.session.all_composing().map(|c| c.id).collect();
     let dialog = app.dialog.is_some();
     let dialog_gen = app.windows.dialog_gen;
+    let next = app.dialog_next.take();
     let was = app.session.compose_id();
     app.session.show_compose(compose);
     let scope = app.hit.scope(id);
@@ -565,6 +565,11 @@ pub(super) fn contents(app: &mut MailApp, ui: &mut Ui, window: &mut Open, keyboa
         }
     });
     app.hit.scope(scope);
+    // One that waits for the owner's answer about a form open already, opened here: this window's.
+    match &mut app.dialog_next {
+        Some(opened) => opened.owner = Some(DialogOwner::Compose(compose)),
+        none => *none = next,
+    }
     let gone = app.session.composing_by_id(compose).is_none();
     let opened = app.session.all_composing().any(|c| !before.contains(&c.id));
     if app.dialog.is_some() && (!dialog || app.windows.dialog_gen != dialog_gen) {
@@ -574,7 +579,7 @@ pub(super) fn contents(app: &mut MailApp, ui: &mut Ui, window: &mut Open, keyboa
         // is the main window's). A dialog opened elsewhere bumps the generation too and is not
         // claimed here.
         app.windows.focus = Some(compose);
-        app.windows.claim_dialog(compose);
+        app.windows.claim_dialog(DialogOwner::Compose(compose));
     } else if !opened
         && let Some(was) = was
         && was != compose

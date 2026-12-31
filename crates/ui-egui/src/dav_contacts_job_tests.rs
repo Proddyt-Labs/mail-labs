@@ -26,6 +26,7 @@ fn app(contacts: &str, problem: DavProblem) -> (MailApp, Id, Jobs) {
     let id = a.execute("account.add", json!({"email": "ada@example.org", "incoming": {"host": "imap.example.org"}})).unwrap()["id"].as_u64().unwrap();
     a.execute("account.davSet", json!({"id": id, "calendarHomes": [format!("{CALENDARS}/ada/")], "contactHomes": [format!("{contacts}/ada/")]}))
         .unwrap();
+    mailcraft_engine::cmd::dav_account::answer_sending(&mut a.session, id, Some(true), Some(true)).unwrap();
     a.passwords.insert(id, "mail".into());
     let jobs: Jobs = Arc::default();
     let seen = jobs.clone();
@@ -149,7 +150,7 @@ fn a_changed_contact_goes_first_and_soon() {
     a.dav_tick();
     assert!(!soon(&a));
     a.execute("people.new", json!({"displayName": "Ada Example", "folder": folder.id})).unwrap();
-    a.session.switch_dav(None);
+    a.session.switch_dav(Some("read"));
     a.dav_tick();
     assert!(!soon(&a), "changes aren't sent");
     a.session.switch_dav(Some("1"));
@@ -170,8 +171,8 @@ fn a_changed_contact_goes_first_and_soon() {
 
 #[test]
 fn what_became_of_a_change_is_said() {
-    let (mut a, _, _) = app(CONTACTS, DavProblem::None);
-    a.say_dav_messages(&json!({"messages": ["The contact is back.", 7]}));
+    let (mut a, id, _) = app(CONTACTS, DavProblem::None);
+    a.say_dav(id, crate::dav_contacts_job::messages(&json!({"messages": ["The contact is back.", 7]})));
     assert_eq!(a.status_msg.as_ref().map(|(s, _)| s.as_str()), Some("The contact is back."));
 }
 
@@ -202,6 +203,7 @@ fn answering(calendars: &[&str], contacts: &[&str], answers: [(DavProblem, &[&st
     let (mut a, id, jobs) = app(CONTACTS, DavProblem::None);
     let homes = |on: &[&str]| on.iter().map(|o| format!("{o}/ada/")).collect::<Vec<_>>();
     a.execute("account.davSet", json!({"id": id, "calendarHomes": homes(calendars), "contactHomes": homes(contacts)})).unwrap();
+    mailcraft_engine::cmd::dav_account::answer_sending(&mut a.session, id, Some(true), Some(true)).unwrap();
     let answers = answers.map(|(problem, refused)| (problem, refused.iter().map(|o| o.to_string()).collect::<Vec<_>>()));
     let seen = jobs.clone();
     a.services.dav = Some(Box::new(move |job: DavJob| {
@@ -329,7 +331,7 @@ fn a_refusal_stays_said_while_the_same_password_is_given_again() {
         for (password, said) in [("theirs", true), ("another", false)] {
             let mut d = crate::dav_settings::DavSettings::open(&a, id).unwrap();
             d.password = password.into();
-            assert!(d.save(&mut a), "{}", d.error);
+            assert!(d.save(&mut a, false), "{}", d.error);
             let account = a.session.mailbox.account(id).unwrap().clone();
             let status = crate::dav_settings::status(&a, &account);
             assert_eq!(status.as_deref() == Some("The server wouldn't sign in."), said, "{calendars} {password}: {status:?}");
@@ -364,7 +366,7 @@ fn stopping_with_changes_still_to_send_says_what_became_of_them() {
     }
     let folder = a.session.mailbox.contact_folders.iter().find(|f| f.account == id).unwrap().id;
     a.execute("people.new", json!({"displayName": "Ada Example", "folder": folder})).unwrap();
-    a.execute("account.davOff", json!({"id": id})).unwrap();
+    a.execute("account.davOff", json!({"id": id, "discard": true})).unwrap();
     let said = a.status_msg.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
     assert!(said.contains("kept on this computer") && said.ends_with(": 1."), "{said}");
 }
@@ -509,6 +511,7 @@ fn a_changed_contact_goes_up_between_what_still_arrives() {
     let second =
         a.execute("account.add", json!({"email": "bo@example.org", "incoming": {"host": "imap.example.org"}})).unwrap()["id"].as_u64().unwrap();
     a.execute("account.davSet", json!({"id": second, "contactHomes": [format!("{CONTACTS}/bo/")]})).unwrap();
+    mailcraft_engine::cmd::dav_account::answer_sending(&mut a.session, second, None, Some(true)).unwrap();
     a.passwords.insert(second, "mail".into());
     let asked: Arc<Mutex<Vec<(Id, bool)>>> = Arc::default();
     let seen = asked.clone();

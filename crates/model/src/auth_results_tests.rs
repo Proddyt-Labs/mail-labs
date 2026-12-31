@@ -7,7 +7,8 @@
 //! The headers are shaped as Exchange Online writes them, with invented hosts, addresses and ids.
 
 use crate::auth_results::{AUTH_AS, Failed, Summary, dkim_passed, failed_check, forget_stamps, summary, vouched};
-use crate::{Account, AccountKind, Address, Message, Security, Server};
+use crate::sender_warnings::{self, FactsBuilder, Warning};
+use crate::{Account, AccountKind, Address, Mailbox, Message, Security, Server};
 
 /// Ada's Microsoft 365 account at Lumen.
 fn microsoft() -> Account {
@@ -457,6 +458,38 @@ fn a_spoof_of_the_owners_own_domain_keeps_its_warning_past_the_route() {
     // The account's address at a name under the organisation's, the sender at the organisation's.
     let uk = Account { email: "ada@uk.lumen.example".into(), ..microsoft() };
     assert_eq!(failed_check(Some(&uk), &spoof_of("ceo@lumen.example", "lumen.example", ROUTED)), Some(Failed::Dmarc));
+    // Every other domain of the organisation: added by the owner, another account's, an alias's, or
+    // one the server says the mailbox takes mail at. Mail from one isn't tagged External, so a
+    // forgery would show no mark at all (#3005 review).
+    let forged = Message { account: 1, ..spoof_of("ceo@corvid.example", "corvid.example", ROUTED) };
+    let of = |accounts: Vec<Account>, added: &[&str]| {
+        let mut mailbox = Mailbox::default();
+        (mailbox.accounts, mailbox.organisation_domains) = (accounts, added.iter().map(|d| d.to_string()).collect());
+        mailbox
+    };
+    let own = Account { id: 1, ..microsoft() };
+    let base = of(vec![own.clone()], &[]);
+    assert_eq!(failed_check(base.receiver(1), &forged), None, "somebody else's domain");
+    let other = Account { id: 2, email: "ada@corvid.example".into(), ..microsoft() };
+    let server = Account { id: 1, server_addresses: Some(vec!["ada@corvid.example".into()]), ..microsoft() };
+    for mailbox in [of(vec![own.clone()], &["corvid.example"]), of(vec![own.clone(), other], &[]), of(vec![server], &[])] {
+        assert_eq!(failed_check(mailbox.receiver(1), &forged), Some(Failed::Dmarc));
+        assert!(!vouched(mailbox.receiver(1), &forged));
+        assert_eq!(summary(mailbox.receiver(1), &forged).unwrap().dmarc.as_deref(), Some("fail"));
+        let facts =
+            FactsBuilder::default().accounts(&mailbox.accounts).organisation_domains(mailbox.organisation_domains.iter().map(String::as_str)).build();
+        let warnings = sender_warnings::check(&forged, mailbox.receiver(1), None, &facts, None::<Vec<(&str, &str)>>);
+        assert_eq!(warnings, [Warning::FailedCheck(Failed::Dmarc)]);
+        // At a name under it too, and nobody else's domain for that.
+        let under = Message { account: 1, ..spoof_of("it@hr.corvid.example", "hr.corvid.example", ROUTED) };
+        assert_eq!(failed_check(mailbox.receiver(1), &under), Some(Failed::Dmarc));
+        let stranger = Message { account: 1, ..spoof_of("ceo@notcorvid.example", "notcorvid.example", ROUTED) };
+        assert_eq!(failed_check(mailbox.receiver(1), &stranger), None);
+    }
+    // A public mail provider's domain is nobody's organisation, though the owner has an address there.
+    let gmail = Account { id: 2, email: "ada@gmail.com".into(), ..microsoft() };
+    let both = of(vec![own, gmail], &[]);
+    assert_eq!(failed_check(both.receiver(1), &spoof_of("bob@gmail.com", "gmail.com", ROUTED)), None);
     // A domain written in other letters is the same domain however either address writes it.
     let idn = Account { email: "ada@xn--lmen-0ra.example".into(), ..microsoft() };
     assert_eq!(failed_check(Some(&idn), &spoof_of("ceo@l\u{fc}men.example", "xn--lmen-0ra.example", ROUTED)), Some(Failed::Dmarc));

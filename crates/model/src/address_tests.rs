@@ -93,3 +93,19 @@ fn a_contact_s_first_and_last_name_are_cut_once_as_one_name() {
     assert_eq!(who("\u{200b}", "", "Lovelace").shown_name(200), "Lovelace");
     assert_eq!(who("\u{200b}", " ", "\u{202e}").shown_name(200), "");
 }
+
+#[test]
+fn a_written_list_reads_back_as_it_was() {
+    let l = vec![
+        Address::new("Team\\", "a@example.org"),
+        Address::new("DOMAIN\\ada", "ada@example.org"),
+        Address::new("Ada \"the\\\" L", "l@example.org"),
+        Address::new("", "\"last,first\"@example.org"),
+        Address::new("Last", "\"last;first\"@example.org"),
+        Address::new("", "bob@example.org"),
+    ];
+    assert_eq!(Address::parse_list(&format_list(&l)), l, "{}", format_list(&l));
+    // Typed by hand, a `\` in a name is the name's own.
+    assert_eq!(Address::parse("\"DOMAIN\\ada\" <ada@example.org>"), Some(Address::new("DOMAIN\\ada", "ada@example.org")));
+    assert_eq!(Address::parse("\"ada@example.org"), Some(Address::new("", "ada@example.org")));
+}

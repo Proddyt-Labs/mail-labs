@@ -10,6 +10,11 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         // Reading what was written changes nothing.
         let again = mailcraft_link::WebLink::parse(link.as_str());
         assert_eq!(again.as_ref().map(mailcraft_link::WebLink::as_str), Some(link.as_str()));
+        // Taking tracking codes off keeps the host, and doing it twice is doing it once.
+        if let Some(clean) = mailcraft_link::without_tracking_codes(&link) {
+            assert_eq!(clean.host(), link.host());
+            assert!(mailcraft_link::without_tracking_codes(&clean).is_none());
+        }
     }
     let _ = mailcraft_link::encode_opaque(&text);
     let _ = mailcraft_link::encode_component(&text);

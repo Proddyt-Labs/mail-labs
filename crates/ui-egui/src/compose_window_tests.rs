@@ -14,7 +14,7 @@ use mailcraft_model::Id;
 use serde_json::{Value, json};
 
 use crate::control::{ControlRequest, Outcome};
-use crate::windows::MAX_WINDOWS;
+use crate::windows::{DialogOwner, MAX_WINDOWS};
 use crate::{MailApp, Services};
 
 /// Wednesday 2026-10-14 16:00 UTC.
@@ -532,7 +532,7 @@ fn insert_link_in_a_forwards_window_comes_up_over_that_window() {
     // Link in the forward's own ribbon: the dialog is that window's, not the main window's behind it.
     ribbon(&mut h, w, "ribbon", "compose.link");
     assert_eq!(h.state().dialog.as_ref().map(crate::dialogs::Dialog::name), Some("link"));
-    assert_eq!(crate::windows::dialog_compose(h.state()), Some(forward));
+    assert_eq!(crate::windows::dialog_owner(h.state()), Some(DialogOwner::Compose(forward)));
     assert_eq!(h.state().session.compose_id(), Some(forward));
     // Answered, it belongs to nobody.
     h.key_press(Key::Escape);
@@ -544,7 +544,7 @@ fn insert_link_in_a_forwards_window_comes_up_over_that_window() {
     owner(&mut h, "mail.new", json!({}));
     owner(&mut h, "compose.link", json!({}));
     assert_eq!(h.state().dialog.as_ref().map(crate::dialogs::Dialog::name), Some("link"));
-    assert_eq!(crate::windows::dialog_compose(h.state()), None);
+    assert_eq!(crate::windows::dialog_owner(h.state()), None);
 }
 
 /// The message being written `compose` has a link to `url`.
@@ -566,7 +566,7 @@ fn a_main_window_dialog_replaces_the_pop_outs() {
     let w = window_of(&h, forward);
     script(&mut h, "compose.formatHtml", json!({"compose": forward}));
     ribbon(&mut h, w, "ribbon", "compose.link");
-    assert_eq!(crate::windows::dialog_compose(h.state()), Some(forward));
+    assert_eq!(crate::windows::dialog_owner(h.state()), Some(DialogOwner::Compose(forward)));
     // An inline reply, then All Categories from the main window: the forward's Insert Link is
     // replaced, and the new dialog is the main window's, not the forward's.
     let reply = owner(&mut h, "mail.reply", json!({"id": message}))["compose"].as_u64().unwrap();
@@ -574,12 +574,12 @@ fn a_main_window_dialog_replaces_the_pop_outs() {
     script(&mut h, "compose.formatHtml", json!({"compose": reply}));
     owner(&mut h, "category.list", json!({}));
     assert_eq!(h.state().dialog.as_ref().map(crate::dialogs::Dialog::name), Some("categories"));
-    assert_eq!((crate::windows::dialog_compose(h.state()), h.state().windows.dialog_for), (None, None));
+    assert_eq!((crate::windows::dialog_owner(h.state()), h.state().windows.dialog_for), (None, None));
     // Insert Link from the reply. OK puts the address in the reply, not in the forward.
     let url = "https://reply-only.example/1712";
     owner(&mut h, "compose.link", json!({}));
     assert_eq!(h.state().dialog.as_ref().map(crate::dialogs::Dialog::name), Some("link"));
-    assert_eq!(crate::windows::dialog_compose(h.state()), None);
+    assert_eq!(crate::windows::dialog_owner(h.state()), None);
     type_text(&mut h, url);
     h.key_press(Key::Enter);
     h.run_steps(3);
@@ -598,6 +598,8 @@ fn the_options_switch_opens_replies_and_forwards_in_a_window() {
     script(&mut h, "compose.close", json!({"discard": true}));
     // File › Options › Mail.
     script(&mut h, "ui.backstage", json!({"value": true, "page": "options"}));
+    h.get_by_label("Open new messages, replies and forwards in a new window").scroll_to_me();
+    h.run_steps(20);
     let rect = h.state().hit.rect("optionRepliesInWindow", 0).expect("the switch in File › Options");
     click(&mut h, rect.center());
     assert!(h.state().ui.replies_in_window);

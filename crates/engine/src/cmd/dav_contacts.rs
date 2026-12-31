@@ -402,8 +402,21 @@ pub(super) fn download_of(account: Id, state: &DavCollectionState, writes: bool)
     ContactsDownload { account, folder: Some(folder), ..Default::default() }
 }
 
-/// Whether contacts of the address book may be changed here: changes may go up at all
-/// ([`Session::dav_writes_on`]), and the server says the owner may (one that says nothing is taken
+/// The owner said whether changes to the account's contacts go to its server: its address books
+/// may be changed here, or not, from now on, not from the next read.
+pub fn rights_follow(s: &mut Session, account: Id) {
+    let on = s.sends_contact_changes(account);
+    let Some(dav) = s.mailbox.account(account).and_then(|a| a.dav.as_ref()) else { return };
+    let may: HashMap<String, bool> = dav.collections.iter().filter(|c| c.contacts).map(|c| (c.href.clone(), may_write(c, on))).collect();
+    for f in s.mailbox.contact_folders.iter_mut().filter(|f| f.account == account) {
+        if let Some(writable) = may.get(&f.remote) {
+            f.writable = *writable;
+        }
+    }
+}
+
+/// Whether contacts of the address book may be changed here: the owner lets changes go up
+/// ([`Session::sends_contact_changes`]), and the server says the owner may (one that says nothing is taken
 /// to say no).
 fn may_write(state: &DavCollectionState, on: bool) -> bool {
     on && !state.read_only
@@ -485,7 +498,7 @@ fn take_listing(s: &mut Session, account: Id, listing: &DavListing, ok_book: &dy
                 continue;
             }
         }
-        let download = download_of(account, &book, s.dav_writes_on());
+        let download = download_of(account, &book, s.sends_contact_changes(account));
         match merge_contacts(&mut s.mailbox, &download) {
             Ok(merged) if merged.checked => (took.calendars, changed) = (took.calendars.saturating_add(1), true),
             Ok(_) => {}
@@ -548,7 +561,7 @@ fn take_read(s: &mut Session, book: Book<'_>, read: &DavRead, cards: &mut Option
     let Book { account, folder, state, now } = book;
     let mut all = read.changes.len() <= MAX_CHANGES;
     let mut passed = false;
-    let mut download = ContactsDownload { read_at: now, ..download_of(account, state, s.dav_writes_on()) };
+    let mut download = ContactsDownload { read_at: now, ..download_of(account, state, s.sends_contact_changes(account)) };
     // (A later page may name an address again, deleted and there again or the other way round: the
     // last word stands, so that what is there again is the contact it was, with the owner's change
     // that waits for it.)

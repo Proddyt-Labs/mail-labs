@@ -205,6 +205,9 @@ fn clear_draft_with_key(server: &StandIn) -> (String, String) {
         },
     );
     let made = first.drafts.first().cloned().unwrap();
+    // (Said with the Message-ID the server gave it, without its angle brackets, #1175.)
+    let there = server.state().mailbox.messages.get(&made.id).unwrap().internet_id.clone();
+    assert_eq!(format!("<{}>", made.message_id), there);
     (made.id, made.change_key)
 }
 

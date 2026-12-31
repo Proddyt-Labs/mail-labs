@@ -396,6 +396,7 @@ impl Tokens {
     /// enough. The accent is set by [`Tokens::with_accent`].
     pub fn high_contrast(mut self) -> Tokens {
         self.high_contrast = true;
+        (self.danger, self.danger_hover) = (hex(0x9B1C13), hex(0x7A140D));
         if self.dark {
             let window = hex(0x0A0A0B);
             let panel = hex(0x0E0E0F);

@@ -54,6 +54,7 @@ mod diagnostics;
 mod diagnostics_problem_tests;
 #[cfg(any(target_os = "macos", test))]
 mod dock_badge;
+mod download_places;
 #[cfg(target_os = "windows")]
 mod drag_out;
 #[cfg(test)]
@@ -256,7 +257,7 @@ impl eframe::App for App {
         if let Some(guard) = &self.4
             && !self.0.is_opening()
         {
-            guard.follow(self.0.session.path.as_deref());
+            guard.follow_mailbox(&mut self.0.session, ctx);
         }
         save_prefs_when_changed(&self.0, ctx);
         self.3.show(frame);
@@ -320,6 +321,7 @@ impl eframe::App for App {
         mailcraft_ui_egui::drag_out::sweep();
         // A window closed while its mailbox was still opening has nothing to save (#519).
         if !self.0.is_opening() {
+            self.0.keep_date_format();
             save_prefs(&self.0);
             // The last changes, if the timer hadn't got to them yet, and whatever the background
             // saver is still writing.
@@ -892,8 +894,8 @@ fn sign_in_with(request: SignInRequest, open_page: &dyn Fn(&str) -> bool) -> Res
 
     use mailcraft_net::oauth::{Endpoints, Resource, SignInEnd};
     use mailcraft_ui_egui::approval::{
-        GOOGLE_REAUTH_REQUIRED, GOOGLE_SIGN_IN_BLOCKED, GOOGLE_SIGN_IN_DECLINED, GOOGLE_SIGN_IN_TIMED_OUT, NEEDS_APPROVAL, NO_BROWSER,
-        SIGN_IN_DECLINED, SIGN_IN_TIMED_OUT,
+        GOOGLE_NEEDS_SIGN_IN, GOOGLE_REAUTH_REQUIRED, GOOGLE_SIGN_IN_BLOCKED, GOOGLE_SIGN_IN_DECLINED, GOOGLE_SIGN_IN_TIMED_OUT, NEEDS_APPROVAL,
+        NO_BROWSER, SIGN_IN_DECLINED, SIGN_IN_TIMED_OUT, sign_in_run_out,
     };
     // No browser could be started: nothing can come back, so the wait is called off at once,
     // and that is what is said.
@@ -988,6 +990,10 @@ fn sign_in_with(request: SignInRequest, open_page: &dyn Fn(&str) -> bool) -> Res
             Err(e) if e.is_unreachable() => log::info!("sign-in: the provider couldn't be reached for the renewal"),
             Err(_) => log::info!("sign-in: the renewal failed"),
         }
+        // Said to the window whatever the page after it comes to (#1556).
+        if refreshed.as_ref().is_err_and(mailcraft_net::NetError::is_refused_sign_in) {
+            request.refresh_refused.store(true, Ordering::Relaxed);
+        }
         match refreshed {
             Ok(tokens) => return Ok(tokens),
             // The machine-readable invalid_grant response confirms this Google refresh
@@ -1007,9 +1013,9 @@ fn sign_in_with(request: SignInRequest, open_page: &dyn Fn(&str) -> bool) -> Res
     // Nobody asked for this run: no page is put in front of the owner.
     if request.quiet {
         if request.oauth.provider == mailcraft_model::OAuthProvider::Google {
-            return Err("Google needs a new sign-in. Use Send/Receive to reconnect.".into());
+            return Err(GOOGLE_NEEDS_SIGN_IN.into());
         }
-        return Err(format!("The sign-in for {} has run out. Use Send/Receive to sign in again.", request.email));
+        return Err(sign_in_run_out(&request.email));
     }
     if request.mail_only {
         // Without the calendar and contacts along: for when the provider's page won't have both.
@@ -1501,7 +1507,10 @@ fn services(
         })),
         // An Exchange server account (#252): read through Exchange Web Services, and its messages fetched whole.
         ews: Some(Box::new(move |job| ews_runner::run_mail(job, &ews_ctx))),
-        ews_fetch: Some(Box::new(move |job| ews_runner::run_fetch(job, &ews_fetch_ctx))),
+        ews_fetch: Some(Box::new({
+            let places = download_places::Places::new();
+            move |job| ews_runner::run_fetch(job, &ews_fetch_ctx, &places)
+        })),
         // Its calendar alone, for the days the owner went to (#1274).
         ews_calendar: Some(Box::new(move |job| ews_runner::run_calendar(job, &ews_calendar_ctx))),
         ews_setup: Some(Box::new(move |job| ews_setup::run_setup(job, &ews_setup_ctx))),
@@ -1604,7 +1613,7 @@ fn services(
         // window shows its progress and cancels it.
         import_tree: Some(Box::new(move |job: mailcraft_ui_egui::import_tree::TreeJob| {
             background(&tree_ctx, "folder import", move || {
-                mailcraft_engine::import_tree::load_path(&job.path, None, job.count_only, &job.progress).map_err(|e| e.to_string())
+                mailcraft_engine::import_tree::load_path(&job.path, None, job.count_only, &job.room, &job.progress).map_err(|e| e.to_string())
             })
         })),
         // A .pst file's mail, read off the window's thread a batch at a time (#815): a small
@@ -1990,7 +1999,11 @@ fn main() -> eframe::Result {
     let kept = if sample { None } else { mailbox_path.clone().or_else(|| default_mailbox_path().filter(|_| prefs_enabled())) };
     let guard = match kept {
         Some(path) => match single_instance::start(&path, &files) {
-            single_instance::Start::First(guard) => Some(guard),
+            single_instance::Start::First(guard, given) => {
+                // Open and save under the same path so the store can reuse what it read.
+                mailbox_path = Some(given);
+                Some(guard)
+            }
             single_instance::Start::Handed => return Ok(()),
             single_instance::Start::Unreachable(why) => {
                 log::error!("MailCraft already has {} open and can't be reached: {why}", path.display());
@@ -2161,8 +2174,9 @@ fn main() -> eframe::Result {
                 session.mailbox_keys = mailbox_keys().map(|keys| std::sync::Arc::new(keys) as _);
                 // A draft that is to be Encrypted is kept Encrypted to the owner's own key (#30).
                 session.sealer = Some(std::sync::Arc::new(encrypting::DraftSealer::new()));
-                // Calendar servers (#209), a preview: read unless `MAILCRAFT_DAV=0`; changes go up
-                // only with `MAILCRAFT_DAV=1`, while that is being built.
+                // Calendar servers (#209), a preview: read unless `MAILCRAFT_DAV=0`; what is
+                // changed goes up for the accounts the owner said yes for, and never with
+                // `MAILCRAFT_DAV=read`.
                 session.switch_dav(std::env::var("MAILCRAFT_DAV").ok().as_deref());
                 // A run that keeps its mailbox and its settings keeps downloaded pictures too.
                 let kept_pictures = if kept && !sample && prefs_enabled() { keep_pictures() } else { None };

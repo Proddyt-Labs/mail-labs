@@ -758,6 +758,7 @@ fn entry_of(value: &Value, folder: &str) -> Option<Entry> {
         thread_asked: false,
         thread_tries: 0,
         refused_move: None,
+        filing: None,
     };
     Some(Entry::Message(Box::new(GraphMessage {
         server,

@@ -91,6 +91,7 @@ fn window_downloading(hold: bool, list: Option<Vec<DirectoryPerson>>, endless: b
                         sequence: 3,
                         people: people.iter().cloned().map(std::sync::Arc::new).collect(),
                         more: false,
+                        own_addresses: None,
                     }),
                     ..Default::default()
                 },
@@ -348,7 +349,9 @@ fn people_shows_the_address_list_and_a_click_shows_the_card() {
     }
     h.run_steps(3);
     assert_eq!(h.state().address_book.as_ref().and_then(|b| b.chosen()).map(|p| p.name.clone()).as_deref(), Some("Ada Byron"));
-    h.get_by_label("Email");
+    // Drawn as the button beside it is, an icon and a text (#3457).
+    let (email, add) = (h.get_by_label("Email").rect(), h.get_by_label("Add to Contacts").rect());
+    assert_eq!(email.y_range(), add.y_range());
     // Back to the contacts, through the choice at the top of the list.
     h.state_mut().run("view.peopleAccount", json!({"value": "all"})).unwrap();
     h.run_steps(3);
@@ -618,8 +621,13 @@ fn an_unchanged_list_is_kept_without_downloading_it_again() {
         let result = if job.request.address_list_held == Some(3) {
             EwsResolveResult { address_list_unchanged: true, ..Default::default() }
         } else {
-            let list =
-                EwsAddressList { name: "Address list".into(), sequence: 3, people: people.iter().cloned().map(Arc::new).collect(), more: false };
+            let list = EwsAddressList {
+                name: "Address list".into(),
+                sequence: 3,
+                people: people.iter().cloned().map(Arc::new).collect(),
+                more: false,
+                own_addresses: None,
+            };
             EwsResolveResult { address_list: Some(list), ..Default::default() }
         };
         tx.send(result).unwrap();

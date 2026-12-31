@@ -207,8 +207,10 @@ fn bring_in(app: &mut MailApp, ctx: &egui::Context, m: &Message, files: &[(usize
 }
 
 /// An attachment that is a picture of `size` pixels, as a small picture with its name and size
-/// under it; its `▾` and what a double-click does are the chip's.
-pub(super) fn tile(app: &mut MailApp, ui: &mut Ui, m: &Message, index: usize, a: &Attachment, size: [u32; 2], t: &Tokens) {
+/// under it; its `▾` and what a double-click does are the chip's (`held`: the window that holds
+/// `m` when it is a message file shown there, #3112).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tile(app: &mut MailApp, ui: &mut Ui, m: &Message, held: Option<u64>, index: usize, a: &Attachment, size: [u32; 2], t: &Tokens) {
     let shown = mailcraft_engine::opening::file_name(&a.name);
     let picture = fit(size, BOX);
     let inner = picture.x.max(MIN_WIDTH);
@@ -224,7 +226,7 @@ pub(super) fn tile(app: &mut MailApp, ui: &mut Ui, m: &Message, index: usize, a:
         thumbs.texture(ui.ctx(), &a.data, wanted)
     };
     let size_label = mailcraft_model::size_label_in(crate::i18n::current(), a.size() as u64);
-    super::file_item(app, ui, m, index, &shown, tile, t, |painter, main| {
+    super::file_item(app, ui, m, held, index, &shown, tile, t, |painter, main| {
         let room = Rect::from_min_size(main.min + vec2(PAD, PAD), vec2(main.width() - 2.0 * PAD, BOX.y));
         let at = Rect::from_center_size(room.center(), picture);
         match &texture {

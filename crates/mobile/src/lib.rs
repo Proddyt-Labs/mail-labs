@@ -74,6 +74,8 @@ mod fetch_review_tests;
 #[cfg(test)]
 mod fetch_tests;
 #[cfg(test)]
+mod found_links_tests;
+#[cfg(test)]
 mod host_failure_tests;
 #[cfg(test)]
 mod inline_pictures_tests;

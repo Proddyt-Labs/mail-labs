@@ -12,7 +12,8 @@
 //! server's words. Nothing here is logged but the outcome's kind.
 
 use mailcraft_dav::discovery::{ConsentReason, Discovery, Failure, Outcome, SrvAnswer, SrvName, Step};
-use mailcraft_dav::http::{HttpExchange, Secret};
+use mailcraft_dav::http::HttpExchange;
+use mailcraft_dav::login::Login;
 use mailcraft_dav::request::Kind;
 use mailcraft_model::{DavFindFailure, DavFindQuestion, DavFound};
 
@@ -84,8 +85,8 @@ pub fn find_with(
     stopped: &dyn Fn() -> bool,
 ) -> Result<DavFound, DavFindFailure> {
     let user = if ask.username.trim().is_empty() { ask.email.trim() } else { ask.username.trim() };
-    let secret = Secret::basic(user, ask.password).map_err(|_| DavFindFailure::BadSettings)?;
-    let mut search = Discovery::new(ask.email.trim(), secret, true, true).map_err(|_| DavFindFailure::BadSettings)?;
+    let login = Login::new(user, ask.password, crate::dav::random()).map_err(|_| DavFindFailure::BadSettings)?;
+    let mut search = Discovery::new(ask.email.trim(), login, true, true).map_err(|_| DavFindFailure::BadSettings)?;
     if !ask.mail_host.trim().is_empty() {
         search = search.mail_host(ask.mail_host);
     }

@@ -248,17 +248,18 @@ fn tell_events(s: &mut Session, before: &[mailcraft_model::Event]) -> Result<(),
 
 /// Whether a change of `e`'s categories goes to its server ([`tell_events`]): its calendar may be
 /// changed there, and isn't a shared mailbox's. A calendar server's (#209 D6) only while
-/// changes go up ([`Session::dav_writes_on`]) and for what may change there from here: a series or a meeting keeps the old
+/// changes go up ([`Session::sends_calendar_changes`]) and for what may change there from here: a meeting keeps the old
 /// name on the server, as on a calendar this account may only read.
 pub(crate) fn told(s: &Session, e: &mailcraft_model::Event) -> bool {
     let mb = &s.mailbox;
     let shared = mb.calendar(e.calendar).and_then(|c| mb.account(c.origin.account)).is_some_and(|a| a.is_shared());
-    let dav = s.dav_writes_on()
+    let dav = s.sends_calendar_changes(e.origin.account)
         && super::remote::dav_addable(mb, e.calendar)
         && super::remote::dav_changeable(e, e).is_ok()
         // (Nor for one whose categories may not all be here: it keeps the old name there, too.)
         && !mailcraft_model::dav_down::categories_cut(e)
-        && super::remote::dav_shown(s, e).is_ok();
+        && super::remote::dav_shown(s, e).is_ok()
+        && !super::dav_sync::untagged(s, e);
     !shared && (super::remote::writable(mb, e.calendar).is_ok() || dav)
 }
 

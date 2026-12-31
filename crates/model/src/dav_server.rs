@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Rgb, is_exchange_online, is_google_host, is_microsoft_domain};
+use crate::{Id, Rgb, is_exchange_online, is_google_host, is_microsoft_domain};
 
 /// What is known of one calendar or address book of the server, between two runs (ADR 0026): kept
 /// in the mailbox file with the account, written in the same step as the events or contacts it
@@ -111,6 +111,13 @@ pub struct DavServer {
     /// Either way it is held, and sent, per origin.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub separate_password: bool,
+    /// Whether what the owner changes here in these servers' calendars is sent to them: the
+    /// owner's own word for this account. None: not asked yet, and nothing is sent.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
+    pub send_calendars: Option<bool>,
+    /// The same of their address books.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
+    pub send_contacts: Option<bool>,
     /// What is known of each collection, at most [`DavServer::MAX_COLLECTIONS`]. Not a setting.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::sync::lenient_list")]
     pub collections: Vec<DavCollectionState>,
@@ -122,6 +129,9 @@ pub struct DavServer {
     /// (`mailcraft_ical::READER`); 0 for one that didn't say. Not a setting.
     #[serde(skip_serializing_if = "crate::sync::is_zero_u32")]
     pub reader: u32,
+    /// Which addresses the server says are the owner's ([`crate::DavOwn`]). Not a setting.
+    #[serde(skip_serializing_if = "crate::DavOwn::is_none", deserialize_with = "crate::sync::lenient_or_default")]
+    pub own: crate::DavOwn,
     /// What a later version wrote here that this one doesn't know, kept as it was so that saving
     /// here doesn't lose it.
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
@@ -138,7 +148,10 @@ impl std::fmt::Debug for DavServer {
             .field("username", &!self.username.is_empty())
             .field("trusted", &!self.trusted.is_empty())
             .field("separate_password", &self.separate_password)
+            .field("send_calendars", &self.send_calendars)
+            .field("send_contacts", &self.send_contacts)
             .field("collections", &self.collections.len())
+            .field("own", &self.own)
             .field("other", &!self.other.is_empty())
             .finish()
     }
@@ -285,10 +298,40 @@ impl DavServer {
             c.components.retain(|name| name.chars().count() <= Self::MAX_COMPONENT);
             changed |= c.components.len() != components;
         }
+        let own = self.own.addresses.len();
+        self.own.tidy();
+        changed |= self.own.addresses.len() != own;
         if Self::check_fingerprint(&self.trusted).is_err() {
             self.trusted.clear();
         }
         changed || before != (self.calendar_homes.len(), self.contact_homes.len(), self.collections.len(), self.trusted.clone())
+    }
+
+    /// Of the calendars and of the contacts, whether the owner has still to say if changes made here
+    /// go to their servers: servers set up before that could be said, or that a command or a file
+    /// named. Not of a kind that has no home.
+    pub fn sending_unasked(&self) -> (bool, bool) {
+        (!self.calendar_homes.is_empty() && self.send_calendars.is_none(), !self.contact_homes.is_empty() && self.send_contacts.is_none())
+    }
+
+    /// An answer about calendars, or contacts, goes with the last home of theirs: a server given for
+    /// them later is another question.
+    pub fn no_answer_without_a_home(&mut self) {
+        if self.calendar_homes.is_empty() {
+            self.send_calendars = None;
+        }
+        if self.contact_homes.is_empty() {
+            self.send_contacts = None;
+        }
+    }
+
+    /// What the owner's answer about sending changes is about, for the account at `email`: the
+    /// name that signs in, the pinned certificate and every home. An answer given for another is
+    /// none for this. Never logged ([`DavServer::identity`]).
+    pub fn asked_about(&self, email: &str) -> String {
+        let mut homes: Vec<&str> = self.contact_homes.iter().map(|home| home.trim()).collect();
+        homes.sort_unstable();
+        format!("{}\n\ncontacts\n{}", self.identity(email), homes.join("\n"))
     }
 
     /// The name of the server the first home is on (`dav.example.org`), when the address may be
@@ -330,6 +373,18 @@ impl DavServer {
             all
         };
         homes(self) != homes(other) || !self.signs_in_as(other)
+    }
+
+    /// Whether what the owner said of this server goes for `other` too: it is signed in to in the same
+    /// way, none of its homes is at a place this one has none, and none of that kind (`contacts`, or
+    /// calendars) at one this has only the other kind at.
+    pub fn answers_for(&self, other: &DavServer, contacts: bool) -> bool {
+        let homes = |s: &DavServer| if contacts { s.contact_homes.clone() } else { s.calendar_homes.clone() };
+        let (had, had_all) = (homes(self), self.home_origins());
+        let had: Vec<String> = had.iter().filter_map(|home| origin_of(home)).collect();
+        self.signs_in_as(other)
+            && other.home_origins().iter().all(|origin| had_all.contains(origin))
+            && homes(other).iter().filter_map(|home| origin_of(home)).all(|origin| had.contains(&origin))
     }
 
     /// The name that signs in to this server, for the account at `email`.
@@ -522,3 +577,18 @@ pub(crate) fn lenient_repaired<'de, D: serde::Deserializer<'de>>(deserializer: D
 #[cfg(test)]
 #[path = "dav_server_tests.rs"]
 mod dav_server_tests;
+
+/// Lines the owner was told about an account's calendar and contacts servers and hasn't cleared
+/// ([`crate::Mailbox::dav_said`]): they name appointments and people, so its `Debug` shows none.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DavSaid {
+    pub account: Id,
+    pub lines: Vec<String>,
+}
+
+impl std::fmt::Debug for DavSaid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DavSaid").field("account", &self.account).field("lines", &self.lines.len()).finish()
+    }
+}

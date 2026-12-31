@@ -1355,3 +1355,107 @@ fn a_file_kept_aside_after_a_torn_save_does_not_stop_sweeps() {
     assert!(sweep(&path, Duration::ZERO).unwrap().removed > 0);
     assert!(!stray.exists() && kept.exists());
 }
+
+/// When a content folder counts as gone with all it held (#3255), plain and encrypted: with nothing
+/// in its place beside a mailbox file that reads, and no other way.
+#[test]
+fn a_content_folder_is_gone_only_when_nothing_is_left_in_its_place() {
+    use crate::io::ContentSource as _;
+    for sealed in [false, true] {
+        let tmp = Temp::new("folder-gone");
+        let path = tmp.file();
+        let mb = secret_mailbox(8);
+        save(&path, &mb).unwrap();
+        if sealed {
+            Sealed::new().encrypt(&path);
+        }
+        let dir = blob_dir(&path);
+        let file_of = |r: &ContentRef| blob_path(&dir, &Digest(r.sha256)).unwrap();
+        let r = mb.messages.values().flat_map(|m| content_names(m.id, m)).find(|r| file_of(r).1.exists()).unwrap();
+        let gone = || Content.gone_with_folder(&path, &r);
+        assert!(!gone(), "sealed: {sealed}, there");
+        let away = tmp.0.join("away");
+        fs::rename(&dir, &away).unwrap();
+        assert!(gone(), "sealed: {sealed}, taken away");
+        assert!(!Content.gone(&path, &r), "sealed: {sealed}, not by the look over the whole mailbox");
+        // An empty folder where a drive is reached through; one of the other form; one moved aside.
+        let other = beside(&path, if sealed { PLAIN } else { seal::FOLDER });
+        for left in [&dir, &other] {
+            fs::create_dir(left).unwrap();
+            assert!(!gone(), "sealed: {sealed}, {} is left", left.display());
+            fs::remove_dir(left).unwrap();
+        }
+        assert!(gone(), "sealed: {sealed}");
+        // The mailbox file is out of reach too.
+        let file = tmp.0.join("file-away");
+        fs::rename(&path, &file).unwrap();
+        assert!(!gone(), "sealed: {sealed}, the mailbox file is away");
+        fs::rename(&file, &path).unwrap();
+        fs::rename(&away, &dir).unwrap();
+        assert!(!gone(), "sealed: {sealed}, back");
+        // Its folder of two digits alone, in a content folder that reads otherwise.
+        let sub = file_of(&r).0;
+        fs::rename(&sub, &away).unwrap();
+        assert!(gone(), "sealed: {sealed}, its own folder");
+        // Not while the encryption is half changed, while a folder moved aside may hold it, or while
+        // the mailbox file can't be read.
+        let marker = beside(&path, convert::CONVERTING);
+        fs::write(&marker, b"half way").unwrap();
+        assert!(!gone(), "sealed: {sealed}, its own folder, half way");
+        fs::remove_file(&marker).unwrap();
+        let aside = beside(&path, &format!("{}.aside-1", if sealed { seal::FOLDER } else { PLAIN }));
+        fs::create_dir(&aside).unwrap();
+        assert!(!gone(), "sealed: {sealed}, its own folder, one moved aside");
+        fs::remove_dir(&aside).unwrap();
+        fs::rename(&path, &file).unwrap();
+        assert!(!gone(), "sealed: {sealed}, its own folder, the mailbox file is away");
+        fs::rename(&file, &path).unwrap();
+        assert!(gone(), "sealed: {sealed}, its own folder again");
+    }
+}
+
+/// A content folder made anew by a save that put only header lines in it (a short message that came)
+/// is there and whole: what went with the old one is still gone. Not when nothing in the pack reads.
+#[test]
+fn a_content_folder_made_anew_with_header_lines_alone_is_whole() {
+    use crate::io::ContentSource as _;
+    for (sealed, reopened) in [(false, false), (false, true), (true, false), (true, true)] {
+        let why = format!("sealed: {sealed}, reopened: {reopened}");
+        let tmp = Temp::new(&format!("folder-anew-{sealed}-{reopened}"));
+        let path = tmp.file();
+        let mut mb = secret_mailbox(8);
+        for (n, m) in mb.messages.values_mut().enumerate() {
+            std::sync::Arc::make_mut(m).header_block.data = format!("X-Old: {n} {}\r\n", "old ".repeat(700 + 40 * n)).into_bytes().into();
+        }
+        save(&path, &mb).unwrap();
+        if sealed {
+            Sealed::new().encrypt(&path);
+        }
+        let dir = blob_dir(&path);
+        let r = mb.messages.values().flat_map(|m| content_names(m.id, m)).find(|r| blob_path(&dir, &Digest(r.sha256)).unwrap().1.exists()).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        clear_cache();
+        let mut now = open(&path).unwrap().mailbox;
+        assert!(Content.gone_with_folder(&path, &r), "{why}, the folder is gone");
+        let id = now.alloc_id();
+        let mut m = Message::clone(now.messages.values().next().unwrap());
+        (m.id, m.body, m.kept) = (id, Default::default(), None);
+        m.body.text = "Short.".into();
+        (m.attachments, m.original, m.hidden_text) = (Vec::new(), None, String::new());
+        m.header_block = Default::default();
+        m.header_block.data = format!("X-New: {}\r\n", "new ".repeat(1_500)).into_bytes().into();
+        now.messages.insert(id, std::sync::Arc::new(m));
+        save(&path, &now).unwrap();
+        let packs = pack::on_disk(&dir);
+        assert!(packs.len() == 1 && fs::read_dir(&dir).unwrap().flatten().all(|e| !e.path().is_dir()), "{why}, a pack alone");
+        if reopened {
+            clear_cache();
+            open(&path).unwrap();
+        }
+        assert!(Content.gone_with_folder(&path, &r), "{why}, header lines alone are there");
+        // Nothing in it is what it says.
+        let len = fs::metadata(&packs[0].1).unwrap().len() as usize;
+        fs::write(&packs[0].1, vec![0u8; len]).unwrap();
+        assert!(!Content.gone_with_folder(&path, &r), "{why}, a pack that doesn't read");
+    }
+}

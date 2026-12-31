@@ -1,0 +1,1 @@
+- A screen reader names each rule's on/off switch in the Rules window, such as "Run the rule Alpha on mail as it arrives"; the switch had no name ([#566](https://github.com/GITHUB_REPOSITORY/issues/566)).

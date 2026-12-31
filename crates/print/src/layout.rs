@@ -38,10 +38,12 @@ const LINK: Rgb = Rgb(0x0b, 0x57, 0xd0);
 /// Something drawn on a page.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
-    /// Glyphs (new ids of the face's subset) from `x` on the baseline `y`.
+    /// Glyphs (new ids of the face's subset) from `x` on the baseline `y`, in the line whose own
+    /// baseline is `line`: another for text that is raised or lowered.
     Text {
         x: f32,
         y: f32,
+        line: f32,
         face: usize,
         size: f32,
         glyphs: Vec<u16>,
@@ -85,9 +87,10 @@ pub(crate) enum Op {
 impl Op {
     fn moved(mut self, dx: f32, dy: f32) -> Op {
         match &mut self {
-            Op::Text { x, y, .. } => {
+            Op::Text { x, y, line, .. } => {
                 *x += dx;
                 *y += dy;
+                *line += dy;
             }
             Op::Rect { x, y, .. } | Op::Image { x, y, .. } | Op::Link { x, y, .. } => {
                 *x += dx;
@@ -111,13 +114,13 @@ pub(crate) struct Page {
 }
 
 impl Page {
-    /// Its text, a line for each baseline, top to bottom.
+    /// Its text, a line for each line's baseline, top to bottom.
     pub fn text(&self) -> String {
         let mut runs: Vec<(f32, f32, &str)> = self
             .ops
             .iter()
             .filter_map(|op| match op {
-                Op::Text { x, y, text, .. } => Some((*y, *x, text.as_str())),
+                Op::Text { x, line, text, .. } => Some((*line, *x, text.as_str())),
                 _ => None,
             })
             .collect();
@@ -146,6 +149,8 @@ struct Slab {
     space: bool,
     /// A heading: kept on the page of what follows it.
     keep: bool,
+    /// Where a line's text stands, from the top: not where a superscript in it does.
+    baseline: Option<f32>,
 }
 
 impl Slab {
@@ -202,7 +207,7 @@ pub(crate) fn pages_cut(docs: &[Doc], faces: &mut FaceSet, pictures: &mut Pictur
             let line = text_line(faces, &[Span::plain(label)], Style::Regular, 8.0, MUTED);
             let x = paper.width - MARGIN - line.width;
             let y = paper.height - MARGIN / 2.0;
-            page.ops.extend(line.ops(x, y));
+            page.ops.extend(line.ops(x, y, paper.height));
         }
     }
     (pages, cut)
@@ -283,8 +288,9 @@ fn header(ctx: &mut Ctx, doc: &Doc, width: f32) -> Vec<Slab> {
         for (n, mut line) in lines.into_iter().enumerate() {
             line.ops = line.ops.into_iter().map(|op| op.moved(indent, 0.0)).collect();
             if n == 0 && !own_lines {
-                let baseline = line.ops.iter().find_map(|op| if let Op::Text { y, .. } = op { Some(*y) } else { None }).unwrap_or(line.height * 0.8);
-                line.ops.extend(label_line.ops(0.0, baseline));
+                let baseline =
+                    line.ops.iter().find_map(|op| if let Op::Text { line, .. } = op { Some(*line) } else { None }).unwrap_or(line.height * 0.8);
+                line.ops.extend(label_line.ops(0.0, baseline, line.height));
             }
             out.push(line);
         }
@@ -337,6 +343,9 @@ struct Run {
     link: Option<Arc<str>>,
     ascent: f32,
     descent: f32,
+    /// How far it is raised above the line (superscript), or below 0 lowered, in hundredths of
+    /// the size of the text beside it.
+    rise: i8,
 }
 
 impl Run {
@@ -353,8 +362,13 @@ impl Run {
             && self.link == other.link
             && self.ascent == other.ascent
             && self.descent == other.descent
+            && self.rise == other.rise
     }
 }
+
+/// How much of its size a capital letter or a digit takes above the baseline: raised text is not
+/// pushed out of the top of its line.
+const CAPITAL: f32 = 0.72;
 
 /// What a line may be broken between: a word, a space, a line break.
 #[derive(Clone, Debug, Default)]
@@ -391,18 +405,32 @@ impl TextLine {
         TextLine { runs, width: self.width }
     }
 
-    /// The runs as ops with the baseline at `y`, from `x`.
-    fn ops(&self, x: f32, y: f32) -> Vec<Op> {
+    /// The runs as ops with the baseline at `y`, from `x`, in a line from 0 to `height` (which
+    /// raised text keeps to).
+    fn ops(&self, x: f32, y: f32, height: f32) -> Vec<Op> {
         let mut ops = Vec::new();
+        let line = y;
+        // The text on the line a raised one stands beside: the last before it, else the first after.
+        let mut beside = self.runs.iter().map(|(_, r)| r).find(|r| r.rise == 0);
         for (rx, run) in &self.runs {
             let x0 = x + rx;
+            if run.rise == 0 {
+                beside = Some(run);
+            }
+            // (Alone on its line, it is raised from nothing.)
+            let y =
+                beside.filter(|_| run.rise != 0).map_or(line, |b| (line - f32::from(run.rise) / 100.0 * b.size).min(height).max(run.size * CAPITAL));
+            // A highlight and an underline that the text beside it has go on through it.
+            let filled = beside.filter(|b| b.background == run.background).map_or((y, run), |b| (line, b));
             if let Some(bg) = run.background {
-                ops.push(Op::Rect { x: x0, y: y - run.ascent, w: run.width, h: run.ascent - run.descent, color: bg });
+                let (y, r) = filled;
+                ops.push(Op::Rect { x: x0, y: y - r.ascent, w: run.width, h: r.ascent - r.descent, color: bg });
             }
             if !run.glyphs.is_empty() {
                 ops.push(Op::Text {
                     x: x0,
                     y,
+                    line,
                     face: run.face,
                     size: run.size,
                     glyphs: run.glyphs.clone(),
@@ -414,7 +442,7 @@ impl TextLine {
             }
             let thick = (run.size * 0.06).max(0.5);
             if run.underline {
-                let uy = y + run.size * 0.12;
+                let uy = beside.filter(|b| b.underline).map_or(y + run.size * 0.12, |b| line + b.size * 0.12);
                 ops.push(Op::Line { x1: x0, y1: uy, x2: x0 + run.width, y2: uy, width: thick, color: run.color, style: LineStyle::Solid });
             }
             if run.strike {
@@ -526,6 +554,7 @@ fn each_atom(faces: &mut FaceSet, spans: &[Span], para: &Para, each: impl FnMut(
             link: link.clone(),
             ascent: asc * size,
             descent: desc * size,
+            rise: span.rise,
         };
         for c in span.text.chars() {
             if sink.done {
@@ -803,7 +832,7 @@ fn paragraph(ctx: &mut Ctx, spans: &[Span], para: &Para) -> Vec<Slab> {
                     Align::Right => (width - line.width).max(0.0),
                 };
             laid += height;
-            out.push(Slab { height, ops: line.ops(x, baseline), ..Slab::default() });
+            out.push(Slab { height, ops: line.ops(x, baseline, height), baseline: Some(baseline), ..Slab::default() });
         }
         true
     };
@@ -928,9 +957,8 @@ fn lay_blocks(ctx: &mut Ctx, blocks: &[Block], width: f32, depth: usize, out: &m
                     };
                     if !label.is_empty() {
                         let line = text_line(ctx.faces, &[Span::plain(label)], Style::Regular, size, TEXT);
-                        let baseline =
-                            first.ops.iter().find_map(|op| if let Op::Text { y, .. } = op { Some(*y) } else { None }).unwrap_or(first.height * 0.78);
-                        first.ops.extend(line.ops((indent - 5.0 - line.width).max(0.0), baseline));
+                        let baseline = first.baseline.unwrap_or(first.height * 0.78);
+                        first.ops.extend(line.ops((indent - 5.0 - line.width).max(0.0), baseline, first.height));
                     }
                 }
                 if let BlockKind::Heading(_) = kind

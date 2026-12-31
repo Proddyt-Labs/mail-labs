@@ -3,6 +3,7 @@
 //! Discovery against the strict stand-in, one server for each host of the world a test makes:
 //! every step, and the rules about where the password goes (nothing here is a real account's).
 use super::*;
+use crate::http::Secret;
 use crate::standin::{DAV_HEADER, Quirks, StandIn};
 use std::sync::Mutex;
 
@@ -84,8 +85,8 @@ impl HttpExchange for World {
     }
 }
 
-fn secret() -> Secret {
-    Secret::basic(USER, PASSWORD).unwrap()
+fn secret() -> Login {
+    Login::new(USER, PASSWORD, [7; 16]).unwrap()
 }
 
 fn search(email: &str, calendars: bool, contacts: bool) -> Discovery {
@@ -392,7 +393,7 @@ fn a_challenge_that_is_not_basic_gets_no_password() {
 #[test]
 fn a_wrong_password_stops_the_search_at_once() {
     let world = World::new(&["https://one.example.net", "https://two.example.net"]);
-    let wrong = Secret::basic(USER, "not-the-password").unwrap();
+    let wrong = Login::new(USER, "not-the-password", [7; 16]).unwrap();
     let mut disc = Discovery::new(USER, wrong, true, true).unwrap();
     let outcome = disc.run(
         &world,
@@ -533,7 +534,7 @@ fn a_provider_s_password_does_not_go_to_another_provider_s_hosts_without_asking(
 fn shard_world(provider: &str, shard: &str) -> World {
     let world = World::new(&[shard]);
     let (provider, shard) = (provider.to_owned(), shard.to_owned());
-    let ok = secret();
+    let ok = Secret::basic(USER, PASSWORD).unwrap();
     world.with(move |r| {
         if !r.url().starts_with(&provider) {
             return None;
@@ -1244,8 +1245,9 @@ fn the_request_cap_is_checked_before_the_password_question() {
         origin: "https://dav.example.com".into(),
         authed: false,
         options: false,
-        basic: true,
+        auth: Some(Secret::basic(USER, PASSWORD).unwrap().into()),
         before: false,
+        renewed: false,
     };
     disc.evidence_found(ask);
     assert!(matches!(disc.step(), Step::Done(Outcome::Failed(_))));
@@ -1547,6 +1549,109 @@ fn a_home_that_is_microsoft_s_or_google_s_or_refuses_the_password_fails_only_its
     }
 }
 
+/// A server that says it is DAV but never took the password is sent it once, however many homes it
+/// has; one that took it is still asked for its other homes.
+#[test]
+fn a_dav_host_that_never_took_the_password_is_sent_it_once_for_all_its_homes() {
+    let homes = |kind: &str| {
+        ["https://shard.example.net/h1/", "https://shard.example.net/h2/", "https://dav.example.net/refuses/", "https://dav.example.net/h/"]
+            .iter()
+            .fold(String::new(), |all, home| all + "<d:href>" + home + "</d:href>")
+            .replace("/h/", &format!("/{kind}/"))
+    };
+    let homes = format!(
+        "<c:calendar-home-set>{}</c:calendar-home-set><card:addressbook-home-set>{}</card:addressbook-home-set>",
+        homes("cal"),
+        homes("card")
+    );
+    let world = hosts_world(move |host, path| match (host, path) {
+        ("dav.example.net", "/dav/") => Some(item("/dav/", "<d:current-user-principal><d:href>/p/</d:href></d:current-user-principal>")),
+        ("dav.example.net", "/p/") => Some(item("/p/", &homes)),
+        ("dav.example.net", "/cal/") => Some(item("/cal/", PLAIN) + &item("/cal/a/", &format!("{CAL}<d:displayname>A</d:displayname>"))),
+        ("dav.example.net", "/card/") => Some(item("/card/", PLAIN) + &item("/card/b/", &format!("{BOOK}<d:displayname>B</d:displayname>"))),
+        _ => None,
+    })
+    .with(|r| {
+        ((r.url().starts_with("https://shard.example.net") || r.url().ends_with("/refuses/")) && r.field("authorization").is_some())
+            .then(|| Ok(challenge(&[("DAV", DAV_HEADER)])))
+    });
+    let outcome = search(USER, true, true)
+        .typed(Kind::Calendar, "https://dav.example.net/dav/")
+        .unwrap()
+        .typed(Kind::AddressBook, "https://dav.example.net/dav/")
+        .unwrap()
+        .run(&world, no_srv, |_| true);
+    let done = found(outcome);
+    assert_eq!(names(done.calendars().unwrap()), ["A"]);
+    assert_eq!(done.contacts().unwrap().collections().address_books.len(), 1);
+    assert_eq!(world.to("shard.example.net").iter().filter(|s| s.credential).count(), 1);
+}
+
+/// A server that finds only its nonce too old has taken the password: when one home goes on saying
+/// so, with a new nonce or the same, the server is still asked for the next. One that refuses the
+/// password after that is sent it no more.
+#[test]
+fn a_host_that_only_finds_its_nonce_too_old_is_still_asked_for_its_other_homes() {
+    let homes =
+        "<c:calendar-home-set><d:href>https://shard.example.net/old/</d:href><d:href>https://shard.example.net/h2/</d:href></c:calendar-home-set>";
+    // What the first home answers each time it has the password (the last one again and again), as
+    // its nonce and whether the old one was stale; how often the server has the password in all.
+    let cases: [(&'static [(u32, bool)], bool, usize); 3] =
+        [(&[(2, true), (3, true)], true, 3), (&[(1, true)], true, 2), (&[(2, true), (3, false)], false, 2)];
+    for (answers, goes_on, sent) in cases {
+        let world = hosts_world(move |host, path| match (host, path) {
+            ("dav.example.net", "/dav/") => Some(item("/dav/", "<d:current-user-principal><d:href>/p/</d:href></d:current-user-principal>")),
+            ("dav.example.net", "/p/") => Some(item("/p/", homes)),
+            ("shard.example.net", "/h2/") => Some(item("/h2/", PLAIN) + &item("/h2/b/", &format!("{CAL}<d:displayname>B</d:displayname>"))),
+            _ => None,
+        });
+        let asked = std::cell::Cell::new(0);
+        // (Before hosts_world's own answer to an anonymous request.)
+        let shard = move |r: &HttpRequest| {
+            let signed = r.field("authorization").is_some();
+            (r.url().starts_with("https://shard.example.net") && (!signed || r.url().ends_with("/old/"))).then(|| {
+                let (nonce, stale) = if signed { answers[asked.replace(asked.get() + 1).min(answers.len() - 1)] } else { (1, false) };
+                let scheme = format!("Digest realm=\"x\", qop=\"auth\", nonce=\"{nonce}\", stale={stale}");
+                Ok(HttpResponse::new(401, Vec::new()).with_field("WWW-Authenticate", &scheme).with_field("DAV", DAV_HEADER))
+            })
+        };
+        let world = World { over: [Box::new(shard) as Override].into_iter().chain(world.over).collect(), ..world };
+        let done = typed(Kind::Calendar, "https://dav.example.net/dav/").run(&world, no_srv, |_| true);
+        if goes_on {
+            assert_eq!(names(found(done).calendars().unwrap()), ["B"], "{answers:?}");
+        }
+        assert_eq!(world.to("shard.example.net").iter().filter(|s| s.credential).count(), sent, "{answers:?}");
+    }
+}
+
+/// A server may look at the nonce before the password: finding the nonce too old says nothing for
+/// the password, so a plain refusal under the new one is the first, and the server is sent it no
+/// more for its other homes.
+#[test]
+fn a_host_that_refuses_the_password_under_a_new_nonce_is_not_sent_it_for_its_other_homes() {
+    let homes =
+        "<c:calendar-home-set><d:href>https://shard.example.net/h1/</d:href><d:href>https://shard.example.net/h2/</d:href></c:calendar-home-set>";
+    let world = hosts_world(move |host, path| match (host, path) {
+        ("dav.example.net", "/dav/") => Some(item("/dav/", "<d:current-user-principal><d:href>/p/</d:href></d:current-user-principal>")),
+        ("dav.example.net", "/p/") => Some(item("/p/", homes)),
+        _ => None,
+    });
+    let signed = std::cell::Cell::new(0);
+    // (Before hosts_world's own answer to an anonymous request.)
+    let shard = move |r: &HttpRequest| {
+        r.url().starts_with("https://shard.example.net").then(|| {
+            signed.set(signed.get() + u32::from(r.field("authorization").is_some()));
+            let stale = r.field("authorization").is_some() && signed.get() == 1;
+            let scheme = format!("Digest realm=\"x\", qop=\"auth\", nonce=\"{}\", stale={stale}", signed.get());
+            Ok(HttpResponse::new(401, Vec::new()).with_field("WWW-Authenticate", &scheme).with_field("DAV", DAV_HEADER))
+        })
+    };
+    let world = World { over: [Box::new(shard) as Override].into_iter().chain(world.over).collect(), ..world };
+    let _ = typed(Kind::Calendar, "https://dav.example.net/dav/").run(&world, no_srv, |_| true);
+    // Once with the first nonce, once with the new one.
+    assert_eq!(world.to("shard.example.net").iter().filter(|s| s.credential).count(), 2, "{:?}", world.sent());
+}
+
 #[test]
 fn an_unproven_home_that_refuses_the_password_fails_only_itself_and_is_sent_it_no_more() {
     // web.example.net is typed for contacts behind a proxy that answers 401 to all; the calendar
@@ -1584,6 +1689,38 @@ fn an_unproven_home_that_refuses_the_password_fails_only_itself_and_is_sent_it_n
     // password exactly once.
     assert!(world.to("web.example.net").iter().any(|s| s.path == "/" && !s.credential));
     assert_eq!(world.to("web.example.net").iter().filter(|s| s.credential).count(), 1);
+}
+
+/// A host that never said what it is finds only its nonce too old: unlike a DAV server's, that is
+/// no reason to send it the password for another of its homes.
+#[test]
+fn an_unproven_host_that_finds_its_nonce_too_old_is_not_sent_the_password_for_another_home() {
+    let homes = "<c:calendar-home-set><d:href>https://web.example.net/h/</d:href><d:href>https://web.example.net/h2/</d:href></c:calendar-home-set>";
+    let world = hosts_world(move |host, path| match (host, path) {
+        ("dav.example.net", "/dav/") => Some(item("/dav/", "<d:current-user-principal><d:href>/p/</d:href></d:current-user-principal>")),
+        ("dav.example.net", "/p/") => Some(item("/p/", homes)),
+        _ => None,
+    });
+    let nonce = std::cell::Cell::new(0);
+    // (A proxy's bare challenge, naming no DAV service.)
+    let proxy = move |r: &HttpRequest| {
+        let signed = r.field("authorization").is_some();
+        r.url().starts_with("https://web.example.net").then(|| {
+            nonce.set(nonce.get() + 1);
+            let scheme = format!("Digest realm=\"x\", qop=\"auth\", nonce=\"{}\", stale={signed}", nonce.get());
+            Ok(HttpResponse::new(401, Vec::new()).with_field("WWW-Authenticate", &scheme))
+        })
+    };
+    let world = World { over: [Box::new(proxy) as Override].into_iter().chain(world.over).collect(), ..world };
+    let _ = search(USER, true, true)
+        .typed(Kind::Calendar, "https://dav.example.net/dav/")
+        .unwrap()
+        .typed(Kind::AddressBook, "https://web.example.net/")
+        .unwrap()
+        .run(&world, no_srv, |_| true);
+    // Once with the first nonce, once with the new one, and never for the other home.
+    let sent: Vec<_> = world.to("web.example.net").into_iter().filter(|s| s.credential).map(|s| s.path).collect();
+    assert_eq!(sent, ["/h/", "/h/"], "{:?}", world.sent());
 }
 
 /// A Nextcloud as it answers: its root is no DAV resource (405), `/.well-known/caldav` sends on
@@ -1633,4 +1770,34 @@ fn an_address_typed_with_a_path_is_still_the_only_place_asked() {
     assert!(matches!(disc.run(&world, no_srv, never_asked), Outcome::Failed(_)));
     assert!(world.sent().iter().all(|s| !s.path.starts_with("/.well-known/")), "{:?}", world.sent());
     assert!(world.credentialed().is_empty() || world.credentialed().iter().all(|(_, p)| p == "/nothing-here/"));
+}
+
+/// Baïkal signs in with Digest alone (#3373), and may give a new nonce at any time.
+#[test]
+fn a_server_that_offers_digest_alone_is_signed_in_to_under_the_same_rules() {
+    let digest = |uses, bare_401| {
+        let world = World::new(&["https://dav.example.net"]);
+        world.servers[0].set_quirks(Quirks { digest: Some(uses), bare_401, ..Quirks::default() });
+        world
+    };
+    for (uses, bare) in [(100, false), (2, false), (1, false), (100, true)] {
+        let world = digest(uses, bare);
+        let done = found(run_typed(Kind::Calendar, &world));
+        assert_eq!(done.calendars().unwrap().collections().calendars.len(), 2, "{uses} {bare}");
+    }
+    // A wrong password is sent once.
+    let world = digest(100, false);
+    let wrong = Login::new(USER, "not-the-password", [7; 16]).unwrap();
+    let mut disc = Discovery::new(USER, wrong, true, false).unwrap().typed(Kind::Calendar, "https://dav.example.net/dav/").unwrap();
+    assert_eq!(disc.run(&world, no_srv, never_asked), Outcome::Failed(Failure::SignInRefused));
+    assert_eq!(world.credentialed().len(), 1);
+    // A server that finds every nonce too old ends the search too, with nothing against the password.
+    let asked = std::cell::Cell::new(0);
+    let world = World::new(&[]).with(move |_| {
+        asked.set(asked.get() + 1);
+        let scheme = format!("Digest realm=\"x\", qop=\"auth\", nonce=\"{}\", stale=true", asked.get());
+        Some(Ok(HttpResponse::new(401, Vec::new()).with_field("WWW-Authenticate", &scheme).with_field("DAV", DAV_HEADER)))
+    });
+    assert_eq!(run_typed(Kind::Calendar, &world), Outcome::Failed(Failure::ServerRefused));
+    assert_eq!(world.credentialed().len(), 2);
 }

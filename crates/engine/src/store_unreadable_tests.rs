@@ -386,6 +386,140 @@ fn a_copys_draft_never_goes_up_as_what_it_says_in_place_of_its_text() {
     }
 }
 
+/// A copy is made without a file that can't be read (#3329), as without a text: what was to go is
+/// marked in it all the same, and is whole in one made once the file is back.
+#[test]
+fn what_was_to_go_never_goes_from_a_copy_made_without_one_of_its_files() {
+    for kind in KINDS {
+        for (gone, noticed) in PARTS.into_iter().flat_map(|gone| [(gone, true), (gone, false)]) {
+            let why = format!("{kind:?}, {gone:?}, noticed: {noticed}");
+            let tmp = Temp::new("copy-without-file-sent");
+            let (mut s, a, id) = with_gone(&tmp, kind, FolderKind::Outbox, &[bytes_of(gone)], noticed, |_| ());
+            let mut copy = copied(&tmp, &mut s);
+            let m = copy.mailbox.message(id).unwrap();
+            assert!(m.held == UNREADABLE_COPY_HELD && m.only_a_part_here(), "{why}: {}", m.held);
+            assert!(copy.run("mail.sendAgain", &json!({"id": id})).is_err() && goes(&copy, a).is_empty(), "{why}");
+            put_back(&s, &bytes_of(gone));
+            let copy = copied(&tmp, &mut s);
+            assert_whole(copy.mailbox.message(id).unwrap(), &why);
+            assert_eq!(goes(&copy, a).len(), 1, "{why}");
+        }
+    }
+    for gone in PARTS {
+        let tmp = Temp::new("copy-without-file-draft");
+        let (mut s, a, id) = with_gone(&tmp, AccountKind::Exchange, FolderKind::Drafts, &[bytes_of(gone)], true, |m| {
+            m.draft = true;
+            m.server = Some(ServerMessage { id: "D1".into(), folder: "F".into(), ..Default::default() });
+            m.server_draft = Some(ServerDraft { pending: true, marker: "marker".into(), ..Default::default() });
+        });
+        let copy = copied(&tmp, &mut s);
+        assert!(!copy.mailbox.message(id).unwrap().server_draft.as_ref().unwrap().pending, "{gone:?}");
+        assert_eq!(crate::cmd::graph_drafts::draft_changes(&copy, a, 10), (Vec::new(), 0), "{gone:?}");
+    }
+}
+
+/// Nor by one more step in the copy: there the file is an empty one, and nothing says so where the
+/// message is written. What lost something isn't taken up again.
+#[test]
+fn what_lost_a_file_is_not_written_on_or_sent_from_a_copy() {
+    let refused = |s: &mut Session, id: Id, command: &str, why: &str| {
+        let e = s.run(command, &json!({"id": id})).unwrap_err().to_string();
+        assert!(e.contains("only a part of “Quarter” is on this computer"), "{why}, {command}: {e}");
+        assert!(s.compose.is_none(), "{why}, {command}");
+    };
+    for kind in KINDS {
+        // (Pending: changed here since its server had it.)
+        for pending in [false, true] {
+            let why = format!("{kind:?}, pending: {pending}");
+            let tmp = Temp::new("copy-without-file-edit");
+            let (mut s, a, id) = with_gone(&tmp, kind, FolderKind::Drafts, &[bytes_of(Gone::File)], false, |m| {
+                m.draft = true;
+                m.server_draft = Some(ServerDraft { pending, marker: "marker".into(), saves: 1, ..Default::default() });
+            });
+            let mut copy = copied(&tmp, &mut s);
+            refused(&mut copy, id, "mail.editDraft", &why);
+            assert_eq!(crate::cmd::graph_drafts::draft_changes(&copy, a, 10), (Vec::new(), 0), "{why}");
+            // In one made once the file is back, it is a draft like any other.
+            put_back(&s, &bytes_of(Gone::File));
+            copied(&tmp, &mut s).run("mail.editDraft", &json!({"id": id})).unwrap();
+        }
+        // In the Outbox: waiting to go, or held before anything of it went.
+        for held in [false, true] {
+            let why = format!("{kind:?}, held: {held}");
+            let tmp = Temp::new("copy-without-file-back");
+            let (mut s, _, id) = with_gone(&tmp, kind, FolderKind::Outbox, &[bytes_of(Gone::File)], false, |m| {
+                if held {
+                    m.set_held("An address is wrong".into(), true);
+                }
+            });
+            let mut copy = copied(&tmp, &mut s);
+            let was = copy.mailbox.message(id).unwrap().clone();
+            // (One that waited is held in the copy: nothing takes it back.)
+            if held {
+                refused(&mut copy, id, "mail.editDraft", &why);
+                refused(&mut copy, id, "mail.cancelSend", &why);
+            }
+            assert!(copy.run("mail.editDraft", &json!({"id": id})).is_err() && copy.run("mail.cancelSend", &json!({"id": id})).is_err(), "{why}");
+            assert!(*copy.mailbox.message(id).unwrap() == was, "{why}: it stays in the Outbox as it was");
+        }
+    }
+}
+
+/// A draft that lost a file is whole again once its server's next version of it has come.
+#[test]
+fn a_draft_that_lost_a_file_is_written_on_again_once_its_servers_next_version_came() {
+    use crate::cmd::graph_down::{take_fetched_as, take_page};
+    use mailcraft_model::sync::{GraphMessage, MessagePage};
+    let tmp = Temp::new("copy-without-file-next");
+    let there = |key: &str| ServerMessage { id: "D1".into(), folder: "FD".into(), change_key: key.into(), ..Default::default() };
+    let (mut s, a, id) = with_gone(&tmp, AccountKind::Microsoft, FolderKind::Drafts, &[bytes_of(Gone::File)], false, |m| {
+        m.draft = true;
+        m.server = Some(there("1"));
+        m.server_draft = Some(ServerDraft { pending: true, marker: "marker".into(), saves: 1, ..Default::default() });
+    });
+    let mut s = copied(&tmp, &mut s);
+    let drafts = s.mailbox.message(id).unwrap().folder;
+    s.mailbox.folder_mut(drafts).unwrap().server = Some(mailcraft_model::ServerFolder { id: "FD".into(), ..Default::default() });
+    assert!(s.mailbox.message(id).unwrap().incomplete);
+    let next = GraphMessage { server: there("2"), subject: "Quarter".into(), draft: Some(true), ..Default::default() };
+    let page = MessagePage { folder: "FD".into(), messages: vec![next], ..Default::default() };
+    let mut index = Default::default();
+    take_page(&mut s.mailbox, &mut index, a, &page, &mut Default::default());
+    assert!(take_fetched_as(&mut s.mailbox, &mut index, a, "D1", b"Subject: Quarter\r\n\r\nFrom the phone.\r\n").is_some());
+    s.run("mail.editDraft", &json!({"id": id})).unwrap();
+}
+
+/// Moved between accounts with a file missing, a message isn't put on the new one's server from a
+/// copy, nor is its original deleted from the old one's: that is all there is of the file.
+#[test]
+fn what_was_being_moved_takes_no_other_copys_place_from_a_copy_made_without_one_of_its_files() {
+    let server = json!({"email": "sam@mail.example", "incoming": {"host": "imap.mail.example"}, "outgoing": {"host": "smtp.mail.example"}});
+    for onto_server in [true, false] {
+        for gone in PARTS {
+            let why = format!("{gone:?}, onto a server: {onto_server}");
+            let tmp = Temp::new("copy-without-file-moved");
+            let from = if onto_server { AccountKind::Local } else { AccountKind::Imap };
+            let (mut s, a, id) = with_gone(&tmp, from, FolderKind::Inbox, &[bytes_of(gone)], false, |m| m.uid = if onto_server { 0 } else { 5 });
+            let other = if onto_server { server.clone() } else { json!({"email": "sam@example.org"}) };
+            let b = s.run("account.add", &other).unwrap()["id"].as_u64().unwrap();
+            let imap = if onto_server { b } else { a };
+            let inbox = s.mailbox.folder_of_kind(imap, FolderKind::Inbox).unwrap();
+            let f = s.mailbox.folder_mut(inbox).unwrap();
+            (f.remote, f.uid_validity) = ("INBOX".into(), 7);
+            let to = s.mailbox.folder_of_kind(b, FolderKind::Inbox).unwrap();
+            s.run("mail.move", &json!({"ids": [id], "folder": to})).unwrap();
+            // What a run would do to a server: put the message there, or delete its original.
+            let does = |s: &Session| {
+                let r = crate::cmd::account::sync_request(s, imap).unwrap();
+                (r.places.len(), r.ops.len())
+            };
+            assert_eq!(does(&copied(&tmp, &mut s)), (0, 0), "{why}");
+            put_back(&s, &bytes_of(gone));
+            assert_eq!(does(&copied(&tmp, &mut s)), if onto_server { (1, 0) } else { (0, 1) }, "{why}");
+        }
+    }
+}
+
 /// With quoting off a reply needs nothing of the original: neither a part found missing only now nor
 /// a picture its HTML shows keeps it from being begun.
 #[test]

@@ -126,6 +126,7 @@ const MAX_OCCURRENCES: usize = 2_000;
 thread_local! {
     static ROUTE: RefCell<Option<String>> = const { RefCell::new(None) };
     static LOOPBACK_TOKENS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SMTP_ROUTE: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a test on this thread let a Microsoft sign-in go to a fake mail server on this
@@ -198,6 +199,29 @@ impl Drop for Routed {
     fn drop(&mut self) {
         let before = self.0.take();
         ROUTE.with(|route| *route.borrow_mut() = before);
+    }
+}
+
+/// Where this thread's mail for Microsoft's SMTP server goes instead, when a test has said so
+/// ([`route_smtp`]).
+pub(crate) fn routed_smtp() -> Option<u16> {
+    SMTP_ROUTE.with(std::cell::Cell::get)
+}
+
+/// This thread's mail for Microsoft's SMTP server goes to a test's own for as long as this lives.
+pub struct RoutedSmtp(Option<u16>);
+
+/// Have what this thread sends through Microsoft's SMTP server for personal accounts go to a fake
+/// one on this machine's `port` until the guard is dropped. (Its token goes there only under
+/// [`allow_loopback_tokens`] as well.)
+pub fn route_smtp(port: u16) -> RoutedSmtp {
+    RoutedSmtp(SMTP_ROUTE.with(|route| route.replace(Some(port))))
+}
+
+impl Drop for RoutedSmtp {
+    fn drop(&mut self) {
+        let before = self.0;
+        SMTP_ROUTE.with(|route| route.set(before));
     }
 }
 
@@ -461,6 +485,9 @@ pub struct State {
     /// `proposal:Title:start/end` (with a response that proposes another time) and
     /// `forward:Title:people:note`.
     pub mail: Vec<String>,
+    /// What was done with the events' reminders (#2860), by the id it was done at:
+    /// `dismiss:{id}`, `snooze:{id}:{when}` (the instant it comes up again, as `2026-10-15T16:00:00Z`).
+    pub reminders: Vec<String>,
     /// The owner's address, which is who organizes what is made here.
     pub owner: String,
     /// The folders of mail: the top of the mailbox, the special folders under it, and whatever
@@ -532,6 +559,12 @@ pub struct State {
     /// the reference has every message made so (#70). Otherwise flags written with it that say
     /// it isn't unsent make it received mail, as Exchange does.
     pub drafts_only: bool,
+    /// A draft that is sent is filed in Sent Items under a new id, not the one it had ([`send`]).
+    pub new_id_on_send: bool,
+    /// While `Some`, what was sent as a draft and isn't filed in Sent Items yet: it has left
+    /// Drafts, and [`State::file_late`] files it (#1175).
+    /// Each with the mailbox it was sent from (`users/{address}`, or nothing for the owner's).
+    pub sent_late: Option<Vec<(String, Message)>>,
     /// What it sent, in order ([`send`]).
     pub sent: Vec<Sent>,
     /// What every search of messages is answered with instead (a status and Graph's code), when
@@ -2572,9 +2605,43 @@ impl State {
                 self.mail.push(format!("forward:{}:{}:{comment}", subject.unwrap_or_default(), to.len()));
                 Ok((202, None))
             }
-            (_, [] | [_] | [_, "instances" | "cancel" | "accept" | "tentativelyAccept" | "decline" | "forward"]) => {
-                Err(refuse(405, "MethodNotAllowed", "The method is not allowed on this resource."))
+            // A reminder dismissed or put off (#2860), at the event or at one occurrence of a series
+            // by the id Graph gives it. `dismissReminder` takes no body; `snoozeReminder` takes the
+            // time the reminder comes up again, a dateTimeTimeZone.
+            ("POST", [id, action @ ("dismissReminder" | "snoozeReminder")]) => {
+                let body = asked.json();
+                let said = body.as_object().cloned().unwrap_or_default();
+                let allowed: &[&str] = if *action == "snoozeReminder" { &["newReminderTime"] } else { &[] };
+                if let Some(other) = said.keys().find(|key| !allowed.contains(&key.as_str())) {
+                    return Err(bad(format!("The parameter '{other}' is not one of this action's.")));
+                }
+                let until = if *action == "snoozeReminder" {
+                    let Some(time) = said.get("newReminderTime") else { return Err(bad("The parameter 'newReminderTime' is required.")) };
+                    let both: Map<String, Value> = [("start".to_string(), time.clone()), ("end".to_string(), time.clone())].into_iter().collect();
+                    Some(State::times_of(&both, None)?.0)
+                } else {
+                    None
+                };
+                let home = match self.find(calendar, id) {
+                    Ok(at) => self.events.get(at).map(|event| event.calendar.clone()),
+                    Err(why) => match self.occurrence_named(id) {
+                        Some((series, _)) => self.events.get(series).map(|series| series.calendar.clone()),
+                        None => return Err(why),
+                    },
+                };
+                self.writable(&home.unwrap_or_default())?;
+                self.reminders.push(match until {
+                    Some(until) => format!("snooze:{id}:{}", instant_text(until)),
+                    None => format!("dismiss:{id}"),
+                });
+                Ok((200, None))
             }
+            (
+                _,
+                []
+                | [_]
+                | [_, "instances" | "cancel" | "accept" | "tentativelyAccept" | "decline" | "forward" | "dismissReminder" | "snoozeReminder"],
+            ) => Err(refuse(405, "MethodNotAllowed", "The method is not allowed on this resource.")),
             (_, [_, other, ..]) => Err(refuse(400, "BadRequest", format!("Resource not found for the segment '{other}'."))),
         }
     }

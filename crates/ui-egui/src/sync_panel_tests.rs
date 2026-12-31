@@ -761,3 +761,154 @@ fn a_row_says_where_it_is_in_one_line() {
     assert_eq!(full(40, 900, true).as_deref(), Some("Full messages: 40 of 900 · Paused until the next Send/Receive"));
     assert_eq!(full(900, 900, true), None, "all of them are here");
 }
+
+#[test]
+fn the_status_bar_reports_a_held_outbox_message_after_sync() {
+    let (mut app, accounts, _) = app();
+    let account = accounts[0];
+    let outbox = app.session.mailbox.folder_of_kind(account, FolderKind::Outbox).unwrap();
+    let held =
+        app.session.mailbox.add_message(Message { account, folder: outbox, held: "Delivery was interrupted".into(), ..Default::default() }).unwrap();
+    app.status_msg = None;
+    app.session.folder_counts();
+    app.session.sync_status = "Up to date".into();
+
+    assert!(
+        matches!(crate::chrome::sync_shown(&app), crate::chrome::SyncShown::Text(ref text) if text.contains("needs attention")),
+        "the status bar should report the held message after the transient warning is gone"
+    );
+
+    app.session.mailbox.message_mut(held).unwrap().held.clear();
+    assert_eq!(crate::chrome::sync_shown(&app), crate::chrome::SyncShown::Text("Up to date".into()));
+}
+
+#[test]
+fn clicking_the_held_outbox_warning_lists_affected_accounts() {
+    let (mut app, accounts, _) = app();
+    app.session.sync_progress.begin(&accounts[..1]);
+    for (account, kind, held) in [
+        (accounts[0], FolderKind::Outbox, "Delivery was interrupted"),
+        (accounts[1], FolderKind::Outbox, "Delivery was interrupted"),
+        (accounts[1], FolderKind::Outbox, "Delivery was interrupted"),
+        (accounts[2], FolderKind::Outbox, ""),
+        (accounts[2], FolderKind::Inbox, "Delivery was interrupted"),
+    ] {
+        let folder = app.session.mailbox.folder_of_kind(account, kind).unwrap();
+        app.session.mailbox.add_message(Message { account, folder, held: held.into(), ..Default::default() }).unwrap();
+    }
+    let mut h = window(app, 900.0);
+    assert!(says(&h, "3 Outbox messages need attention"));
+    let status = h.state().hit.rect("syncStatus", 0).unwrap();
+    click_at(&mut h, status.center());
+
+    assert!(h.state().sync_panel.is_some());
+    let listed = rows(h.state());
+    assert_eq!(
+        listed.iter().map(|row| (row.account, row.problems.as_slice())).collect::<Vec<_>>(),
+        vec![
+            (accounts[0], ["1 Outbox message needs attention".to_string()].as_slice()),
+            (accounts[1], ["2 Outbox messages need attention".to_string()].as_slice()),
+        ]
+    );
+    assert!(says(&h, "1 Outbox message needs attention"));
+    assert!(says(&h, "2 Outbox messages need attention"));
+}
+
+#[test]
+fn the_status_tooltip_shows_the_sync_summary_only_when_the_bar_does_not() {
+    let (mut app, accounts, _) = app();
+    app.session.sync_status = "Up to date".into();
+    let mut h = window(app, 900.0);
+    assert!(says(&h, "Up to date"));
+    let status = h.state().hit.rect("syncStatus", 0).unwrap();
+    h.hover_at(status.center());
+    h.run_steps(60);
+    assert!(says(&h, "Show Send/Receive Progress"), "the tooltip should only say what clicking opens");
+    assert!(!says(&h, "Up to date\nShow Send/Receive Progress"));
+
+    let account = accounts[0];
+    let mailbox = &mut h.state_mut().session.mailbox;
+    let folder = mailbox.folder_of_kind(account, FolderKind::Outbox).unwrap();
+    mailbox.add_message(Message { account, folder, held: "Delivery was interrupted".into(), ..Default::default() }).unwrap();
+    h.run_steps(3);
+    assert!(says(&h, "1 Outbox message needs attention"));
+    let warning = h.state().hit.rect("syncStatus", 0).unwrap();
+    h.hover_at(warning.center());
+    h.run_steps(60);
+    assert!(says(&h, "Up to date\nShow Send/Receive Progress"), "the warning replaced the summary, so the tooltip should preserve it");
+}
+
+#[test]
+fn resetting_the_idle_sync_bar_skips_the_mailbox_scan_with_stale_counts() {
+    let (mut app, accounts, _) = app();
+    app.session.folder_counts();
+    let account = accounts[0];
+    let outbox = app.session.mailbox.folder_of_kind(account, FolderKind::Outbox).unwrap();
+    app.session.mailbox.add_message(Message { account, folder: outbox, held: "Delivery was interrupted".into(), ..Default::default() }).unwrap();
+    assert!(app.session.fresh_counts().is_none());
+
+    let ctx = egui::Context::default();
+    let key = egui::Id::unique("status_sync_bar");
+    ctx.data_mut(|data| data.insert_temp(key, 0.8_f32));
+    crate::chrome::HELD_OUTBOX_SCANS.set(0);
+    crate::chrome::sync_bar_rest(&app, &ctx);
+
+    assert_eq!(ctx.data(|data| data.get_temp::<f32>(key)), None);
+    assert_eq!(crate::chrome::HELD_OUTBOX_SCANS.get(), 0, "resetting progress does not need to look at messages");
+}
+
+/// A message sent while a run is under way that ends before the next look at it goes with a run at
+/// the next look (#3543); one the run left unsent waits.
+#[test]
+fn a_message_sent_just_before_a_run_ends_goes_at_the_next_look() {
+    let (mut a, ids, pipe) = app();
+    a.session.prefs.sync_minutes = 0;
+    a.session.driver.set_auto_sync(true);
+    let look = |a: &mut MailApp| {
+        a.session.driver.round.push_checked = 0.0;
+        a.auto_sync();
+        a.auto_sync();
+    };
+    a.execute("ui.sync", json!({"account": ids[0]})).unwrap();
+    a.execute("mail.new", json!({"account": ids[0], "to": "bo@example.org", "subject": "Re: Plan"})).unwrap();
+    a.execute("compose.send", json!({})).unwrap();
+    for (run, follows) in [("the run it was sent during", true), ("the run it went with", false)] {
+        assert!(a.syncing(), "{run}");
+        send(&pipe, SyncResult { account: ids[0], ..Default::default() });
+        a.poll_sync();
+        assert!(!a.syncing(), "{run}");
+        assert_eq!(a.waiting_to_go(ids[0]), 1);
+        look(&mut a);
+        look(&mut a);
+        assert_eq!(a.syncing(), follows, "{run}");
+    }
+}
+
+/// A run that breaks off without its last piece is over as any other (#3543 review): what it was
+/// to take isn't tried again at every look, and what was done during it goes at the next.
+#[test]
+fn a_run_that_breaks_off_isnt_followed_by_one_at_every_look() {
+    let (mut a, ids, pipe) = app();
+    a.session.prefs.sync_minutes = 0;
+    a.session.driver.set_auto_sync(true);
+    a.execute("ui.sync", json!({"account": ids[0]})).unwrap();
+    let piece = mail(&a, ids[0], &[1], false);
+    send(&pipe, piece);
+    a.poll_sync();
+    let inbox = a.session.mailbox.folder_of_kind(ids[0], FolderKind::Inbox).unwrap();
+    let message = a.session.mailbox.messages_in(inbox).next().unwrap().id;
+    a.execute("ui.sync", json!({"account": ids[0]})).unwrap();
+    a.execute("mail.flag", json!({"ids": [message]})).unwrap();
+    for (run, follows) in [("the run it was done during", true), ("the run that was to take it", false)] {
+        *pipe.lock().unwrap() = None;
+        a.poll_sync();
+        assert!(!a.syncing(), "{run}");
+        assert_eq!((a.session.sync_status.as_str(), a.waiting_to_go(ids[0])), ("Send/Receive stopped unexpectedly", 1), "{run}");
+        for _ in 0..2 {
+            a.session.driver.round.push_checked = 0.0;
+            a.auto_sync();
+            a.auto_sync();
+        }
+        assert_eq!(a.syncing(), follows, "{run}");
+    }
+}

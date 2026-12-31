@@ -10,6 +10,8 @@ mod account_name_tests;
 #[cfg(test)]
 mod account_order_tests;
 #[cfg(test)]
+mod account_sign_in_tests;
+#[cfg(test)]
 mod account_zone_tests;
 #[cfg(test)]
 mod after_removal_read_tests;
@@ -19,6 +21,8 @@ mod after_removal_tests;
 mod agent_leaves_compose_tests;
 #[cfg(test)]
 mod agent_owners_message_tests;
+#[cfg(test)]
+mod always_cc_tests;
 #[cfg(test)]
 mod answered_tests;
 #[cfg(test)]
@@ -31,6 +35,7 @@ mod auto_replies_tests;
 pub mod calendar;
 pub mod calendar_extra;
 pub mod calendar_opened;
+pub mod calendar_reminders;
 pub mod calendar_settings;
 pub mod calendar_subscribed;
 pub mod categories_remote;
@@ -79,6 +84,8 @@ pub mod dav_sync;
 #[cfg(test)]
 mod dav_sync_tests;
 #[cfg(test)]
+mod dav_two_way_tests;
+#[cfg(test)]
 mod default_account_tests;
 #[cfg(test)]
 mod delivery_receipt_tests;
@@ -89,6 +96,8 @@ mod device_limits_relist_tests;
 mod device_limits_tests;
 #[cfg(test)]
 mod draft_line_tests;
+#[cfg(test)]
+mod draft_signature_tests;
 pub mod edit;
 pub mod encrypting;
 #[cfg(test)]
@@ -108,6 +117,8 @@ pub mod file;
 pub mod folder;
 #[cfg(test)]
 mod folder_empty_tests;
+#[cfg(test)]
+mod folder_kept_tests;
 #[cfg(test)]
 mod folder_kind_tests;
 #[cfg(test)]
@@ -185,6 +196,9 @@ pub mod keys;
 mod keys_tests;
 #[cfg(test)]
 mod leave_compose_tests;
+mod line_marks;
+#[cfg(test)]
+mod list_dates_tests;
 pub mod mail;
 #[cfg(test)]
 mod message_summary_tests;
@@ -202,8 +216,11 @@ mod offline_tests;
 mod open_conversation_tests;
 #[cfg(test)]
 mod opened_file_tests;
+pub mod organisation;
 #[cfg(test)]
 mod outgoing_own_sign_in_tests;
+#[cfg(test)]
+mod own_addresses_tests;
 #[cfg(test)]
 mod parts_cut_tests;
 #[cfg(test)]
@@ -220,6 +237,8 @@ mod picture_link_tests;
 mod picture_tests;
 #[cfg(test)]
 mod protected_moves_tests;
+#[cfg(test)]
+mod quota_tests;
 pub mod quote_edit;
 #[cfg(test)]
 mod quote_edit_tests;
@@ -289,6 +308,8 @@ pub mod signing;
 mod signing_tests;
 pub mod snooze;
 #[cfg(test)]
+mod snooze_resets_tests;
+#[cfg(test)]
 mod snooze_review_tests;
 #[cfg(test)]
 mod snooze_servers_tests;
@@ -299,6 +320,8 @@ pub mod tasks;
 pub mod tasks_remote;
 #[cfg(test)]
 mod tasks_remote_tests;
+#[cfg(test)]
+mod tasks_repeat_tests;
 #[cfg(test)]
 mod tasks_tests;
 mod thread_ids;
@@ -327,6 +350,7 @@ pub mod writing_tools;
 mod writing_tools_tests;
 #[cfg(test)]
 mod written_quote_tests;
+mod zimbra_down;
 pub mod zimbra_mail;
 #[cfg(test)]
 mod zone_tests;
@@ -360,6 +384,7 @@ pub fn registry() -> Registry {
     v.extend(calendar::specs());
     v.extend(calendar_extra::specs());
     v.extend(calendar_opened::specs());
+    v.extend(calendar_reminders::specs());
     v.extend(calendar_subscribed::specs());
     v.extend(calendar_settings::specs());
     v.extend(zones::specs());
@@ -388,6 +413,7 @@ pub fn registry() -> Registry {
     v.extend(signing::specs());
     v.extend(encrypting::specs());
     v.extend(senders::specs());
+    v.extend(organisation::specs());
     v.extend(graph_mail::specs());
     v.extend(imap_fetch::specs());
     v.extend(jmap_mail::specs());
@@ -664,9 +690,8 @@ pub(crate) fn select_after_removal(s: &mut Session, before: &[Row], removed: &[I
     }
 }
 
-/// [`select_after_removal`], what it selects left as it is, not marked read: for Reply and
-/// Delete, whose reply is usually written in the reading pane. Whether the selection changed (a
-/// message of it was removed).
+/// [`select_after_removal`], what it selects left as it is, not marked read. Whether the
+/// selection changed (a message of it was removed).
 pub(crate) fn select_after_removal_unopened(s: &mut Session, before: &[Row], removed: &[Id]) -> bool {
     let gone: HashSet<Id> = removed.iter().copied().collect();
     if !s.sel.messages.iter().any(|id| gone.contains(id)) {

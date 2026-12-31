@@ -18,6 +18,8 @@ internal data class ReadingPrefs(
     val markRead: MarkRead = MarkRead.WhenOpened,
     /** Light, dark, or the phone's setting. */
     val theme: ThemeChoice = ThemeChoice.System,
+    /** "Remove tracking codes from links I open or copy". On, as on the desktop. */
+    val removeTrackingCodes: Boolean = true,
 )
 
 /** The reading prefs the window holds, and how it changes them (kept by the window: the theme is outside the shell). */
@@ -93,6 +95,7 @@ internal fun readingPrefsFrom(
     foldAttachments = get("fold_attachments", true),
     markRead = MarkRead.fromCode(text("mark_read")),
     theme = ThemeChoice.fromCode(text("theme")),
+    removeTrackingCodes = get("remove_tracking_codes", true),
 )
 
 /** [ReadingPrefs] in the app's private preferences. A store that cannot be read gives the defaults. */
@@ -113,6 +116,7 @@ internal class DeviceReadingPrefs(context: Context) {
                 ?.putBoolean(FOLD, value.foldAttachments)
                 ?.putString(MARK, value.markRead.code)
                 ?.putString(THEME, value.theme.code)
+                ?.putBoolean(CODES, value.removeTrackingCodes)
                 ?.apply()
         }
     }
@@ -132,5 +136,6 @@ internal class DeviceReadingPrefs(context: Context) {
         const val FOLD = "fold_attachments"
         const val MARK = "mark_read"
         const val THEME = "theme"
+        const val CODES = "remove_tracking_codes"
     }
 }

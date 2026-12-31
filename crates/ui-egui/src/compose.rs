@@ -323,6 +323,9 @@ pub(crate) fn show_in(app: &mut MailApp, ui: &mut Ui, window: Option<u64>, keybo
     if let Some(warning) = app.session.compose.as_ref().map(|c| c.signature_file_warning.clone()).filter(|w| !w.is_empty()) {
         ui.colored_label(t.orange, warning);
     }
+    if app.session.compose.as_ref().is_some_and(|c| c.earlier_draft) {
+        ui.colored_label(t.orange, crate::reading::earlier_draft_said());
+    }
     if app.session.compose.as_ref().is_some_and(|c| c.names_left_out) {
         // (Learnt from what the message opened to: no picture of it is an agent's, `issue_screenshots`.)
         app.decrypted_drawn = Some(app.epoch);

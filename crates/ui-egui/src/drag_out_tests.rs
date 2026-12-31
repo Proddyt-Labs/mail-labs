@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Messages dragged out of the window are written as `.eml` files once the pointer is outside it.
+//! Messages dragged out of the window are written as `.eml` files, and an attachment as the file it
+//! is, once the pointer is outside it.
 
 use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
 use mailcraft_engine::Session;
 
+use crate::drag_out::AttachmentDrag;
 use crate::mail_view::MessageDrag;
 use crate::{MailApp, Services};
 
@@ -77,7 +79,8 @@ fn the_folder_is_this_runs_own_and_its_files_are_known_as_ours() {
     let other = std::env::temp_dir().join(format!("mailcraft-drag-{}", u32::MAX));
     std::fs::create_dir_all(&other).expect("other folder");
     let out = dragged_out(&mut a, &ctx, vec![id]).expect("written");
-    assert!(out.folder.ends_with(format!("mailcraft-drag-{}", std::process::id())), "{}", out.folder.display());
+    let run = out.folder.parent().expect("the run's folder");
+    assert!(run.ends_with(format!("mailcraft-drag-{}", std::process::id())), "{}", out.folder.display());
     assert!(super::drag_out::is_ours(&out.files[0]));
     assert!(!super::drag_out::is_ours(&other.join("0").join("a.eml")));
     assert!(other.exists(), "another copy's drag is not swept away");
@@ -194,4 +197,200 @@ fn a_folder_that_cannot_be_taken_away_is_a_failure_said_and_one_gone_already_is_
     super::drag_out::Outgoing { folder: folder.clone(), files: Vec::new() }.remove().unwrap();
     assert!(!folder.exists());
     super::drag_out::Outgoing { folder, files: Vec::new() }.remove().unwrap();
+}
+
+#[test]
+fn a_drags_files_stay_after_it_for_what_reads_them_later() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let id = a.session.mailbox.messages.values().find(|m| !m.draft && !m.subject.trim().is_empty()).map(|m| m.id).expect("sample mail");
+    // A chat program or a terminal reads a dropped file only when its message is sent: a later drag
+    // out takes nothing of an earlier one away.
+    let first = dragged_out(&mut a, &ctx, vec![id]).expect("written");
+    let second = dragged_out(&mut a, &ctx, vec![id]).expect("written");
+    assert_ne!(first.folder, second.folder, "each drag has a folder of its own");
+    assert!(first.files[0].exists(), "the first drag's file is still there");
+    assert!(second.files[0].exists());
+    first.remove().unwrap();
+    second.remove().unwrap();
+}
+
+#[test]
+fn a_drags_files_go_by_themselves_once_their_time_is_over() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let id = a.session.mailbox.messages.values().find(|m| !m.draft && !m.subject.trim().is_empty()).map(|m| m.id).expect("sample mail");
+    let out = dragged_out(&mut a, &ctx, vec![id]).expect("written");
+    let later = dragged_out(&mut a, &ctx, vec![id]).expect("written");
+    let folder = out.folder.clone();
+    // No other drag out and no frame of the window is needed for it.
+    out.remove_after(std::time::Duration::from_millis(50));
+    let asked = std::time::Instant::now();
+    while folder.exists() && asked.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!folder.exists(), "gone without another drag out");
+    assert!(later.files[0].exists(), "another drag's files have their own time");
+    later.remove().unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_drags_files_in_use_when_their_time_is_over_go_once_they_are_let_go_of() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let id = a.session.mailbox.messages.values().find(|m| !m.draft && !m.subject.trim().is_empty()).map(|m| m.id).expect("sample mail");
+    let out = dragged_out(&mut a, &ctx, vec![id]).expect("written");
+    let (folder, file) = (out.folder.clone(), out.files[0].clone());
+    // Windows lets nobody take away a file a program holds for itself; elsewhere a folder that
+    // can't be written to stands for it.
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap()
+    };
+    #[cfg(unix)]
+    let allow = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file.parent().unwrap(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    #[cfg(unix)]
+    allow(0o500);
+    let tick = std::time::Duration::from_millis(20);
+    out.remove_after_or_again(tick, tick);
+    std::thread::sleep(tick * 15);
+    assert!(file.exists(), "still in use: it stays");
+    #[cfg(windows)]
+    drop(held);
+    #[cfg(unix)]
+    allow(0o700);
+    let asked = std::time::Instant::now();
+    while folder.exists() && asked.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(tick);
+    }
+    assert!(!folder.exists(), "tried again until it was gone");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_where_the_runs_folder_should_be_is_never_followed() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let id = a.session.mailbox.messages.values().find(|m| !m.draft && !m.subject.trim().is_empty()).map(|m| m.id).expect("sample mail");
+    let out = dragged_out(&mut a, &ctx, vec![id]).expect("written");
+    let run = out.folder.parent().expect("the run's folder").to_path_buf();
+    let elsewhere = std::env::temp_dir().join(format!("mailcraft-test-elsewhere-{}", std::process::id()));
+    let theirs = elsewhere.join(out.folder.file_name().expect("the drag's folder")).join("theirs.txt");
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    std::fs::write(&theirs, b"theirs").unwrap();
+    std::fs::remove_dir_all(&run).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &run).unwrap();
+    assert!(out.remove().is_err(), "a drag's end takes nothing away through the link");
+    assert!(theirs.exists());
+    // The next drag out takes the link's place, and what it led to stays as it was.
+    let next = dragged_out(&mut a, &ctx, vec![id]).expect("written");
+    assert!(std::fs::symlink_metadata(&run).unwrap().is_dir(), "a real folder again");
+    assert!(next.files[0].exists());
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1, "nothing was written there");
+    assert!(theirs.exists());
+    next.remove().unwrap();
+    std::fs::remove_dir_all(&elsewhere).unwrap();
+}
+
+/// The sample's message with `invoice-october.csv`, and the attachment's index.
+fn invoice(a: &MailApp) -> AttachmentDrag {
+    let found =
+        a.session.mailbox.messages.values().find_map(|m| m.attachments.iter().position(|f| f.name == "invoice-october.csv").map(|i| (m.id, i)));
+    let (id, index) = found.expect("the sample's invoice");
+    AttachmentDrag::new(a, id, index)
+}
+
+/// Drags `attachment` out of the window and takes what is written.
+fn attachment_dragged_out(a: &mut MailApp, ctx: &egui::Context, attachment: AttachmentDrag) -> Option<super::drag_out::Outgoing> {
+    frame(ctx, vec![Event::PointerMoved(pos2(100.0, 100.0)), button(pos2(100.0, 100.0), true)], |ctx| {
+        egui::DragAndDrop::set_payload(ctx, attachment)
+    });
+    frame(ctx, vec![Event::PointerMoved(pos2(2000.0, 300.0))], |_| {});
+    let mut taken = None;
+    frame(ctx, vec![], |ctx| taken = a.take_drag_out(ctx));
+    taken
+}
+
+#[test]
+fn an_attachment_dragged_out_of_the_window_is_written_as_the_file_it_is() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let invoice = invoice(&a);
+    let want = a.session.read_attachment(invoice.id, invoice.index).expect("its bytes");
+    let out = attachment_dragged_out(&mut a, &ctx, invoice).expect("written");
+    let [file] = &out.files[..] else { panic!("one file, not {:?}", out.files) };
+    assert_eq!(file.file_name().and_then(|n| n.to_str()), Some("invoice-october.csv"));
+    assert_eq!(std::fs::read(file).unwrap(), want.to_vec());
+    assert!(super::drag_out::is_ours(file), "let go back over the window, it isn't taken as a file from elsewhere");
+    assert!(!egui::DragAndDrop::has_payload_of_type::<AttachmentDrag>(&ctx), "the drag inside the window is over");
+    out.remove().unwrap();
+}
+
+#[test]
+fn an_attachments_hostile_name_never_leads_out_of_the_drags_folder() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let AttachmentDrag { id, index, .. } = invoice(&a);
+    for name in ["../../outside.csv", "..\\..\\outside.csv", "C:\\outside.csv", "/outside.csv", "..", ""] {
+        a.session.mailbox.message_mut(id).unwrap().attachments[index].name = name.into();
+        let held = AttachmentDrag::new(&a, id, index);
+        let out = attachment_dragged_out(&mut a, &ctx, held).expect("written");
+        assert_eq!(out.files[0].parent(), Some(out.folder.as_path()), "{name}");
+        assert!(out.files[0].is_file(), "{name}");
+        out.remove().unwrap();
+    }
+}
+
+#[test]
+fn an_attachment_still_inside_the_window_is_not_written() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let invoice = invoice(&a);
+    frame(&ctx, vec![Event::PointerMoved(pos2(100.0, 100.0)), button(pos2(100.0, 100.0), true)], |ctx| egui::DragAndDrop::set_payload(ctx, invoice));
+    frame(&ctx, vec![Event::PointerMoved(pos2(300.0, 300.0))], |_| {});
+    frame(&ctx, vec![], |ctx| assert!(a.take_drag_out(ctx).is_none()));
+    assert!(egui::DragAndDrop::has_payload_of_type::<AttachmentDrag>(&ctx), "still held");
+}
+
+#[test]
+fn an_attachment_that_cannot_be_written_is_not_handed_over_and_the_status_bar_says_so() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let id = invoice(&a).id;
+    let gone = AttachmentDrag::new(&a, id, 999);
+    assert!(attachment_dragged_out(&mut a, &ctx, gone).is_none());
+    let said = a.status_msg.as_ref().map(|(text, _)| text.as_str()).unwrap_or_default();
+    assert!(said.contains("couldn't be dragged out"), "{said}");
+}
+
+#[test]
+fn a_file_that_takes_the_held_attachments_place_never_goes_out_for_it() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let held = invoice(&a);
+    // Another file at the same place, of the same name even: removed and replaced while it is held.
+    let other = mailcraft_model::Attachment::new("invoice-october.csv", "text/csv", b"another file".to_vec());
+    a.session.mailbox.message_mut(held.id).unwrap().attachments[held.index] = other;
+    assert!(attachment_dragged_out(&mut a, &ctx, held).is_none());
+    let said = a.status_msg.as_ref().map(|(text, _)| text.as_str()).unwrap_or_default();
+    assert!(said.contains("couldn't be dragged out"), "{said}");
+}
+
+#[test]
+fn an_attachment_whose_save_fails_is_not_handed_over_and_the_status_bar_says_so() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let AttachmentDrag { id, index, .. } = invoice(&a);
+    // Kept outside memory, and gone from there: it has its name, and `mail.saveAttachment` can't read it.
+    let file = &mut a.session.mailbox.message_mut(id).unwrap().attachments[index];
+    file.data = Default::default();
+    file.kept = Some(mailcraft_model::ContentRef { sha256: [7; 32], len: 9 });
+    let held = AttachmentDrag::new(&a, id, index);
+    assert!(attachment_dragged_out(&mut a, &ctx, held).is_none());
+    let said = a.status_msg.as_ref().map(|(text, _)| text.as_str()).unwrap_or_default();
+    assert!(said.contains("couldn't be dragged out"), "{said}");
 }

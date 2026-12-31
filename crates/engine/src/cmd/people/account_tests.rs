@@ -4,10 +4,10 @@
 
 use mailcraft_model::contact_sync::ContactFolder;
 use mailcraft_model::remote::{ContactsDownload, RemoteContact};
-use mailcraft_model::{Account, AccountChoice, AccountKind, Id, Labeled};
+use mailcraft_model::{Account, AccountChoice, AccountKind, DavServer, EwsServer, Id, Labeled, Mailbox, OAuth, OAuthProvider};
 use serde_json::{Value, json};
 
-use super::{contact_accounts, shown_account, sorted, sorted_of};
+use super::{contact_accounts, has_contact_accounts, shown_account, sorted, sorted_of};
 use crate::cmd::remote::merge_contacts;
 use crate::{Module, Session};
 
@@ -251,7 +251,7 @@ fn people_list_follows_the_window_unless_it_names_an_account_and_says_where_each
 
     let other = run(&mut s, "people.list", json!({"account": home}));
     assert_eq!((other["contacts"].as_array().unwrap().len(), &other["contacts"][0]["id"]), (1, &json!(at_home)));
-    let every = run(&mut s, "people.list", json!({"account": "all", "query": "work"}));
+    let every = run(&mut s, "people.list", json!({"account": "all", "query": "wren"}));
     assert_eq!(every["contacts"][0]["name"], "Wren Work");
     let local = run(&mut s, "people.list", json!({"account": 0}));
     assert_eq!(
@@ -348,6 +348,25 @@ fn a_new_contact_with_nothing_to_go_by_goes_to_the_first_account_down_the_folder
     assert_eq!(s.mailbox.contact(made).unwrap().origin.account, home);
 }
 
+/// The folder used last can be of an account People has stopped offering (an Exchange server account
+/// whose server settings can't be used any more): a new contact doesn't go there (#775).
+#[test]
+fn a_new_contact_doesnt_go_to_the_folder_used_last_of_an_account_people_leaves_out() {
+    let (mut s, work, _, _, _) = session();
+    let gone = add(&mut s, "gone@example.org");
+    let folder = s.mailbox.ensure_main_contact_folder(gone).unwrap();
+    s.mailbox.contact_place = Some(folder);
+    let made = run(&mut s, "people.new", json!({"first": "Ira"}))["id"].as_u64().unwrap();
+    assert_eq!(s.mailbox.contact(made).unwrap().folder, folder, "while its account keeps contacts");
+
+    let account = s.mailbox.accounts.iter_mut().find(|a| a.id == gone).unwrap();
+    (account.kind, account.oauth, account.ews) = (AccountKind::Exchange, None, None);
+    assert!(!contact_accounts(&s.mailbox).contains(&gone));
+    assert!(s.mailbox.contact_folders.iter().any(|f| f.id == folder && f.writable));
+    let made = run(&mut s, "people.new", json!({"first": "Noor", "last": "After"}))["id"].as_u64().unwrap();
+    assert_eq!(s.mailbox.contact(made).unwrap().origin.account, work, "the first account down the folder pane");
+}
+
 /// An account whose contacts come from a contacts server (CardDAV, #209) goes in the folder
 /// pane's order too. A new contact with nothing to go by passes over it while its address books
 /// may only be read, to the next account down the pane.
@@ -379,23 +398,104 @@ fn this_computer_stays_chosen_beside_a_jmap_account_with_an_address_book() {
     assert_eq!(shown_account(&s), AccountChoice::Here);
 }
 
-/// Whether On this computer can stay chosen is asked of every contact the list counts, so it
-/// takes one pass over the accounts, however many a mailbox file holds (up to 1,000; the window
-/// adds 50): here the one that keeps contacts comes last.
+/// On this computer stays chosen beside an account whose contacts come from a contacts server
+/// (CardDAV, #209) once that server has listed an address book: its contacts are read from its
+/// server too.
 #[test]
-fn on_this_computer_is_asked_in_one_pass_over_the_accounts() {
+fn this_computer_stays_chosen_beside_an_account_on_a_contacts_server() {
+    let mut s = Session::at(crate::sample::mailbox(NOW, 0), NOW, 0);
+    s.dav_enabled = true;
+    let bo = imap(&mut s);
+    run(&mut s, "account.davSet", json!({"id": bo, "contactHomes": ["https://dav.example.org/card/bo/"]}));
+    run(&mut s, "view.peopleAccount", json!({"value": "here"}));
+    assert_eq!(shown_account(&s), AccountChoice::All, "no address book listed yet");
+    let id = s.mailbox.alloc_id();
+    let book = "https://dav.example.org/card/bo/people/";
+    s.mailbox.contact_folders.push(ContactFolder { id, account: bo, name: "People".into(), remote: book.into(), ..Default::default() });
+    run(&mut s, "view.peopleAccount", json!({"value": "here"}));
+    assert_eq!(shown_account(&s), AccountChoice::Here);
+}
+
+/// Whether any account keeps contacts on its server ([`has_contact_accounts`]) is what their list
+/// ([`contact_accounts`]) says: for an account of each kind alone in a mailbox, with nothing set, a
+/// Microsoft sign-in, an Exchange server (one that can be used and one that can't) or a contacts
+/// server, before and after an address book of its own is listed. An online archive is left out of
+/// both, also one that a file gives a Microsoft sign-in.
+#[test]
+fn whether_any_account_keeps_contacts_is_what_their_list_says() {
+    use AccountKind::{Exchange, Imap, Jmap, Local, Microsoft, Unknown, Zimbra};
+    fn sign_in() -> Option<OAuth> {
+        Some(OAuth { provider: OAuthProvider::Microsoft, ..Default::default() })
+    }
+    type Change = fn(&mut Account);
+    let changes: [(&str, Change); 5] = [
+        ("nothing set", |_| {}),
+        ("a Microsoft sign-in", |a| a.oauth = sign_in()),
+        ("an Exchange server", |a| a.ews = Some(EwsServer { url: "https://mail.example.org/EWS/Exchange.asmx".into(), ..Default::default() })),
+        ("an Exchange server that can't be used", |a| a.ews = Some(EwsServer::default())),
+        ("a contacts server", |a| {
+            a.dav = Some(DavServer { contact_homes: vec!["https://dav.example.org/contacts/ada/".into()], ..Default::default() });
+        }),
+    ];
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    for kind in [Local, Imap, Microsoft, Jmap, Exchange, Zimbra, Unknown] {
+        for (what, change) in changes {
+            let mut mailbox = Mailbox::default();
+            let mut account = Account { email: "ada@example.org".into(), kind, ..Default::default() };
+            change(&mut account);
+            let id = mailbox.add_account(account);
+            for (listed, kept) in [(false, &mut before), (true, &mut after)] {
+                if listed {
+                    let book = ContactFolder { account: id, name: "People".into(), remote: "book".into(), ..Default::default() };
+                    mailbox.contact_folders.push(book);
+                }
+                assert_eq!(has_contact_accounts(&mailbox), !contact_accounts(&mailbox).is_empty(), "{kind:?}, {what}, address book listed: {listed}");
+                if has_contact_accounts(&mailbox) {
+                    kept.push((kind, what));
+                }
+            }
+        }
+    }
+    let microsoft = [Local, Imap, Microsoft].map(|kind| (kind, "a Microsoft sign-in"));
+    assert_eq!(before, [microsoft.as_slice(), &[(Exchange, "an Exchange server")]].concat());
+    // Once an address book is listed, a JMAP account's contacts and one's on a contacts server too.
+    after.retain(|kept| !before.contains(kept));
+    let jmap = changes.map(|(what, _)| (Jmap, what));
+    assert_eq!(after, [[(Imap, "a contacts server")].as_slice(), &jmap].concat());
+    let mut mailbox = Mailbox::default();
+    mailbox.add_account(Account {
+        email: "ada@example.org".into(),
+        kind: Microsoft,
+        oauth: sign_in(),
+        archive_of: Some(Id::MAX),
+        ..Default::default()
+    });
+    assert!(!has_contact_accounts(&mailbox) && contact_accounts(&mailbox).is_empty(), "an online archive");
+}
+
+/// Whether On this computer can stay chosen is asked of every contact the list counts, so it
+/// doesn't go over the accounts again for each account, with many of them in a mailbox file (up to
+/// 1,000; the window adds 50): here the one that keeps contacts comes last, after ones on an IMAP
+/// server, on a JMAP server and on a contacts server that have no address book. The time allowed is
+/// about 50 times what it takes, for a busy computer; going over them again for each account takes
+/// about three times the time allowed, and for those on a JMAP or a contacts server alone, twice.
+#[test]
+fn on_this_computer_is_asked_quickly_beside_many_accounts() {
     let mut s = Session::empty();
     let ms = add(&mut s, "ms@example.org");
     let kept = s.mailbox.account(ms).unwrap().clone();
     s.mailbox.accounts.retain(|a| a.id != ms);
     for i in 0..999 {
-        s.mailbox.add_account(Account { email: format!("u{i}@example.org"), kind: AccountKind::Imap, ..Default::default() });
+        let kind = if i % 3 == 0 { AccountKind::Jmap } else { AccountKind::Imap };
+        let dav = (i % 3 == 1).then(|| DavServer { contact_homes: vec!["https://dav.example.org/contacts/".into()], ..Default::default() });
+        let id = s.mailbox.add_account(Account { email: format!("u{i}@example.org"), kind, dav, ..Default::default() });
+        assert_eq!(s.mailbox.account(id).unwrap().contacts_in_dav(), i % 3 == 1);
     }
     s.mailbox.add_account(Account { email: "ms@example.org".into(), ..kept });
     run(&mut s, "view.peopleAccount", json!({"value": "here"}));
     let started = std::time::Instant::now();
-    for _ in 0..60_000 {
+    for _ in 0..10_000 {
         assert_eq!(shown_account(&s), AccountChoice::Here);
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+    assert!(started.elapsed() < std::time::Duration::from_millis(2500), "{:?}", started.elapsed());
 }

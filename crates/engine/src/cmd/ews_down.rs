@@ -356,6 +356,8 @@ pub(crate) fn take_folders(mb: &mut Mailbox, account: Id, deltas: &EwsFolderDelt
     none_in_itself(&mut folders, brought, &standard.map(|server| server.id.as_str()).collect());
     parents_first(&mut folders);
     let listing = FolderListing { folders, complete: true };
+    // (Before the mail in the Snoozed folder goes: `take_listing` looks at it only after.)
+    super::graph_mail::snoozed_goes(mb, account, &listing);
     let removed = super::jmap_down::keep_what_is_only_here(mb, account, &listing);
     super::graph_mail::take_listing(mb, account, &listing, taken);
     // (A list that goes on may not name what lies in a folder that came back: read afresh, once.)

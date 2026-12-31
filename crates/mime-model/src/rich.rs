@@ -27,7 +27,7 @@ pub use mailcraft_html::COPIED_CELL_MARK;
 use mailcraft_html::{Block, BlockKind, CopiedCells, Marker, Span};
 use mailcraft_model::rich::{
     Align, CellAlignment, CellText, Font, LINE_BREAK, ListKind, MAX_LEVEL, MAX_PARAGRAPHS, MAX_PASTED_CELLS, MAX_PASTED_COLUMNS, MAX_PASTED_ROWS,
-    MAX_PASTED_SPANS, MAX_SIZE, MIN_SIZE, OBJECT, Paragraph, PastedTable, RichText, Run, Style, TableCell, safe_color, safe_link,
+    MAX_PASTED_SPANS, MAX_SIZE, MIN_SIZE, OBJECT, Paragraph, PastedTable, Raised, RichText, Run, Style, TableCell, safe_color, safe_link,
 };
 use mailcraft_model::signature::{Layout, Picture, Signature};
 
@@ -365,6 +365,18 @@ fn runs(out: &mut String, p: &Paragraph, pictures: &dyn Fn(u32) -> Option<Img>) 
                 out.push_str(open);
                 close.push(end);
             }
+        }
+        if let Some(raised) = style.raised {
+            // (Outside the size, which is the raised text's own. `<sup>` alone makes a text smaller:
+            // one that is not is raised by its style.)
+            let (open, end) = match (raised, style.size) {
+                (Raised::Super, Some(_)) => ("<sup>", "</sup>"),
+                (Raised::Sub, Some(_)) => ("<sub>", "</sub>"),
+                (Raised::Super, None) => ("<span style=\"vertical-align:super\">", "</span>"),
+                (Raised::Sub, None) => ("<span style=\"vertical-align:sub\">", "</span>"),
+            };
+            out.push_str(open);
+            close.push(end);
         }
         if let Some(size) = style.size {
             out.push_str(&format!("<span style=\"font-size:{}pt\">", size.clamp(MIN_SIZE, MAX_SIZE)));
@@ -1148,6 +1160,7 @@ impl Reader {
                 color: span.color.map(|c| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)),
                 font: span.font.as_deref().and_then(Font::from_css),
                 highlight: span.background.map(|c| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)),
+                raised: Raised::of(span.rise),
             };
             let text = span.text.replace('\u{a0}', " ");
             if self.keep_breaks {

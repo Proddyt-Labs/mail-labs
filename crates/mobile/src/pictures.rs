@@ -152,7 +152,7 @@ impl Core {
             let m = s.mailbox.messages.get(&id).ok_or_else(|| failed(s.interface_language.t("the message could not be read")))?;
             let address = text::clip(&m.from.email, MAX_ADDRESS);
             let junk = s.mailbox.in_junk(m.folder);
-            let vouched = auth_results::vouched(s.mailbox.account(m.account), m);
+            let vouched = auth_results::vouched(s.mailbox.receiver(m.account), m);
             let known = s.knows(&address.trim().to_lowercase());
             Ok(SenderFacts { address, junk, vouched, known })
         })

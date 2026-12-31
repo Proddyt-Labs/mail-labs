@@ -58,6 +58,19 @@ fn shaded_rows_toggle_and_are_kept_in_the_settings() {
 }
 
 #[test]
+fn compact_rows_toggle_and_are_kept_in_the_settings() {
+    let mut s = Session::empty();
+    assert!(!s.prefs.compact_rows, "off until the owner turns it on");
+    assert_eq!(run(&mut s, "view.compactRows", json!({}))["value"], true);
+    assert_eq!(run(&mut s, "view.compactRows", json!({"value": true}))["value"], true);
+    let saved = serde_json::to_value(&s.prefs).unwrap();
+    assert_eq!(saved["compactRows"], true);
+    assert!(serde_json::from_value::<Prefs>(saved).unwrap().compact_rows);
+    assert_eq!(run(&mut s, "view.compactRows", json!({}))["value"], false);
+    assert!(serde_json::to_value(&s.prefs).unwrap().get("compactRows").is_none(), "off is not written");
+}
+
+#[test]
 fn highlighted_unread_toggles_and_is_kept_in_the_settings() {
     let mut s = Session::empty();
     assert!(!s.prefs.highlight_unread, "off from the start: the dot is the default look");

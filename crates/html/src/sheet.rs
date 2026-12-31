@@ -959,6 +959,7 @@ fn kept(property: &str) -> bool {
             | "text-decoration-line"
             | "text-align"
             | "direction"
+            | "white-space"
             | "display"
             | "visibility"
             | "opacity"

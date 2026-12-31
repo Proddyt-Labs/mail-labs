@@ -10,8 +10,12 @@ use std::process::ExitCode;
 use mailcraft_engine::Session;
 use mailcraft_engine::store::seal::{MailboxId, MailboxKey, MailboxKeys};
 use mailcraft_model::Mailbox;
+use mailcraft_model::secret::Secret;
+use mailcraft_model::sync::{GraphMailRequest, SendDone, SendOutcome};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
+
+mod smtp_sending;
 
 const USAGE: &str = "\
 mailcraft-cli — MailCraft from the command line
@@ -42,10 +46,14 @@ USAGE:
   mailcraft-cli export <mailbox> <out> [--folder FOLDER] [--id N]
                                                 by extension: .mbox (a folder), .eml (message --id),
                                                 .ics (the calendar), .vcf (the contacts),
-                                                .mailcraft (everything, in one file)
+                                                .mailcraft (everything, in one file; it fails when
+                                                some of the mailbox can't be read: the copy is then
+                                                written without it, but never over another file)
   mailcraft-cli convert <in> <out>              between .mailcraft, .eml, .mbox, .ics and .vcf
   mailcraft-cli run [--file F | --sample] --cmd 'id={json}' [--cmd ...] [--save OUT] [--print]
-                                                run commands headlessly, then save
+                                                run commands headlessly, then save; it stops at a
+                                                copy (file.saveAs) that is not complete, with nothing
+                                                after it run or saved
   mailcraft-cli sync <mailbox> [--account EMAIL]
                                                 Send/Receive with the account's mail server; the
                                                 password is read from MAILCRAFT_PASSWORD. An account
@@ -53,7 +61,9 @@ USAGE:
                                                 page to open (application id: MAILCRAFT_MS_CLIENT_ID;
                                                 an own provider's client secret:
                                                 MAILCRAFT_CLIENT_SECRET), or takes a token from
-                                                MAILCRAFT_ACCESS_TOKEN
+                                                MAILCRAFT_ACCESS_TOKEN (for Microsoft, one for
+                                                Graph: an Outlook.com account's Outbox waits
+                                                then, as its mail goes only with a sign-in)
   mailcraft-cli detect <address> [--offline]    the mail servers and sign-in an address usually
                                                 takes; for a domain it doesn't know it asks the
                                                 DNS who takes the domain's mail (only the domain
@@ -77,6 +87,9 @@ An encrypted mailbox opens with its recovery key, read from a file (or from stan
   --recovery-key-file FILE|-                    with any command that opens a mailbox; never the key
                                                 itself on the command line. What `export`, `convert`
                                                 and `--save` write to another file is not encrypted
+
+  Experimental Zimbra: MAILCRAFT_ZIMBRA=1 enables account setup and pure
+  request/apply commands for testing. CLI Send/Receive is not wired up yet.
 ";
 
 /// The recovery key `--recovery-key-file` gave this run, for whichever mailbox it opens.
@@ -203,7 +216,9 @@ impl Held {
 /// The mailbox files `run`'s commands write, in turn, `opened` the file it opened (#2432):
 /// `file.save` and `file.saveAs` write the file they name, and `file.save` without one the file the
 /// mailbox is open from at that point, which `file.open`, `file.new` and saving to a named file
-/// change (as `cmd::file` changes `Session::path`).
+/// change (as `cmd::file` changes `Session::path`). An import of an mbox file, or of a folder of
+/// them, writes their content beside that file too, before any save (#3366): so may any import by a
+/// path, as what the file is can change before it is read.
 fn written_by(opened: Option<&str>, cmds: &[(String, Value)]) -> Vec<String> {
     let mut at = opened.map(str::to_string);
     let mut written = Vec::new();
@@ -224,10 +239,34 @@ fn written_by(opened: Option<&str>, cmds: &[(String, Value)]) -> Vec<String> {
                     at.get_or_insert(path);
                 }
             }
+            "file.import" if named.is_some() => written.extend(at.clone()),
+            "file.importFolderTree" if named.is_some() && params.get("dryRun").and_then(Value::as_bool) != Some(true) => written.extend(at.clone()),
             _ => {}
         }
     }
     written
+}
+
+/// An error, for the error stream and the exit status, when something was `left` out.
+fn all_there(left: Vec<String>) -> Result<(), Failure> {
+    if left.is_empty() { Ok(()) } else { Err(Failure::Error(left.join("\n"))) }
+}
+
+/// What to say, as an error ([`all_there`]), when the copy `file.saveAs` wrote (its answer
+/// `r`) is without something of the mailbox: nothing else tells it from a whole one, and nobody
+/// reads what a scheduled copy says.
+fn whole_copy(id: &str, r: &Value) -> Option<String> {
+    let n = |k: &str| r.get(k).and_then(Value::as_u64).filter(|_| id == "file.saveAs").unwrap_or(0);
+    let held = match n("held") {
+        0 => String::new(),
+        1 => "; 1 message still to be sent or uploaded is held back in it".to_string(),
+        n => format!("; {n} messages still to be sent or uploaded are held back in it"),
+    };
+    match n("unavailable") {
+        0 => None,
+        1 => Some(format!("the copy is not complete: 1 file of the mailbox couldn't be read{held}")),
+        n => Some(format!("the copy is not complete: {n} files of the mailbox couldn't be read{held}")),
+    }
 }
 
 fn sample() -> Session {
@@ -246,8 +285,8 @@ fn trusting(mut s: Session) -> Session {
     s
 }
 
-/// Zimbra accounts may be added and kept in step: `MAILCRAFT_ZIMBRA=1`, for testing. Read here, by
-/// the host, and never from a command's params.
+/// Zimbra account setup and pure request/apply commands: `MAILCRAFT_ZIMBRA=1`, for testing.
+/// Read here by the host, never from a command's params; CLI Send/Receive needs a host runner.
 fn zimbra_switch() -> bool {
     std::env::var("MAILCRAFT_ZIMBRA").is_ok_and(|value| value.trim() == "1")
 }
@@ -394,83 +433,155 @@ fn hold_before_sync(s: &mut Session, account: mailcraft_model::Id) {
     }
 }
 
+/// The tokens a run of `sync` through Microsoft Graph goes with.
+struct GraphTokens {
+    /// For the folders, the changes and the drafts.
+    mail: Secret,
+    /// For the contacts (#1917): the one given, or one of their own from the sign-in.
+    contacts: Option<Secret>,
+    /// The sign-in doesn't cover changing contacts.
+    contacts_consent: bool,
+    /// The way a personal account's mail goes (#2856), when something waits to go that way; or why
+    /// there is none this run, and it waits.
+    smtp: Result<Option<mailcraft_net::graph::SmtpRoute>, String>,
+}
+
 /// `sync` for an account kept in step through Microsoft Graph: the folder changes made here go
 /// up and the folders are listed. The token for Graph is taken from `MAILCRAFT_ACCESS_TOKEN`, or
 /// the owner signs in on Microsoft's page (for Graph, with `Mail.ReadWrite`).
 fn sync_graph(s: &mut Session, account: mailcraft_model::Id, path: &str) -> Result<(), Failure> {
-    hold_before_sync(s, account);
-    let request = mailcraft_engine::cmd::graph_mail::graph_mail_request_noted(s, account)?;
-    // (The token for the contacts, #1917: the one given, or one of their own from the sign-in.)
-    let (mut contacts_token, mut contacts_consent) = (None, false);
-    let token = match std::env::var("MAILCRAFT_ACCESS_TOKEN") {
-        Ok(token) => {
-            contacts_token = Some(token.clone());
-            token
-        }
-        Err(_) => {
-            // A shared mailbox is read with the sign-in of the account it is opened through (#70).
-            let signer = s.mailbox.owner_of(account).map_or(account, |owner| owner.id);
-            let hint = s.mailbox.account(signer).map(|a| a.email.clone()).unwrap_or_default();
-            let mut oauth = s.mailbox.account(signer).and_then(|a| a.oauth.clone()).unwrap_or_default();
-            if oauth.client_id.is_empty() {
-                let built_in = option_env!("MAILCRAFT_MS_CLIENT_ID").unwrap_or_default().to_string();
-                oauth.client_id = std::env::var("MAILCRAFT_MS_CLIENT_ID").unwrap_or(built_in);
-            }
-            let open = |url: &str| eprintln!("sync: open this page in a browser to sign in:\n{url}");
-            let cancel = std::sync::atomic::AtomicBool::new(false);
-            let resource = mailcraft_net::oauth::Resource::GraphMail;
-            let signed = mailcraft_net::oauth::sign_in_for(&oauth, &hint, &open, &cancel, resource).map_err(|e| format!("sync: {e}"))?;
-            // (Whoever signs in has to be the account that reads it: a shared mailbox's owner. Nothing
-            // of somebody else's sign-in is used, not even to renew it.)
-            let username = s.mailbox.account(signer).map(|a| a.username.clone()).unwrap_or_default();
-            if signed.someone_else(&hint, &username) {
-                return Err(SOMEONE_ELSE.to_string().into());
-            }
-            // A shared mailbox's token is asked for with what reading it takes, and sending from it
-            // when something waits in its Outbox (a sign-in's page asks for both with the rest).
-            let tokens = if request.shared {
-                let renewed = if request.sends.is_empty() {
-                    mailcraft_net::oauth::refresh_graph_shared(&oauth, &signed.refresh)
-                } else {
-                    mailcraft_net::oauth::refresh_graph_shared_send(&oauth, &signed.refresh)
-                };
-                let renewed = renewed.map_err(|e| format!("sync: the sign-in doesn't cover this shared mailbox ({e})"))?;
-                renewed.tokens
-            } else {
-                // (Shared mailboxes' contacts, or folders a person shared, take the shared permission.)
-                let shared = !s.mailbox.shared_mailboxes(account).is_empty()
-                    || s.mailbox.contact_folders.iter().any(|f| f.account == account && !f.owner.is_own());
-                let resource = mailcraft_net::oauth::Resource::GraphMail;
-                match mailcraft_net::oauth::refresh_graph_contacts(&oauth, &signed.refresh, shared, resource) {
-                    Ok(renewed) => {
-                        // (A sign-in just now that may change them: what was held for it goes.)
-                        mailcraft_engine::cmd::contacts_remote::retry_contact_changes(s, account);
-                        contacts_token = Some(renewed.tokens.access.to_string());
-                    }
-                    Err(e) => {
-                        contacts_consent = e.is_consent_needed();
-                        eprintln!("sync: contact changes wait: no token for changing contacts ({e})");
-                    }
-                }
-                signed
-            };
-            tokens.access.to_string()
-        }
+    let request = graph_request(s, account)?;
+    let tokens = match std::env::var("MAILCRAFT_ACCESS_TOKEN") {
+        Ok(token) => given_token(&request, token.into()),
+        Err(_) => graph_sign_in(s, account, &request)?,
     };
-    let result = mailcraft_net::graph::sync_folders(&token, &request);
-    let failed = !result.errors.is_empty();
+    run_graph(s, account, path, request, tokens)
+}
+
+/// What the run of `account` does. How each message goes over SMTP is noted with it, so that one that
+/// went is kept in Sent Items (#2952).
+fn graph_request(s: &mut Session, account: mailcraft_model::Id) -> Result<GraphMailRequest, Failure> {
+    hold_before_sync(s, account);
+    Ok(mailcraft_engine::cmd::graph_mail::graph_mail_request_noted(s, account)?)
+}
+
+/// The run with the one token that was handed in: it is for Graph, so a personal account's mail,
+/// which takes one for Microsoft's SMTP server, waits (#2856).
+fn given_token(request: &GraphMailRequest, token: Secret) -> GraphTokens {
+    let smtp = if smtp_sending::goes_by_smtp(request) { Err(smtp_sending::GIVEN_TOKEN.to_string()) } else { Ok(None) };
+    GraphTokens { contacts: Some(token.clone()), mail: token, contacts_consent: false, smtp }
+}
+
+/// The tokens of a sign-in on Microsoft's page, whose address is printed for a browser.
+fn graph_sign_in(s: &mut Session, account: mailcraft_model::Id, request: &GraphMailRequest) -> Result<GraphTokens, Failure> {
+    // A shared mailbox is read with the sign-in of the account it is opened through (#70).
+    let signer = s.mailbox.owner_of(account).map_or(account, |owner| owner.id);
+    let signer = s.mailbox.account(signer).cloned().unwrap_or_default();
+    let hint = signer.email.clone();
+    let mut oauth = signer.oauth.clone().unwrap_or_default();
+    if oauth.client_id.is_empty() {
+        let built_in = option_env!("MAILCRAFT_MS_CLIENT_ID").unwrap_or_default().to_string();
+        oauth.client_id = std::env::var("MAILCRAFT_MS_CLIENT_ID").unwrap_or(built_in);
+    }
+    let open = |url: &str| eprintln!("sync: open this page in a browser to sign in:\n{url}");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let resource = mailcraft_net::oauth::Resource::GraphMail;
+    let signed = mailcraft_net::oauth::sign_in_for(&oauth, &hint, &open, &cancel, resource).map_err(|e| format!("sync: {e}"))?;
+    // (Whoever signs in has to be the account that reads it: a shared mailbox's owner. Nothing
+    // of somebody else's sign-in is used, not even to renew it.)
+    if signed.someone_else(&hint, &signer.username) {
+        return Err(SOMEONE_ELSE.to_string().into());
+    }
+    // A shared mailbox's token is asked for with what reading it takes, and sending from it
+    // when something waits in its Outbox (a sign-in's page asks for both with the rest).
+    if request.shared {
+        let renewed = if request.sends.is_empty() {
+            mailcraft_net::oauth::refresh_graph_shared(&oauth, &signed.refresh)
+        } else {
+            mailcraft_net::oauth::refresh_graph_shared_send(&oauth, &signed.refresh)
+        };
+        let renewed = renewed.map_err(|e| format!("sync: the sign-in doesn't cover this shared mailbox ({e})"))?;
+        return Ok(GraphTokens { mail: renewed.tokens.access, contacts: None, contacts_consent: false, smtp: Ok(None) });
+    }
+    // A personal account's mail goes over SMTP, with a token of its own (#2856). (Before the
+    // contacts': the page that may be needed for it settles theirs too.)
+    let mut refresh = signed.refresh.clone();
+    let smtp = if smtp_sending::goes_by_smtp(request) {
+        let ask = |oauth: &mailcraft_model::OAuth| {
+            eprintln!("sync: this sign-in doesn't let MailCraft send mail through Outlook.com's mail server yet");
+            mailcraft_net::oauth::sign_in_for_sync(oauth, &hint, true, &open, &cancel).map_err(smtp_sending::refusal)
+        };
+        smtp_sending::route(&signer, &oauth, &mut refresh, &mailcraft_net::oauth::refresh_smtp, &ask).map(Some)
+    } else {
+        Ok(None)
+    };
+    // (Shared mailboxes' contacts, or folders a person shared, take the shared permission.)
+    let shared =
+        !s.mailbox.shared_mailboxes(account).is_empty() || s.mailbox.contact_folders.iter().any(|f| f.account == account && !f.owner.is_own());
+    let (mut contacts, mut contacts_consent) = (None, false);
+    match mailcraft_net::oauth::refresh_graph_contacts(&oauth, &refresh, shared, resource) {
+        Ok(renewed) => {
+            // (A sign-in just now that may change them: what was held for it goes.)
+            mailcraft_engine::cmd::contacts_remote::retry_contact_changes(s, account);
+            contacts = Some(renewed.tokens.access);
+        }
+        Err(e) => {
+            contacts_consent = e.is_consent_needed();
+            eprintln!("sync: contact changes wait: no token for changing contacts ({e})");
+        }
+    }
+    Ok(GraphTokens { mail: signed.access, contacts, contacts_consent, smtp })
+}
+
+/// What `sync` says when the run left mail held in the Outbox: refused, or perhaps sent. (How many,
+/// and nothing of the messages: which and why is in the answer, under `errors`.)
+fn held_line(sent: &[SendDone]) -> Option<String> {
+    let held = sent.iter().filter(|done| matches!(done.outcome, SendOutcome::Held { .. })).count();
+    let said = match held {
+        0 => return None,
+        1 => "1 message wasn't sent, or may have been, and is".to_string(),
+        n => format!("{n} messages weren't sent, or may have been, and are"),
+    };
+    Some(format!("{said} held in the Outbox; the answer's \"errors\" say why"))
+}
+
+/// The run itself, with its tokens: what waits here goes up, what came of it is taken in, and the
+/// mailbox is saved.
+fn run_graph(s: &mut Session, account: mailcraft_model::Id, path: &str, mut request: GraphMailRequest, tokens: GraphTokens) -> Result<(), Failure> {
+    let mut failed = false;
+    let smtp = tokens.smtp.unwrap_or_else(|why| {
+        // (Said here: the run isn't offered it, and nothing of it goes through Graph instead.)
+        eprintln!("sync: {why}");
+        request.sends.clear();
+        failed = true;
+        None
+    });
+    // What it sends is marked so, on disk, before it leaves (AU3-26): should this run stop before
+    // its answer is saved, the next one holds it as one that may have gone, never sends it twice.
+    let going: Vec<_> = request.sends.iter().map(|up| up.message).collect();
+    if s.send_marking(account, &going).is_some() {
+        s.run("file.save", &json!({"path": path}))?;
+    }
+    let result = mailcraft_net::graph::sync_folders_routed(&tokens.mail, smtp.as_ref(), &request);
+    failed |= !result.errors.is_empty();
     for e in &result.errors {
         eprintln!("sync: {e}");
     }
+    // (A message refused for good is no error of the run's own, but it didn't go: #3268 review.)
+    if let Some(held) = held_line(&result.sent) {
+        eprintln!("sync: {held}");
+        failed = true;
+    }
     let applied = mailcraft_engine::cmd::graph_mail::apply_graph_mail(s, result)?;
+    s.send_run_answered(account);
     let contacts = !request.shared && s.mailbox.account(account).is_some_and(mailcraft_model::Account::keeps_contacts);
     let contacts_failed = if contacts {
-        if contacts_consent {
+        if tokens.contacts_consent {
             mailcraft_engine::cmd::contacts_remote::wait_for_permission(s, account);
         }
         // (An error is said, and what was taken in is still saved: a change the server took isn't
         // sent again.)
-        sync_contacts(s, account, contacts_token.as_deref(), &token).unwrap_or_else(|e| {
+        sync_contacts(s, account, tokens.contacts.as_deref(), &tokens.mail).unwrap_or_else(|e| {
             eprintln!("sync: {e}");
             true
         })
@@ -574,6 +685,47 @@ fn export_command(out: &str, id: Option<u64>) -> Result<(&'static str, Value), S
     })
 }
 
+/// What of a file of mail `file.import` (its answer `r`) left out though it isn't here: said, and
+/// the exit code says so too, as a script may delete the file next (#3366).
+fn left_out(r: &Value) -> Option<String> {
+    let n = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mut why = Vec::new();
+    match n("notRead") {
+        0 => {}
+        rest => why.push(format!(
+            "{rest} more message(s) than one import takes (importing the file again may bring in more; mail with no Message-ID or date comes in twice)"
+        )),
+    }
+    match n("tooLarge") {
+        0 => {}
+        large => why.push(format!("{large} message(s) over {} MB left out", mailcraft_engine::io::MAX_FILE >> 20)),
+    }
+    match n("noRoom") {
+        0 => {}
+        sealed => why.push(format!("{sealed} encrypted message(s) left out: the mailbox has no room for them")),
+    }
+    (!why.is_empty()).then(|| format!("not all of it was imported: {}", why.join("; ")))
+}
+
+/// Say how many signed messages an import (its answer `r`) brought in without what a check of their
+/// signature needs: nothing is lost of what they say, so it is no failure.
+fn say_unchecked(r: &Value) {
+    if let Some(n) = r.get("unchecked").and_then(Value::as_u64).filter(|n| *n > 0) {
+        eprintln!("the signature of {n} message(s) can't be checked: the mailbox has no room for what that takes");
+    }
+}
+
+/// The same for `file.importFolderTree` (#3368): a tree that was not all taken in (a file over a
+/// cap, a cap on the messages, a file that couldn't be read) says `stopped`; a look (`dryRun`)
+/// changes nothing and is no failure.
+fn tree_left_out(r: &Value) -> Option<String> {
+    if r.get("dryRun").and_then(Value::as_bool) == Some(true) || r.get("stopped").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let notes: Vec<&str> = r.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    Some(format!("not all of the folder was imported: {}", notes.join("; ")))
+}
+
 fn run(args: &[String]) -> Result<(), Failure> {
     let cmd = args.first().map(String::as_str).unwrap_or("");
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
@@ -631,13 +783,27 @@ fn run(args: &[String]) -> Result<(), Failure> {
             let _held = hold(mailbox)?;
             let mut s = open_or_new(mailbox)?;
             go_to_folder(&mut s, &rest)?;
-            for file in pos.iter().skip(1) {
-                let r = s.run("file.import", &json!({"path": file})).map_err(|e| format!("{file}: {e}"))?;
-                eprintln!("{file}: {r}");
-            }
-            s.run("file.save", &json!({"path": mailbox}))?;
+            // (A large mbox writes content beside the mailbox before the save: into a mailbox file
+            // that isn't there yet and doesn't come to be, it leaves nothing behind.)
+            let new_file = mailcraft_engine::store::nothing_at(std::path::Path::new(mailbox));
+            let mut import = || -> Result<Vec<String>, String> {
+                let mut left = Vec::new();
+                for file in pos.iter().skip(1) {
+                    let r = s.run("file.import", &json!({"path": file})).map_err(|e| format!("{file}: {e}"))?;
+                    eprintln!("{file}: {r}");
+                    say_unchecked(&r);
+                    left.extend(left_out(&r).map(|why| format!("{file}: {why}")));
+                }
+                s.run("file.save", &json!({"path": mailbox})).map_err(|e| e.to_string())?;
+                Ok(left)
+            };
+            let left = import().inspect_err(|_| {
+                if new_file {
+                    mailcraft_engine::store::remove_unwritten(std::path::Path::new(mailbox));
+                }
+            })?;
             eprintln!("wrote {mailbox}");
-            Ok(())
+            if left.is_empty() { Ok(()) } else { Err(Failure::Error(left.join("\n"))) }
         }
         "import-pst" => {
             let pos = positionals("import-pst", &rest, &[flag("--dry-run"), value("--under")])?;
@@ -655,9 +821,9 @@ fn run(args: &[String]) -> Result<(), Failure> {
             let password = std::env::var("MAILCRAFT_PST_PASSWORD").ok();
             // A batch at a time, as the window does (#815): attachments go to the mailbox's
             // content folder as they are read, so a large file doesn't fill the memory.
-            // An import into a mailbox file that isn't there yet, and doesn't end in a saved one,
+            // An import into a mailbox that isn't there yet, and doesn't end in a saved one,
             // leaves no content folder behind.
-            let new_file = !std::path::Path::new(mailbox).exists();
+            let new_file = mailcraft_engine::store::nothing_at(std::path::Path::new(mailbox));
             let undo = |e: String| {
                 if new_file {
                     mailcraft_engine::store::remove_unwritten(std::path::Path::new(mailbox));
@@ -685,13 +851,14 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 None => None,
             };
             let (command, params) = export_command(out, id)?;
-            s.run(command, &params)?;
+            let r = s.run(command, &params)?;
             eprintln!("wrote {out}");
-            Ok(())
+            all_there(whole_copy(command, &r).into_iter().collect())
         }
         "convert" => {
             let pos = positionals("convert", &rest, &[])?;
             let (input, out) = (pos.first().ok_or_else(missing)?, pos.get(1).ok_or_else(missing)?);
+            let mut left = None;
             // A mailbox opens; anything else is imported into an empty one.
             let mut s = match mailcraft_engine::io::Format::from_extension(input) {
                 Some(mailcraft_engine::io::Format::Mailbox) => open(input)?,
@@ -702,15 +869,17 @@ fn run(args: &[String]) -> Result<(), Failure> {
                     for line in read.get("messages").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         eprintln!("{line}");
                     }
+                    say_unchecked(&read);
+                    left = left_out(&read);
                     s
                 }
             };
             // One message converts as itself; the rest by what the output holds.
             let only = if s.mailbox.messages.len() == 1 { s.mailbox.messages.keys().next().copied() } else { None };
             let (command, params) = export_command(out, only)?;
-            s.run(command, &params)?;
+            let r = s.run(command, &params)?;
             eprintln!("wrote {out}");
-            Ok(())
+            all_there(left.map(|why| format!("{input}: {why}")).into_iter().chain(whole_copy(command, &r)).collect())
         }
         "run" => {
             positionals("run", &rest, &[value("--file"), flag("--sample"), value("--cmd"), value("--save"), flag("--print")])?;
@@ -740,17 +909,45 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 (None, false) => trusting(Session::new(Mailbox::with_local_account("", ""))),
             };
             let print = rest.iter().any(|a| a == "--print");
+            // (An import that isn't whole stops nothing that comes after it. A copy does: a permanent
+            // delete, or a save, may count on it.)
+            let save = arg_value(&rest, "--save");
+            let (mut left, mut to_run) = (Vec::new(), cmds.len());
             for (id, params) in cmds {
                 let r = s.run(&id, &params).map_err(|e| format!("{id}: {e}"))?;
-                if print {
-                    print_json(&json!({"command": id, "result": r}))?;
+                to_run = to_run.saturating_sub(1);
+                let why = match id.as_str() {
+                    "file.import" => left_out(&r),
+                    "file.importFolderTree" => tree_left_out(&r),
+                    _ => None,
+                };
+                left.extend(why.map(|why| format!("{id}: {why}")));
+                if matches!(id.as_str(), "file.import" | "file.importFolderTree") {
+                    say_unchecked(&r);
+                }
+                let copy = whole_copy(&id, &r);
+                let stop = copy.is_some();
+                let not_done = match (to_run > 0, save.is_some()) {
+                    (true, true) => "; the commands after it were not run, and the mailbox was not saved",
+                    (true, false) => "; the commands after it were not run",
+                    (false, true) => "; the mailbox was not saved",
+                    (false, false) => "",
+                };
+                left.extend(copy.map(|why| format!("{why}{not_done}")));
+                if print && let Err(e) = print_json(&json!({"command": id, "result": r})) {
+                    // (Nobody reading what is printed is no error; what isn't whole still is.)
+                    return all_there(left).and(Err(e));
+                }
+                if stop {
+                    return all_there(left);
                 }
             }
-            if let Some(out) = arg_value(&rest, "--save") {
-                s.run("file.saveAs", &json!({"path": out}))?;
+            if let Some(out) = save {
+                let r = s.run("file.saveAs", &json!({"path": out}))?;
                 eprintln!("wrote {out}");
+                left.extend(whole_copy("file.saveAs", &r));
             }
-            Ok(())
+            all_there(left)
         }
         "sync" => {
             let pos = positionals("sync", &rest, &[value("--account")])?;
@@ -879,11 +1076,11 @@ fn run(args: &[String]) -> Result<(), Failure> {
             positionals("commands", &rest, &[flag("--json")])?;
             let s = Session::empty();
             if rest.iter().any(|a| a == "--json") {
-                print_json(&s.registry.describe())
+                print_json(&s.registry.describe(s.key_set()))
             } else {
                 write_stdout(|o| {
                     for c in s.registry.all() {
-                        writeln!(o, "{:<28} {:<30} {:<26} {}", c.id, c.label, c.location, c.shortcut)?;
+                        writeln!(o, "{:<28} {:<30} {:<26} {}", c.id, c.label, c.location, s.key_set().of(c))?;
                     }
                     Ok(())
                 })
@@ -986,6 +1183,8 @@ mod client_secret_tests;
 mod folder_kinds_tests;
 #[cfg(test)]
 mod own_provider_hosts_tests;
+#[cfg(test)]
+mod smtp_sending_tests;
 #[cfg(test)]
 mod sync_hold_tests;
 

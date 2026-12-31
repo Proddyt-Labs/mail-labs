@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Title bar (Quick Access Toolbar, search, account) and status bar.
 
+use std::collections::BTreeMap;
+
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use mailcraft_engine::{Module, Pane, Scope};
+use mailcraft_model::{FolderKind, Id, Message};
 use serde_json::json;
 
 use crate::theme::{Tokens, TypeRung, medium, regular, semibold, text_width};
@@ -27,27 +30,45 @@ fn qat_button(ui: &mut Ui, app: &mut MailApp, icon: &str, tip: &str, id: &str) -
 }
 
 /// "Copy Diagnostics", beside the window's own buttons, so a tester finds it (D1): the same command
-/// as Help › Copy Diagnostics.
-fn diagnostics_pill(ui: &mut Ui, app: &mut MailApp, h: f32) {
+/// as Help › Copy Diagnostics. Without `words` it is its icon alone, named all the same.
+fn diagnostics_pill(ui: &mut Ui, app: &mut MailApp, h: f32, words: bool) {
     let tip = tl!(
         "Copy the version, the platform and the end of MailCraft's own record, to paste into a problem report. No message, address, password or token is in it, and nothing is sent."
     );
-    pill(ui, app, h, "copy", tl!("Copy Diagnostics"), tip, "ui.copyDiagnostics");
+    pill(ui, app, h, "copy", copy_label(), words, tip, "ui.copyDiagnostics");
 }
 
 /// "Report a Problem", beside Copy Diagnostics: the same command as Help › Report a Problem,
 /// which opens its window ([`crate::report_problem`]).
 fn report_pill(ui: &mut Ui, app: &mut MailApp, h: f32) {
     let tip = tl!("Tell MailCraft's makers what went wrong, on GitHub or by email. You check the report and send it yourself.");
-    pill(ui, app, h, "report", tl!("Report a Problem"), tip, "ui.reportProblem");
+    pill(ui, app, h, "report", report_label(), true, tip, "ui.reportProblem");
+}
+
+fn copy_label() -> &'static str {
+    tl!("Copy Diagnostics")
+}
+
+fn report_label() -> &'static str {
+    tl!("Report a Problem")
+}
+
+/// The font of a rounded button's label in the title bar.
+pub(crate) fn pill_font() -> egui::FontId {
+    medium(11.5)
+}
+
+/// How wide a rounded button of the title bar is with `label` beside its icon.
+pub(crate) fn pill_width(ui: &Ui, label: &str) -> f32 {
+    text_width(ui.painter(), label, &pill_font(), 0.0, egui::Color32::PLACEHOLDER) + 34.0
 }
 
 /// A rounded button of the title bar, with its icon and its label, that runs `id` by hand.
-fn pill(ui: &mut Ui, app: &mut MailApp, h: f32, icon: &str, label: &str, tip: &str, id: &str) {
+#[allow(clippy::too_many_arguments)]
+fn pill(ui: &mut Ui, app: &mut MailApp, h: f32, icon: &str, label: &str, words: bool, tip: &str, id: &str) {
     let t = Tokens::get(ui.ctx());
-    let font = medium(11.5);
-    let w = ui.ctx().fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), t.text).size().x);
-    let (r, resp) = ui.allocate_exact_size(vec2(w + 34.0, h), Sense::click());
+    let font = pill_font();
+    let (r, resp) = ui.allocate_exact_size(vec2(if words { pill_width(ui, label) } else { h }, h), Sense::click());
     let fill = if resp.is_pointer_button_down_on() {
         t.pressed
     } else if resp.hovered() {
@@ -60,10 +81,14 @@ fn pill(ui: &mut Ui, app: &mut MailApp, h: f32, icon: &str, label: &str, tip: &s
     let rtl = crate::rtl::is_rtl();
     let (icon_x, text_x, align) =
         if rtl { (r.max.x - 15.0, r.max.x - 26.0, Align2::RIGHT_CENTER) } else { (r.min.x + 15.0, r.min.x + 26.0, Align2::LEFT_CENTER) };
+    let icon_x = if words { icon_x } else { r.center().x };
     icons::paint(ui.painter(), Rect::from_center_size(pos2(icon_x, r.center().y), vec2(16.0, 16.0)), icon, t.icon, t.accent);
-    ui.painter().text(pos2(text_x, r.center().y), align, label, font, t.text);
+    if words {
+        ui.painter().text(pos2(text_x, r.center().y), align, label, font, t.text);
+    }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    if crate::widgets::tip(resp, tip).clicked() {
+    let tip = if words { tip.to_string() } else { format!("{label}\n{tip}") };
+    if crate::widgets::tip(resp, &tip).clicked() {
         let _ = app.run(id, json!({}));
     }
 }
@@ -76,6 +101,11 @@ const SEARCH_BOX: f32 = 28.0;
 const AVATAR: f32 = 26.0;
 /// The most a pill (Report a Problem, Copy Diagnostics) stands in the row.
 const PILL: f32 = 24.0;
+/// The room between two of them, beside the row's own spacing.
+const PILL_GAP: f32 = 4.0;
+/// The least the search box is drawn at, and the room left free beside it, both sides together.
+const SEARCH_LEAST: f32 = 220.0;
+const SEARCH_SIDES: f32 = 40.0;
 const QAT_BUTTON: f32 = 28.0;
 
 /// Height of the macOS integrated title bar: AppKit draws the traffic lights itself, centred in
@@ -92,7 +122,7 @@ pub const MAC_CONTENT_LEFT: f32 = MAC_LIGHTS_LEFT + 2.0 * MAC_LIGHT_PITCH + MAC_
 /// word being typed may be (#308; `search_suggest`), and Escape closes that first; and the button
 /// at its right opens Advanced Search under it (#329), which Escape closes before it clears
 /// anything (`advanced_search::escape`).
-fn search_box(app: &mut MailApp, ui: &mut Ui, rect: Rect) {
+pub(crate) fn search_box(app: &mut MailApp, ui: &mut Ui, rect: Rect) {
     let t = Tokens::get(ui.ctx());
     let id = search_box_id();
     let focused = ui.memory(|m| m.has_focus(id));
@@ -175,7 +205,9 @@ fn search_box(app: &mut MailApp, ui: &mut Ui, rect: Rect) {
         ui.input_mut(|i| crate::keys::drop_repeats(i, &[egui::Key::Enter, egui::Key::Tab]));
     }
     // What the word being typed may be (#308), for mail: the list's keys come before the box's.
-    let mut suggesting = crate::search_suggest::Suggesting::load(ui.ctx());
+    // (They are the main window's: People's own search in another window leaves them alone, #287.)
+    let main = crate::module_window::here() == 0;
+    let mut suggesting = if main { crate::search_suggest::Suggesting::load(ui.ctx()) } else { Default::default() };
     let over = suggesting.pointer_over(ui);
     // With a dialog open, the list is not drawn: it would be on top of the dialog.
     let open = mail_search && free && !panel && crate::search_suggest::Suggesting::is_open(ui.ctx());
@@ -232,13 +264,18 @@ fn search_box(app: &mut MailApp, ui: &mut Ui, rect: Rect) {
     let pressed = focused && free && crate::keys::take_escape_in(ui.ctx(), ui.layer_id(), id);
     if pressed {
         app.search_text.clear();
-        let _ = app.execute("view.clearSearch", json!({}));
+        // (The search of the mail is the main window's: one of People's own leaves it, #287.)
+        if main {
+            let _ = app.execute("view.clearSearch", json!({}));
+        }
         let _ = app.execute("people.search", json!({"query": ""}));
         resp.surrender_focus();
     }
     // Not while Advanced Search is open under the box.
     let wanted = mail_search && free && !panel && (focused || over) && !suggesting.items.is_empty();
-    take = suggesting.show(ui, rect, wanted).or(take);
+    if main {
+        take = suggesting.show(ui, rect, wanted).or(take);
+    }
     let mut cursor = output.cursor_range.map(|r| r.primary.index.0);
     // Only what was offered for the search as it is now: not for one this frame's typing changed.
     let fresh = app.search_text == suggesting.for_text;
@@ -265,7 +302,9 @@ fn search_box(app: &mut MailApp, ui: &mut Ui, rect: Rect) {
         _ if !ui.memory(|m| m.has_focus(id)) => suggesting = crate::search_suggest::Suggesting::default(),
         _ => suggesting.clear(),
     }
-    suggesting.store(ui.ctx());
+    if main {
+        suggesting.store(ui.ctx());
+    }
     if in_mail {
         crate::advanced_search::show(app, ui.ctx(), rect, advanced);
     }
@@ -336,7 +375,7 @@ fn list_keys(open: bool) -> egui::EventFilter {
 
 /// The search box, for the window's keys (`keys.rs`).
 pub(crate) fn search_box_id() -> egui::Id {
-    egui::Id::unique("search_box")
+    crate::module_window::id("search_box")
 }
 
 /// For `text`, just written in the search box from outside it: the caret at its end, so that what
@@ -404,17 +443,30 @@ pub fn title_bar(app: &mut MailApp, ui: &mut Ui) {
                         let _ = app.run("ui.backstage", json!({"value": true, "page": "info"}));
                     }
                     ui.add_space(8.0);
-                    diagnostics_pill(ui, app, avatar_h.min(PILL));
-                    ui.add_space(4.0);
+                    // What the pills may take: all that the search box leaves.
+                    let gap = PILL_GAP + ui.spacing().item_spacing.x;
+                    let after = gap + pill_width(ui, copy_label()) + gap + pill_width(ui, report_label());
+                    let room = ui.available_rect_before_wrap().max.x - qat_end - after - SEARCH_SIDES - SEARCH_LEAST;
+                    let problems = !app.to_sign_in().is_empty();
+                    // Copy Diagnostics gives up its words where the search box would go, after
+                    // Account Problems has given up its own: longer languages, a narrow window.
+                    let copy_words = room >= if problems { gap + avatar_h.min(PILL) } else { 0.0 };
+                    // An account that has to be signed in again (#1556): beside the account's picture.
+                    if problems {
+                        crate::sign_in_needed::indicator(app, ui, avatar_h.min(PILL), room);
+                        ui.add_space(PILL_GAP);
+                    }
+                    diagnostics_pill(ui, app, avatar_h.min(PILL), copy_words);
+                    ui.add_space(PILL_GAP);
                     report_pill(ui, app, avatar_h.min(PILL));
                     right_start = ui.min_rect().min.x;
                 });
             });
             // The search box, centred, as wide as the space allows.
-            let room = (right_start - qat_end - 40.0).max(0.0);
+            let room = (right_start - qat_end - SEARCH_SIDES).max(0.0);
             let w = room.min(520.0);
-            app.search_box_shown = w >= 220.0;
-            if w >= 220.0 {
+            app.search_box_shown = w >= SEARCH_LEAST;
+            if app.search_box_shown {
                 let cx = full.center().x.clamp(qat_end + 20.0 + w / 2.0, (right_start - 20.0 - w / 2.0).max(qat_end + 20.0 + w / 2.0));
                 search_box(app, ui, Rect::from_center_size(pos2(cx, full.center().y), vec2(w, search_h)));
             }
@@ -427,6 +479,8 @@ pub const STATUS_BAR_H: f32 = 30.0;
 pub(crate) const STATUS_TEXT: f32 = 12.0;
 /// The bar a Send/Receive under way fills, in the status bar.
 const SYNC_BAR: egui::Vec2 = egui::Vec2::new(120.0, 6.0);
+/// How long the status bar says a message, in milliseconds.
+pub(crate) const STATUS_MSG_MS: f64 = 6000.0;
 /// The most of the bar's width a message at its left takes, so the right side keeps room.
 const STATUS_MSG_SHARE: f32 = 0.45;
 
@@ -441,16 +495,57 @@ pub(crate) enum SyncShown {
     Text(String),
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static HELD_OUTBOX_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Held messages in each account's Outbox, also counted by the status bar.
+pub(crate) fn held_outbox_counts(app: &MailApp) -> BTreeMap<Id, u64> {
+    let mailbox = &app.session.mailbox;
+    let mut held = BTreeMap::new();
+    let mut count = |message: &Message| {
+        if !message.held.is_empty() {
+            *held.entry(message.account).or_default() += 1;
+        }
+    };
+    if let Some(counts) = app.session.fresh_counts() {
+        mailbox
+            .folders
+            .iter()
+            .filter(|folder| folder.kind == FolderKind::Outbox)
+            .flat_map(|folder| counts.ids(folder.id))
+            .filter_map(|&id| mailbox.message(id))
+            .for_each(count);
+    } else {
+        #[cfg(test)]
+        HELD_OUTBOX_SCANS.with(|scans| scans.set(scans.get() + 1));
+        for message in mailbox.messages.values().filter(|message| !message.held.is_empty()) {
+            if mailbox.folder(message.folder).is_some_and(|folder| folder.kind == FolderKind::Outbox) {
+                count(message);
+            }
+        }
+    }
+    held
+}
+
+pub(crate) fn held_outbox_label(held: u64) -> String {
+    tln!(held, "{n} Outbox message needs attention", "{n} Outbox messages need attention")
+}
+
+/// How far the active Send/Receive bar has got, while progress can be shown.
+fn sync_bar_fraction(app: &MailApp) -> Option<f32> {
+    app.session.sync_progress.fraction().filter(|_| app.syncing() && !app.signing_in() && !app.approving())
+}
+
 /// What the status bar says of Send/Receive now: while a run goes on, a bar under a label that
 /// changes only from one account to the next; else the words the run left.
 pub(crate) fn sync_shown(app: &MailApp) -> SyncShown {
-    let progress = &app.session.sync_progress;
-    let waiting_for_owner = app.signing_in() || app.approving();
-    if let Some(fraction) = progress.fraction().filter(|_| app.syncing() && !waiting_for_owner) {
+    if let Some(fraction) = sync_bar_fraction(app) {
         let label = if app.services.sync_cancel.load(std::sync::atomic::Ordering::Relaxed) {
             tl!("Stopping…").to_string()
         } else {
-            match progress.current().and_then(|r| app.session.mailbox.account(r.account)) {
+            match app.session.sync_progress.current().and_then(|r| app.session.mailbox.account(r.account)) {
                 Some(account) => {
                     // (Its name as names are shown, #454.)
                     crate::i18n::fmt(tl!("Updating {account}"), &[("account", &account.shown_name(32))])
@@ -460,7 +555,17 @@ pub(crate) fn sync_shown(app: &MailApp) -> SyncShown {
         };
         return SyncShown::Bar { label, fraction };
     }
+    // A download the owner waits for says so beside its Cancel; a Send/Receive keeps its words.
+    if app.fetching.long() && !app.stoppable_run() && !app.signing_in() && !app.approving() {
+        return SyncShown::Text(tl!("Downloading the whole message…").to_string());
+    }
     let sync = &app.session.sync_status;
+    if !app.syncing() && !app.signing_in() && !app.approving() {
+        let held = held_outbox_counts(app).values().sum();
+        if held > 0 {
+            return SyncShown::Text(held_outbox_label(held));
+        }
+    }
     if sync.is_empty() { SyncShown::Nothing } else { SyncShown::Text(sync.clone()) }
 }
 
@@ -543,7 +648,7 @@ pub fn status_bar(app: &mut MailApp, ui: &mut Ui) {
                         }
                     }
                     if let Some((msg, at)) = &app.status_msg
-                        && crate::now_ms() - at < 6000.0
+                        && crate::now_ms() - at < STATUS_MSG_MS
                     {
                         let shown = st_most(ui, msg, t.accent_text, full_w * STATUS_MSG_SHARE);
                         app.hit.add("statusMessage", 0, shown.rect);
@@ -646,6 +751,11 @@ pub fn status_bar(app: &mut MailApp, ui: &mut Ui) {
                                 app.open_password_question(account);
                             }
                         }
+                        // In modules without a message list, refresh the same folder index the
+                        // mail view uses so the status need only inspect the Outbox messages.
+                        if app.session.fresh_counts().is_none() {
+                            app.session.folder_counts();
+                        }
                         let shown_sync = sync_shown(app);
                         if shown_sync != SyncShown::Nothing {
                             // Waiting for the owner in the browser (or for an administrator on
@@ -653,14 +763,10 @@ pub fn status_bar(app: &mut MailApp, ui: &mut Ui) {
                             if (app.signing_in() || app.approving()) && ui.link(egui::RichText::new(tl!("Cancel")).size(STATUS_TEXT)).clicked() {
                                 let _ = app.run("ui.cancelSignIn", json!({}));
                             }
-                            // So can a Send/Receive that is taking long: what it brought stays.
-                            if app.stoppable()
-                                && ui
-                                    .link(egui::RichText::new(tl!("Cancel")).size(STATUS_TEXT))
-                                    .on_hover_text(tl!("Stop this Send/Receive; what has arrived stays"))
-                                    .clicked()
-                            {
-                                let _ = app.run("ui.cancelSync", json!({}));
+                            // So can a Send/Receive that is taking long: what it brought stays. And a
+                            // message the owner waits for, once that has taken a moment.
+                            if app.stoppable_run() || app.fetching.long() {
+                                stop_link(app, ui);
                             }
                             ui.add_space(6.0);
                             // What Send/Receive is doing, or did: a click shows it account by account.
@@ -674,12 +780,13 @@ pub fn status_bar(app: &mut MailApp, ui: &mut Ui) {
                             if shown.hovered() {
                                 ui.painter().hline(shown.rect.x_range(), shown.rect.max.y - 1.0, egui::Stroke::new(1.0, t.text_dim));
                             }
-                            // Under the pointer, the run's own words say where it is.
-                            let tip = match &shown_sync {
-                                SyncShown::Bar { .. } if !app.session.sync_status.is_empty() => {
-                                    format!("{}\n{}", app.session.sync_status, tl!("Show Send/Receive Progress"))
-                                }
-                                _ => tl!("Show Send/Receive Progress").to_string(),
+                            // Keep the run's words under the pointer when the bar shows something else.
+                            let summary = &app.session.sync_status;
+                            let open = tl!("Show Send/Receive Progress");
+                            let tip = if summary.is_empty() || matches!(&shown_sync, SyncShown::Text(said) if said == summary) {
+                                open.to_string()
+                            } else {
+                                format!("{summary}\n{open}")
                             };
                             if shown.on_hover_text(tip).clicked() {
                                 if app.sync_panel.is_some() {
@@ -688,6 +795,9 @@ pub fn status_bar(app: &mut MailApp, ui: &mut Ui) {
                                     let _ = app.run("ui.dialog", json!({"name": "syncProgress"}));
                                 }
                             }
+                        } else if app.fetching.long() {
+                            // (With nothing said of a Send/Receive beside it.)
+                            stop_link(app, ui);
                         } else if app.session.mailbox.accounts.iter().all(|a| a.kind == mailcraft_model::AccountKind::Local) {
                             st(ui, tl!("This mailbox is on this device only"), t.text_dim)
                                 .on_hover_text(tl!("Add a mail server account in File › Add Account to send and receive."));
@@ -709,6 +819,14 @@ pub fn status_bar(app: &mut MailApp, ui: &mut Ui) {
                 });
             })
         });
+}
+
+/// The link that stops a Send/Receive or a download the owner waits for.
+fn stop_link(app: &mut MailApp, ui: &mut Ui) {
+    let link = ui.link(egui::RichText::new(tl!("Cancel")).size(STATUS_TEXT));
+    if link.on_hover_text(app.stop_tip()).clicked() {
+        let _ = app.run("ui.cancelSync", json!({}));
+    }
 }
 
 /// A Send/Receive under way, in the status bar: its label, then a bar that fills as the run goes
@@ -775,7 +893,7 @@ fn indexing_bar(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
 
 /// Forget how far the bar of the last run got, once no run is under way.
 pub(crate) fn sync_bar_rest(app: &MailApp, ctx: &egui::Context) {
-    if !matches!(sync_shown(app), SyncShown::Bar { .. }) {
+    if sync_bar_fraction(app).is_none() {
         ctx.data_mut(|d| d.remove::<f32>(egui::Id::unique("status_sync_bar")));
     }
 }

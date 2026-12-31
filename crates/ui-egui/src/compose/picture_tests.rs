@@ -162,12 +162,16 @@ impl RichClipboard for PanelBoard {
 
 /// A GIF of two frames, as a GIF from the web is.
 fn animated_gif() -> Vec<u8> {
+    animated_gif_of(8, 8)
+}
+
+fn animated_gif_of(w: u32, h: u32) -> Vec<u8> {
     use image::{Delay, Frame, RgbaImage};
     let mut gif = Vec::new();
     {
         let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
         for shade in [10u8, 200] {
-            let frame = RgbaImage::from_pixel(8, 8, image::Rgba([shade, 0, 0, 255]));
+            let frame = RgbaImage::from_pixel(w, h, image::Rgba([shade, 0, 0, 255]));
             enc.encode_frame(Frame::from_parts(frame, 0, 0, Delay::from_numer_denom_ms(100, 1))).unwrap();
         }
     }
@@ -942,4 +946,45 @@ fn a_drag_ended_by_shift_escape_is_let_go_of() {
     key(&mut h, Key::Escape);
     h.run_steps(2);
     assert!(!super::editor::has_focus(&h.ctx), "Escape lets the body go");
+}
+
+/// #3227: a pasted GIF says that it is one, plays on a click on its circle and stops on another, and
+/// the message keeps its bytes as they were.
+#[test]
+fn a_pasted_gif_has_a_circle_that_plays_it() {
+    let board = PictureBoard::default();
+    let mut h = writing_with(&board);
+    let gif = animated_gif_of(200, 160);
+    *board.0.borrow_mut() = (Some(gif.clone()), None);
+    paste(&mut h);
+    h.run_steps(3);
+    let kept = |h: &Window| h.state().session.compose.as_ref().unwrap().pictures[0].data.clone();
+    let plays = |h: &Window| crate::reading::images::Pictures::of(&h.ctx).lock().unwrap().plays(&kept(h));
+    let says_gif = |h: &Window| h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "GIF"));
+    assert_eq!(plays(&h), Some(false), "never by itself");
+    assert!(says_gif(&h));
+    let body = h.state().hit.rect("composeBody", 0).unwrap();
+    let after = super::editor::caret_rect(&h.ctx, h.state(), super::editor::Which::Message, 1);
+    let centre = body.min + egui::vec2(after.min.x - 100.0, after.max.y - 80.0);
+    let says = |h: &Window, tip: &str| h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == tip));
+    let point = |h: &mut Window, at: egui::Pos2| {
+        h.event(egui::Event::PointerMoved(at));
+        h.run_steps(3);
+    };
+    point(&mut h, centre - egui::vec2(90.0, 0.0));
+    assert!(!says(&h, "Play this GIF"), "not beside the circle");
+    point(&mut h, centre);
+    assert!(says(&h, "Play this GIF"), "the tip it has in a message read");
+    click(&mut h, centre);
+    assert_eq!(plays(&h), Some(true));
+    assert!(!says_gif(&h), "the circle is gone while it plays");
+    point(&mut h, centre);
+    assert!(says(&h, "Stop this GIF") && !says(&h, "Play this GIF"));
+    // (Long enough after for it not to be a double click.)
+    h.run_steps(60);
+    click(&mut h, centre);
+    assert_eq!(plays(&h), Some(false));
+    assert!(says_gif(&h));
+    assert_eq!(*kept(&h), gif, "what is sent is as it was pasted");
+    assert_eq!(pictures(&h), 1);
 }

@@ -52,7 +52,11 @@ fn writing(to: &str) -> (MailApp, Id, Arc<Mutex<Vec<Vec<String>>>>) {
     let log = asked.clone();
     app.services.ews_resolve = Some(Box::new(move |job| {
         assert_eq!(job.secret, "an invented password");
-        log.lock().unwrap().push(job.request.texts.clone());
+        // (The whole address list, which the window downloads for the account's organisation by
+        // itself, is no look-up.)
+        if !job.request.address_list {
+            log.lock().unwrap().push(job.request.texts.clone());
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(EwsResolveResult { account: job.request.account, found: answer(), ..Default::default() }).unwrap();
         rx

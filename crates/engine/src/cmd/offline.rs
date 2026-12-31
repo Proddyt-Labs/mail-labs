@@ -108,8 +108,8 @@ fn outside(s: &Session, account: Option<Id>) -> Vec<Id> {
 }
 
 fn can_thin(s: &Session, account: Id) -> bool {
-    // A kind behind a switch is never thinned in this stage: `sync.zimbraFetchRequest` is not
-    // built yet, so a body its window dropped could not be fetched back.
+    // A kind behind a switch is never thinned in this stage: no host asks `sync.zimbraFetchRequest`
+    // yet, so a body its window dropped would not be fetched back.
     s.mailbox.account(account).is_none_or(|a| !a.kind.needs_switch())
 }
 

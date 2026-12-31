@@ -26,8 +26,12 @@ fn a_server_that_takes_no_password_here_is_said_as_before() {
     let account = account(Some(imap.port), None, Security::None);
     let result = crate::sync(&SyncRequest { account: account.clone(), password: PASSWORD.into(), ..Default::default() });
     assert_eq!(result.errors, ["Couldn't check for new mail: sign-in failed: the server doesn't take a password on this connection"]);
+    // (Nothing went to the server, so it turned nothing down: signing in again wouldn't mend it,
+    // and the password is kept, #1556 review.)
+    assert_eq!(result.auth_refused, Some(false));
     let error = test_account(&account, PASSWORD).unwrap_err();
     assert_eq!(error.to_string(), "sign-in failed: the server doesn't take a password on this connection");
+    assert!(!error.is_refused_sign_in());
     assert_eq!(error.unclear_sign_in(), Some(false), "the password may be good, and typing it again changes nothing");
 }
 
@@ -110,4 +114,23 @@ fn proto_errors_read_as_before() {
         NetError::Connect { host: "mail.example.org".into(), reason: "refused".into() }.to_string(),
         "couldn't reach mail.example.org: refused"
     );
+}
+
+/// #1954: a refusal without a code (GMX says `NO authentication failed`) still tells the log how
+/// the server answered: the status word and the command, ours and never the server's.
+#[test]
+fn a_sign_in_refusal_carries_how_the_server_answered() {
+    for (plain, command) in [(true, "AUTHENTICATE"), (false, "LOGIN")] {
+        let imap = Fake::imap(ImapWorld {
+            user: "ada".into(),
+            password: PASSWORD.into(),
+            plain,
+            password_replies: vec!["NO authentication failed for ada@example.org".into()],
+            ..Default::default()
+        });
+        let error = test_account(&account(Some(imap.port), None, Security::None), PASSWORD).unwrap_err();
+        let NetError::Proto(error) = error else { panic!("{error}") };
+        assert_eq!(error.reason().server_answer(), Some(("NO", Some(command))));
+        assert_eq!(error.to_string(), "sign-in failed: authentication failed for ada@example.org");
+    }
 }

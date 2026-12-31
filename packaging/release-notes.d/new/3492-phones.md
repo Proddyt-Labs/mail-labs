@@ -1,0 +1,1 @@
+- **Tracking codes come off links on Android too.** A link in a message opens without the known tracking codes; a long press shows the address that will open and offers Copy Link for it and, where codes came off, Open Original Link and Copy Original Link. On by default; Settings › Reading turns it off ([#3492](https://github.com/GITHUB_REPOSITORY/issues/3492)).

@@ -86,6 +86,7 @@ use mailcraft_model::remote::{
     EventsDownload, EventsUpload, EventsUploaded, FreeBusy, FreeBusyAsk, MAX_BUSY, MAX_CONTACTS, MAX_EVENT_OPS, MAX_EVENTS, MAX_REMOTE_CALENDARS,
     MAX_REMOTE_CATEGORIES, MAX_SCHEDULE_STRETCH, MAX_SCHEDULES, PersonSchedule, RemoteCalendar, RemoteContact, RemoteEvent, RemoteEventKind,
 };
+use mailcraft_model::remote_reminders::MAX_REMINDER_OPS;
 use mailcraft_model::sync::SharedRefusal;
 use mailcraft_model::{
     Address, Attendee, CalendarOwner, Category, Freq, Importance, Labeled, Message, OnlineMeeting, OnlineProvider, PostalAddress, Recurrence,
@@ -158,6 +159,8 @@ const MAX_BATCH: usize = 8 * 1024 * 1024;
 /// timed one to the minute, a whole-day one within half a day (it is named by its day).
 const NEAR: i64 = 90;
 const NEAR_DAY: i64 = 12 * 3_600 - 1;
+/// Most pages read for one occurrence: a few days of one series fit in one.
+const MAX_INSTANCE_PAGES: usize = 8;
 const CONTACT_FIELDS: &str = "id,changeKey,displayName,givenName,middleName,surname,nickName,companyName,jobTitle,department,emailAddresses,\
                               businessPhones,homePhones,mobilePhone,businessAddress,homeAddress,otherAddress,businessHomePage,birthday,\
                               personalNotes,lastModifiedDateTime,categories";
@@ -396,11 +399,15 @@ pub(crate) struct Bearer<'a> {
     token: std::cell::RefCell<String>,
     renew: Option<Renew<'a>>,
     renewed: std::cell::Cell<bool>,
+    /// Whether `token` is the renewed one, and whether Graph turned that one down as well (#1556).
+    is_new: std::cell::Cell<bool>,
+    new_refused: std::cell::Cell<bool>,
 }
 
 impl<'a> Bearer<'a> {
     pub(crate) fn new(token: &str, renew: Option<Renew<'a>>) -> Bearer<'a> {
-        Bearer { token: std::cell::RefCell::new(token.to_string()), renew, renewed: std::cell::Cell::new(false) }
+        let token = std::cell::RefCell::new(token.to_string());
+        Bearer { token, renew, renewed: Default::default(), is_new: Default::default(), new_refused: Default::default() }
     }
 
     /// The token as it is now.
@@ -412,12 +419,14 @@ impl<'a> Bearer<'a> {
     fn renew_once(&self) -> bool {
         let Some(renew) = self.renew else { return false };
         if self.renewed.replace(true) {
+            self.new_refused.set(self.is_new.get());
             return false;
         }
         match renew() {
             Ok(token) if usable_token(&token) => {
                 log::info!("graph: Microsoft Graph stopped taking the sign-in part-way; it was renewed and the request is asked again");
                 *self.token.borrow_mut() = token;
+                self.is_new.set(true);
                 true
             }
             Ok(_) => {
@@ -1139,7 +1148,7 @@ fn events_in_at(base: &str, token: &str, query: &EventsQuery) -> Result<EventsDo
 const BAD_REQUEST: &str = "Microsoft Graph answered with status 400";
 
 /// How long a group's event just made is given before a change of it that Graph called malformed
-/// is asked again ([`Graph::write_event`]).
+/// is asked again ([`Graph::write_event`]): once in an upload, however many are called that.
 const SETTLING: Duration = Duration::from_secs(2);
 
 /// Whether Graph's refusal `body` of a change to a group's event (`graph` writes a group's
@@ -1501,6 +1510,7 @@ fn push_events_at(base: &str, token: &str, upload: &EventsUpload, options: &Even
     // host knows it.
     let shown = graph_zone(&upload.zone).map(|(_, name)| name);
     let zone = shown.as_deref().unwrap_or_else(|| zone_name(&options.zone));
+    let mut waited = false;
     for op in upload.ops.iter().take(MAX_EVENT_OPS) {
         let mut op = op.clone();
         let named = op.calendar.clone();
@@ -1532,7 +1542,7 @@ fn push_events_at(base: &str, token: &str, upload: &EventsUpload, options: &Even
             uploaded.outcomes.push(EventOutcome { op, result: EventResult::Refused, error, ..Default::default() });
             continue;
         };
-        match at.write_event(op, zone) {
+        match at.write_event(op, zone, &mut waited) {
             Wrote::Outcome(outcome, stop) => {
                 uploaded.outcomes.push(*outcome);
                 if stop {
@@ -1547,10 +1557,35 @@ fn push_events_at(base: &str, token: &str, upload: &EventsUpload, options: &Even
         }
     }
     log::debug!("calendar: {} of {} changes answered", uploaded.outcomes.len(), upload.ops.len());
+    // Then the reminders the owner dismissed or snoozed here (#2860): once every change was
+    // answered, in the owner's own calendars alone (never a shared mailbox's). A busy answer to
+    // the last change is an answer too, but nothing more is asked after it.
+    let mut answered = uploaded.outcomes.len() >= upload.ops.len().min(MAX_EVENT_OPS) && !uploaded.token_refused && !uploaded.paused;
+    if answered && !graph.shared() {
+        for action in upload.reminders.iter().take(MAX_REMINDER_OPS) {
+            match graph.remind(action) {
+                reminders::Reminded::Outcome(outcome, stop) => {
+                    uploaded.reminders.push(*outcome);
+                    if stop {
+                        uploaded.paused = true;
+                        answered = false;
+                        break;
+                    }
+                }
+                reminders::Reminded::TokenRefused => {
+                    uploaded.token_refused = true;
+                    answered = false;
+                    break;
+                }
+            }
+        }
+        if !upload.reminders.is_empty() {
+            log::debug!("calendar: {} of {} reminders answered", uploaded.reminders.len(), upload.reminders.len());
+        }
+    }
     // Then a renamed category, for the events that aren't kept here (#851): once every change was
     // answered, in the owner's own calendars alone (never a shared mailbox's, nor a calendar
     // opened by address).
-    let answered = uploaded.outcomes.len() >= upload.ops.len().min(MAX_EVENT_OPS) && !uploaded.token_refused;
     if let Some(rename) = upload.rename.as_ref().filter(|_| answered && !graph.shared()) {
         let mut lists = vec!["/v1.0/me/calendar/events".to_string()];
         let own = rename.calendars.iter().map(|id| mailcraft_model::remote::clean_key(id));
@@ -1565,8 +1600,9 @@ fn push_events_at(base: &str, token: &str, upload: &EventsUpload, options: &Even
 }
 
 impl Graph<'_> {
-    /// Carry out one op, and say what Graph made of it.
-    fn write_event(&self, op: EventOp, zone: &str) -> Wrote {
+    /// Carry out one op, and say what Graph made of it. `waited`: whether this upload has waited
+    /// for a group's event to settle ([`SETTLING`]), which it does once.
+    fn write_event(&self, op: EventOp, zone: &str, waited: &mut bool) -> Wrote {
         let outcome = |op: EventOp, result: EventResult, error: String| Box::new(EventOutcome { op, result, error, ..Default::default() });
         // A change that says nothing: Graph is not asked, and nothing is called done that
         // wasn't. (The mailbox doesn't hand such a change over: it has nothing to send.)
@@ -1591,18 +1627,13 @@ impl Graph<'_> {
         // One occurrence of a series, known by its time: Graph says what it calls it.
         let found = if op.of_occurrence() {
             match self.occurrence(&events, &op.series, op.occurrence) {
-                Ok(Some(id)) => id,
+                Ok(Some(found)) => found.id,
                 Ok(None) => return Wrote::Outcome(outcome(op, EventResult::Gone, "the series no longer has that occurrence".into()), false),
-                Err(e) if e.is_refused_sign_in() => return Wrote::TokenRefused,
+                Err(e) if e.error.is_refused_sign_in() => return Wrote::TokenRefused,
                 Err(e) => {
-                    let stop = !matches!(e, NetError::Proto(ProtoError::Rejected(_)) | NetError::Forbidden(_));
-                    let result = match e {
-                        NetError::Forbidden(_) => EventResult::Denied,
-                        NetError::Proto(ProtoError::Rejected(_)) => EventResult::Refused,
-                        _ => EventResult::Failed,
-                    };
-                    let mut said = outcome(op, result, e.to_string());
-                    if let NetError::Busy { retry_after, .. } = e {
+                    let (result, stop) = e.makes();
+                    let mut said = outcome(op, result, e.error.to_string());
+                    if let NetError::Busy { retry_after, .. } = e.error {
                         said.retry_after = retry_after;
                     }
                     return Wrote::Outcome(said, stop);
@@ -1679,7 +1710,8 @@ impl Graph<'_> {
         let mut new_times = asks_new_times;
         // A group's event just made may be called malformed for a moment (`400
         // ErrorInvalidIdMalformed` to a change of it, seen on the real service, #2353):
-        // asked again once, a moment later, and nothing more after that.
+        // asked again once, a moment later, and nothing more after that. Only the first in an
+        // upload is waited for; the others are tried again with a later one.
         let mut retried = false;
         // A few times at most: again without what Graph may not let an update say, again
         // without the online meeting, should it not have one, again in UTC, should it not
@@ -1773,8 +1805,8 @@ impl Graph<'_> {
                 (_, 429 | 503 | 504) => (EventResult::Failed, true),
                 (EventChangeKind::Create, 409) | (_, 500..=599) => (EventResult::Failed, false),
                 // (Once only: what else a 400 is asked again without is never tried after it.)
-                (EventChangeKind::Update | EventChangeKind::Delete, 400) if !retried && unsettled => {
-                    retried = true;
+                (EventChangeKind::Update | EventChangeKind::Delete, 400) if !*waited && unsettled => {
+                    (retried, *waited) = (true, true);
                     std::thread::sleep(SETTLING);
                     continue;
                 }
@@ -1831,35 +1863,122 @@ impl Graph<'_> {
     /// What Graph calls the occurrence that the series `series` (among `events`, the events of
     /// its calendar) has at `when` (Unix seconds): asked for among the occurrences of the day
     /// before and after. `None` when the series is
-    /// gone, or has nothing then (it was deleted there, or the series was changed).
-    fn occurrence(&self, events: &str, series: &str, time: Timestamp) -> Result<Option<String>, NetError> {
+    /// gone, or has nothing then (it was deleted there, or the series was changed): said once every
+    /// page of the answer was read, since what is on a page not read yet isn't gone.
+    fn occurrence(&self, events: &str, series: &str, time: Timestamp) -> Result<Option<Found>, Unfound> {
         if series.is_empty() || time == 0 {
             return Ok(None);
         }
         let (from, to) = (time.saturating_sub(mailcraft_time::DAY), time.saturating_add(mailcraft_time::DAY));
         let (start, end) = (mailcraft_time::format_iso_utc(from), mailcraft_time::format_iso_utc(to));
-        let query =
-            http::form(&[("startDateTime", &start), ("endDateTime", &end), ("$top", PAGE_SIZE), ("$select", "id,start,originalStart,isAllDay")]);
-        let url = self.url(&format!("{events}/{}/instances?{query}", http::encode(series)));
+        let query = http::form(&[
+            ("startDateTime", &start),
+            ("endDateTime", &end),
+            ("$top", PAGE_SIZE),
+            ("$select", "id,start,originalStart,originalStartTimeZone,isAllDay"),
+        ]);
+        let mut url = self.url(&format!("{events}/{}/instances?{query}", http::encode(series)));
+        for _ in 0..MAX_INSTANCE_PAGES {
+            let reply = self.ask(&url, "GET", &[("Prefer", EVENT_PREFERENCES)], None, ASK_TIMEOUT, MAX_PAGE)?;
+            match reply.status {
+                200 => {}
+                404 | 410 => return Ok(None),
+                status => return Err(Unfound { status, error: self.refusal(Doing::Writing, &reply, series) }),
+            }
+            let page = page_of(&reply.body)?;
+            let mut best: Option<(i64, Found)> = None;
+            for entry in page.entries.iter().take(200) {
+                let found = Found::of(entry, mailcraft_model::remote::clean_key(text(entry, "id")));
+                let all_day = found.all_day;
+                // A whole-day one is named by its day, wherever it was made (its midnight there can be
+                // nearer to the day before's or after's here); a timed one by when the series has it.
+                let at = if all_day { found.start } else { instant(text(entry, "originalStart")) }.or_else(|| when(entry.get("start")));
+                let Some(off) = at.map(|at| at.saturating_sub(time).saturating_abs()) else { continue };
+                let near = off <= if all_day { NEAR_DAY } else { NEAR };
+                if !found.id.is_empty() && near && best.as_ref().is_none_or(|(least, _)| off < *least) {
+                    best = Some((off, found));
+                }
+            }
+            if let Some((_, found)) = best {
+                return Ok(Some(found));
+            }
+            let Some(link) = &page.next else { return Ok(None) };
+            url = self.next_page(link, &url)?;
+        }
+        Err(nonsense("Microsoft Graph's list of the occurrences has too many pages").into())
+    }
+
+    /// The event `id` (among `events`) as Graph has it now, for when it starts; `None` when Graph
+    /// no longer has it.
+    fn found(&self, events: &str, id: &str) -> Result<Option<Found>, Unfound> {
+        let query = http::form(&[("$select", "start,originalStartTimeZone,isAllDay")]);
+        let url = self.url(&format!("{events}/{}?{query}", http::encode(id)));
         let reply = self.ask(&url, "GET", &[("Prefer", EVENT_PREFERENCES)], None, ASK_TIMEOUT, MAX_PAGE)?;
         match reply.status {
             200 => {}
             404 | 410 => return Ok(None),
-            _ => return Err(self.refusal(Doing::Writing, &reply, series)),
+            status => return Err(Unfound { status, error: self.refusal(Doing::Writing, &reply, id) }),
         }
-        let mut best: Option<(i64, String)> = None;
-        for entry in page_of(&reply.body)?.entries.iter().take(200) {
-            let id = mailcraft_model::remote::clean_key(text(entry, "id"));
-            let all_day = entry.get("isAllDay").and_then(Value::as_bool).unwrap_or(false);
-            // A whole-day one is named by its day; a timed one by when the series has it.
-            let at = if all_day { when(entry.get("start")) } else { instant(text(entry, "originalStart")).or_else(|| when(entry.get("start"))) };
-            let Some(off) = at.map(|at| at.saturating_sub(time).saturating_abs()) else { continue };
-            let near = off <= if all_day { NEAR_DAY } else { NEAR };
-            if !id.is_empty() && near && best.as_ref().is_none_or(|(least, _)| off < *least) {
-                best = Some((off, id));
-            }
+        let entry: Value = serde_json::from_slice(&reply.body).map_err(|_| nonsense("Microsoft Graph's answer about the event can't be read"))?;
+        Ok(Some(Found::of(&entry, id.to_string())))
+    }
+}
+
+/// An event, or an occurrence of a series, as Graph has it now: what Graph calls it, and when it
+/// starts (Unix seconds; for a whole day, midnight UTC of its day), when that can be read.
+#[derive(Default)]
+struct Found {
+    id: String,
+    start: Option<Timestamp>,
+    all_day: bool,
+}
+
+impl Found {
+    fn of(entry: &Value, id: String) -> Found {
+        let all_day = entry.get("isAllDay").and_then(Value::as_bool).unwrap_or(false);
+        let start = when(entry.get("start"));
+        // Graph names a day by its midnight, UTC's or that of the zone the event was made in.
+        let midnight = |at: Timestamp| {
+            let at_midnight = |time: &mailcraft_time::DateTime| time.seconds_of_day() == 0;
+            let zone = Some(text(entry, "originalStartTimeZone").trim()).filter(|zone| zone.len() <= MAX_ZONE).and_then(mailcraft_time::Zone::named);
+            let there = Some(mailcraft_time::DateTime::from_timestamp(at, 0)).filter(at_midnight);
+            there.or_else(|| zone.map(|zone| zone.wall(at)).filter(at_midnight)).map(|day| day.to_timestamp(0))
+        };
+        Found { id, start: if all_day { start.and_then(midnight) } else { start }, all_day }
+    }
+
+    /// Whether it is at another time than `was` (0: not said, and nothing is known to have moved),
+    /// to the minute, as calendars keep time: one moved by a minute has moved.
+    fn moved(&self, was: Timestamp) -> bool {
+        let minute = |at: Timestamp| at.div_euclid(60);
+        was != 0 && self.start.is_some_and(|start| minute(start) != minute(was))
+    }
+}
+
+/// Why Graph didn't say what it calls an occurrence ([`Graph::occurrence`]), and the status of the
+/// answer that didn't (0: there was none that could be read).
+struct Unfound {
+    status: u16,
+    error: NetError,
+}
+
+impl From<NetError> for Unfound {
+    fn from(error: NetError) -> Unfound {
+        Unfound { status: 0, error }
+    }
+}
+
+impl Unfound {
+    /// What that makes of the change or the reminder the occurrence was asked for, and whether the
+    /// rest is better left for later: as the same answer to the change itself would. A server that
+    /// is in trouble (5xx) hasn't refused anything: it is asked again another time.
+    fn makes(&self) -> (EventResult, bool) {
+        match &self.error {
+            NetError::Forbidden(_) => (EventResult::Denied, false),
+            NetError::Proto(ProtoError::Rejected(_)) if self.status >= 500 => (EventResult::Failed, false),
+            NetError::Proto(ProtoError::Rejected(_)) => (EventResult::Refused, false),
+            _ => (EventResult::Failed, true),
         }
-        Ok(best.map(|(_, id)| id))
     }
 }
 
@@ -2518,6 +2637,10 @@ pub use categories::push_categories;
 
 mod recategorize;
 
+mod reminders;
+#[cfg(test)]
+mod reminders_tests;
+
 mod settings;
 pub use settings::{MailboxSettings, WorkingHours, mailbox_settings};
 
@@ -2533,7 +2656,7 @@ pub use favorites::favorites;
 pub mod pace;
 
 pub mod mail;
-pub use mail::{SmtpRoute, fetch_messages, search_messages, sync_folders, sync_mail, sync_mail_renewing, sync_mail_routed};
+pub use mail::{SmtpRoute, fetch_messages, search_messages, sync_folders, sync_folders_routed, sync_mail, sync_mail_renewing, sync_mail_routed};
 
 mod check;
 pub use check::{CHECK_TITLE, CalendarCheck, CheckStep, STEPS as CHECK_STEPS, check_calendar, check_start, no_sign_in};

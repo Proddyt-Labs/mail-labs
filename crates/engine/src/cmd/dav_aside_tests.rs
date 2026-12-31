@@ -63,6 +63,7 @@ fn desk(name: &str) -> Desk {
     let mut d = Desk { s, account, dir };
     let homes = json!({"id": account, "calendarHomes": [home(WORK), home(CLUB)], "contactHomes": [home(BOOK)]});
     d.s.run("account.davSet", &homes).unwrap();
+    crate::cmd::dav_account::answer_sending(&mut d.s, account, Some(true), Some(true)).unwrap();
     d.read(&[(WORK, "\"1\"", &event("Work")), (CLUB, "\"1\"", &event("Club"))]);
     d.read(&[(BOOK, "\"1\"", CARD)]);
     d.s.dirty = false;
@@ -234,8 +235,8 @@ fn a_refused_change_of_the_account_keeps_the_documents_a_waiting_change_goes_up_
     let generation = d.s.dav_generation.clone();
     for (id, params) in [
         ("account.remove", json!({"id": d.account})),
-        ("account.davOff", json!({"id": d.account})),
-        ("account.davSet", json!({"id": d.account, "calendarHomes": [home(WORK)], "contactHomes": []})),
+        ("account.davOff", json!({"id": d.account, "discard": true})),
+        ("account.davSet", json!({"id": d.account, "calendarHomes": [home(WORK)], "contactHomes": [], "discard": true})),
     ] {
         d.refused(id, &params, &[club]);
         assert!(d.has(WORK) && d.has(CLUB) && d.has(BOOK), "{id}");

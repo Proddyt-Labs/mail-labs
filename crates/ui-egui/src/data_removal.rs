@@ -814,7 +814,8 @@ pub(crate) fn question(in_browser: bool) -> Question {
             ),
             tl!("Remove Everything"),
             Value::Null,
-        );
+        )
+        .permanent();
     }
     Question::new(
         tl!("Remove MailCraft's Data"),
@@ -829,6 +830,7 @@ pub(crate) fn question(in_browser: bool) -> Question {
         tl!("Remove Everything"),
         Value::Null,
     )
+    .permanent()
 }
 
 /// File › Info: the section with the button.

@@ -24,11 +24,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use mailcraft_mime::PLACE_HEADER;
 use mailcraft_mime_model::WriteOptions;
 use mailcraft_model::sync::{
-    Created, Deleted, FlagsPushed, ImapPlace, MAX_PLACES, Moved, Placed, RemoteFlags, RemoteOp, SyncRequest, SyncResult, SyncStage, SyncStep,
+    Created, Deleted, FlagsPushed, FolderState, ImapPlace, KeywordsPushed, MAX_PLACES, MAX_TRIES, Moved, Placed, RemoteFlags, RemoteOp, SyncRequest,
+    SyncResult, SyncStage, SyncStep,
 };
-use mailcraft_model::{FolderKind, Id};
+use mailcraft_model::{FolderKind, Id, keywords};
 use mailcraft_proto::ProtoError;
-use mailcraft_proto::imap::{Copied, Imap, Mailbox, Namespace, decode_utf7, encode_utf7, searchable, uid_sets};
+use mailcraft_proto::imap::{Copied, Fetched, Imap, Mailbox, Namespace, Selected, decode_utf7, encode_utf7, searchable, uid_sets};
 
 use crate::sync::{Run, because, label, shown, subject_said};
 use crate::transport::Stream;
@@ -45,8 +46,64 @@ const MAX_LEVELS: usize = 32;
 /// left: up to as many as the push moves from ([`MAX_OPS`]) are opened to see which are still
 /// there, until this many moved ones have been searched for.
 const MAX_LOOKED_AT: usize = 3;
+/// How many of a mailbox's newest messages are asked for their `Message-ID` and marker when the
+/// server's search finds no copy ([`Push::read_newest`]): some 150 bytes each, in one command.
+const LOOK_BACK: u32 = 2_000;
+/// Most bytes that answer may bring.
+const MAX_LOOK_BACK_BYTES: usize = 8 << 20;
 /// Longest marker a copy carries (the engine's are far shorter).
 const MAX_MARKER: usize = 200;
+
+/// How [`Push::copies`] looks for a copy that the server's search doesn't find.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// The newest messages are read themselves, once for a destination ([`Push::read_newest`]).
+    Newest,
+    /// One can have been put there since they were read: what came since is read too.
+    Again,
+    /// No further: what the search says is taken as it is.
+    SearchOnly,
+}
+
+/// The copy of a placed message, or a moved message, as [`Push::copies`] looks for it: what has
+/// `text` in its header field `field`.
+#[derive(Clone, Copy)]
+struct Sought<'s> {
+    field: &'static str,
+    text: &'s str,
+    /// The marker the copy carries: of the newest messages, the ones that carry it come before any
+    /// that only has the `Message-ID`.
+    marker: Option<&'s str>,
+    /// Messages already read that aren't it, however like it they are.
+    not: &'s [u32],
+}
+
+/// A copy found where it was put before: the mailbox's `UIDVALIDITY`, its UID and its flags there.
+type CopyThere = (u32, u32, RemoteFlags);
+
+/// What the connection went over at a destination, by how much the messages that go there after it
+/// are kept from ([`Push::kept_from`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Cut {
+    /// Putting a message there.
+    Append,
+    /// The look for a copy, as far as [`Look::Newest`] and [`Look::Again`] go.
+    Look,
+    /// The search alone ([`Look::SearchOnly`]).
+    Search,
+}
+
+/// Times the places of one run may lose the connection: each is replaced, for one message is not
+/// to keep the others from their mailboxes, and after the last the run goes on to the new mail.
+const MAX_CUTS: usize = 3;
+
+/// What a message says of itself in its header, for [`Push::read_newest`].
+struct Told {
+    /// Its `Message-ID`, without the angle brackets at its ends.
+    message_id: Option<String>,
+    /// The marker it carries, when it is a copy put there from here.
+    marker: Option<String>,
+}
 
 /// Messages that moves of this run put into mailboxes, by the mailbox's name here: the
 /// `UIDVALIDITY` the server gave with their new UIDs, and those UIDs. The download takes them
@@ -69,7 +126,7 @@ pub(crate) fn push<'r>(run: &mut Run<'r>, imap: &mut Imap<Stream<'r>>, mailboxes
         standard: made.standard,
         ..Push::new(request, mailboxes)
     };
-    if ops.iter().any(|op| !matches!(op, RemoteOp::Flags { .. })) || !request.places.is_empty() {
+    if ops.iter().any(|op| !matches!(op, RemoteOp::Flags { .. } | RemoteOp::Keywords { .. })) || !request.places.is_empty() {
         // Asked now: what a server can do is often only told once it knows who is asking.
         match imap.capabilities() {
             Ok(capabilities) => {
@@ -122,16 +179,21 @@ pub(crate) fn push<'r>(run: &mut Run<'r>, imap: &mut Imap<Stream<'r>>, mailboxes
         }
     }
     if !request.places.is_empty() && !run.cancelled() {
-        let mut alive = push.places(imap, &mut run.out);
-        // The copy of a sent message that broke the connection doesn't keep the account's new
-        // mail away: the places after it wait for the next run, and this one goes on reading on a
-        // fresh connection (#2657 review).
-        if !alive && push.sent_copy_broke && !run.cancelled() && run.reconnects < crate::sync::MAX_RECONNECTS {
+        let mut waiting = by_destination(request).into_iter();
+        let mut alive = push.places(imap, &mut waiting, &mut run.out);
+        // A message that broke the connection keeps neither the places after it nor the account's
+        // new mail away: they go on over a fresh one, a few times in a run at most (#2657 review,
+        // #3392 review).
+        let mut cuts = 0;
+        while !alive && !run.cancelled() && run.reconnects < crate::sync::MAX_RECONNECTS {
             run.reconnects += 1;
-            match crate::sync::replace_session(run, imap) {
-                Ok(()) => alive = true,
-                Err(e) => run.out.problem(because(said!("Couldn't bring the server up to date"), &e)),
+            cuts += 1;
+            if let Err(e) = crate::sync::replace_session(run, imap) {
+                run.out.problem(because(said!("Couldn't bring the server up to date"), &e));
+                break;
             }
+            push.searching = None;
+            alive = cuts >= MAX_CUTS || push.places(imap, &mut waiting, &mut run.out);
         }
         if !alive {
             push.tell_given(&mut run.out);
@@ -183,7 +245,10 @@ pub(crate) fn push<'r>(run: &mut Run<'r>, imap: &mut Imap<Stream<'r>>, mailboxes
 /// answer is kept, and the mail is not taken in a second time by the folder of that kind.
 /// Only these looks ask the server anything here: in a standard folder's mailbox, and in one the
 /// server lists that more than one folder here would be made as. `Err`: the connection went while
-/// looking, with the name of the mailbox being read; nothing is decided then.
+/// looking, with the name of the mailbox being read; nothing is decided then. It says too whether
+/// it went over the newest messages of that mailbox ([`Push::read_newest`]): asked again on a fresh
+/// connection, with `newest` false, the search alone decides, so that a server that always cuts that
+/// off doesn't keep the account's new mail away (#3392 review).
 pub(crate) fn already_made(
     imap: &mut Imap<Stream<'_>>,
     request: &SyncRequest,
@@ -191,11 +256,13 @@ pub(crate) fn already_made(
     personal: Option<&Namespace>,
     standard: HashSet<String>,
     jobs: &HashMap<FolderKind, String>,
-) -> Result<AlreadyMade, (String, NetError)> {
+    newest: bool,
+) -> Result<AlreadyMade, (String, NetError, bool)> {
     let mut push = Push {
         personal_prefix: personal.map(|ns| ns.prefix.clone()).unwrap_or_default(),
         personal_delimiter: personal.and_then(|ns| ns.delimiter),
         standard,
+        look: if newest { Look::Newest } else { Look::SearchOnly },
         ..Push::new(request, mailboxes)
     };
     // (A standard folder that follows no mailbox is given the server's mailbox of its kind, as
@@ -253,7 +320,7 @@ pub(crate) fn already_made(
             if left.contains(&there.remote) {
                 continue;
             }
-            let Some(holder) = push.holds_mail_of(imap, &candidates(&there.remote), &there)? else {
+            let Some(holder) = push.holds_mail_of(imap, &candidates(&there.remote), &there).map_err(|(name, e)| (name, e, push.newest_cut))? else {
                 left.insert(there.remote);
                 continue;
             };
@@ -268,7 +335,11 @@ pub(crate) fn already_made(
             Some(owner) => owner,
             None => {
                 let candidates = candidates(&there.remote);
-                if candidates.len() > 1 { push.holds_mail_of(imap, &candidates, &there)?.unwrap_or(*folder) } else { *folder }
+                if candidates.len() > 1 {
+                    push.holds_mail_of(imap, &candidates, &there).map_err(|(name, e)| (name, e, push.newest_cut))?.unwrap_or(*folder)
+                } else {
+                    *folder
+                }
             }
         };
         made.created.push(Created { folder: owner, remote: there.remote.clone() });
@@ -284,7 +355,7 @@ pub(crate) fn already_made(
         let named = push.name_below(to, create).ok().and_then(|(raw, remote)| push.listed_under(&raw, &remote)).filter(|m| kinds::selectable(m));
         let named = named.map(|m| Destination { raw: m.raw.clone(), remote: kinds::remote_name(m) }).filter(|n| n.remote != there.remote);
         if let Some(named) = named
-            && push.holds_mail_of(imap, &[folder], &named)?.is_some()
+            && push.holds_mail_of(imap, &[folder], &named).map_err(|(name, e)| (name, e, push.newest_cut))?.is_some()
         {
             continue;
         }
@@ -294,6 +365,20 @@ pub(crate) fn already_made(
     made.destinations = push.destinations.into_iter().filter_map(|(folder, there)| Some((folder, there?))).collect();
     made.standard = push.standard;
     Ok(made)
+}
+
+/// The request's places, those of one folder after the other, in the order the folders are first
+/// spoken of: what its mailbox's newest messages say is read once for all of them
+/// ([`Push::looked_back`]). Each folder's keep their order, and the folders get their mailboxes in
+/// the same order as before.
+fn by_destination(request: &SyncRequest) -> Vec<&ImapPlace> {
+    let mut places: Vec<&ImapPlace> = request.places.iter().take(MAX_PLACES).collect();
+    let mut first: HashMap<Id, usize> = HashMap::new();
+    for (at, place) in places.iter().enumerate() {
+        first.entry(place.to_folder).or_insert(at);
+    }
+    places.sort_by_key(|place| first.get(&place.to_folder).copied());
+    places
 }
 
 /// Where a move goes: as [`RemoteOp::Move`] says it, and the local folder.
@@ -360,10 +445,23 @@ struct Push<'a> {
     standard: HashSet<String>,
     arrived: Arrived,
     /// The destination open to be looked in for copies put there before ([`Push::copies`]): its
-    /// name as the server writes it, and the `UIDVALIDITY` it was opened with.
-    searching: Option<(String, u32)>,
-    /// The connection went while the copy of a sent message was on its way (#2657 review).
-    sent_copy_broke: bool,
+    /// name as the server writes it, and what it was opened with.
+    searching: Option<(String, Selected)>,
+    /// What the newest messages of the last destination looked back in say of themselves
+    /// ([`Push::read_newest`]): the destination's name as the server writes it, what it was opened
+    /// with then, and the messages by UID (`None`: the server showed no header for it, which says
+    /// nothing of what it is).
+    looked_back: Option<(String, Selected, BTreeMap<u32, Option<Told>>)>,
+    /// The destination whose newest messages the server last wouldn't say anything of, by its name
+    /// as the server writes it, and why: it isn't asked again for the next message that goes there.
+    not_listed_back: Option<(String, NetError)>,
+    /// The connection went while those were read.
+    newest_cut: bool,
+    /// How far [`Push::holds_mail_of`] looks.
+    look: Look,
+    /// The destinations the connection went over in this run, by their names as the server writes
+    /// them, and at what ([`Push::kept_from`]).
+    cut_off: HashMap<String, Cut>,
     /// Folders waiting for a mailbox the server didn't list, noted by [`Push::adopt`] once for
     /// each move into them whose message had gone, with that mailbox's name here: told at the end
     /// of the push if this run made it for another folder ([`Push::tell_given`]).
@@ -396,10 +494,105 @@ impl<'a> Push<'a> {
             standard: HashSet::new(),
             arrived: Arrived::new(),
             searching: None,
-            sent_copy_broke: false,
+            looked_back: None,
+            not_listed_back: None,
+            newest_cut: false,
+            look: Look::Newest,
+            cut_off: HashMap::new(),
             not_listed: Vec::new(),
         }
     }
+}
+
+/// One UID STORE per keyword and direction, for all the messages that need it: only what is to
+/// change, so that a keyword another program put there stays. What the mailbox doesn't keep isn't
+/// sent, and what was sent is looked for afterwards: a server may say yes and keep nothing.
+fn keywords(
+    imap: &mut Imap<Stream<'_>>,
+    (remote, name): (&str, &str),
+    selected: &Selected,
+    ops: &[&RemoteOp],
+    result: &mut SyncResult,
+) -> Result<(), bool> {
+    let mut changes: BTreeMap<(&str, bool), Vec<u32>> = BTreeMap::new();
+    for op in ops {
+        let RemoteOp::Keywords { uid, add, remove, .. } = op else { continue };
+        for (word, on) in add.iter().map(|w| (w, true)).chain(remove.iter().map(|w| (w, false))) {
+            changes.entry((word, on)).or_default().push(*uid);
+        }
+    }
+    let mut pushed: BTreeMap<u32, KeywordsPushed> = BTreeMap::new();
+    let mut outcome = Ok(());
+    'changes: for ((word, on), uids) in changes {
+        let mut note = |uid: u32, took: bool| {
+            let entry = pushed.entry(uid).or_insert_with(|| KeywordsPushed { folder: remote.to_string(), uid, ..Default::default() });
+            let list = match (took, on) {
+                (false, _) => &mut entry.kept_here,
+                (true, true) => &mut entry.added,
+                (true, false) => &mut entry.removed,
+            };
+            list.push(word.to_string());
+            entry.unsure |= took;
+        };
+        if !selected.keeps(word) {
+            uids.into_iter().for_each(|uid| note(uid, false));
+            continue;
+        }
+        for (set, uids) in uid_sets(&uids) {
+            match imap.uid_store_set(&set, on, &[word]) {
+                Ok(()) => uids.into_iter().for_each(|uid| note(uid, true)),
+                // Not now: it waits. Never (too many keywords in the mailbox, no right to set
+                // them): it stays as it is here.
+                Err(e @ ProtoError::Rejected(_)) if for_now(&e) && !refused_with(&e, &["LIMIT"]) => {
+                    result.problem(because(said!("Couldn't change categories in \"{name}\"", name), &e.into()));
+                }
+                Err(e @ ProtoError::Rejected(_)) => {
+                    log::warn!("a keyword was refused: {e}");
+                    uids.into_iter().for_each(|uid| note(uid, false));
+                }
+                Err(e) => {
+                    // (It may have done it before the answer was lost.)
+                    uids.into_iter().for_each(|uid| note(uid, true));
+                    outcome = Err(stop(result, said!("Couldn't change categories in \"{name}\"", name), &e.into()));
+                    break 'changes;
+                }
+            }
+        }
+    }
+    let changed: Vec<u32> = pushed.values().filter(|p| !(p.added.is_empty() && p.removed.is_empty())).map(|p| p.uid).collect();
+    if outcome.is_ok() {
+        for (set, _) in uid_sets(&changed) {
+            match imap.uid_fetch_flags(&set) {
+                Ok(listed) => listed.iter().for_each(|m| {
+                    if let Some(entry) = pushed.get_mut(&m.uid).filter(|_| !m.flags_unsaid) {
+                        settle(entry, &m.flags);
+                    }
+                }),
+                // (It said yes to each, and that is all there is to go by.)
+                Err(ProtoError::Rejected(_)) => {}
+                Err(e) => {
+                    outcome = Err(stop(result, said!("Couldn't read \"{name}\"", name), &e.into()));
+                    break;
+                }
+            }
+        }
+    }
+    result.keywords.extend(pushed.into_values());
+    outcome
+}
+
+/// What the server said yes to and the message's `flags` don't show stays as it is here. Flags cut
+/// short show nothing.
+fn settle(entry: &mut KeywordsPushed, flags: &[String]) {
+    if keywords::is_cut(flags) {
+        return;
+    }
+    let (added, lost): (Vec<_>, Vec<_>) = std::mem::take(&mut entry.added).into_iter().partition(|word| has(flags, word));
+    let (left, removed): (Vec<_>, Vec<_>) = std::mem::take(&mut entry.removed).into_iter().partition(|word| has(flags, word));
+    (entry.added, entry.removed) = (added, removed);
+    entry.kept_here.extend(lost);
+    entry.kept_here.extend(left);
+    entry.unsure = false;
 }
 
 /// Note a problem that ends the work on a mailbox: what couldn't be done, and `error`, why.
@@ -459,13 +652,13 @@ impl<'a> Push<'a> {
             // tells, and what was to be pushed is dropped where the request came from.
             return true;
         }
-        match self.changes(run, imap, remote, &name, selected.exists, ops) {
+        match self.changes(run, imap, remote, &name, &selected, ops) {
             Ok(()) => true,
             Err(alive) => alive,
         }
     }
 
-    /// Flags first, then moves, then deletions. `Err` ends the work on this mailbox, with
+    /// Flags and keywords first, then moves, then deletions. `Err` ends the work on this mailbox, with
     /// whether the connection is still good.
     fn changes(
         &mut self,
@@ -473,16 +666,17 @@ impl<'a> Push<'a> {
         imap: &mut Imap<Stream<'_>>,
         remote: &str,
         name: &str,
-        exists: u32,
+        selected: &Selected,
         ops: &[&RemoteOp],
     ) -> Result<(), bool> {
         let result = &mut run.out;
         self.flags(imap, remote, name, ops, result)?;
+        keywords(imap, (remote, name), selected, ops, result)?;
         let leaving: Vec<u32> = ops
             .iter()
             .filter_map(|op| match op {
                 RemoteOp::Move { uid, .. } | RemoteOp::Delete { uid, .. } => Some(*uid),
-                RemoteOp::Flags { .. } => None,
+                RemoteOp::Flags { .. } | RemoteOp::Keywords { .. } => None,
             })
             .collect();
         if leaving.is_empty() {
@@ -495,7 +689,7 @@ impl<'a> Push<'a> {
             match imap.uid_fetch_flags(&set) {
                 Ok(listed) => present.extend(listed.iter().filter(|m| !has(&m.flags, "\\Deleted")).map(|m| m.uid)),
                 // Some servers refuse to look into an empty mailbox rather than answer with nothing.
-                Err(ProtoError::Rejected(_)) if exists == 0 => {}
+                Err(ProtoError::Rejected(_)) if selected.exists == 0 => {}
                 Err(e) => return Err(stop(result, said!("Couldn't read \"{name}\"", name), &e.into())),
             }
         }
@@ -886,6 +1080,9 @@ impl<'a> Push<'a> {
             Err((line, alive)) => {
                 result.problem(line);
                 if !alive {
+                    // Not asked for again in this run, by the others that go there (one it made all
+                    // the same is the folder's).
+                    self.destinations.entry(to_folder).or_insert(None);
                     return Err(false);
                 }
                 None
@@ -905,14 +1102,13 @@ impl<'a> Push<'a> {
     /// twice. Only a message that carries the marker is ever taken for the copy: the server's own
     /// message, the same mail come to this account as well, never is. A message whose answer is
     /// lost with the connection is neither placed nor unplaced, and the next run looks for it
-    /// there; the ones after it never set out. Returns whether the connection is still good.
-    fn places(&mut self, imap: &mut Imap<Stream<'_>>, result: &mut SyncResult) -> bool {
-        let request = self.request;
-        for place in request.places.iter().take(MAX_PLACES) {
-            let ImapPlace { message, to, to_folder, create, marker } = place;
+    /// there. Returns whether the connection is still good: when it isn't, `waiting` holds the
+    /// ones after it, which go on over a fresh one ([`push`]).
+    fn places<'p>(&mut self, imap: &mut Imap<Stream<'_>>, waiting: &mut impl Iterator<Item = &'p ImapPlace>, result: &mut SyncResult) -> bool {
+        for place in waiting {
+            let ImapPlace { message, to, to_folder, create, marker, tries } = place;
             // The copy of a sent message: wherever the work on it ends early, that counts as one
-            // of its few tries, and a broken connection is replaced so that new mail still comes
-            // down ([`Push::ended`], #2657 review).
+            // of its few tries ([`Push::ended`], #2657 review).
             let sent_copy = marked(marker) && marker.starts_with(mailcraft_model::sync::SENT_COPY_MARKER);
             let destination = match self.destination_of(imap, to, *to_folder, create, result) {
                 Ok(Some(destination)) => destination,
@@ -928,8 +1124,6 @@ impl<'a> Push<'a> {
             // or else the marker itself.
             let id = mailcraft_mime::written_message_id(&message.message_id).filter(|id| searchable(id));
             let key = marker.map(|m| id.map_or((PLACE_HEADER, m.to_string()), |id| ("Message-ID", id)));
-            // Said, for the run ends there: a server that cuts off the same look every time keeps
-            // the account's new mail away until the message is moved out of it.
             let looked = || {
                 said!(
                     "Couldn't look for \"{subject}\" in \"{folder}\" on the server",
@@ -938,47 +1132,68 @@ impl<'a> Push<'a> {
                 )
             };
             let mine = sent_copy.then_some(message.id);
-            let before = match self.copies(imap, &destination, *to_folder, key.as_ref()) {
-                Ok(before) => before,
-                Err(e) => return self.stop_place(result, looked(), &e, mine, false),
-            };
-            // The copy of a sent message may be there already, put there by a run whose answer was
-            // lost: when it can't be looked for, it isn't put there blind, and waits, a few runs
-            // at most (#2657).
-            if sent_copy && before.is_none() {
-                result.problem(looked());
-                result.deferred.push(message.id);
+            // One that isn't the copy of a sent message has waited long enough: it goes there now
+            // unless the search finds it, whatever else the server won't say (#3392 review).
+            let overdue = !sent_copy && *tries >= MAX_TRIES;
+            // And one the connection went over even then goes there without being looked for.
+            let blind = !sent_copy && *tries > MAX_TRIES;
+            // The connection went over this destination already: the ones that would fare the same
+            // don't lose it again for those that go elsewhere. A move counts it as waited; the copy
+            // of a sent message, which is given up after its few tries, doesn't.
+            if self.kept_from(&destination, sent_copy, overdue, blind) {
+                if !sent_copy {
+                    result.deferred.push(message.id);
+                }
                 continue;
+            }
+            // (Another program can have filed the copy of a sent message there since the last look:
+            // it is known by its Message-ID. Only this one puts a copy there with its marker.)
+            let look = match (sent_copy, overdue) {
+                (true, _) => Look::Again,
+                (false, false) => Look::Newest,
+                (false, true) => Look::SearchOnly,
+            };
+            let cut = if overdue { Cut::Search } else { Cut::Look };
+            let mut sought = None;
+            if let (Some((field, text)), Some(marker)) = (&key, marker) {
+                sought = Some((Sought { field, text, marker: Some(marker), not: &[] }, marker));
             }
             // The copy of a sent message is also known by the Message-ID it went with, should the
             // server have dropped the marker: it is a copy of what was sent all the same, as the
             // copy that comes down is known (#2657 review).
             let same_id = key.as_ref().filter(|(field, _)| sent_copy && *field == "Message-ID").map(|(_, id)| id.as_str());
-            if let (Some((uid_validity, uids)), Some(marker)) = (&before, marker) {
-                match self.carrying(imap, uids, marker, same_id, sent_copy) {
-                    Ok(Some((uid, flags))) => {
+            if let Some((sought, marker)) = sought.filter(|_| !blind) {
+                match self.placed_copy(imap, &destination, *to_folder, sought, marker, same_id, look) {
+                    Ok(Some(Some((uid_validity, uid, flags)))) => {
                         // Put there before: it is the message's copy, with the flags it has there
                         // (what changed here since goes up next).
-                        self.arrived.entry(destination.remote.clone()).or_default().push((*uid_validity, uid));
+                        self.arrived.entry(destination.remote.clone()).or_default().push((uid_validity, uid));
                         // (What it was written from then isn't known: not said to be the bytes it came as, #30.)
-                        result.placed.push(Placed {
-                            message: message.id,
-                            to_folder: *to_folder,
-                            uid,
-                            uid_validity: *uid_validity,
-                            flags,
-                            original: false,
-                        });
+                        result.placed.push(Placed { message: message.id, to_folder: *to_folder, uid, uid_validity, flags, original: false });
+                        continue;
+                    }
+                    Ok(Some(None)) => {}
+                    // It may be there already, put there by a run whose answer was lost: when it
+                    // can't be looked for, it isn't put there blind, and waits, a few runs at most
+                    // (#2657, #3392 review).
+                    Ok(None) if !overdue => {
+                        result.problem(looked());
+                        result.deferred.push(message.id);
                         continue;
                     }
                     Ok(None) => {}
-                    // Not settled, the server still there: it waits, as when it can't be looked for.
-                    Err(e) if sent_copy && !e.is_fatal() => {
+                    // Whether it is there isn't known: it waits, and the ones after it go on (#3392 review).
+                    Err(e) if !e.is_fatal() => {
                         result.problem(because(looked(), &e));
                         result.deferred.push(message.id);
                         continue;
                     }
-                    Err(e) => return self.stop_place(result, looked(), &e, mine, false),
+                    Err(e) => {
+                        self.cut_at(&destination, cut);
+                        result.problem(because(looked(), &e));
+                        result.deferred.push(message.id);
+                        return false;
+                    }
                 }
             }
             // A Digitally signed one's copy goes up only as the signed bytes it went as: never
@@ -1027,26 +1242,30 @@ impl<'a> Push<'a> {
             match imap.append_at(&destination.raw, &flags, date.as_deref(), &written) {
                 Ok(appended) => {
                     let (mut uid_validity, mut uid) = appended.map_or((0, 0), |a| (a.uid_validity, a.uid));
+                    let mut lost = None;
                     if uid == 0
-                        && let Some(marker) = marker
+                        && let Some((sought, marker)) = sought.filter(|_| !blind)
                     {
                         // The server didn't say where it went: to the copy that carries the marker.
-                        // It is there, and where is found by the next run when this look fails, for
-                        // that run looks for it before it puts it there again.
-                        match self.copies(imap, &destination, *to_folder, key.as_ref()) {
-                            Ok(Some((validity, now))) => match self.carrying(imap, &now, marker, None, false) {
-                                Ok(Some((found, _))) => (uid_validity, uid) = (validity, found),
-                                Ok(None) => {}
-                                Err(e) => return self.stop_place(result, looked(), &e, mine, true),
-                            },
-                            Ok(None) => {}
-                            Err(e) => return self.stop_place(result, looked(), &e, mine, true),
+                        // It is there whatever becomes of this look, and is known by the marker when
+                        // it comes down.
+                        let look = if overdue { Look::SearchOnly } else { Look::Again };
+                        match self.placed_copy(imap, &destination, *to_folder, sought, marker, None, look) {
+                            Ok(Some(Some((validity, there, _)))) => (uid_validity, uid) = (validity, there),
+                            Ok(_) => {}
+                            Err(e) => lost = fatal(e).err(),
                         }
                     }
                     if uid != 0 {
                         self.arrived.entry(destination.remote.clone()).or_default().push((uid_validity, uid));
                     }
                     result.placed.push(Placed { message: message.id, to_folder: *to_folder, uid, uid_validity, flags: given, original });
+                    if let Some(e) = lost {
+                        // The connection went after the server took it: the copy is placed all the
+                        // same (#3392 review).
+                        self.cut_at(&destination, cut);
+                        return stop(result, looked(), &e);
+                    }
                 }
                 Err(e) => {
                     // The copy of a sent message the server can't take just now waits for the next
@@ -1068,6 +1287,10 @@ impl<'a> Push<'a> {
                     if e.is_fatal() {
                         // The connection went while it was on its way: it may have got there all
                         // the same, and the next run looks for it there.
+                        self.cut_at(&destination, Cut::Append);
+                        if !sent_copy {
+                            result.maybe_placed.push(message.id);
+                        }
                         return self.ended(result, mine, false, true);
                     }
                     if passing {
@@ -1081,78 +1304,221 @@ impl<'a> Push<'a> {
         true
     }
 
-    /// [`stop`], for the place of `sent_copy` when it is the copy of a sent message ([`Push::ended`]).
-    fn stop_place(&mut self, result: &mut SyncResult, what: Text, error: &NetError, sent_copy: Option<Id>, appended: bool) -> bool {
-        let alive = stop(result, what, error);
-        self.ended(result, sent_copy, alive, appended)
+    /// The connection went over `destination`, at `cut`.
+    fn cut_at(&mut self, destination: &Destination, cut: Cut) {
+        let at = self.cut_off.entry(destination.raw.clone()).or_insert(cut);
+        *at = cut.max(*at);
+    }
+
+    /// Whether a message isn't to be put into `destination` in this run, for the connection went
+    /// over it already ([`Push::cut_off`]) where this one would lose it too: at the look, unless it
+    /// goes without that one (`overdue`: without the newest messages, `blind`: without any), or at
+    /// putting another there. The copy of a sent message, which is only tried a few times, isn't
+    /// kept from it by that, nor a move that has waited long enough.
+    fn kept_from(&self, destination: &Destination, sent_copy: bool, overdue: bool, blind: bool) -> bool {
+        match self.cut_off.get(&destination.raw) {
+            None => false,
+            Some(Cut::Append) => !sent_copy && !overdue,
+            Some(Cut::Look) => !overdue,
+            Some(Cut::Search) => !blind,
+        }
     }
 
     /// The work on the places ends here, with the connection still good or not (`alive`, which is
     /// returned). For `sent_copy`, the copy of a sent message being put there, that is one of its
-    /// few tries, so that a server that always fails it there gives it up after a few runs; and a
-    /// broken connection is replaced after the places ([`push`]), so that new mail still comes
-    /// down (#2657 review). `appended`: the work ended during or after its APPEND, so the server
-    /// may have kept the copy (`maybe_placed`).
+    /// few tries, so that a server that always fails it there gives it up after a few runs (#2657
+    /// review). `appended`: the work ended during its APPEND, so the server may have kept the copy
+    /// (`maybe_placed`).
     fn ended(&mut self, result: &mut SyncResult, sent_copy: Option<Id>, alive: bool, appended: bool) -> bool {
         if let Some(id) = sent_copy {
             result.deferred.push(id);
             if appended {
                 result.maybe_placed.push(id);
             }
-            self.sent_copy_broke |= !alive;
         }
         alive
     }
 
-    /// The messages in the destination's mailbox whose header field `key.0` has `key.1` in it (a
-    /// message's `Message-ID`, as it is written or without its angle brackets, or a copy's marker)
+    /// The copy of a placed message in its destination, put there before: the one `sought` finds
+    /// that carries `marker` ([`Push::copies`], [`Push::carrying`], which `same_id` is for). When
+    /// the search finds only others like it, the newest messages are read as when it finds none.
+    /// `Ok(None)`: it can't be looked for; `Err`: the connection went, or whether it is there isn't
+    /// known (not fatal), and why.
+    #[allow(clippy::too_many_arguments)]
+    fn placed_copy(
+        &mut self,
+        imap: &mut Imap<Stream<'_>>,
+        destination: &Destination,
+        to_folder: Id,
+        sought: Sought<'_>,
+        marker: &str,
+        same_id: Option<&str>,
+        look: Look,
+    ) -> Result<Option<Option<CopyThere>>, NetError> {
+        let settled = look != Look::SearchOnly;
+        let Some((uid_validity, uids)) = self.copies(imap, destination, to_folder, sought, look)? else { return Ok(None) };
+        let copy = |found: Option<(u32, RemoteFlags)>| found.map(|(uid, flags)| (uid_validity, uid, flags));
+        let found = self.carrying(imap, &uids, marker, same_id, settled)?;
+        if found.is_some() || uids.is_empty() || !settled {
+            return Ok(Some(copy(found)));
+        }
+        let Some((_, more)) = self.copies(imap, destination, to_folder, Sought { not: &uids, ..sought }, look)? else { return Ok(None) };
+        Ok(Some(copy(self.carrying(imap, &more, marker, same_id, settled)?)))
+    }
+
+    /// The messages in the destination's mailbox that are what is `sought` (by a message's
+    /// `Message-ID`, as it is written or without its angle brackets, or a copy's marker)
     /// that the mailbox here doesn't
     /// know (no message of the folder has that UID) and this run hasn't put there, with the
-    /// mailbox's `UIDVALIDITY`. `Ok(None)`: they can't be looked for (no key, one that can't be
+    /// mailbox's `UIDVALIDITY`. `Ok(None)`: they can't be looked for (a text that can't be
     /// asked for, the server won't say, or the mailbox is numbered anew); `Err`: the connection
-    /// went, and why.
+    /// went, or the search found none and the server didn't say what its newest messages are,
+    /// so that whether there is one isn't known (not fatal, [`NetError::is_fatal`]), and why.
+    /// A few of the newest that it shows no header for are among those answered: each is then
+    /// asked for its own.
+    ///
+    /// A server that finds none hasn't said there is none: one that searches an index without
+    /// header fields answers so for every message, and one whose
+    /// index runs behind for the newest. So the newest messages are then read
+    /// themselves ([`Push::read_newest`]), as far as `look` says.
     fn copies(
         &mut self,
         imap: &mut Imap<Stream<'_>>,
         destination: &Destination,
         to_folder: Id,
-        key: Option<&(&str, String)>,
+        sought: Sought<'_>,
+        look: Look,
     ) -> Result<Option<(u32, Vec<u32>)>, NetError> {
+        let Sought { field, text, marker, not } = sought;
         // One the server can't be asked for (too long, say) isn't looked for.
-        let Some((field, text)) = key.filter(|(_, text)| searchable(text)) else { return Ok(None) };
-        let uid_validity = match &self.searching {
-            Some((raw, uid_validity)) if *raw == destination.raw => *uid_validity,
-            _ => {
-                self.searching = None;
-                match imap.select(&destination.raw, true) {
-                    Ok(selected) => {
-                        self.searching = Some((destination.raw.clone(), selected.uid_validity));
-                        selected.uid_validity
-                    }
-                    Err(e) => return fatal(e).map(|()| None),
-                }
-            }
+        if !searchable(text) {
+            return Ok(None);
+        }
+        let (mut opened, just_now) = match &self.searching {
+            Some((raw, selected)) if *raw == destination.raw => (selected.clone(), false),
+            _ => match self.open(imap, destination) {
+                Ok(selected) => (selected, true),
+                // There is no such mailbox, so no copy in it: putting a moved one there says so.
+                Err(e) if look == Look::Newest && refused_with(&e, &["NONEXISTENT", "TRYCREATE"]) => return Ok(Some((0, Vec::new()))),
+                Err(e) => return fatal(e).map(|()| None),
+            },
         };
+        let uid_validity = opened.uid_validity;
         let folder = self.request.folders.iter().find(|f| f.id == to_folder);
         if uid_validity == 0 || folder.is_some_and(|f| f.uid_validity != 0 && f.uid_validity != uid_validity) {
             return Ok(None);
         }
         let found = match imap.uid_search_header(field, text) {
             Ok(found) => found,
+            // One that won't search by a header (some can't) hasn't said there is none either.
+            Err(e) if look == Look::Newest => fatal(e).map(|()| Vec::new())?,
             Err(e) => return fatal(e).map(|()| None),
         };
         let known = folder.map_or(&[][..], |f| f.known_uids.as_slice());
         let put = self.arrived.get(&destination.remote).map_or(&[][..], Vec::as_slice);
-        let unknown = found.into_iter().filter(|uid| !known.contains(uid) && !put.contains(&(uid_validity, *uid))).collect();
+        let new = |uid: &u32| !put.contains(&(uid_validity, *uid)) && !not.contains(uid);
+        let unknown: Vec<u32> = found.into_iter().filter(|uid| !known.contains(uid) && new(uid)).collect();
+        if !unknown.is_empty() || look == Look::SearchOnly {
+            return Ok(Some((uid_validity, unknown)));
+        }
+        let again = look == Look::Again;
+        if again && !just_now {
+            // Opened again: what came since it was opened isn't taken for one of its messages.
+            opened = self.open(imap, destination)?;
+            if opened.uid_validity != uid_validity {
+                return Ok(None);
+            }
+        }
+        self.read_newest(imap, destination, &opened, folder, again)?;
+        let put = self.arrived.get(&destination.remote).map_or(&[][..], Vec::as_slice);
+        let new = |uid: &u32| !put.contains(&(uid_validity, *uid)) && !not.contains(uid);
+        let newest = || self.looked_back.iter().flat_map(|(_, _, told)| told).filter(|(uid, _)| new(uid));
+        // The one that carries the marker is the copy, however many others are like it.
+        let marked = newest().filter(|(_, told)| marker.is_some() && told.as_ref().is_some_and(|told| told.marker.as_deref() == marker));
+        let marked: Vec<u32> = marked.map(|(uid, _)| *uid).collect();
+        if !marked.is_empty() {
+            return Ok(Some((uid_validity, marked)));
+        }
+        let alike = |told: &Told| field != PLACE_HEADER && told.message_id.as_deref() == Some(bare_message_id(text));
+        let unknown: Vec<u32> = newest().filter(|(_, told)| told.as_ref().is_none_or(alike)).map(|(uid, _)| *uid).collect();
+        // More than are read one by one, with some the server showed nothing of.
+        if unknown.len() > MAX_LOOKED_AT && newest().any(|(_, told)| told.is_none()) {
+            return Err(not_shown());
+        }
         Ok(Some((uid_validity, unknown)))
+    }
+
+    /// Open `destination` to be looked in ([`searching`](Self::searching)), anew when it is open.
+    fn open(&mut self, imap: &mut Imap<Stream<'_>>, destination: &Destination) -> Result<Selected, ProtoError> {
+        self.searching = None;
+        let selected = imap.select(&destination.raw, true)?;
+        self.searching = Some((destination.raw.clone(), selected.clone()));
+        Ok(selected)
+    }
+
+    /// Read what the newest [`LOOK_BACK`] messages of the open destination (`opened`) say of
+    /// themselves, into [`looked_back`](Self::looked_back): those that `folder` here doesn't know. A copy put
+    /// there by the run before is among them, unless more mail than that was filed there since.
+    /// Read once for a destination, however many copies are looked for there, and then only what
+    /// came since, when it was opened `again`. One the server shows no header for, or leaves out
+    /// of its answer though it is there, is noted as such (#3392 review), unless the download gave
+    /// it up after a few runs: such a one would keep every copy from the mailbox. `Err`: the
+    /// connection went, or the server refused, and why.
+    fn read_newest(
+        &mut self,
+        imap: &mut Imap<Stream<'_>>,
+        destination: &Destination,
+        opened: &Selected,
+        folder: Option<&FolderState>,
+        again: bool,
+    ) -> Result<(), NetError> {
+        let read = self.looked_back.take().filter(|(raw, then, _)| *raw == destination.raw && then.uid_validity == opened.uid_validity);
+        let count = match &read {
+            // What came since has UIDs from the one that was to be next: at most so many messages,
+            // however many left meanwhile.
+            Some((_, then, _)) if then.uid_next != 0 && opened.uid_next >= then.uid_next => opened.uid_next.saturating_sub(then.uid_next),
+            Some(_) if !again => 0,
+            _ => LOOK_BACK,
+        };
+        let mut told = read.map(|(_, _, told)| told).unwrap_or_default();
+        if count > 0 {
+            if let Some((_, e)) = self.not_listed_back.as_ref().filter(|(raw, _)| *raw == destination.raw) {
+                return Err(e.clone());
+            }
+            let listed = newest_fields(imap, count.min(LOOK_BACK)).inspect_err(|e| {
+                self.newest_cut |= e.is_fatal();
+                if !e.is_fatal() {
+                    self.not_listed_back = Some((destination.raw.clone(), e.clone()));
+                }
+            })?;
+            let known = |uid: &u32| folder.is_some_and(|f| f.known_uids.contains(uid));
+            let given_up = |uid: &u32| folder.is_some_and(|f| f.failing.get(uid).is_some_and(|tries| *tries >= MAX_TRIES));
+            for message in listed.iter().filter(|m| !has(&m.flags, "\\Deleted") && !known(&m.uid)) {
+                // (An empty header is one: it has neither field.)
+                let Some(header) = message.body.as_deref() else {
+                    if !given_up(&message.uid) {
+                        told.insert(message.uid, None);
+                    }
+                    continue;
+                };
+                // One too long to be asked for is never looked for.
+                let value = |name| mailcraft_mime::field_value(header, name).filter(|value| searchable(value));
+                let message_id = value("Message-ID").map(|id| bare_message_id(&id).to_string());
+                told.insert(message.uid, Some(Told { message_id, marker: value(PLACE_HEADER) }));
+            }
+        }
+        self.looked_back = Some((destination.raw.clone(), opened.clone(), told));
+        Ok(())
     }
 
     /// Which of `uids`, messages of the open destination, is the copy that carries `marker`: the
     /// newest few are looked at. Another message, however like the copy it is, never is it. With
     /// its UID come the flags the server has of it. `Err`: the connection went, and why. Given
     /// `same_id` (only for the copy of a sent message), the newest that has that Message-ID is
-    /// taken when none carries the marker (#2657 review). With `settled`, a header the server
-    /// refused, when none was found, is that refusal's `Err` rather than `None`.
+    /// taken when none carries the marker (#2657 review). One marked as deleted since it was found
+    /// is on its way out, and is never the copy (#3392 review). With `settled`, a header the server
+    /// refused, or didn't show though the message is there, is an `Err` rather than `None` when
+    /// none was found.
     fn carrying(
         &mut self,
         imap: &mut Imap<Stream<'_>>,
@@ -1164,6 +1530,7 @@ impl<'a> Push<'a> {
         let (mut by_id, mut unread) = (None, None);
         for uid in uids.iter().rev().take(MAX_LOOKED_AT) {
             match imap.uid_fetch_header(*uid) {
+                Ok(Some(fetched)) if has(&fetched.flags, "\\Deleted") => {}
                 Ok(Some(fetched)) => {
                     let header = fetched.body.as_deref().unwrap_or_default();
                     let found = || Some((*uid, crate::sync::remote_flags(&fetched).at(*uid)));
@@ -1174,6 +1541,13 @@ impl<'a> Push<'a> {
                         by_id = found();
                     }
                 }
+                // It went meanwhile, or the server showed nothing of its header.
+                Ok(None) if settled => match imap.uid_fetch_flags(&uid.to_string()).map_err(NetError::from) {
+                    Ok(there) if !there.iter().any(|m| !has(&m.flags, "\\Deleted")) => {}
+                    Ok(_) => unread = Some(not_shown()),
+                    Err(e) if e.is_fatal() => return Err(e),
+                    Err(e) => unread = Some(e),
+                },
                 Ok(None) => {}
                 Err(e) => {
                     let e = NetError::from(e);
@@ -1184,8 +1558,8 @@ impl<'a> Push<'a> {
                 }
             }
         }
-        // With `settled` (the copy of a sent message, which one of them may be), it is never taken
-        // for missing when a header the server wouldn't give leaves that open (#2657 review).
+        // With `settled` the copy, which may be one of them, is never taken for missing when a header
+        // the server wouldn't give leaves that open (#2657 review).
         match (by_id, unread) {
             (None, Some(e)) if settled => Err(e),
             (by_id, _) => Ok(by_id),
@@ -1441,9 +1815,10 @@ impl<'a> Push<'a> {
             let id = mailcraft_mime::written_message_id(&place.message.message_id).filter(|id| searchable(id));
             let key = id.map_or((PLACE_HEADER, marker.to_string()), |id| ("Message-ID", id));
             let went = |e| (there.remote.clone(), e);
-            if let Some((_, uids)) = self.copies(imap, there, folder, Some(&key)).map_err(went)?
-                && self.carrying(imap, &uids, marker, None, false).map_err(went)?.is_some()
-            {
+            // (A refusal says nothing either way.)
+            let sought = Sought { field: key.0, text: &key.1, marker: Some(marker), not: &[] };
+            let copy = self.placed_copy(imap, there, folder, sought, marker, None, self.look).or_else(|e| fatal(e).map(|()| None));
+            if copy.map_err(went)?.flatten().is_some() {
                 return Ok(true);
             }
         }
@@ -1515,7 +1890,9 @@ impl<'a> Push<'a> {
                 }
                 sought += 1;
                 let went = |e| (there.remote.clone(), e);
-                if let Some((_, found)) = self.copies(imap, there, folder, Some(&("Message-ID", bare_message_id(id).to_string()))).map_err(went)?
+                let sought = Sought { field: "Message-ID", text: bare_message_id(id), marker: None, not: &[] };
+                let copies = self.copies(imap, there, folder, sought, self.look).or_else(|e| fatal(e).map(|()| None));
+                if let Some((_, found)) = copies.map_err(went)?
                     && with_message_id(imap, &found, id).map_err(went)?
                 {
                     return Ok(true);
@@ -1580,6 +1957,27 @@ impl<'a> Push<'a> {
     }
 }
 
+/// The newest `count` messages of the open mailbox, each with the lines of its header that say what
+/// it is ([`Told`]); with no header, one the server showed none for, or left out of its answer
+/// though it is there.
+fn newest_fields(imap: &mut Imap<Stream<'_>>, count: u32) -> Result<Vec<Fetched>, NetError> {
+    let mut listed = imap.fetch_newest_fields(count, &["Message-ID", PLACE_HEADER], MAX_LOOK_BACK_BYTES)?;
+    // Fewer than the mailbox holds: which ones is asked of the server.
+    if listed.len() < usize::try_from(count.min(imap.exists())).unwrap_or(usize::MAX) {
+        let from = listed.first().ok_or_else(not_shown)?.uid;
+        let there = imap.uid_fetch_flags(&format!("{from}:*"))?;
+        let shown: HashSet<u32> = listed.iter().map(|m| m.uid).collect();
+        listed.extend(there.into_iter().filter(|m| !shown.contains(&m.uid)));
+    }
+    Ok(listed)
+}
+
+/// A message in a mailbox that is looked in for a copy is there, but the server showed nothing of
+/// its header: whether it is the copy isn't known. Not fatal ([`NetError::is_fatal`]).
+fn not_shown() -> NetError {
+    NetError::from(ProtoError::Rejected(said!("the server didn't show the header of every message there")))
+}
+
 /// A Message-ID without the white space and angle brackets at its ends.
 fn bare_message_id(id: &str) -> &str {
     id.trim().trim_start_matches('<').trim_end_matches('>')
@@ -1590,10 +1988,12 @@ fn bare_message_id(id: &str) -> &str {
 /// that came down has it as the server does), or without the angle brackets at its ends (a copy
 /// put there from here has it as [`mailcraft_mime::written_message_id`] wrote it). The oldest few
 /// are looked at: a copy a run made there came before anything filed there since. One whose
-/// Message-ID only has `id` in it never has. `Err`: the connection went, and why.
+/// Message-ID only has `id` in it never has, nor one marked as deleted since it was found. `Err`:
+/// the connection went, and why.
 fn with_message_id(imap: &mut Imap<Stream<'_>>, uids: &[u32], id: &str) -> Result<bool, NetError> {
     for uid in uids.iter().take(MAX_LOOKED_AT) {
         match imap.uid_fetch_header(*uid) {
+            Ok(Some(fetched)) if has(&fetched.flags, "\\Deleted") => {}
             Ok(Some(fetched)) => {
                 let found = mailcraft_mime::parse_fetched(fetched.body.as_deref().unwrap_or_default()).message_id;
                 if found == id || found == bare_message_id(id) {

@@ -181,6 +181,18 @@ fn a_sign_in_the_server_refuses_holds_what_waits_with_why() {
     assert!(server.state().sent.is_empty());
 }
 
+/// A server that offers no way to take a token was never shown it, and holds what waits all the
+/// same: the next run would meet the same server (#1556).
+#[test]
+fn a_server_that_takes_no_token_holds_what_waits_and_never_sees_it() {
+    let server = StandIn::start().unwrap();
+    let smtp = Fake::smtp(SmtpWorld { no_xoauth2: true, ..world() });
+    let all = run(&server, Some(&route(&smtp)), vec![up(message(5), "")]);
+    assert!(matches!(only(&all).outcome, SendOutcome::Held { lost: false, .. }), "{:?}", all.sent);
+    assert!(smtp.world().delivered.is_empty() && smtp.world().sign_ins == 0);
+    assert!(server.state().sent.is_empty(), "nothing sent through Graph");
+}
+
 /// Microsoft turns SMTP off for many newer accounts: said in plain words on the message, and the
 /// server's own stay in the run's error. Never through Graph instead.
 #[test]

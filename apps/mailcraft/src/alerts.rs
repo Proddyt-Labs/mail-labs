@@ -241,6 +241,7 @@ mod freedesktop {
         match kind {
             AlertKind::Mail => hints.extend([("category", "email.arrived"), ("sound-name", "message-new-email")]),
             AlertKind::Reminder => hints.push(("sound-name", "alarm-clock-elapsed")),
+            AlertKind::Outbox => hints.extend([("category", "email"), ("sound-name", "dialog-warning")]),
         }
         hints
     }

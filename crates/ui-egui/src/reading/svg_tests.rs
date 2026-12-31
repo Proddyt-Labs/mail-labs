@@ -717,6 +717,41 @@ fn a_drawing_given_up_on_holds_the_next_until_its_thread_is_done() {
     assert!(matches!(pictures.texture(&ctx, &slow, shown), images::Picture::Failed), "the given-up one stays broken");
 }
 
+/// Review of #3236: what there was room for when a drawing was begun may be taken by the time it
+/// comes. It is let go then, not kept past what the pictures may take, and drawn again later.
+#[test]
+fn a_drawing_that_no_longer_fits_when_it_comes_is_let_go() {
+    let ctx = egui::Context::default();
+    ctx.input_mut(|i| i.max_texture_side = 8_192);
+    let mut pictures = Pictures::default();
+    let shown = egui::vec2(40.0, 20.0);
+    let data = std::sync::Arc::new(drawing(40, 20, ""));
+    let start = Instant::now();
+    while pictures.is_reading(&data, 1) {
+        assert!(start.elapsed() < Duration::from_secs(5), "never read");
+        std::thread::sleep(Duration::from_millis(5));
+        pictures.release_unseen(&ctx);
+    }
+    // It is begun to be drawn, and another picture takes its room meanwhile.
+    assert!(matches!(pictures.texture(&ctx, &data, shown), images::Picture::Pending));
+    let worker = pictures.hold_drawing().unwrap();
+    let large = std::sync::Arc::new(super::tests::png(880, 8_000));
+    assert!(matches!(pictures.texture(&ctx, &large, egui::vec2(880.0, 8_000.0)), images::Picture::Ready(_)));
+    let before = pictures.bytes();
+    let side = 4_800;
+    assert!(side * side * 4 <= images::CACHE_BYTES && before + side * side * 4 > images::CACHE_BYTES, "{before}");
+    worker.send(images::Done::Drawn(Some(egui::ColorImage::filled([side, side], egui::Color32::RED)))).unwrap();
+    pictures.release_unseen(&ctx);
+    assert_eq!(pictures.bytes(), before);
+    // It isn't a broken picture: it is drawn again, and shown as it fits.
+    let start = Instant::now();
+    while !matches!(pictures.texture(&ctx, &data, shown), images::Picture::Ready(_)) {
+        assert!(start.elapsed() < Duration::from_secs(5), "never drawn");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pictures.bytes() > before && pictures.bytes() <= images::CACHE_BYTES);
+}
+
 /// Review of #830: a drawing is read, not only drawn, on a thread of its own: asking for its size
 /// (as laying out a message does) begins the read and tells nothing yet, and the size comes with
 /// the next frames.

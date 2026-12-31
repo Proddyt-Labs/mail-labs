@@ -17,7 +17,13 @@ import uniffi.mailcraft_mobile.NetworkKind
 internal enum class LinkGoes { Browser, Composer, Dialer, Part }
 
 /** A link of a message that may be followed: where it goes, and its address as it is shown and launched. */
-internal data class LinkInfo(val goes: LinkGoes, val shown: String)
+internal data class LinkInfo(
+    val goes: LinkGoes,
+    /** What opens, and what the owner is told it goes to. */
+    val shown: String,
+    /** The address as written, when tracking codes came off it. */
+    val original: String? = null,
+)
 
 /** A message as the reading pane gets it: its view, what the rules need of its sender, and its links. */
 internal class OpenedMessage(
@@ -122,7 +128,7 @@ internal class CoreReadSource(
             } catch (_: CoreException) {
                 MessageFacts(view.from.address, junk = true, vouched = false, known = false)
             }
-            OpenedMessage(view, facts, linksOf(view.blocks), listedAttachments(view.attachments))
+            OpenedMessage(view, facts, linksOf(view), listedAttachments(view.attachments))
         } catch (_: CoreException) {
             null
         }
@@ -172,15 +178,8 @@ internal class CoreReadSource(
         (core.network() as? NetworkKind.Online)?.dataSaving == true
     }
 
-    private fun linksOf(blocks: List<BlockView>): Map<String, LinkInfo> {
-        val found = LinkedHashMap<String, LinkInfo>()
-        fun add(url: String?) {
-            if (url == null || found.size >= MAX_LINKS || url in found) return
-            val target = uniffi.mailcraft_mobile.linkTarget(url) ?: return
-            found[url] = LinkInfo(target.kind.goes(), target.shown)
-        }
-        walkLinks(blocks, ::add)
-        return found
+    private fun linksOf(view: MessageView): Map<String, LinkInfo> = linkIndex(view.blocks) { url ->
+        uniffi.mailcraft_mobile.linkTarget(url, view.linkRules)?.let { LinkInfo(it.kind.goes(), it.shown, it.original) }
     }
 
     private companion object {
@@ -201,10 +200,30 @@ internal fun uniffi.mailcraft_mobile.SenderFacts?.toFacts() =
     this?.let { MessageFacts(it.address, it.junk, it.vouched, it.known) }
         ?: MessageFacts("", junk = true, vouched = false, known = false)
 
-/** Calls [found] with every link in [blocks], the spans' and the pictures', inside tables too. */
-internal fun walkLinks(blocks: List<BlockView>, found: (String?) -> Unit) {
+/**
+ * Where each link in [blocks] goes, as [target] says (null: it is not followed), for at most
+ * [MAX_LINKS] of them: the sender's first, then those the core made of addresses in the text, so
+ * that these never take the place of one of the sender's.
+ */
+internal fun linkIndex(blocks: List<BlockView>, target: (String) -> LinkInfo?): Map<String, LinkInfo> {
+    val index = LinkedHashMap<String, LinkInfo>()
+    fun add(url: String?) {
+        if (url == null || index.size >= MAX_LINKS || url in index) return
+        index[url] = target(url) ?: return
+    }
+    for (made in listOf(false, true)) {
+        walkLinks(blocks) { url, found -> if (found == made) add(url) }
+    }
+    return index
+}
+
+/**
+ * Calls [each] with every link in [blocks], the spans' and the pictures', inside tables too, and
+ * whether the core made it of an address in the text.
+ */
+internal fun walkLinks(blocks: List<BlockView>, each: (String?, Boolean) -> Unit) {
     for (block in allBlocks(blocks)) {
-        block.spans.forEach { found(it.link) }
-        (block.kind as? BlockKindView.Image)?.let { found(it.link) }
+        block.spans.forEach { each(it.link, it.found) }
+        (block.kind as? BlockKindView.Image)?.let { each(it.link, false) }
     }
 }

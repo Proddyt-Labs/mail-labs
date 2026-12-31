@@ -3,6 +3,8 @@
 //! mbox files (RFC 4155, in the `mboxrd` flavour): messages one after another, each after a
 //! `From ` line.
 
+use std::io::{BufRead, Read as _};
+
 use crate::Message;
 use mailcraft_time::{DateTime, month_short};
 
@@ -23,55 +25,179 @@ pub fn parse_mbox(bytes: &[u8]) -> Vec<Message> {
 /// The messages of an mbox file one at a time, read as [`parse_mbox`] reads them. Lets a caller
 /// stop early (an import caps how many it takes) without every message being built first.
 pub fn mbox_messages(bytes: &[u8]) -> MboxMessages<'_> {
-    MboxMessages { bytes, pos: 0, current: None, previous_blank: true, done: false }
+    MboxMessages(MboxReader::new(bytes, usize::MAX))
 }
 
 /// The iterator behind [`mbox_messages`].
-pub struct MboxMessages<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    current: Option<Vec<u8>>,
-    previous_blank: bool,
-    done: bool,
-}
+pub struct MboxMessages<'a>(MboxReader<&'a [u8]>);
 
 impl Iterator for MboxMessages<'_> {
     type Item = Message;
 
     fn next(&mut self) -> Option<Message> {
-        while !self.done {
-            if self.pos >= self.bytes.len() {
+        // (Bytes in memory give no error, and no message is over a cap of all of them.)
+        self.0.find_map(|item| match item {
+            Ok(MboxItem::Message(bytes)) => Some(parse_fetched(&bytes)),
+            _ => None,
+        })
+    }
+}
+
+/// One message of an mbox file as [`MboxReader`] cuts it out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MboxItem {
+    /// Its bytes, `>From ` lines unquoted, without the empty line that ended it: for
+    /// [`crate::parse_fetched`].
+    Message(Vec<u8>),
+    /// A message over the reader's cap, passed over without being held; how many bytes it has.
+    TooLarge(u64),
+}
+
+/// The most of a line read at once. A longer line whose beginning doesn't say what it is yet is held
+/// whole, up to the cap of a message ([`MboxReader::settle`]).
+const LINE_HEAD: u64 = 64 << 10;
+
+/// The UTF-8 byte order mark some programs begin a file with.
+const BOM: &[u8] = "\u{feff}".as_bytes();
+
+/// Cuts an mbox file (RFC 4155) into its messages as a stream: what is held is one message, never
+/// more of it than the cap, so the file may be of any size. The separators are [`parse_mbox`]'s.
+/// An error of the input ends it.
+pub struct MboxReader<R> {
+    input: R,
+    cap: usize,
+    line: Vec<u8>,
+    current: Option<Cut>,
+    previous_blank: bool,
+    /// Nothing is read yet: a byte order mark here is no part of the first line.
+    first: bool,
+    done: bool,
+}
+
+/// The message being cut out.
+struct Cut {
+    bytes: Vec<u8>,
+    len: u64,
+    /// Nothing but white space so far.
+    blank: bool,
+}
+
+impl Cut {
+    fn push(&mut self, piece: &[u8], cap: usize) {
+        self.len = self.len.saturating_add(piece.len() as u64);
+        self.blank = self.blank && piece.iter().all(u8::is_ascii_whitespace);
+        if self.len > cap as u64 {
+            self.bytes = Vec::new();
+        } else {
+            self.bytes.extend_from_slice(piece);
+        }
+    }
+
+    /// The message, without the empty line that ended it in the mbox; `None` for an empty one.
+    fn finish(mut self, cap: usize) -> Option<MboxItem> {
+        if self.blank {
+            return None;
+        }
+        if self.len > cap as u64 {
+            return Some(MboxItem::TooLarge(self.len));
+        }
+        let end = if self.bytes.ends_with(b"\n\r\n") { 2 } else { usize::from(self.bytes.ends_with(b"\n\n")) };
+        self.bytes.truncate(self.bytes.len().saturating_sub(end));
+        Some(MboxItem::Message(self.bytes))
+    }
+}
+
+impl<R: BufRead> MboxReader<R> {
+    /// The messages of `input`, each of at most `cap` bytes.
+    pub fn new(input: R, cap: usize) -> MboxReader<R> {
+        MboxReader { input, cap, line: Vec::new(), current: None, previous_blank: true, first: true, done: false }
+    }
+
+    /// From here on messages are only told apart, not held: each is [`MboxItem::TooLarge`].
+    pub fn only_count(&mut self) {
+        self.cap = 0;
+        if let Some(cut) = &mut self.current {
+            cut.bytes = Vec::new();
+        }
+    }
+
+    /// The next line, or as much of it as [`LINE_HEAD`], into `self.line`.
+    fn piece(&mut self) -> std::io::Result<()> {
+        self.line.clear();
+        // (After a very long line that was held whole.)
+        self.line.shrink_to(LINE_HEAD as usize);
+        (&mut self.input).take(LINE_HEAD).read_until(b'\n', &mut self.line)?;
+        if std::mem::take(&mut self.first) && self.line.starts_with(BOM) {
+            self.line.drain(..BOM.len());
+        }
+        Ok(())
+    }
+
+    /// Read on in a line longer than its first piece while that doesn't say what the line is: a
+    /// separator has its time anywhere in it, and a quoted `From ` any number of `>` before it. One
+    /// longer than a message may be is content.
+    fn settle(&mut self) -> std::io::Result<()> {
+        let text = self.line.iter().position(|b| *b != b'>').and_then(|i| self.line.get(i..)).unwrap_or_default();
+        let open = if self.line.starts_with(b">") {
+            text.len() < b"From ".len() && b"From ".starts_with(text)
+        } else {
+            !self.previous_blank && text.starts_with(b"From ") && !has_time(text)
+        };
+        if open && !self.line.ends_with(b"\n") {
+            (&mut self.input).take((self.cap as u64).max(LINE_HEAD)).read_until(b'\n', &mut self.line)?;
+        }
+        Ok(())
+    }
+
+    fn cut_next(&mut self) -> std::io::Result<Option<MboxItem>> {
+        loop {
+            self.piece()?;
+            if self.line.is_empty() {
                 self.done = true;
-                if let Some(m) = finish(self.current.take()) {
-                    return Some(m);
-                }
-                break;
+                return Ok(self.current.take().and_then(|cut| cut.finish(self.cap)));
             }
-            let (line, next) = header::line_at(self.bytes, self.pos);
+            self.settle()?;
+            let (line, _) = header::line_at(&self.line, 0);
+            let blank = line.is_empty();
+            let starts = line.starts_with(b"From ") && (self.previous_blank || has_time(line));
+            // `>From ` was `From ` before it was stored; `>>From ` was `>From `.
+            let quoted = line.iter().position(|b| *b != b'>').is_some_and(|i| i > 0 && line.get(i..).is_some_and(|rest| rest.starts_with(b"From ")));
+            self.previous_blank = blank;
             let mut out = None;
-            if line.starts_with(b"From ") && (self.previous_blank || has_time(line)) {
-                out = finish(self.current.take());
-                self.current = Some(Vec::new());
-            } else {
-                let whole = self.bytes.get(self.pos..next).unwrap_or_default();
-                // `>From ` was `From ` before it was stored; `>>From ` was `>From `.
-                let quoted =
-                    line.iter().position(|b| *b != b'>').is_some_and(|i| i > 0 && line.get(i..).is_some_and(|rest| rest.starts_with(b"From ")));
-                let unquoted = if quoted { whole.get(1..).unwrap_or_default() } else { whole };
-                match &mut self.current {
-                    Some(message) => message.extend_from_slice(unquoted),
-                    // Before any separator: blank lines are nothing, anything else is a message.
-                    None if line.is_empty() => {}
-                    None => self.current = Some(unquoted.to_vec()),
+            if starts {
+                out = self.current.replace(Cut { bytes: Vec::new(), len: 0, blank: true }).and_then(|cut| cut.finish(self.cap));
+            } else if self.current.is_some() || !blank {
+                // (Before any separator: blank lines are nothing, anything else is a message.)
+                let cut = self.current.get_or_insert_with(|| Cut { bytes: Vec::new(), len: 0, blank: true });
+                cut.push(self.line.get(usize::from(quoted)..).unwrap_or_default(), self.cap);
+            }
+            // The rest of a long line: a separator's is dropped with it.
+            while !self.line.ends_with(b"\n") {
+                self.piece()?;
+                if self.line.is_empty() {
+                    break;
+                }
+                if !starts && let Some(cut) = &mut self.current {
+                    cut.push(&self.line, self.cap);
                 }
             }
-            self.previous_blank = line.is_empty();
-            self.pos = next;
             if out.is_some() {
-                return out;
+                return Ok(out);
             }
         }
-        None
+    }
+}
+
+impl<R: BufRead> Iterator for MboxReader<R> {
+    type Item = std::io::Result<MboxItem>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let next = self.cut_next();
+        self.done |= next.is_err();
+        next.transpose()
     }
 }
 
@@ -79,6 +205,7 @@ impl Iterator for MboxMessages<'_> {
 /// without reading any of them (one that turns out empty is counted too): for a question asked
 /// before an import (#1401).
 pub fn count_mbox(bytes: &[u8]) -> usize {
+    let bytes = bytes.strip_prefix(BOM).unwrap_or(bytes);
     let (mut pos, mut previous_blank, mut n, mut before) = (0usize, true, 0usize, false);
     while pos < bytes.len() {
         let (line, next) = header::line_at(bytes, pos);
@@ -94,17 +221,6 @@ pub fn count_mbox(bytes: &[u8]) -> usize {
         pos = next;
     }
     n.saturating_add(usize::from(before))
-}
-
-/// Parse a message cut out of an mbox, without the empty line that ended it there.
-fn finish(message: Option<Vec<u8>>) -> Option<Message> {
-    let mut bytes = message?;
-    if bytes.ends_with(b"\n\r\n") {
-        bytes.truncate(bytes.len() - 2);
-    } else if bytes.ends_with(b"\n\n") {
-        bytes.truncate(bytes.len() - 1);
-    }
-    if bytes.iter().all(u8::is_ascii_whitespace) { None } else { Some(parse_fetched(&bytes)) }
 }
 
 /// Whether a line holds a clock time (`hh:mm`), as mbox separator lines do.

@@ -225,6 +225,7 @@ const ROWS: &[(&str, &str, Setup)] = &[
     ("file.saveAs", "{}", Setup::None),
     // Options, rules, junk, signatures.
     ("mail.dismissWarnings", r#"{"ids": [$message]}"#, Setup::None),
+    ("mail.setOrganisationDomains", r#"{"domains": ["corvid.example"]}"#, Setup::None),
     ("file.options", "{}", Setup::None),
     ("sync.offline", "{}", Setup::None),
     ("sync.waitBeforeSending", r#"{"seconds": 10}"#, Setup::None),
@@ -274,6 +275,7 @@ const ROWS: &[(&str, &str, Setup)] = &[
     ("ui.dockBadge", r#"{"value": false}"#, Setup::None),
     ("ui.repliesInWindow", "{}", Setup::None),
     ("ui.attachmentPictures", "{}", Setup::None),
+    ("ui.removeTrackingCodes", "{}", Setup::None),
     ("ui.swipeAction", r#"{"direction": "left", "action": "archive"}"#, Setup::None),
     ("ui.updateCheck", "{}", Setup::None),
     ("ui.updateInstall", "{}", Setup::None),
@@ -292,6 +294,7 @@ const ROWS: &[(&str, &str, Setup)] = &[
     ("ui.dialog", r#"{"name": "accountSettings", "page": "certificate"}"#, Setup::None),
     // To Do that a Microsoft account keeps, and a list of it shared with other people.
     ("tasks.edit", r#"{"title": "x"}"#, Setup::Shared),
+    ("tasks.recurrence", r#"{"recurrence": null}"#, Setup::Shared),
     ("tasks.complete", "{}", Setup::Shared),
     ("tasks.categorize", r#"{"category": "Red category"}"#, Setup::Shared),
     ("tasks.new", r#"{"title": "x", "account": $account}"#, Setup::Shared),
@@ -520,6 +523,29 @@ fn deleted_items_emptied_as_shown_takes_everything_in_it() {
     answer(&mut a, true);
     assert_eq!(rx.try_recv().unwrap()["ok"], true);
     assert_eq!(a.session.mailbox.count(i.deleted), 0);
+}
+
+/// #3363: only what goes for good is called so, and a yes to a move is none to a deletion.
+#[test]
+fn an_agent_emptying_an_ordinary_folder_is_described_as_a_move() {
+    let mut a = app();
+    let i = ids(&a);
+    let old = a.execute("folder.new", json!({"name": "Old", "parent": i.inbox})).unwrap()["id"].as_u64().unwrap();
+    a.execute("mail.move", json!({"ids": [i.message], "folder": old})).unwrap();
+    let (now, rx) = agent(&mut a, "folder.empty", json!({"id": old}));
+    assert!(now.is_none(), "still asked about: {now:?}");
+    assert_eq!(a.asking.front().unwrap().what, "move the 1 message in “Old” to Deleted Items");
+    // Moved into Deleted Items meanwhile, its mail would go for good: that wasn't asked.
+    a.session.mailbox.move_folder(old, Some(i.deleted)).unwrap();
+    answer(&mut a, true);
+    assert_eq!(rx.try_recv().unwrap()["ok"], false);
+    assert!(a.session.mailbox.message(i.message).is_some());
+    let (_, rx) = agent(&mut a, "folder.empty", json!({"id": i.deleted}));
+    let what = a.asking.front().unwrap().what.clone();
+    assert!(what.starts_with("permanently empty “Deleted Items” and the ") && what.ends_with(" and 1 folder in it"), "{what}");
+    answer(&mut a, true);
+    assert_eq!(rx.try_recv().unwrap()["ok"], true);
+    assert!(a.session.mailbox.folder(old).is_none());
 }
 
 #[test]

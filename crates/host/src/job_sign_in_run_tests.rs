@@ -405,3 +405,92 @@ fn a_mail_run_whose_sign_in_turns_out_somebody_elses_part_way_keeps_what_went_wi
     assert_eq!(server.state().sent.len(), 1);
     assert_eq!(out.tokens.as_ref().map(|t| t.email.as_str()), Some(STRANGER), "the stranger's tokens, to be refused");
 }
+
+#[test]
+fn a_mail_run_whose_renewal_part_way_is_refused_says_the_sign_in_was_refused() {
+    // Mail's run renews part-way when the server stops taking the token (#306), and the sign-in
+    // itself is refused then (it was taken back meanwhile). What went before it with the
+    // account's own token is kept, and the run says the sign-in was refused (#1556): the mail
+    // that came is no proof that it went through.
+    let server = stand_in();
+    let _route = server.route();
+    let renewals = std::sync::atomic::AtomicUsize::new(0);
+    let renew = |_: &OAuth, _: &str, _: bool| {
+        if renewals.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            signed_in_as(OWNER)
+        } else {
+            Err(NetError::Proto(mailcraft_proto::ProtoError::Auth("invalid_grant".into())))
+        }
+    };
+    let request = GraphRequest {
+        account: ada(),
+        oauth: OAuth { client_id: "app".into(), ..Default::default() },
+        refresh: "refresh".into(),
+        access: String::new(),
+        outbox: vec![hello()],
+        directory: false,
+        calendar: None,
+        changes: None,
+        asks: Vec::new(),
+        settings: false,
+        favorites: false,
+        favorites_scopes: false,
+        mail: Some(GraphMailRequest { account: 4, email: OWNER.into(), ..Default::default() }),
+        mail_pieces: None,
+        cancel: Default::default(),
+        signer: Some(ada()),
+        contacts: None,
+    };
+    let inbox = server.state().well_known("inbox");
+    server.state().fail_next.push((format!("GET /v1.0/me/mailFolders/{inbox}/messages/delta"), 401, "InvalidAuthenticationToken".into()));
+    let out = graph_sending_with(request, "UTC", &renew, &|o, r| renew(o, r, false));
+    assert_eq!(renewals.load(std::sync::atomic::Ordering::Relaxed), 2, "renewed at the start and once part-way");
+    assert!(out.sign_in_refused);
+    assert_eq!(out.sent, [9], "what went with the account's own token is kept");
+    assert!(out.mail.is_some(), "and what was read with it");
+    // The start's renewal, whose sign-in worked, is still the account's.
+    assert_eq!(out.tokens.as_ref().map(|t| t.email.as_str()), Some(OWNER));
+}
+
+#[test]
+fn a_mail_run_whose_renewed_token_is_turned_down_too_says_the_sign_in_was_refused() {
+    // The renewal part-way works and Graph turns the new token down as well: while that one is good
+    // by its own clock, it is the sign-in that is refused (#1556); once it has run out as well (a
+    // very long run), it only wants renewing by the next.
+    for (lives, refused) in [(3_600, true), (-60, false)] {
+        let server = stand_in();
+        let _route = server.route();
+        let renew = |_: &OAuth, _: &str, _: bool| {
+            let mut got = signed_in_as(OWNER)?;
+            got.tokens.expires_at = mailcraft_time::now() + lives;
+            Ok(got)
+        };
+        let request = GraphRequest {
+            account: ada(),
+            oauth: OAuth { client_id: "app".into(), ..Default::default() },
+            refresh: "refresh".into(),
+            access: String::new(),
+            outbox: Vec::new(),
+            directory: false,
+            calendar: None,
+            changes: None,
+            asks: Vec::new(),
+            settings: false,
+            favorites: false,
+            favorites_scopes: false,
+            mail: Some(GraphMailRequest { account: 4, email: OWNER.into(), ..Default::default() }),
+            mail_pieces: None,
+            cancel: Default::default(),
+            signer: Some(ada()),
+            contacts: None,
+        };
+        let inbox = server.state().well_known("inbox");
+        for _ in 0..2 {
+            server.state().fail_next.push((format!("GET /v1.0/me/mailFolders/{inbox}/messages/delta"), 401, "InvalidAuthenticationToken".into()));
+        }
+        let out = graph_sending_with(request, "UTC", &renew, &|o, r| renew(o, r, false));
+        assert!(server.state().fail_next.is_empty(), "asked again with the new token");
+        assert_eq!(out.sign_in_refused, refused, "lives {lives}");
+        assert!(out.mail.is_some(), "what was read before it is kept");
+    }
+}

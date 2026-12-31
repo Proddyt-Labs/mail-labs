@@ -20,8 +20,10 @@ use mailcraft_model::{AccountKind, Address, FolderKind};
 use serde_json::json;
 
 use crate::fake_tests::{FakePlatform, block_on};
+use crate::platform::Native;
 use crate::queue::Queue;
-use crate::{Core, CoreError, Event, NetworkKind, NotificationTopic};
+use crate::sync::{IDLE_WAIT, SyncHost};
+use crate::{Core, CoreError, Event, EventSink, NetworkKind, NotificationTopic};
 
 const EMAIL: &str = "owner@example.org";
 
@@ -426,6 +428,51 @@ fn a_change_made_during_a_run_goes_within_seconds_of_its_end_however_the_looks_f
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(*carried.lock().unwrap(), [0, 1, 1]);
+}
+
+/// The driver's part alone, with no thread of its own: whoever asks for its wait is a wake.
+#[test]
+fn a_wake_for_something_else_leaves_a_change_its_look() {
+    let platform = FakePlatform::new();
+    let host = mailcraft_host::init(Arc::new(Native { inner: platform.clone() })).unwrap();
+    let sync = SyncHost::new(host, platform, EventSink { queue: Queue::new() }, SendReceive::with_runner(|_| GraphResult::default()), None);
+    let began = Instant::now();
+    let at = |ms: u64| sync.wait_after_wake_at(began + Duration::from_millis(ms));
+    assert_eq!(at(0), IDLE_WAIT, "nothing changed");
+    sync.mailbox_changed();
+    assert_eq!(at(0), Duration::from_millis(1_600));
+    // A job that ended, mail brought within the phone's limits: the look is still to come, when it was.
+    assert_eq!(at(1), Duration::from_millis(1_599));
+    assert_eq!(at(600), Duration::from_millis(1_000));
+    // The wake it waited for, and then nothing more to wake for (a phone's battery).
+    assert_eq!(at(1_600), IDLE_WAIT);
+    assert_eq!(at(1_601), IDLE_WAIT);
+}
+
+#[test]
+fn a_change_goes_within_seconds_though_something_else_wakes_the_driver_before_its_look() {
+    let (runner, seen) = stand_in();
+    let (core, _, _) = signed_in(runner);
+    block_on(core.background_sync(10_000)).unwrap();
+    let runs = seen.lock().unwrap().len();
+    let sync = core.sync.clone();
+    block_on(core.call(move |s| {
+        // (Just after a look: the wake the change makes is too soon for the next.)
+        s.driver.round.push_checked = sync.now_ms();
+        let id = s.mailbox.messages.keys().copied().next().unwrap();
+        s.run("mail.flag", &json!({ "ids": [id] })).map(|_| ()).map_err(Into::into)
+    }))
+    .unwrap();
+    // Wakes for other things, until the driver has long chosen its wait after the change.
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(20));
+        core.sync.pacer.poke();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while seen.lock().unwrap().len() == runs {
+        assert!(Instant::now() < deadline, "the change waits for the idle wake");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

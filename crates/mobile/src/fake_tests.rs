@@ -76,7 +76,7 @@ impl SecretStore for FakeSecrets {
         // `fetch_update` is `try_update` from Rust 1.99 on, and this workspace builds from 1.95
         // (the CI pins 1.98.1), so the old name stays until that floor moves.
         #[allow(deprecated)]
-        let refuse = key.contains("index") && self.fail_index.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok();
+        let refuse = key.contains("index") && self.fail_index.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok();
         if refuse {
             return Err(HostError::Unsupported);
         }

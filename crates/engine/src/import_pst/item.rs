@@ -180,7 +180,7 @@ pub fn held(m: &Message) -> u64 {
     .fold(OVERHEAD, u64::saturating_add)
 }
 
-/// About how much memory a contact holds: its texts and lists.
+/// About how much memory a contact holds: its texts and lists, and its picture.
 pub fn held_contact(c: &mailcraft_model::Contact) -> u64 {
     let text = |s: &str| (s.len() as u64).saturating_add(OVERHEAD);
     let labeled = |l: &[mailcraft_model::Labeled]| l.iter().map(|l| text(&l.label).saturating_add(text(&l.value))).fold(0u64, u64::saturating_add);
@@ -202,6 +202,7 @@ pub fn held_contact(c: &mailcraft_model::Contact) -> u64 {
         texts(&c.websites),
         texts(&c.categories),
         places,
+        c.picture.as_ref().map_or(0, |p| (p.data.len() as u64).saturating_add(OVERHEAD)),
     ]
     .into_iter()
     .fold(OVERHEAD, u64::saturating_add)
