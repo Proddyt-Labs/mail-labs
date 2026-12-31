@@ -52,6 +52,8 @@ fn a_length_in_days_ends_at_the_same_time_of_day() {
         ("20261028T090000", "P1W", at(2026, 11, 4, 9, 0)),
         ("20270313T090000", "P1D", at(2027, 3, 14, 9, 0)),
         ("20261012T090000", "P1D", at(2026, 10, 13, 9, 0)),
+        // A start the clocks skip is at 3:30, and so is the end.
+        ("20270314T023000", "P1D", at(2027, 3, 15, 3, 30)),
     ] {
         let written = format!("DTSTART;TZID=America/New_York:{start}\r\nDURATION:{duration}");
         assert_eq!(event_in(&written, new_york).end, end, "{start} {duration}");
@@ -64,6 +66,10 @@ fn a_length_in_days_ends_at_the_same_time_of_day() {
     let ends: Vec<DateTime> =
         weekly.occurrences_in(d(2026, 11, 5), d(2026, 11, 18), &|instant| new_york.offset_at(instant)).iter().map(|o| o.end).collect();
     assert_eq!(ends, [at(2026, 11, 8, 9, 0), at(2026, 11, 15, 9, 0)]);
+    // A changed instance is no series, also when it carries a rule.
+    let changed =
+        "RECURRENCE-ID;TZID=America/New_York:20261031T090000\r\nDTSTART;TZID=America/New_York:20261031T090000\r\nDURATION:P1D\r\nRRULE:FREQ=WEEKLY";
+    assert_eq!(event_in(changed, new_york).end, at(2026, 11, 1, 9, 0));
     // A UTC day is 24 hours.
     assert_eq!(event_in("DTSTART:20261031T130000Z\r\nDURATION:P1D", new_york).end, at(2026, 11, 1, 8, 0));
 }

@@ -629,14 +629,18 @@ impl EventBuilder {
         let duration = self.duration.filter(|(days, time)| *days >= 0 && *time >= 0);
         // So long after a start that is an instant: the days by the clock of the zone it is written
         // in, then the time in seconds. A series has one length in seconds for all its times, so its
-        // days are 24 hours: the hour more or less of its first would be on every one.
-        // shortcut: by the offset at the start in a zone only the file defines, until a `Stamp` keeps its definition.
+        // days are 24 hours: the hour more or less of its first would be on every one. (A changed
+        // instance is no series, whatever rule it carries.)
+        // shortcut: a zone the file defines like none that is known keeps the offset it has at the start, until a `Stamp` keeps its definition.
+        let repeats = self.instance.is_none() && self.rule.is_some();
         let until = duration.map(|(days, time)| {
+            let begins = first.when.timestamp(offset_at);
             let day = match first.zone {
-                Some(zone) if days > 0 && self.rule.is_none() => {
-                    zone.instant(DateTime::from_civil_seconds(first.written.civil_seconds().saturating_add(days)))
+                // (From the time the clock there shows then: one the clocks skip is written, not shown.)
+                Some(zone) if days > 0 && !repeats => {
+                    zone.instant(DateTime::from_civil_seconds(zone.wall(begins).civil_seconds().saturating_add(days)))
                 }
-                _ => first.when.timestamp(offset_at).saturating_add(days),
+                _ => begins.saturating_add(days),
             };
             day.saturating_add(time)
         });
@@ -677,7 +681,6 @@ impl EventBuilder {
             None => uid,
         };
         let series = changed.is_none();
-        let repeats = series && self.rule.is_some();
         // When it is, for a start that is an instant; and the zone it keeps as its own: one
         // whose clock is another than the one it is read by.
         let instants = (!all_day && is_instant(&first)).then(|| {
