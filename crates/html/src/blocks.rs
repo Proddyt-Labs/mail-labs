@@ -827,6 +827,8 @@ struct Delta {
     /// of the size its text really has (builders set nothing on every cell and the sizes that
     /// count by class), and its text is shown.
     hooked: bool,
+    /// The element is not there at all (`display: none`), nor is anything in it.
+    gone: bool,
 }
 
 impl Delta {
@@ -845,6 +847,7 @@ impl Delta {
             align_from: css.align_from,
             dir: css.direction,
             line_height: css.line_height,
+            gone: css.display_none,
             ..Delta::default()
         }
     }
@@ -3082,7 +3085,7 @@ impl Builder {
         delta.or_attr_align(attr("align").as_deref());
         // (A row of a table section that is not there is gone with it; nothing past its table counts.)
         let section_gone = self.table_at(table).is_some_and(|t| t.section_gone);
-        let gone = css.display_none || tag.has("hidden") || section_gone;
+        let gone = css.display_none || section_gone;
         let hidden = css.hidden || tag.has("hidden") || section_gone;
         let unseen = self.hidden > 0 || hidden;
         let background =
@@ -3187,7 +3190,7 @@ impl Builder {
             valign: css.valign.or_else(|| attr("valign").and_then(|v| style::valign(&v))).or_else(|| self.row_at(row).and_then(|r| r.valign)),
             bg_picture,
             bar: colour.and(bar_px(css.height.or_else(|| attr("height").and_then(|h| style::attr_px(&h))))),
-            gone: css.display_none || tag.has("hidden"),
+            gone: css.display_none,
             held: self.hidden > 0 || css.hidden,
             faint: false,
             unshown_at: self.unshown,
@@ -3428,6 +3431,7 @@ impl Builder {
         delta.line_height = own.line_height.or(delta.line_height);
         delta.background = css.background.or(delta.background);
         delta.hooked = hooked(tag);
+        delta.gone = own.gone;
         // (What is in a box takes the box's own `text-align`, a button's words in its middle.)
         let own_align = own.align;
         let marker = css.mso_list == Some(MsoList::Ignore);
@@ -3779,8 +3783,12 @@ impl Builder {
     }
 
     fn open_structure(&mut self, name: &'static str, kind: Kind, tag: &Tag<'_>) -> bool {
-        let css = css_of(tag);
-        let mut delta = Delta { hooked: hooked(tag), ..Delta::of(&css) };
+        self.open_structure_of(name, kind, tag, &css_of(tag))
+    }
+
+    /// [`Builder::open_structure`], with the element's style read already.
+    fn open_structure_of(&mut self, name: &'static str, kind: Kind, tag: &Tag<'_>, css: &Css) -> bool {
+        let mut delta = Delta { hooked: hooked(tag), ..Delta::of(css) };
         // (A heading's or a list's `align` aligns as a style does, into a table too.)
         if delta.align.is_none() {
             delta.or_attr_side(tag.attr("align").as_deref());
@@ -3811,18 +3819,21 @@ impl Builder {
         let value = tag.attr("value").and_then(|v| v.trim().parse::<u32>().ok());
         let barrier = |k: &Kind| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_));
         let list = self.find_end(|n| matches!(n.kind, Kind::List { .. }), barrier);
+        let css = css_of(tag);
+        // An item that isn't there, or is in something that isn't, takes no number, as in a browser
+        // (one that only keeps its room does).
+        let gone = css.display_none || self.nodes.iter().skip(list.unwrap_or(0)).any(|n| n.delta.gone);
         let mut marker = Marker::Bullet;
-        if let Some(index) = list
+        if !gone
+            && let Some(index) = list
             && let Some(Node { kind: Kind::List { next: Some(next), numbering, .. }, .. }) = self.nodes.get_mut(index)
-            // An item that isn't there takes no number, as in a browser (one that only keeps its room does).
-            && !(css_of(tag).display_none || tag.has("hidden"))
         {
             let number = value.unwrap_or(*next);
             *next = number.saturating_add(1);
             marker = numbered(*numbering, number);
         }
         self.items = self.items.saturating_add(1);
-        if self.open_structure("li", Kind::Item(depth, self.items), tag) {
+        if self.open_structure_of("li", Kind::Item(depth, self.items), tag, &css) {
             self.item = Some(BlockKind::ListItem { marker, depth });
             self.marker_due = None;
         }
@@ -3967,10 +3978,7 @@ impl Builder {
             "tr" => self.open_row(tag, "tr"),
             "td" => self.open_cell(tag, "td", false),
             "th" => self.open_cell(tag, "th", true),
-            "thead" | "tfoot" | "tbody" => {
-                let css = css_of(tag);
-                self.table_row_group(tag.name != "tbody", css.display_none || tag.has("hidden"));
-            }
+            "thead" | "tfoot" | "tbody" => self.table_row_group(tag.name != "tbody", css_of(tag).display_none),
             "caption" => self.table_part(true),
             "html" => {
                 // (The whole message reads the way `<html dir>` says, under what its body says.)
@@ -4131,6 +4139,8 @@ pub(crate) fn css_of(tag: &Tag<'_>) -> Css {
         css.hidden = false;
         css.max_width = None;
     }
+    // (`hidden` is `display: none`.)
+    css.display_none |= tag.has("hidden");
     // (`dir` is a style a browser gives the element, which the message's own beats.)
     css.direction = css.direction.or_else(|| tag.attr("dir").as_deref().and_then(Dir::attr));
     css

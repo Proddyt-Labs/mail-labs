@@ -560,6 +560,13 @@ fn an_item_that_is_not_there_takes_no_number() {
     }
     assert_eq!(dump("<style>.x{display:none}</style><ol><li class=x>a<li>b</ol>"), ["ol0#1|b"]);
     assert_eq!(dump("<ol><li>a</li><li style='visibility:hidden'>b</li><li>c</li></ol>"), ["ol0#1|a", "ol0#3|c"]);
+    // Nor does one in something that isn't there.
+    for wrapper in ["div hidden", "div style='display:none'", "span hidden", "blockquote hidden"] {
+        let end = wrapper.split(' ').next().unwrap();
+        let html = format!("<ol><li>a</li><{wrapper}><li>b</li></{end}><li>c</li></ol>");
+        assert_eq!(dump(&html), ["ol0#1|a", "ol0#2|c"], "{wrapper}");
+    }
+    assert_eq!(dump("<ol><li>a</li><div style='visibility:hidden'><li>b</li></div><li>c</li></ol>"), ["ol0#1|a", "ol0#3|c"]);
 }
 
 #[test]
