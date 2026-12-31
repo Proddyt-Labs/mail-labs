@@ -1013,3 +1013,25 @@ fn a_phone_number_given_as_a_tel_uri_reads_as_the_number() {
     let numbers: Vec<&str> = p["phones"].as_object().unwrap().values().map(|e| e["number"].as_str().unwrap()).collect();
     assert_eq!(numbers, ["tel:+1-201-555-0123", "sip:mei@example.org", "+44 20 7946 0003"]);
 }
+
+/// Numbers sent with their `tel:` are the card's all the same: of two alike each keeps its own
+/// entry, and the order another device gave them since stands.
+#[test]
+fn numbers_sent_with_their_tel_are_those_the_card_has() {
+    let phone = |number: &str, context: &str| json!({"number": number, "contexts": {context: true}, "features": {"voice": true}});
+    let phones = BTreeSet::from([ContactField::Phones]);
+    let card = json!({"id": "CC1", "phones": {"p1": phone("tel:+123", "work"), "p2": phone("tel:+123", "private")}});
+    let sent = |list: &[(&str, &str)]| list.iter().map(|(label, value)| Labeled::new(*label, *value)).collect::<Vec<_>>();
+    let values = RemoteContact { phones: sent(&[("work", "tel:+123"), ("home", "tel:+123"), ("work", "5")]), ..Default::default() };
+    let p = patch(&card, &values, &phones);
+    assert_eq!((&p["phones"]["p1"], &p["phones"]["p2"]), (&card["phones"]["p1"], &card["phones"]["p2"]));
+    assert_eq!(p["phones"].as_object().unwrap().len(), 3);
+
+    let mut card = json!({"id": "CC1", "phones": {"p1": phone("tel:+123", "work"), "p2": phone("tel:+124", "work")}});
+    card["phones"]["p2"]["pref"] = json!(1);
+    let known_phones = sent(&[("work", "tel:+123"), ("work", "tel:+124")]);
+    let values = RemoteContact { phones: [known_phones.clone(), sent(&[("work", "5")])].concat(), ..Default::default() };
+    let op = ContactOp { known_phones, values, ..Default::default() };
+    let p = patch(&card, &with_those_that_came(&card, &op), &phones);
+    assert_eq!((&p["phones"]["p1"], &p["phones"]["p2"]), (&card["phones"]["p1"], &card["phones"]["p2"]));
+}

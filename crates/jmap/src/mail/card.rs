@@ -487,6 +487,11 @@ fn labelled_value(entry: Option<&Map<String, Value>>, member: &str, want: &Label
     labelled(entry, &want.label, phone)
 }
 
+/// Phone numbers without the `tel:` one may be given with, as a card's are read.
+fn without_tels(phones: &[Labeled]) -> Vec<Labeled> {
+    phones.iter().map(|p| Labeled::new(p.label.as_str(), without_tel(&p.value))).collect()
+}
+
 /// A postal address as a card writes one.
 fn address_entry(a: &PostalAddress) -> Map<String, Value> {
     let parts: Vec<Value> =
@@ -587,7 +592,8 @@ pub(super) fn with_those_that_came(server: &Value, op: &ContactOp) -> RemoteCont
     let mut values = op.values.clone();
     let now = fields_of(server);
     in_their_order(&mut values.emails, &op.known_emails, &now.emails, same_value);
-    in_their_order(&mut values.phones, &op.known_phones, &now.phones, same_value);
+    values.phones = without_tels(&values.phones);
+    in_their_order(&mut values.phones, &without_tels(&op.known_phones), &now.phones, same_value);
     if let Some(known) = &op.known_addresses {
         values.addresses = addresses_merged(&op.values.addresses, known, &now.addresses);
     }
@@ -717,12 +723,13 @@ pub(super) fn patch(server: &Value, values: &RemoteContact, fields: &std::collec
         let make = |e: Option<&Map<String, Value>>, w: &Labeled| labelled_value(e, "address", w, false);
         out.insert("emails".into(), rebuilt(server, "emails", "e", &filled(&values.emails), read, same, make));
     }
-    if wants(F::Phones) && filled(&now.phones) != filled(&values.phones) {
+    let phones = filled(&without_tels(&values.phones));
+    if wants(F::Phones) && filled(&now.phones) != phones {
         // (An entry with the number as a `tel:` address keeps it so while the number is the same.)
         let read = |p: &Map<String, Value>| Labeled::new(label_of(p), without_tel(text(p, "number")));
-        let same = |e: &Map<String, Value>, w: &Labeled| without_tel(text(e, "number")) == without_tel(&w.value);
+        let same = |e: &Map<String, Value>, w: &Labeled| without_tel(text(e, "number")) == w.value;
         let make = |e: Option<&Map<String, Value>>, w: &Labeled| labelled_value(e, "number", w, true);
-        out.insert("phones".into(), rebuilt(server, "phones", "p", &filled(&values.phones), read, same, make));
+        out.insert("phones".into(), rebuilt(server, "phones", "p", &phones, read, same, make));
     }
     let addresses: Vec<PostalAddress> = values.addresses.iter().filter(|a| !a.is_empty()).cloned().collect();
     // (Which entry each is changes nothing the card says, but two that say the same may hide
