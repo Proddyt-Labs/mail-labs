@@ -19,6 +19,7 @@ use mailcraft_model::Labeled;
 use mailcraft_model::PostalAddress;
 use mailcraft_model::contact_sync::{ContactField, ContactOp, addresses_merged, in_their_order, reordered, same_entry, same_value};
 use mailcraft_model::remote::RemoteContact;
+use mailcraft_model::without_tel;
 use mailcraft_time::Date;
 use serde_json::{Map, Value, json};
 
@@ -251,7 +252,7 @@ fn fields_of(card: &Value) -> RemoteContact {
     }
     c.title = job_title(card).map(|(_, t)| text(t, "name").to_string()).unwrap_or_default();
     c.emails = entries(card, "emails").into_iter().map(|(_, e)| Labeled::new(label_of(e), text(e, "address").trim())).collect();
-    c.phones = entries(card, "phones").into_iter().map(|(_, p)| Labeled::new(label_of(p), text(p, "number").trim())).collect();
+    c.phones = entries(card, "phones").into_iter().map(|(_, p)| Labeled::new(label_of(p), without_tel(text(p, "number")))).collect();
     c.addresses = entries(card, "addresses")
         .into_iter()
         .map(|(key, a)| {
@@ -717,8 +718,9 @@ pub(super) fn patch(server: &Value, values: &RemoteContact, fields: &std::collec
         out.insert("emails".into(), rebuilt(server, "emails", "e", &filled(&values.emails), read, same, make));
     }
     if wants(F::Phones) && filled(&now.phones) != filled(&values.phones) {
-        let read = |p: &Map<String, Value>| Labeled::new(label_of(p), text(p, "number").trim());
-        let same = |e: &Map<String, Value>, w: &Labeled| text(e, "number").trim() == w.value.trim();
+        // (An entry with the number as a `tel:` address keeps it so while the number is the same.)
+        let read = |p: &Map<String, Value>| Labeled::new(label_of(p), without_tel(text(p, "number")));
+        let same = |e: &Map<String, Value>, w: &Labeled| without_tel(text(e, "number")) == without_tel(&w.value);
         let make = |e: Option<&Map<String, Value>>, w: &Labeled| labelled_value(e, "number", w, true);
         out.insert("phones".into(), rebuilt(server, "phones", "p", &filled(&values.phones), read, same, make));
     }

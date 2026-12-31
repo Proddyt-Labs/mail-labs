@@ -984,3 +984,32 @@ fn an_entry_labelled_in_its_own_words_keeps_its_key_when_edited() {
         assert_eq!(got, [is("a1", "4B")], "{label:?}");
     }
 }
+
+/// #3704: a phone's `number` is a URI or free text (RFC 9553 section 2.3.3): of a `tel:` one the
+/// number is read, as it is from a vCard. While the number is the same its entry stays as the
+/// server wrote it, also for a contact that still has it with its `tel:`.
+#[test]
+fn a_phone_number_given_as_a_tel_uri_reads_as_the_number() {
+    let card = json!({"id": "CC1", "addressBookIds": {"AB1": true}, "name": {"full": "Mei Tanaka"}, "phones": {
+        "p1": {"number": "tel:+1-201-555-0123", "contexts": {"work": true}, "pref": 1},
+        "p2": {"number": " TEL:\u{1} +44 20 7946 0001"}, "p3": {"number": "sip:mei@example.org"}}});
+    let c = read(&card).unwrap();
+    let said: Vec<&str> = c.phones.iter().map(|p| p.value.as_str()).collect();
+    assert_eq!(said, ["+1-201-555-0123", "+44 20 7946 0001", "sip:mei@example.org"]);
+    let phones = BTreeSet::from([ContactField::Phones]);
+    assert!(patch(&card, &c, &phones).is_empty(), "nothing changed");
+    let mut more = c.clone();
+    more.phones.push(Labeled::new("home", "+44 20 7946 0002"));
+    more.phones[0].label = "home".into();
+    let p = patch(&card, &more, &phones);
+    assert_eq!(p["phones"]["p1"], json!({"number": "tel:+1-201-555-0123", "contexts": {"private": true}, "pref": 1}));
+    assert_eq!(p["phones"]["p2"], card["phones"]["p2"]);
+    // Read before, with its `tel:`, and another number changed since.
+    let mut old = c;
+    old.phones[0].value = "tel:+1-201-555-0123".into();
+    old.phones[1].value = "+44 20 7946 0003".into();
+    let p = patch(&card, &old, &phones);
+    assert_eq!(p["phones"]["p1"], card["phones"]["p1"]);
+    let numbers: Vec<&str> = p["phones"].as_object().unwrap().values().map(|e| e["number"].as_str().unwrap()).collect();
+    assert_eq!(numbers, ["tel:+1-201-555-0123", "sip:mei@example.org", "+44 20 7946 0003"]);
+}
