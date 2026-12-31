@@ -407,7 +407,9 @@ impl Out {
 
 /// The text of an RTF document: paragraphs and lines as newlines, tabs, `\'hh` bytes in the
 /// code page of the font they are set in (its `\fcharset`, else the document's `\ansicpg`,
-/// Windows-1252 when it names none), `\uN` with its `\ucN` fallback skipped, and none of the
+/// Windows-1252 when it names none), `\uN` with its `\ucN` fallback skipped, the number or bullet
+/// of a list's item (`\listtext`, or `\pntext`; one in a symbol font, `\fcharset2`, is `•` whichever
+/// character it is there), and none of the
 /// font table, colours, styles, pictures, objects, headers or footers, nor any `{\*…}`
 /// destination (for encapsulated HTML, [MS-OXRTFEX], that leaves the text the document shows
 /// and not the `\htmltag` HTML, and the text as it is for `\fromtext`). Control characters
@@ -577,9 +579,9 @@ fn read(rtf: &[u8], max: usize, html: bool) -> Result<(String, bool)> {
                             cur.font = None;
                         }
                         // A reader without the list tables shows a list by this text; HTML has its own markers.
-                        let listtext = was_first && word.eq_ignore_ascii_case("listtext");
-                        cur.marker |= listtext || (was_first && word.eq_ignore_ascii_case("pntext"));
-                        if (listtext && html) || (was_first && SKIPPED.contains(&word.to_ascii_lowercase().as_str())) {
+                        let marker = was_first && ["listtext", "pntext"].iter().any(|name| word.eq_ignore_ascii_case(name));
+                        cur.marker |= marker;
+                        if (marker && html) || (was_first && SKIPPED.contains(&word.to_ascii_lowercase().as_str())) {
                             cur.skip = true;
                             cur.fonttbl = word.eq_ignore_ascii_case("fonttbl");
                         }
