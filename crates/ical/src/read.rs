@@ -640,6 +640,8 @@ impl EventBuilder {
         // days are 24 hours: the hour more or less of its first would be on every one. (A changed
         // instance is no series, whatever rule it carries, nor is an event whose rule can't be kept.)
         // shortcut: a zone the file defines like none that is known keeps the offset it has at the start, until a `Stamp` keeps its definition.
+        // (Whether a rule can be kept doesn't hang on the zone its `UNTIL` is read in, and only a start
+        // with a time has a zone: so this asks the same as the read of the rule below.)
         let repeats = self.instance.is_none() && self.rule.is_some();
         let kept = |start| self.rule.as_deref().is_some_and(|rule| rrule::parse_with(rule, Some((start, false)), None).is_some());
         let until = duration.map(|(days, time)| {
