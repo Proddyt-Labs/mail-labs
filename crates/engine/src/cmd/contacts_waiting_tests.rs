@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use mailcraft_model::contact_sync::{
-    ContactChange, ContactField, ContactOp, ContactOutcome, ContactResult, ContactsUpload, ContactsUploaded, MAX_CONTACT_CHANGES,
+    ContactChange, ContactChangeKind, ContactField, ContactOp, ContactOutcome, ContactResult, ContactsUpload, ContactsUploaded, MAX_CONTACT_CHANGES,
     RemoteContactFolder, ews_places, graph_places,
 };
 use mailcraft_model::remote::{ContactsDownload, RemoteContact};
@@ -740,6 +740,14 @@ fn an_undone_deletion_in_a_folder_only_read_by_now_is_not_lost() {
         rig.s.run("sync.applyContacts", &json!({"download": none})).unwrap();
         assert_eq!(rig.emails_here(), ["a@example.org"], "ews {ews} {result:?}");
         assert!(rig.op().is_none(), "held while the folder may only be read");
+        // Once it may be changed again, the contact goes up as a new one.
+        rig.writable = true;
+        let folder = Some(RemoteContactFolder { name: "Contacts".into(), writable: true, ..Default::default() });
+        let none = ContactsDownload { account: rig.account, email: EMAIL.into(), complete: true, read_at: NOW, folder, ..Default::default() };
+        rig.s.run("sync.applyContacts", &json!({"download": none})).unwrap();
+        let op = rig.op().unwrap();
+        assert!(op.remote.is_empty() && op.kind == ContactChangeKind::Create, "ews {ews} {result:?}: {op:?}");
+        assert_eq!(op.values.emails.iter().map(|e| e.value.as_str()).collect::<Vec<_>>(), ["a@example.org"]);
     }
 }
 
