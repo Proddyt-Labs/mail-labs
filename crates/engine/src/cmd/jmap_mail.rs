@@ -21,13 +21,15 @@
 //! **What comes back is hostile** (a host may hand over anything): every list and string of a
 //! result is held to a size before it is taken in, ids are held to the JMAP alphabet (RFC 8620
 //! §1.2), and what only a Graph delta says is passed over (see [`super::jmap_down`]). A result cut
-//! that way removes nothing, as a run that went wrong removes nothing.
+//! that way removes nothing, as a run that went wrong removes nothing, unless all that went wrong is
+//! that the server's identities could not be read ([`JmapMailResult::mail_whole`]).
 //!
 //! **Taking in** goes the way of a Graph run, by server id, with the same pieces: the listing
 //! makes and updates the folders ([`super::graph_mail`]); each window is a page of a folder's
 //! messages ([`super::graph_down::take_page`]), and a window that holds all of its mailbox is
 //! a complete listing of it ([`mailcraft_model::sync::MessagePage::afresh`]); at the end of a run
-//! that went well, what the complete windows of that run left out is gone ([`jmap_down::sweep`]).
+//! that went well, or whose only trouble was those identities, what the complete windows of that run
+//! left out is gone ([`jmap_down::sweep`]).
 //! A mark the server changed comes down, but for one changed here since the server last said
 //! (three ways, as for Graph; a flag by its `$flagged` bit alone, since the server keeps no due
 //! date and no "complete": [`super::graph_down`]). A folder whose mailbox the server no longer lists goes with its
@@ -290,10 +292,11 @@ fn receiving(mb: &Mailbox, account: Id, email: &str, session: &str) -> Result<St
 
 /// Take in a piece of what a JMAP run brought back (pieces come in the order the run made them,
 /// each whole in itself): what became of the changes and of the mail sent, the listing, then the
-/// windows, and at the end of a run that went well, the messages that complete windows left out
-/// are removed. Not an undo step: the server is the source of truth, but for what was changed here
-/// since it last said. The undo history stays: undoing a change that reached the server is another
-/// change, which the next run sends ([`crate::undo`]).
+/// windows, and at the end of a run that went well, or whose only trouble was that the server's
+/// identities could not be read, the messages that complete windows left out are removed. Not an
+/// undo step: the server is the source of truth, but for what was changed here since it last said.
+/// The undo history stays: undoing a change that reached the server is another change, which the
+/// next run sends ([`crate::undo`]).
 ///
 /// A change the server made is settled; one it refused is put back to how the server has it and
 /// said once, here in `errors` and in the status at the run's end ([`jmap_up::change_done`]). A
@@ -301,7 +304,8 @@ fn receiving(mb: &Mailbox, account: Id, email: &str, session: &str) -> Result<St
 /// happened ([`super::graph_send::send_done`]).
 ///
 /// The piece is held to sizes first ([`jmap_down::bounded`]); a piece that had to be cut, a run
-/// that went wrong, was stopped, or follows a listing that was cut short, removes nothing.
+/// that went wrong in more than reading the server's identities, was stopped, or follows a listing
+/// that was cut short, removes nothing.
 ///
 /// Answers what it changed, with the keys a Graph run's answer has (`pushed` changes the server
 /// made, `sent` messages; `added`, `updated` and `removed` folders; `new`, `changed`, `gone` and

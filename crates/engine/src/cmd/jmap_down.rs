@@ -18,7 +18,8 @@
 //!   `$flagged`, `$answered` and `$forwarded` (RFC 8621 §4.1.1).
 //! - **A cut removes nothing.** A piece that had to be cut holds no complete listing of a mailbox
 //!   any more, and neither it nor a piece that tells of trouble is the end of a run that went well:
-//!   nothing is removed for what it lacks.
+//!   nothing is removed for what it lacks. Only the identities that could not be read are no such
+//!   trouble ([`JmapMailResult::mail_whole`]).
 //!
 //! What a run removes, it removes at its end, and only of the mailboxes whose whole window it took
 //! in ([`sweep`]): a mark of a message gone that an earlier run left (one that went wrong after
@@ -386,10 +387,11 @@ pub(super) fn draft_here(m: &Message) -> bool {
     m.draft && !m.unfetched
 }
 
-/// The end of a run that went well: what the complete windows of the mailboxes `read` left out is
-/// gone from the server (deleted, or moved to a mailbox the run didn't read), and goes here too. A
-/// message put in the Outbox here stays there, the owner's, as for Graph, and so does a draft that
-/// is here whole ([`draft_here`]): both become this computer's own.
+/// The end of a run that went well, or whose only trouble was that the server's identities could
+/// not be read: what the complete windows of the mailboxes `read` left out is gone from the server
+/// (deleted, or moved to a mailbox the run didn't read), and goes here too. A message put in the
+/// Outbox here stays there, the owner's, as for Graph, and so does a draft that is here whole
+/// ([`draft_here`]): both become this computer's own.
 pub(crate) fn sweep(mb: &mut Mailbox, account: Id, read: &HashSet<String>, down: &mut Down) {
     if read.is_empty() {
         return;
