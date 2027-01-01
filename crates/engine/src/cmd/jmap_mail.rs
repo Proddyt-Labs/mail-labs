@@ -211,6 +211,7 @@ fn request(s: &mut Session, v: &Value) -> CmdResult {
     // what such a run was refused (it would be said at this run's end as if it were its own).
     // Only this account's lines: an Exchange push beside this run keeps its own.
     s.jmap_read.remove(&account);
+    s.jmap_cut.remove(&account);
     s.jmap_said.remove(&account);
     s.jmap_noted.remove(&account);
     request.background = p::bool(v, "background").unwrap_or(false);
@@ -315,7 +316,7 @@ pub fn apply_jmap_mail(s: &mut Session, result: JmapMailResult) -> CmdResult {
 fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     let account = result.account;
     let name = receiving(&s.mailbox, account, &result.email, &result.session)?;
-    let result = jmap_down::bounded(result);
+    let (result, cut) = jmap_down::bounded(result);
     // What its server says it stores (#1520), before any of its mail is taken in.
     if let Some(encrypted) = result.encrypted_bodies
         && let Some(a) = s.mailbox.account_mut(account).ok().filter(|a| a.encrypted_bodies != encrypted)
@@ -412,6 +413,14 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
         let first = !read.contains_key(&page.folder);
         read.insert(page.folder.clone(), first && page.afresh);
         jmap_down::take_window(&mut s.mailbox, &mut index, account, page, first, &mut down);
+    }
+    // A piece cut anywhere in the run: what left a mailbox may be in what was cut, so the run's end
+    // removes nothing.
+    if cut {
+        s.jmap_cut.insert(account);
+    }
+    if !result.partial && s.jmap_cut.remove(&account) {
+        s.jmap_read.remove(&account);
     }
     s.graph_index = index;
     down.end_piece(s, account, result.partial);

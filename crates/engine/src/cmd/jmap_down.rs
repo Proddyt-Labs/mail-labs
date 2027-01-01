@@ -18,7 +18,8 @@
 //!   `$flagged`, `$answered` and `$forwarded` (RFC 8621 §4.1.1).
 //! - **A cut removes nothing.** A piece that had to be cut holds no complete listing of a mailbox
 //!   any more, and neither it nor a piece that tells of trouble is the end of a run that went well:
-//!   nothing is removed for what it lacks.
+//!   nothing is removed for what it lacks. Nor does the run it is a piece of remove anything at its
+//!   end: what left another mailbox may be in what was cut.
 //!
 //! What a run removes, it removes at its end, and only of the mailboxes whose whole window it took
 //! in ([`sweep`]): a mark of a message gone that an earlier run left (one that went wrong after
@@ -258,8 +259,9 @@ fn bounded_listing(listing: &mut FolderListing) {
 
 /// A piece of a JMAP run held to its sizes, as the module documentation says; what became of
 /// changes and of mail sent too ([`super::jmap_up::bounded`]). A piece is the end of a run that
-/// went well (`whole`) only if it is the last, came whole, and tells of no trouble.
-pub(crate) fn bounded(mut result: JmapMailResult) -> JmapMailResult {
+/// went well (`whole`) only if it is the last, came whole, and tells of no trouble. With it, whether
+/// its windows had to be cut.
+pub(crate) fn bounded(mut result: JmapMailResult) -> (JmapMailResult, bool) {
     super::jmap_up::bounded(&mut result);
     if let Some(listing) = result.listing.as_mut() {
         bounded_listing(listing);
@@ -289,7 +291,7 @@ pub(crate) fn bounded(mut result: JmapMailResult) -> JmapMailResult {
     }
     let trouble = !result.errors.is_empty() || result.stopped || result.auth_refused || result.busy_for.is_some();
     result.whole &= !cut && !trouble && !result.partial;
-    result
+    (result, cut)
 }
 
 /// What a batch of messages fetched whole brought, held to its sizes: a hundred messages, each

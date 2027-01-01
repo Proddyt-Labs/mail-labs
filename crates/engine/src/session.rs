@@ -1884,6 +1884,9 @@ pub struct Session {
     /// that was the whole of the mailbox, once: at its end, only what those whole windows left out is
     /// removed. Never saved.
     pub(crate) jmap_read: std::collections::HashMap<Id, std::collections::HashMap<String, bool>>,
+    /// The JMAP accounts a piece of whose run under way had to be cut: that run removes nothing at
+    /// its end. Never saved.
+    pub(crate) jmap_cut: std::collections::HashSet<Id>,
     /// When each JMAP account's calendars were last read (#1072): a run asks for them again a quarter
     /// of an hour later. Empty when a mailbox is opened, so the first run reads them. Never saved.
     pub(crate) jmap_calendars_read: std::collections::HashMap<Id, Timestamp>,
@@ -2361,6 +2364,7 @@ impl Session {
             graph_aside_full: Default::default(),
             graph_listed_short: Default::default(),
             jmap_read: Default::default(),
+            jmap_cut: Default::default(),
             jmap_calendars_read: Default::default(),
             agent: None,
             scripted: false,
@@ -5728,6 +5732,7 @@ impl Session {
         self.run_had.clear();
         self.graph_said.clear();
         self.jmap_read.clear();
+        self.jmap_cut.clear();
         self.jmap_calendars_read.clear();
         self.auto_replies.clear();
         // When a calendar server was asked, and what of it was read, is of the old mailbox's accounts.
