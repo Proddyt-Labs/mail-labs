@@ -1602,16 +1602,35 @@ impl<'a> Push<'a> {
             return Err(another_of_that_name(&above));
         }
         if let Err(e) = imap.create(&raw) {
+            // (Not in the server's list, and yet its name is taken: one server's CONTACTADMIN is that.
+            // Another's can be any refusal, so it says "may", and the server's own words follow.)
+            let taken = refused_with(&e, &["ALREADYEXISTS", "CONTACTADMIN"]);
             let e = NetError::from(e);
-            return Err((because(said!("Couldn't make the folder \"{name}\" on the server", name = shown(&remote)), &e), !e.is_fatal()));
+            let what = if taken {
+                said!("Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you", name = shown(&remote))
+            } else {
+                said!("Couldn't make the folder \"{name}\" on the server", name = shown(&remote))
+            };
+            return Err((because(what, &e), !e.is_fatal()));
+        }
+        // So that other mail programs list it too. A server that keeps no such list loses nothing.
+        let subscribed = imap.subscribe(&raw);
+        // In another person's mailbox a server may make it for that person alone, and says of it at
+        // once that there is none. It isn't the folder's mailbox then, or the folder would be taken
+        // for one deleted there: the messages wait here, and go once the list has it.
+        if subscribed.as_ref().is_err_and(|e| refused_with(e, &["NONEXISTENT"])) {
+            let line = said!(
+                "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access.",
+                name = shown(&remote)
+            );
+            return Err((line, true));
         }
         result.created.push(Created { folder: to_folder, remote: remote.clone() });
         let made = Destination { raw, remote };
         // Given now, so that a folder waiting for the same name is told even when the connection
         // goes next ([`Push::tell_given`]).
         self.destinations.insert(to_folder, Some(made.clone()));
-        // So that other mail programs list it too. A server that keeps no such list loses nothing.
-        if let Err(e) = imap.subscribe(&made.raw)
+        if let Err(e) = subscribed
             && NetError::from(e.clone()).is_fatal()
         {
             return Err((because(said!("Couldn't make the folder \"{name}\" on the server", name = shown(&made.remote)), &e.into()), false));

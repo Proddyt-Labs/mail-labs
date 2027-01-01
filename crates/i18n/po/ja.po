@@ -175,6 +175,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "「{subject}」を暗号化できなかったため、送信されませんでした: {why}。送信トレイに保留されています。"
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "「{subject}」は戻る時刻がないまま「再通知中」フォルダーにあります。同じ Message-ID を持つ別のメッセージがあるため、どちらを再通知にしたのか MailCraft には判断できません。手動で元に戻してください。その後、もう一度再通知を設定できます。"
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -208,7 +214,7 @@ msgstr "「{subject}」は送信されている可能性があります。送信
 #: crates/engine/src/cmd/snooze.rs
 #, fuzzy
 msgid "'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."
-msgstr "「{subject}」は再通知フォルダーに残ります。サーバーが元に戻せなかったため、再通知は解除されました。"
+msgstr "「{subject}」は「再通知中」フォルダーに残ります。サーバーが元に戻せなかったため、再通知は解除されました。"
 
 #. what a command says
 #: crates/engine/src/undo.rs
@@ -5436,6 +5442,12 @@ msgstr "サーバーにフォルダーを作成できませんでした: 使用�
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "サーバーにフォルダー「{name}」を作成できませんでした"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "サーバーにフォルダー「{name}」を作成できませんでした。すでに存在していて、アクセス権がない可能性があります"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24201,6 +24213,12 @@ msgstr "サーバーがビジー状態です。数分後にもう一度お試し
 msgid "The server lists no other address."
 msgstr "サーバーは他のアドレスを示していません。"
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "サーバーはフォルダー「{name}」を作成しましたが、アクセス権がありません。所有者がアクセス権を付与するまで、メッセージは待機します。"
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28225,6 +28243,12 @@ msgstr "PIN またはパスフレーズの入力を閉じました。"
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "この会議を辞退しました。"
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "{title} の削除を元に戻しましたが、予定表サーバーでは削除された可能性があります。コピーをこのコンピューターの予定表 {calendar} に残しました。"
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36029,6 +36053,18 @@ msgstr "{read} / {total} MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} 代わりにアカウントの通常の署名を使います。"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}。ポート {port} は TLS ではなく STARTTLS を使います。STARTTLS を選んでください"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}。ポート {port} は STARTTLS ではなく TLS を使います。TLS を選んでください"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

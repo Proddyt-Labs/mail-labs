@@ -315,14 +315,46 @@ pub struct ServerFields {
     /// Digits; empty for the usual port.
     port: String,
     security: Security,
+    /// The encryption there was before a port typed chose another ([`ServerFields::port_typed`]):
+    /// it is back when the port goes on to be another one. None once the owner chose.
+    before_port: Option<Security>,
 }
 
 impl ServerFields {
+    /// The port was typed: one that goes with one way of encryption alone chooses that way
+    /// (`ports`: with TLS from the first byte, and with STARTTLS). While it is being typed on (143
+    /// on the way to 1430) the choice there was before comes back. A choice made after the port
+    /// stands until the port is typed again; a server on this computer set to use no encryption
+    /// is left as it is.
+    fn port_typed(&mut self, ports: (u16, u16)) {
+        if self.security == Security::None {
+            return;
+        }
+        let goes_with = match self.port() {
+            Some(port) if port == ports.0 => Some(Security::Tls),
+            Some(port) if port == ports.1 => Some(Security::StartTls),
+            _ => None,
+        };
+        match goes_with {
+            Some(security) => {
+                self.before_port.get_or_insert(self.security);
+                self.security = security;
+            }
+            None => self.security = self.before_port.take().unwrap_or(self.security),
+        }
+    }
+
+    /// The owner chose how the connection is encrypted.
+    fn encryption_chosen(&mut self, security: Security) {
+        (self.security, self.before_port) = (security, None);
+    }
+
     /// The fields for an account's server.
     fn of(server: Option<&Server>) -> ServerFields {
         match server {
             Some(s) => {
-                ServerFields { host: line(&s.host, HOST), port: if s.port == 0 { String::new() } else { s.port.to_string() }, security: s.security }
+                let port = if s.port == 0 { String::new() } else { s.port.to_string() };
+                ServerFields { host: line(&s.host, HOST), port, security: s.security, before_port: None }
             }
             None => ServerFields::default(),
         }
@@ -335,6 +367,7 @@ impl ServerFields {
             host: line(v.get("host").and_then(Value::as_str).unwrap_or_default(), HOST),
             port: v.get("port").and_then(Value::as_u64).filter(|p| (1..=65_535).contains(p)).map(|p| p.to_string()).unwrap_or_default(),
             security: v.get("security").and_then(Value::as_str).and_then(Security::parse).unwrap_or_default(),
+            before_port: None,
         }
     }
 
@@ -3243,6 +3276,7 @@ fn server_row(ui: &mut Ui, pass: &mut Pass, label: &str, key: &'static str, serv
         let usual = if server.security == Security::Tls { ports.0 } else { ports.1 };
         // (What is pasted into it is its digits, or nothing: `text_menu::digits_only`.)
         crate::text_menu::digits_only(ui.ctx(), field_id(("account", key, "port")));
+        let was = server.port.clone();
         let port = TextEdit::singleline(&mut server.port)
             .id(field_id(("account", key, "port")))
             .desired_width(64.0)
@@ -3255,18 +3289,24 @@ fn server_row(ui: &mut Ui, pass: &mut Pass, label: &str, key: &'static str, serv
         if server.port.chars().any(|c| !c.is_ascii_digit()) || server.port.chars().count() > 5 {
             server.port = server.port.chars().filter(char::is_ascii_digit).take(5).collect();
         }
-        encryption(ui, key, &mut server.security, &choices, resp.rect.height(), &pass.t);
+        if server.port != was {
+            server.port_typed(ports);
+        }
+        if let Some(chosen) = encryption(ui, key, server.security, &choices, resp.rect.height(), &pass.t) {
+            server.encryption_chosen(chosen);
+        }
     });
 }
 
 /// How the connection to a server is encrypted: a choice as buttons joined in a row, as tall as
-/// the fields beside them.
-fn encryption(ui: &mut Ui, key: &'static str, value: &mut Security, choices: &[(Security, &str)], height: f32, t: &Tokens) {
+/// the fields beside them. The one clicked, if one was.
+fn encryption(ui: &mut Ui, key: &'static str, value: Security, choices: &[(Security, &str)], height: f32, t: &Tokens) -> Option<Security> {
+    let mut clicked = None;
     let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 0.0);
     for (i, (choice, label)) in choices.iter().enumerate() {
         let (_, r) = ui.allocate_space(vec2(78.0, height));
         let resp = ui.interact(r, ui.scope_id().with((key, choice.code())), Sense::click());
-        let on = *value == *choice;
+        let on = value == *choice;
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));
         let (left, right) = (if i == 0 { 4 } else { 0 }, if i + 1 == choices.len() { 4 } else { 0 });
         let corners = egui::CornerRadius { nw: left, sw: left, ne: right, se: right };
@@ -3280,10 +3320,11 @@ fn encryption(ui: &mut Ui, key: &'static str, value: &mut Security, choices: &[(
         ui.painter().rect(r, corners, fill, Stroke::new(1.0, if on || resp.has_focus() { t.accent } else { t.input_border }), StrokeKind::Inside);
         ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, regular(12.0), if on { t.text } else { t.text_dim });
         if resp.clicked() {
-            *value = *choice;
+            clicked = Some(*choice);
         }
     }
     ui.spacing_mut().item_spacing.x = gap;
+    clicked
 }
 
 /// What sits under a disclosure, set in from it.
@@ -3479,6 +3520,8 @@ mod exchange_tests;
 #[cfg(test)]
 mod pop_tests;
 #[cfg(test)]
+mod port_tests;
+#[cfg(test)]
 mod senders_tests;
 
 #[cfg(test)]
@@ -3533,6 +3576,8 @@ mod tests {
     mod own_provider;
     /// "Your name" on the password page of a new account (#1628).
     mod owners_name_tests;
+    /// The encryption that follows the port typed.
+    mod port_encryption;
     /// An outgoing server that needs no sign-in (#836).
     mod relay_without_sign_in;
     /// The password's eye (#438).
@@ -3850,7 +3895,7 @@ mod tests {
         w.take(Preset::read(&s.run(guess.0, &guess.1).unwrap()));
         assert_eq!((w.service.as_str(), w.oauth.is_none(), w.incoming.host.as_str()), ("", true, "imap.lumen.example"));
         w.username = " ada ".into();
-        w.incoming = ServerFields { host: " mail.lumen.example ".into(), port: String::new(), security: Security::StartTls };
+        w.incoming = ServerFields { host: " mail.lumen.example ".into(), port: String::new(), security: Security::StartTls, ..Default::default() };
         w.outgoing.host.clear();
         let add = w.add_command("").unwrap();
         assert_eq!(
@@ -3905,7 +3950,7 @@ mod tests {
 
         // A good address, and servers that can't be.
         w.email = "noor@example.org".into();
-        w.incoming = ServerFields { host: "imap.example.org".into(), port: "993".into(), security: Security::Tls };
+        w.incoming = ServerFields { host: "imap.example.org".into(), port: "993".into(), security: Security::Tls, ..Default::default() };
         assert!(w.add_command("").is_some() && w.account().is_some());
         for port in ["0", "65536", "99999", "-1", "12a", "\u{ff11}\u{ff12}", "9 9", junk.as_str()] {
             w.incoming.port = port.into();
@@ -3945,7 +3990,10 @@ mod tests {
         let p = Preset::read(&odd);
         assert!(p.service.chars().count() <= 60 && p.note.chars().count() <= 300 && p.username.chars().count() <= LINE);
         assert!(p.incoming.host.chars().count() <= HOST && p.incoming.port.is_empty() && p.incoming.security == Security::Tls);
-        assert_eq!(p.outgoing, ServerFields { host: "smtp.example.org".into(), port: String::new(), security: Security::StartTls });
+        assert_eq!(
+            p.outgoing,
+            ServerFields { host: "smtp.example.org".into(), port: String::new(), security: Security::StartTls, ..Default::default() }
+        );
         assert_eq!(p.oauth, Some(OAuthProvider::Microsoft));
 
         // What a hostile name server answers is cut down before it is passed on.

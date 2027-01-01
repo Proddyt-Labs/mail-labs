@@ -881,10 +881,10 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
             Some(held_to_shown(app, id, f.id, ask))
         }
         // Changes that still wait for the servers the owner stops using.
-        "account.davOff" => crate::dav_settings::stop_question(app, mb.account(params.get("id").and_then(Value::as_u64)?)?),
+        "account.davOff" => crate::dav_settings::stop_question(app, mb.account(mailcraft_engine::p::id(params, "id")?)?),
         // (The placeholder of an empty mailbox isn't removed, and the command says so.)
         "account.remove" => {
-            let a = mb.account(params.get("id").and_then(Value::as_u64)?).filter(|a| mb.placeholder() != Some(a.id))?;
+            let a = mb.account(mailcraft_engine::p::id(params, "id")?).filter(|a| mb.placeholder() != Some(a.id))?;
             // A local mailbox has no address: it is called as File › Info calls it.
             let who = if a.email.is_empty() { tl!("Local mailbox").to_string() } else { a.email.clone() };
             let text = crate::i18n::fmt(
@@ -972,7 +972,7 @@ pub fn confirmation(app: &MailApp, id: &str, params: &Value) -> Option<Question>
         }
         // A shared mailbox is closed here only; what waits to go to it is named first (#70).
         "account.removeSharedMailbox" => {
-            let a = mb.account(params.get("id").and_then(Value::as_u64)?).filter(|a| a.is_shared())?;
+            let a = mb.account(mailcraft_engine::p::id(params, "id")?).filter(|a| a.is_shared())?;
             let waiting = app.waiting_to_go(a.id);
             let text = crate::i18n::fmt(
                 tl!("{address} and the mail kept for it on this device will be removed. The shared mailbox on the server is not touched."),
@@ -1422,7 +1422,7 @@ pub(crate) fn go_ahead(app: &mut MailApp, command: &str, mut params: Value) -> O
         let mb = &app.session.mailbox;
         let folders = counted.as_ref().and_then(Value::as_array);
         let stays = |i: usize, id: &Value| {
-            let m = id.as_u64().and_then(|id| mb.message(id));
+            let m = mailcraft_engine::p::whole(id).and_then(|id| mb.message(id));
             m.is_some_and(|m| folders.is_none_or(|f| f.get(i).and_then(Value::as_u64) == Some(m.folder)))
         };
         *ids = ids.iter().enumerate().filter(|(i, id)| stays(*i, id)).map(|(_, id)| id.clone()).collect();

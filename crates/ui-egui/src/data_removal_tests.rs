@@ -839,3 +839,46 @@ fn a_name_the_settings_noted_is_told_when_the_store_says_nothing() {
     let name = "password:kit@elsewhere.example".to_string();
     assert!(entries.keys_left.names.contains(&name) && entries.keys_left.there.contains(&name));
 }
+
+/// An account with a password and a refresh token remembered, and the password held.
+fn remembered(a: &mut MailApp, store: &Store) -> mailcraft_model::Id {
+    let add = json!({"email": "avery@mail.example", "incoming": {"host": "imap.mail.example"}});
+    let id = a.execute("account.add", add).unwrap()["id"].as_u64().unwrap();
+    store.set("password:avery@mail.example|imap=imap.mail.example:0|smtp=none", "pw").unwrap();
+    store.set("refresh:avery@mail.example|imap=imap.mail.example:0|smtp=none", "ref").unwrap();
+    a.passwords.insert(id, "pw".into());
+    id
+}
+
+#[test]
+fn an_account_named_by_a_decimal_number_has_its_sign_in_forgotten_when_removed_or_changed() {
+    // (`12.0`, which the engine takes for 12.)
+    for (command, more) in [("account.remove", json!({})), ("account.edit", json!({"incoming": {"host": "imap.other.example", "port": 993}}))] {
+        let (host, store) = (Host::default(), Store::default());
+        let mut a = app(&host, &store);
+        let id = remembered(&mut a, &store);
+        let mut params = more;
+        params["id"] = json!(id as f64);
+        a.execute(command, params).unwrap();
+        assert!(store.0.lock().unwrap().is_empty(), "{command}");
+        assert!(!a.passwords.contains_key(&id), "{command}");
+    }
+}
+
+#[test]
+fn an_account_or_message_named_by_a_decimal_number_is_the_one_asked_about() {
+    let (host, store) = (Host::default(), Store::default());
+    let mut a = app(&host, &store);
+    let id = remembered(&mut a, &store);
+    assert_eq!(a.run("account.remove", json!({"id": id as f64})).unwrap()["pending"], "confirm");
+    a.dialog = None;
+    assert!(a.session.mailbox.account(id).is_some());
+    // The names a file is offered under are the message's named, not the one being read.
+    let mut ids = a.session.mailbox.messages.values().filter(|m| !m.subject.is_empty()).map(|m| m.id);
+    let (one, other) = (ids.next().unwrap(), ids.next().unwrap());
+    drop(ids);
+    a.execute("mail.select", json!({"id": one})).unwrap();
+    let name = |a: &MailApp, id: serde_json::Value| crate::files::export_name(a, "file.exportMessage", &json!({"id": id}));
+    assert_ne!(name(&a, json!(one)), name(&a, json!(other)));
+    assert_eq!(name(&a, json!(other as f64)), name(&a, json!(other)));
+}

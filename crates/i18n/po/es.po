@@ -173,6 +173,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "'{subject}' no se pudo cifrar, así que no se envió: {why}. Se queda en la Bandeja de salida."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "«{subject}» está en la carpeta Pospuestos sin hora de regreso: hay mensajes distintos con su Message-ID, así que MailCraft no puede saber cuál pospuso. Devuélvalo a su sitio usted mismo; después podrá volver a posponerlo."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -5438,6 +5444,12 @@ msgstr "No se pudo crear una carpeta en el servidor: no tiene un nombre utilizab
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "No se pudo crear la carpeta «{name}» en el servidor"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "No se pudo crear la carpeta «{name}» en el servidor. Puede que ya exista allí, sin acceso para usted"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24214,6 +24226,12 @@ msgstr "El servidor está ocupado. Inténtelo de nuevo en unos minutos."
 msgid "The server lists no other address."
 msgstr "El servidor no indica ninguna otra dirección."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "El servidor creó la carpeta «{name}», pero no tiene acceso a ella. Los mensajes esperan hasta que su propietario le dé acceso."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28262,6 +28280,12 @@ msgstr "Cerró la pregunta de su PIN o frase de contraseña."
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "Ha rechazado esta reunión."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "Eliminó {title} y lo deshizo, pero es posible que el servidor de calendario lo haya eliminado de todos modos. Se conserva una copia en el calendario {calendar} de este equipo."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36231,6 +36255,18 @@ msgstr "{read} de {total} MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} Se usa en su lugar la firma habitual de la cuenta."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. El puerto {port} usa STARTTLS, no TLS: elija STARTTLS"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. El puerto {port} usa TLS, no STARTTLS: elija TLS"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

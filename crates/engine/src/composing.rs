@@ -16,6 +16,15 @@ use crate::{CmdError, Compose, Session, p};
 /// Most messages being written at once: twelve windows of their own and the reading pane's.
 pub const MAX_COMPOSING: usize = 13;
 
+/// Who began a message being written through the window's control channel ([`Compose::begun`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BegunBy {
+    /// The owner's own script: theirs, as what they write is.
+    Script,
+    /// An agent (the channel doesn't tell one agent from another).
+    Agent,
+}
+
 impl Session {
     /// Every message being written, the current one first.
     pub fn all_composing(&self) -> impl Iterator<Item = &Compose> {
@@ -64,6 +73,27 @@ impl Session {
             self.composing.push(was);
         }
         true
+    }
+
+    /// The id of the last message begun (0 before the first): one with a greater id was begun since.
+    pub fn last_begun(&self) -> u64 {
+        self.compose_seq
+    }
+
+    /// `result` is what a command answered that `by` ran with `params` through the window's
+    /// control channel, and `before` what [`Session::last_begun`] said before it ran: a command that
+    /// answers with a message that was there already began none, whatever its params. A message it began with something written in it counts as unchanged, since
+    /// nobody has touched it since, but its text is nowhere else: it is marked, with who began it
+    /// ([`Compose::begun`]), so that nothing else that closes it drops it.
+    pub fn note_begun(&mut self, by: BegunBy, before: u64, params: &Value, result: &Value) {
+        let Some(id) = result.get("compose").and_then(Value::as_u64).filter(|id| *id > before) else { return };
+        let written = |key: &str| params.get(key).and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty());
+        if !["to", "cc", "bcc", "subject", "body", "mailto"].iter().any(|key| written(key)) {
+            return;
+        }
+        if let Some(c) = self.compose.iter_mut().chain(self.composing.iter_mut()).find(|c| c.id == id && c.draft.is_none()) {
+            c.begun = Some(by);
+        }
     }
 
     /// Close every message being written, without saving any (all the mailbox's data is removed).

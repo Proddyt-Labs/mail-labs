@@ -130,7 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"download": FavoritesDownload} — the account's Favorites as a host read them from its server (the folders Outlook shows under Favorites): {"account": number, "email"?: string, "outcome": "read"|"missing"|"notPermitted"|"failed", "folders": [{"path": [string] (names from the top of the mailbox down to the folder), "kind": "inbox"|"drafts"|"sent"|"deleted"|"junk"|"archive"|"outbox"|"custom", "root"?: the same (which special folder the first name of the path is)}], "skipped": number, "unresolved": number} — "read": the folders of that account that match (by kind first, then by path, whatever the case) are its Favorites from now on, in that order, and `folder.favorite` is refused for it; "missing" or "notPermitted": the server has no list to show, and the Favorites marked here are what there is; "failed": nothing changes. The marks made here are never touched. Answers {"outcome", "from": "server"|"mailbox", "favorites": [number], "absent": number (listed by the server, not a folder here), "changed": bool}"#),
         CommandSpec::new("sync.forgetRemote", "Forget Downloaded Calendar and Contacts", "Send / Receive", forget_command)
             .pure()
-            .params(r#"{"account": number} — removes the events, contacts and calendars that came from that account's server"#),
+            .params(r#"{"account": number} — removes the events, contacts and calendars that came from that account's server. Answers {"events": n, "contacts": n, "calendars": n, "messages"?: [string] (what the owner is to be told: an appointment kept on this computer)}"#),
     ]
 }
 
@@ -3924,13 +3924,17 @@ pub fn forget(s: &mut Session, account: Id) -> CmdResult {
     }
     let mailbox = &mut s.mailbox;
     // An event made here that the server has no id for yet ([`note_created`]) is the owner's,
-    // not the server's: it stays, as the mailbox's own.
+    // not the server's: it stays, as the mailbox's own. So does one whose deletion was asked of its
+    // calendar server and undone here ([`EventChange::asked`]): the server may have it no longer.
+    let undone = |change: &&EventChange| change.account == account && change.kind == EventChangeKind::Update && change.asked;
+    let kept: Vec<Id> = mailbox.event_changes.iter().filter(undone).map(|change| change.event).collect();
+    let undone: HashSet<&str> = mailbox.event_changes.iter().filter(undone).map(|change| super::dav_sync::resource_of(&change.remote)).collect();
     let (made_here, events): (Vec<&Event>, Vec<&Event>) = mailbox
         .events
         .values()
         .map(|event| event.as_ref())
         .filter(|event| event.origin.account == account)
-        .partition(|event| event.origin.id.is_empty());
+        .partition(|event| event.origin.id.is_empty() || undone.contains(super::dav_sync::resource_of(&event.origin.id)));
     let (made_here, events): (Vec<Id>, Vec<Id>) = (made_here.iter().map(|event| event.id).collect(), events.iter().map(|event| event.id).collect());
     // A contact made here that the server has no id for yet stays too, on this computer.
     let (contacts_made_here, contacts): (Vec<&Contact>, Vec<&Contact>) = mailbox
@@ -3955,6 +3959,10 @@ pub fn forget(s: &mut Session, account: Id) -> CmdResult {
     }
     for id in &made_here {
         if let Ok(event) = mailbox.event_mut(*id) {
+            // (Another event than the server's, should that still have it: [`keep_copy`].)
+            if !event.origin.id.is_empty() {
+                (event.uid, event.categories_cut) = (String::new(), false);
+            }
             event.origin = Origin::default();
         }
     }
@@ -4014,6 +4022,11 @@ pub fn forget(s: &mut Session, account: Id) -> CmdResult {
         }
     }
     mailbox.calendars.retain(|calendar| !followed(calendar));
+    let messages: Vec<String> = kept
+        .iter()
+        .filter_map(|id| mailbox.event(*id))
+        .map(|e| super::dav_sync::kept_undone(&e.title, mailbox.calendar(e.calendar).map_or("", |c| c.name.as_str())))
+        .collect();
     if !events.is_empty()
         || !made_here.is_empty()
         || !contacts.is_empty()
@@ -4026,7 +4039,11 @@ pub fn forget(s: &mut Session, account: Id) -> CmdResult {
     {
         s.mailbox_changed();
     }
-    Ok(json!({"events": events.len(), "contacts": contacts.len(), "calendars": gone.len()}))
+    let mut answer = json!({"events": events.len(), "contacts": contacts.len(), "calendars": gone.len()});
+    if !messages.is_empty() {
+        answer["messages"] = json!(messages);
+    }
+    Ok(answer)
 }
 
 /// Take in the list of an account's calendars ([`CalendarsDownload`]): each is a calendar here,

@@ -2059,6 +2059,55 @@ fn a_mailbox_that_is_there_already_is_used_or_left_alone() {
 }
 
 #[test]
+fn mail_for_a_folder_made_without_access_waits_until_there_is_some() {
+    let imap = two_way(true, true);
+    let mut folders = without(synced_folders(&imap), "INBOX", &[1, 2]);
+    folders.push(FolderState { id: 500, ..Default::default() });
+    let ops = || {
+        let create = |message, uid| RemoteOp::Move {
+            message,
+            from: "INBOX".into(),
+            uid,
+            to: "Projects".into(),
+            to_folder: 500,
+            create: vec!["Invoices".into()],
+            message_id: String::new(),
+        };
+        vec![create(901, 1), create(902, 2)]
+    };
+    // The server makes it, for the owner of the mailbox alone.
+    imap.world().hide_made = true;
+    let result = sync(&pushing(&imap, &folders, ops()));
+    assert_eq!(
+        result.errors,
+        ["The server made the folder \"Projects/Invoices\", but you have no access to it. The messages wait until its owner gives you access."]
+    );
+    // It isn't the folder's mailbox: that would be taken for deleted there at the next look.
+    assert!(result.created.is_empty() && result.moved.is_empty());
+    assert_eq!(changes(&imap), ["CREATE \"Projects/Invoices\"", "SUBSCRIBE \"Projects/Invoices\""]);
+    assert_eq!(server_uids(&imap, "INBOX"), [1, 2, 5, 6]);
+
+    // The next time the server only says that it can't be made.
+    let result = sync(&pushing(&imap, &folders, ops()));
+    assert_eq!(
+        result.errors,
+        [
+            "Couldn't make the folder \"Projects/Invoices\" on the server. It may be there already, without access for you: the server said: [CONTACTADMIN] that key is taken"
+        ]
+    );
+    assert!(result.created.is_empty() && result.moved.is_empty());
+    assert_eq!(server_uids(&imap, "INBOX"), [1, 2, 5, 6]);
+
+    // Its owner gives access: the messages go there.
+    imap.world().hidden.clear();
+    imap.world().mailboxes.push(mailbox("Projects/Invoices", "\\HasNoChildren", 71, Vec::new()));
+    let result = sync(&pushing(&imap, &folders, ops()));
+    assert_eq!(result.errors, Vec::<String>::new());
+    assert_eq!(result.created, [Created { folder: 500, remote: "Projects/Invoices".into() }]);
+    assert_eq!(server_uids(&imap, "Projects/Invoices"), [1, 2]);
+}
+
+#[test]
 fn a_deletion_takes_the_deleted_message_and_no_other() {
     let imap = two_way(true, true);
     let folders = without(synced_folders(&imap), "INBOX", &[2]);

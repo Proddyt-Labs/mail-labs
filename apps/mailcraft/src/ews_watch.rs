@@ -13,7 +13,9 @@
 //!   has neither ends the watch ([`IdleEnd::NoIdle`]) and the account keeps to its timer.
 //! - **The same sign-in as a run** ([`Transport`]): Basic or NTLM as the server says, the
 //!   certificate the account trusts, the password the window holds in memory. A server that
-//!   turns the sign-in down ends the watch ([`IdleEnd::Refused`]).
+//!   turns the sign-in down ends the watch ([`IdleEnd::Refused`]). Refused while another run tries
+//!   the same sign-in once more, it sends nothing, `Unsubscribe` included, before that is over
+//!   ([`crate::ews_known_sign_in`]).
 //! - **Bounded**: a connection that drops is made again after a wait that doubles from five
 //!   seconds to five minutes, no more than [`Timing::attempts`] times an hour, after which the
 //!   watch gives up ([`IdleEnd::TooOften`]) and the window decides when to try again. What the
@@ -173,9 +175,17 @@ pub(crate) fn watch_timed(request: &SyncRequest, stop: &AtomicBool, timing: Timi
         note(IdleNote::Ended(IdleEnd::Refused));
         return;
     };
-    let transport = Transport::new(&server.trusted).with_ntlm(ntlm_key(&server.username, email, &request.password));
+    let transport = Transport::new(&server.trusted).of_account(request.account.id).with_ntlm(ntlm_key(&server.username, email, &request.password));
     let mut wire = Live { client, transport, poll: timing.poll, silence: timing.silence };
-    watch_with(&mut wire, stop, timing, note);
+    let mut refused = false;
+    watch_with(&mut wire, stop, timing, &mut |said| {
+        refused |= said == IdleNote::Ended(IdleEnd::Refused);
+        note(said);
+    });
+    // (The window asks for the password then, as after a run.)
+    if refused {
+        wire.transport.told();
+    }
 }
 
 /// What ends a subscription's turn.

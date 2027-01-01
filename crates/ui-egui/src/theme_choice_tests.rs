@@ -156,3 +156,23 @@ fn the_window_shows_a_custom_accent_at_once() {
     a.logic(&ctx);
     assert_eq!(Tokens::get(&ctx).accent, Accent::Violet.ink(false, false, None).accent);
 }
+
+/// A theme, a ribbon layout or a swipe action that isn't one, or isn't even text, reads as the one
+/// a new installation has, and the rest of the settings file as it was saved.
+#[test]
+fn a_value_of_the_wrong_kind_costs_that_setting_alone() {
+    let fresh = UiState::default();
+    for junk in [json!("sepia"), json!(7), json!(null), json!(true), json!(["dark"]), json!({"value": "dark"})] {
+        for key in ["theme", "ribbonMode", "swipeLeft", "swipeRight"] {
+            let mut saved = json!({"theme": "dark", "ribbonMode": "classic", "swipeLeft": "delete", "swipeRight": "flag", "accent": "violet"});
+            saved[key] = junk.clone();
+            let read: UiState = serde_json::from_value(saved).unwrap_or_else(|e| panic!("{key} as {junk} takes the whole file with it: {e}"));
+            let is = |one: &str| one == key;
+            assert_eq!(read.theme, if is("theme") { fresh.theme } else { crate::theme::Appearance::Dark }, "{key} as {junk}");
+            assert_eq!(read.ribbon_mode, if is("ribbonMode") { fresh.ribbon_mode } else { crate::ribbon::Mode::Classic }, "{key} as {junk}");
+            assert_eq!(read.swipe_left, if is("swipeLeft") { fresh.swipe_left } else { crate::swipe::Action::Delete }, "{key} as {junk}");
+            assert_eq!(read.swipe_right, if is("swipeRight") { fresh.swipe_right } else { crate::swipe::Action::Flag }, "{key} as {junk}");
+            assert_eq!(read.accent, Accent::Violet);
+        }
+    }
+}

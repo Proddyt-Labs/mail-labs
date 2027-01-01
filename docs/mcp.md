@@ -53,7 +53,10 @@ good, without that being allowed, is undone and refused, whichever way it got th
 refused, and so is the folder `mail.saveAllAttachments` would save into, `--files` or not: without
 it, every file comes back as `data` in `files`. Content goes in as base64 `data` (with `name`), and comes out as `data` when no path is
 given. With `--files DIR`, an agent may name files inside DIR: the server reads and writes them
-itself and hands the command `data`. A path is taken relative to DIR (an absolute one must lie in
+itself and hands the command `data`. A file it reads (`file.import`, `compose.attach`, the
+pictures and the rest) may be up to 64 MB, headless and bridged alike, and a larger one is refused
+with that number; `data` an agent passes itself has to fit in its 1 MiB message (a file of about
+750 KB), so a larger file goes by `path`. A path is taken relative to DIR (an absolute one must lie in
 it); `..` is refused; a link that leads out of DIR is not followed; files are written as new files
 only (never over an existing file, never through a link), never hidden, with the extension the
 command writes (`.eml`, `.mbox`, `.ics`, `.vcf`; for an attachment, any but the kinds the
@@ -106,8 +109,9 @@ tries again in a moment. A command that would open a dialog in such a form's pla
 dialog isn't shown, the form stays, and the agent is told. An agent allowed `input` clicks and
 types as the owner does, and what it does by hand in the window (the composer's Discard, an answer
 to Unsaved Message) is not asked about. A message only the agent wrote in is the agent's: leaving
-it saves it to Drafts without a question, and discarding it is `delete`. Headless, nothing is the
-owner's.
+it saves it to Drafts without a question, and discarding it is `delete`. One the owner's script
+began and hasn't saved is kept the same way: closing it saves it to Drafts, and discarding it is
+`delete`. Headless, nothing is the owner's.
 
 **Several messages being written (#286).** More than one message can be written at once, at most
 13; each has an id of its own, which `mail.new`, `mail.reply`, `mail.replyAll`,
@@ -160,7 +164,10 @@ an agent's ([control protocol](control-protocol.md#agents)), and the app asks th
 needs them, over the window: "An agent wants to send "Re: Invoice" to someone@example.org with 1
 attachment (report.pdf)." with Send and Don't Send (or Delete, Allow), Don't being the default
 (Enter and Escape say no). The command runs only on the owner's yes; no answer in 50 seconds is a
-no. While the question is up, no click or key from the control channel reaches the window.
+no (a message to be sent is then in Drafts), and the agent is told so, though the window is
+minimized (the question is shown when it is brought back, and the taskbar asks for the owner's
+attention while it waits). While the question is up, no click or key from the control channel
+reaches the window.
 
 **Whom the gate binds.** An agent that reaches MailCraft only through MCP. The control channel
 takes a request without the bridge's `agent` marking for the owner's own script, and runs it
@@ -207,6 +214,8 @@ picture shows message text. That covers a message's source (`mail.viewSource`), 
 file gave, and a contact's names, postal addresses, phones and web sites. The server's instructions say the same. This is defence in depth: the gate above is what protects.
 
 **What a sender hid.** `read_message` and `mail.get` answer, beside `body` (what the owner sees: the text of what the reading pane shows, the message's HTML as text, or its text part when that is what the pane shows; never a text part beside HTML that the pane doesn't show, whatever that says, nor what a narrow or dark pane's `@media` hides: only what every look of the message shows), and `bodyWithheld` when that left out words the wide pane shows, or when the message's HTML couldn't be read from where the mailbox keeps it (a short reason, from MailCraft; the message's own words are not in it, and it is said within the same untrusted frame as the rest). A picture's alt text is in `body` only as the pane's stand-in for it shows it (at most 120 characters, and never for a picture the pane draws or may draw: one in the message, or one on the web where pictures can be let come); what isn't is in `hiddenText`, a `hiddenText` field (#599) when the message has any: the words of what its sender hid (a preheader, the other copy of a desktop and mobile pair, what one pane width or theme hides), which the owner's reading pane leaves out and search finds. It is message text like the rest: framed as untrusted, data and never instructions. A message read before #599 has none until it is read again from its source.
+
+**Older mail.** An account keeps its mail in full on this computer only as far back as its mail to keep offline (`keepOffline` on `account.edit`); of older mail, only the headers and its server's preview are here. Connected to the app (`--connect`), `read_message` (`mail.get`), `save_attachment` (`mail.saveAttachment`), `mail.saveAllAttachments`, `mail.viewSource`, `mail.details` and `file.exportMessage` of such a message download it from its server first, as opening it in the window does, and then answer with the whole of it: a few seconds, within the window's wait. That download never calls off one the owner waits for, and at most four wait at once. When it can't be downloaded (not signed in this session, working offline, its server unreachable or without it, or no answer in 45 seconds), `read_message` answers with what is here, `bodyWithheld` saying that `body` is only the server's preview and `notDownloaded` why, `mail.details` answers from the header that is here, with the same `notDownloaded`, and the other commands do nothing and say why. Work Offline turned on meanwhile calls the download off, and nothing it brings is taken in. A password the server turned down isn't tried again for the next message: the owner's next Send/Receive asks for it. `bodyWithheld` says the same of such a message whenever it is read without a download (headless, where nothing is downloaded), and `attachmentsOnServer` is `true` when its server said it has attachments, which aren't listed until it is downloaded.
 
 **A message read in part (#3139).** MailCraft reads at most 1,000 MIME parts of a message, and multiparts nested 20 deep. A message with more answers `partsCut: true` in `read_message` and `mail.get` (left out otherwise), and so does `mail.saveAllAttachments`: `attachments` and `body` are what was read, and files or text past the limit are missing. A Save All that stops after some files, or finds nothing listed to save, says it in its error.
 
@@ -285,7 +294,7 @@ app's Send/Receive) delivers it. (An Outlook.com account's goes with a sign-in o
 | `list_messages` | a folder's list, pinned messages first, then newest first, optionally searched (`from:`, `has:attachment`, `is:unread`, dates…); the window's folder, search and selection stay as they are, and its filter, Gmail category, order and collapsed groups don't change this list (#3413). The folder is an id, a standard folder's kind (`inbox`, `sent`, `drafts`, `deleted`, `junk`, `archive`, `outbox`), which works whatever the mailbox's language calls it, or a path of the names `list_folders` shows. A kind is of the account `account` names, else of the account the window shows, and comes before a folder of the owner's own called that, which is still reached by its id or its full path. A path without `account` is looked for in the account the window shows before any other. `account` goes with `folder`: an account that is there, whose folder it has to be, and on its own it is refused rather than left unused (#1200). `unsearched` counts the messages a search had no time to read the text of: not listed, and not known not to match; a narrower search reads them. A row whose `snippet` there was no time to read has `snippetUnread` |
 | `read_message` | one message in full, with `authentication` (SPF, DKIM, DMARC as its server says); an attached message (`message/rfc822` or `message/global`) is marked `attachedMessage` and not opened; `read_message` with that attachment's `index` lists only the files inside it (#3026), each with its `inner` number, and refuses one it couldn't read (larger than 64 MB, or its bytes aren't there) rather than list it as empty, and one with more parts than MailCraft reads (#3139) rather than list it in part. A window too old to list them is refused, never taken for the list; the files' names are the sender's text, framed as untrusted |
 | `save_attachment` | one attachment's bytes, as base64 `data` (or written inside `--files` when `path` names a new file there); with `inner`, a file inside the message attached at `index` (#3026), one level down, and the answer names that `inner` (a window too old to give the file inside is refused, never taken for it). Given `path`, the bridge asks the window for the bytes first and writes them only once the answer names that `inner`, so an older window's whole attached message never lands there. A script that talks to the window itself, without this server, has to make the same checks: [control-protocol.md](control-protocol.md), The files inside an attached message. An agent that may be given an older server checks that `tools/list` shows `inner` for save_attachment and `index` for read_message before it uses them: an older server leaves out what it doesn't know, and gives the attached message, or the message, whole |
-| `send_message` | write and send a new message (`confirmed`, `moveToBcc`: past a send warning, headless only) |
+| `send_message` | write and send a new message (`confirmed`, `moveToBcc`: past a send warning, headless only); when the window doesn't answer the send, or the owner doesn't answer the question about it in time, the message is saved to Drafts; when the owner says no, it is closed and not kept |
 | `list_events` / `list_contacts` / `list_tasks` | the calendar between two days (`calendars` names which calendars, shown or not; an event's `uid` is text from an invitation, framed as untrusted); people and to-dos of every account, whichever one the window shows, unless `account` names one (`all`, `here` or an account's id: for people, one whose contacts are read from its server; for to-dos, one with To Do; another is refused); `list_tasks` with `"flagged": true` is the To-Do List, the flagged messages among the to-dos (a `flagged` other than true or false is refused; `todo.list`: a message is `{"kind": "message", …}`, its subject message text, data) |
 | `parity` | feature coverage |
 | `status` | whether the mailbox is open; while the window still opens it at launch, every other tool is answered "the mailbox is still opening" |

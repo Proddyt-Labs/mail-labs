@@ -144,6 +144,11 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr ""
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr ""
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
 msgstr ""
@@ -4518,6 +4523,11 @@ msgstr ""
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
 msgid "Couldn't make the folder \"{name}\" on the server"
+msgstr ""
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
 msgstr ""
 
 #. why a mail server couldn't be used
@@ -20100,6 +20110,11 @@ msgstr ""
 msgid "The server lists no other address."
 msgstr ""
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr ""
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 msgid "The server no longer has the online archive: changes made in it that hadn't reached the server are lost"
@@ -23463,6 +23478,11 @@ msgstr ""
 #. interface
 #: crates/ui-egui/src/reading/invitation.rs
 msgid "You declined this meeting."
+msgstr ""
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
 msgstr ""
 
 #. interface
@@ -30171,6 +30191,16 @@ msgstr ""
 #. interface
 #: crates/ui-egui/src/signature_files.rs
 msgid "{reason} Using the account's usual signature instead."
+msgstr ""
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr ""
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
 msgstr ""
 
 #. interface

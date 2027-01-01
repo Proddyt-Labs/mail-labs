@@ -173,6 +173,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "“{subject}”无法加密，因此未发送：{why}。它保留在发件箱中。"
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "“{subject}”位于“已暂缓”文件夹中，但没有返回时间：不同的邮件具有相同的 Message-ID，因此 MailCraft 无法判断您暂缓的是哪一封。请自行将其移回；之后您可以重新暂缓。"
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -5434,6 +5440,12 @@ msgstr "无法在服务器上创建文件夹：没有可用名称"
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "无法在服务器上创建文件夹“{name}”"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "无法在服务器上创建文件夹“{name}”。它可能已在那里，但您没有访问权限"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24190,6 +24202,12 @@ msgstr "服务器繁忙。请几分钟后重试。"
 msgid "The server lists no other address."
 msgstr "服务器未列出其他地址。"
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "服务器已创建文件夹“{name}”，但您没有访问权限。邮件会等待，直到其所有者授予您访问权限。"
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28220,6 +28238,12 @@ msgstr "您已关闭 PIN 或密码短语的询问。"
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "您已拒绝此会议。"
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "您删除了 {title} 并撤销了删除，但日历服务器可能仍已将其删除。副本保留在此计算机上的日历 {calendar} 中。"
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36024,6 +36048,18 @@ msgstr "{total} MB 中已读取 {read} MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} 改用账户的常规签名。"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}。端口 {port} 使用 STARTTLS，而不是 TLS：请选择 STARTTLS"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}。端口 {port} 使用 TLS，而不是 STARTTLS：请选择 TLS"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

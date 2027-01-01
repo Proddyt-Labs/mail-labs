@@ -27,7 +27,7 @@ pub const APP_INK: Color32 = Color32::from_rgb(0x08, 0x62, 0x88);
 /// with square corners, capital tabs, File and the status bar in the accent, a bar on the selected
 /// message, and the ribbon and message list closer together (`theme/classic.rs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(from = "String", into = "String")]
+#[serde(from = "serde_json::Value", into = "String")]
 pub enum Appearance {
     Light,
     ClassicLight,
@@ -82,10 +82,11 @@ impl Appearance {
     }
 }
 
-/// An unknown saved value reads as the default rather than discarding the whole `ui.json`.
-impl From<String> for Appearance {
-    fn from(s: String) -> Self {
-        Appearance::from_code(&s).unwrap_or_default()
+/// An unknown saved value, or one that isn't text, reads as the default rather than discarding the
+/// whole `ui.json`.
+impl From<serde_json::Value> for Appearance {
+    fn from(v: serde_json::Value) -> Self {
+        v.as_str().and_then(Appearance::from_code).unwrap_or_default()
     }
 }
 

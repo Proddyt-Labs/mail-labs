@@ -172,6 +172,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "לא ניתן היה להצפין את '{subject}', ולכן הוא לא נשלח: {why}. ההודעה נשמרת בתיבת הדואר היוצא."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "ההודעה '{subject}' נמצאת בתיקיית 'נדחה' ללא מועד חזרה: להודעות שונות יש אותו Message-ID, ולכן MailCraft אינו יכול לדעת איזו מהן השהית. יש להעביר אותה בחזרה ידנית; לאחר מכן אפשר להשהות אותה שוב."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -205,7 +211,7 @@ msgstr "ייתכן שההודעה '{subject}' נשלחה: יש לבדוק ב'פ�
 #: crates/engine/src/cmd/snooze.rs
 #, fuzzy
 msgid "'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."
-msgstr "ההודעה '{subject}' נשארת בתיקיית 'מושהות': השרת לא העביר אותה בחזרה, לכן היא אינה מושהית עוד."
+msgstr "ההודעה '{subject}' נשארת בתיקיית 'נדחה': השרת לא העביר אותה בחזרה, לכן היא אינה מושהית עוד."
 
 #. what a command says
 #: crates/engine/src/undo.rs
@@ -5442,6 +5448,12 @@ msgstr "לא ניתן ליצור תיקייה בשרת: אין לה שם תקי�
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "לא ניתן היה ליצור את התיקייה \"{name}\" בשרת"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "לא ניתן היה ליצור את התיקייה \"{name}\" בשרת. ייתכן שהיא כבר קיימת שם, ללא גישה עבורך"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24240,6 +24252,12 @@ msgstr "השרת עמוס. יש לנסות שוב בעוד מספר דקות."
 msgid "The server lists no other address."
 msgstr "השרת אינו מציין כתובת נוספת."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "השרת יצר את התיקייה \"{name}\", אבל אין לך גישה אליה. ההודעות ימתינו עד שהבעלים שלה ייתן לך גישה."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28295,6 +28313,12 @@ msgstr "בקשת קוד ה־PIN או ביטוי הסיסמה נסגרה."
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "פגישה זו נדחתה."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "מחקת את {title} וביטלת את המחיקה, אך ייתכן ששרת לוח השנה מחק את הפריט בכל זאת. עותק נשמר בלוח השנה {calendar} במחשב זה."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36270,6 +36294,18 @@ msgstr "{read} מתוך {total} MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} נעשה שימוש בחתימה הרגילה של החשבון במקום זאת."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. יציאה {port} משתמשת ב-STARTTLS ולא ב-TLS: יש לבחור STARTTLS"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. יציאה {port} משתמשת ב-TLS ולא ב-STARTTLS: יש לבחור TLS"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

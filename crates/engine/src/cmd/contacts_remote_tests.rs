@@ -1711,3 +1711,73 @@ fn a_deleted_contact_that_didnt_change_elsewhere_holds_no_position() {
     run(&mut s, "sync.applyContacts", json!({"download": list}));
     assert_eq!(s.mailbox.contact_folder(main).unwrap().delta, position(1));
 }
+
+/// What a list of changes since where the folder was read up to brings: `cy`, and position 2;
+/// nothing once the folder was read up to there.
+fn changes_since(s: &mut Session, account: Id, cy: &RemoteContact) {
+    let main = s.mailbox.main_contact_folder(account).unwrap();
+    let contacts = if s.mailbox.contact_folder(main).unwrap().delta == position(2) { vec![] } else { vec![cy.clone()] };
+    let email = s.mailbox.account(account).unwrap().email.clone();
+    let changes = ContactsDownload { account, email, contacts, delta: position(2), ..Default::default() };
+    run(s, "sync.applyContacts", json!({"download": changes}));
+}
+
+/// An edit of Cy went up and was answered with the server's newest mark, and only then did what
+/// another device had changed come down, with Cy deleted here since: the marks are the same, what
+/// Cy says isn't. Refused, Cy comes back with both (#3394).
+#[test]
+fn a_change_made_elsewhere_before_our_own_edit_comes_back_with_a_refused_deletion() {
+    for elsewhere in ["Cyan", ""] {
+        let (mut s, account) = session();
+        let main = s.mailbox.main_contact_folder(account).unwrap();
+        let cy = called(&s, "Cy");
+        run(&mut s, "people.edit", json!({"id": cy, "last": "Marsh"}));
+        let edit = upload(&mut s, account).ops.remove(0);
+        run(&mut s, "people.delete", json!({"id": cy}));
+        answer(&mut s, account, &edit, ContactResult::Done, "");
+        let there = RemoteContact { change_key: "ck-new".into(), last: "Marsh".into(), nickname: elsewhere.into(), ..person("c-cy", "Cy") };
+        let deletion = upload(&mut s, account).ops.remove(0);
+        assert_eq!(deletion.kind, ContactChangeKind::Delete);
+        answer(&mut s, account, &deletion, ContactResult::Failed, "");
+        changes_since(&mut s, account, &there);
+        // (Nothing was changed elsewhere: nothing is held.)
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta == position(2), elsewhere.is_empty());
+        answer(&mut s, account, &deletion, ContactResult::Refused, "");
+        changes_since(&mut s, account, &there);
+        let here = s.mailbox.contact(called(&s, "Cy")).unwrap();
+        assert_eq!((here.last.as_str(), here.nickname.as_str()), ("Marsh", elsewhere));
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta, position(2));
+        assert!(s.mailbox.contact_changes.is_empty(), "{:?}", s.mailbox.contact_changes);
+    }
+}
+
+/// A JMAP server gives a contact no mark of its version, so what it says tells (#3394).
+#[test]
+fn a_jmap_contact_changed_elsewhere_comes_back_so_once_its_deletion_is_refused() {
+    for elsewhere in ["Marsh", ""] {
+        let (mut s, _) = session();
+        let email = "jo@example.org";
+        let session = "https://jmap.example.org/session";
+        let account = run(&mut s, "account.add", json!({"email": email, "kind": "jmap", "jmap": {"session": session}}))["id"].as_u64().unwrap();
+        let mut dee = RemoteContact { change_key: String::new(), categories: Some(vec!["Work".into()]), ..person("c-dee", "Dee") };
+        let first = ContactsDownload { email: email.into(), delta: position(1), ..download(account, vec![dee.clone()]) };
+        run(&mut s, "sync.applyContacts", json!({"download": first}));
+        let main = s.mailbox.main_contact_folder(account).unwrap();
+        let id = called(&s, "Dee");
+        run(&mut s, "people.delete", json!({"id": id}));
+        dee.last = elsewhere.into();
+        // (One with nothing to show any more holds it too.)
+        let nameless = RemoteContact { id: "c-dee".into(), ..Default::default() };
+        changes_since(&mut s, account, &nameless);
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta, position(1));
+        changes_since(&mut s, account, &dee);
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta == position(2), elsewhere.is_empty());
+        let op = upload(&mut s, account).ops.remove(0);
+        let outcome = ContactOutcome { op, result: ContactResult::Refused, ..Default::default() };
+        let uploaded = ContactsUploaded { account, email: email.into(), outcomes: vec![outcome], ..Default::default() };
+        run(&mut s, "sync.applyContactChanges", json!({"result": uploaded}));
+        changes_since(&mut s, account, &dee);
+        assert_eq!(s.mailbox.contact(called(&s, "Dee")).unwrap().last, elsewhere);
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta, position(2));
+    }
+}

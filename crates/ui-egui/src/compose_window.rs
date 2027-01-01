@@ -96,11 +96,8 @@ pub(crate) fn leave_for_selection(app: &mut MailApp, id: &str, params: &Value) -
         return Ok(());
     }
     let s = &app.session;
-    let unsaved: Vec<u64> = s
-        .all_composing()
-        .filter(|c| app.windows.of_compose(c.id).is_none() && (c.dirty || mailcraft_engine::cmd::compose::draft_gone(s, c)))
-        .map(|c| c.id)
-        .collect();
+    let unsaved: Vec<u64> =
+        s.all_composing().filter(|c| app.windows.of_compose(c.id).is_none() && mailcraft_engine::cmd::compose::to_save(s, c)).map(|c| c.id).collect();
     for c in unsaved {
         app.session.save_in_background(c).map_err(|e| e.to_string())?;
     }
@@ -167,8 +164,8 @@ fn keeps(app: &mut MailApp, id: &str, params: &Value, c: u64) -> bool {
 fn selects_only(params: &Value, id: mailcraft_model::Id) -> bool {
     let more = ["extend", "range"].iter().any(|k| params.get(*k).and_then(Value::as_bool) == Some(true));
     let named = match params.get("ids") {
-        Some(ids) => ids.as_array().is_some_and(|ids| ids.len() == 1 && ids.first().and_then(Value::as_u64) == Some(id)),
-        None => params.get("id").and_then(Value::as_u64) == Some(id),
+        Some(ids) => ids.as_array().is_some_and(|ids| ids.len() == 1 && ids.first().and_then(mailcraft_engine::p::whole) == Some(id)),
+        None => mailcraft_engine::p::id(params, "id") == Some(id),
     };
     named && !more
 }
@@ -351,6 +348,10 @@ pub(crate) fn close_by_command(app: &mut MailApp, closing: &[u64], p: &Value) ->
         let mut params = json!({"compose": compose});
         if discard {
             params["discard"] = json!(true);
+        } else if app.session.composing_by_id(compose).is_some_and(|c| c.draft.is_none() || mailcraft_engine::cmd::compose::to_save(&app.session, c))
+        {
+            // (Asked for by name: closing alone saves only what it doesn't let go of, #3298.)
+            app.execute("compose.saveDraft", params.clone())?;
         }
         app.execute("compose.close", params)?;
     }
@@ -378,7 +379,7 @@ pub(crate) fn discarding(app: &MailApp, closing: &[u64]) -> Vec<Value> {
 /// said, at the first that can't be: the owner is asked then, as before.
 pub(crate) fn save_all_for_quit(app: &mut MailApp) -> bool {
     let s = &app.session;
-    let unsaved: Vec<u64> = s.all_composing().filter(|c| c.dirty || mailcraft_engine::cmd::compose::draft_gone(s, c)).map(|c| c.id).collect();
+    let unsaved: Vec<u64> = s.all_composing().filter(|c| mailcraft_engine::cmd::compose::to_save(s, c)).map(|c| c.id).collect();
     unsaved.into_iter().all(|compose| match app.execute("compose.saveDraft", json!({"compose": compose})) {
         Ok(_) => true,
         Err(e) => {

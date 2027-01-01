@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The parts CI divides the workspace's tests into on Windows and macOS, a machine each (building
-//! and testing it all took one Windows machine about an hour). `XTASK_TEST_PART` names the part
+//! The parts CI divides the workspace's tests into, a machine each: on Windows and macOS, and on
+//! Linux for a pull request (building and testing it all took one Windows machine about an hour). `XTASK_TEST_PART` names the part
 //! `cargo xtask ci` tests; empty or `all`, the whole workspace. The last part, `rest`, is every
 //! package the others don't name, so a new one is tested without being listed here.
 

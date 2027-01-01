@@ -176,6 +176,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "A(z) „{subject}” üzenetet nem sikerült titkosítani, ezért nem lett elküldve: {why}. Az üzenet a Postázandó üzenetek mappában marad."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "'{subject}' visszatérési idő nélkül van a Szundikáltak mappában: több különböző üzenetnek ugyanaz a Message-ID-je, ezért a MailCraft nem tudja, melyiket szundikáltatta. Helyezze vissza saját maga; utána újra szundikáltathatja."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -209,7 +215,7 @@ msgstr "Lehet, hogy a(z) „{subject}” üzenet már elment. Ellenőrizze az El
 #: crates/engine/src/cmd/snooze.rs
 #, fuzzy
 msgid "'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."
-msgstr "'{subject}' marad a Snoozed mappában: a szerver nem mozgatja vissza, így már nem is szundikált."
+msgstr "'{subject}' marad a Szundikáltak mappában: a szerver nem mozgatja vissza, így már nem is szundikált."
 
 #. what a command says
 #: crates/engine/src/undo.rs
@@ -5438,6 +5444,12 @@ msgstr "Nem sikerült mappát készíteni a szerveren: nincs használható neve"
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "Nem sikerült a \"{name}\" mappát a szerverre tenni"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "Nem sikerült létrehozni a(z) „{name}” mappát a kiszolgálón. Lehet, hogy már létezik ott, de Önnek nincs hozzáférése"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24208,6 +24220,12 @@ msgstr "A szerver elfoglalt. Próbálja újra néhány perc múlva."
 msgid "The server lists no other address."
 msgstr "A kiszolgáló nem ad meg más címet."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "A kiszolgáló létrehozta a(z) „{name}” mappát, de Önnek nincs hozzáférése. Az üzenetek várnak, amíg a tulajdonosa hozzáférést nem ad."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28255,6 +28273,12 @@ msgstr "Bezárta a PIN-kódra vagy jelmondatra vonatkozó kérdést."
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "Elutasította ezt az értekezletet."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "Törölte ezt: {title}, majd visszavonta a törlést, de a naptárkiszolgáló ennek ellenére törölhette. Egy másolat megmarad a(z) {calendar} naptárban ezen a számítógépen."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36230,6 +36254,18 @@ msgstr "{read} / {total} MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} Helyette a fiók szokásos aláírása lesz használatban."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. A(z) {port} port STARTTLS-t használ, nem TLS-t: válassza a STARTTLS-t"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. A(z) {port} port TLS-t használ, nem STARTTLS-t: válassza a TLS-t"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

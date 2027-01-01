@@ -153,9 +153,16 @@ fn exactly_the_chosen_certificate_is_accepted() {
     let fingerprint = cert::fingerprint(&der);
     let answer = get(&server.url(), &fingerprint).unwrap();
     assert_eq!((answer.status, answer.body.as_slice()), (200, &b"hello"[..]));
+    // It says which one it was shown, as a connection that is held does, with the head of the answer.
+    let mut heard = Vec::new();
+    let url = server.url();
+    let ask = Request { method: "GET", url: &url, fields: &[], body: &[], max_response: 1024, trusted: &fingerprint };
+    send_told(&ask, PATIENCE, &mut |status, hash| heard.push((status, hash))).unwrap();
+    assert!(cert::end_point_hash(&der).is_some());
+    assert_eq!(heard, [(200, cert::end_point_hash(&der))]);
     // In any case, with spaces around it.
     assert_eq!(get(&server.url(), &format!(" {} ", fingerprint.to_uppercase())).unwrap().status, 200);
-    assert_eq!(server.asked(), 2);
+    assert_eq!(server.asked(), 3);
     // The request went as written (the credential reaches a server that has the chosen certificate).
     let seen = server.last.lock().unwrap().clone();
     assert!(
@@ -224,6 +231,21 @@ fn the_fingerprint_must_be_one_and_nothing_is_sent_when_it_is_not() {
     }
     // (Plain HTTP to this machine takes no fingerprint into account; nothing is encrypted there.)
     assert_eq!(get(&plain.url("/x"), "").unwrap().status, 200);
+}
+
+#[test]
+fn a_server_is_one_however_its_address_is_written() {
+    let server = |url: &str| server_and_path(url).map(|(server, _)| server);
+    let one = server("https://mail.example.org/EWS/Exchange.asmx");
+    assert!(one.is_some());
+    assert_eq!(server("https://MAIL.example.org:443/other"), one);
+    for other in ["https://mail.example.org:444/", "https://mail.example.com/", "https://localhost/", "http://localhost/", "http://localhost:443/"] {
+        assert!(server(other).is_some() && server(other) != one, "{other}");
+    }
+    assert_ne!(server("https://localhost:80/"), server("http://localhost/"));
+    assert_eq!(server("http://[::1]:80/x"), server("http://[::1]/y"));
+    assert_eq!(server_and_path("https://mail.example.org").unwrap().1, "/");
+    assert_eq!(server_and_path("http://mail.example.org/x"), None);
 }
 
 #[test]

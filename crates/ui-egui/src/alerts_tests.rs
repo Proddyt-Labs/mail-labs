@@ -246,6 +246,46 @@ fn a_run_that_brings_new_mail_shows_alerts_while_the_window_is_elsewhere() {
     assert_eq!(recorder.shown.lock().unwrap().len(), 2);
 }
 
+/// A frame's logic with no pass, as the toolkit runs it while the window is minimised, hidden or
+/// covered whole: the keyboard is elsewhere, and egui's own input stays the last pass's.
+fn frame_out_of_sight(app: &mut MailApp, ctx: &egui::Context) {
+    let mut raw = egui::RawInput { focused: false, ..Default::default() };
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    let _ = ctx.run_logic(&raw, |ctx| tick(app, ctx));
+}
+
+/// Minimised straight from being in front, the window has no pass in which it lacks the keyboard:
+/// new mail is told of all the same (#3456).
+#[test]
+fn new_mail_is_told_of_in_a_window_minimised_while_it_was_in_front() {
+    let (mut app, recorder, account, inbox) = window();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, true);
+    frame_out_of_sight(&mut app, &ctx);
+    start_run(&mut app);
+    frame_out_of_sight(&mut app, &ctx);
+    deliver(&mut app, account, inbox, &[(2, "Rowan Pike", "Lunch?")]);
+    app.sync_rx = None;
+    frame_out_of_sight(&mut app, &ctx);
+    assert_eq!(shown_subjects(&recorder), ["Lunch?"]);
+    // Back in front, new mail is seen in the window.
+    run(&mut app, &ctx, true, account, inbox, &[(3, "Rowan Pike", "Seen in the window")]);
+    assert_eq!(shown_subjects(&recorder), ["Lunch?"]);
+}
+
+/// Nor is a message held in the Outbox then taken for one the owner saw (#3456).
+#[test]
+fn a_held_message_is_told_of_in_a_window_minimised_while_it_was_in_front() {
+    let (mut app, recorder, account, _) = window();
+    let ctx = egui::Context::default();
+    let id = queue(&mut app, "Quarterly figures");
+    frame(&mut app, &ctx, true);
+    hold_it(&mut app, account, id);
+    frame_out_of_sight(&mut app, &ctx);
+    let kinds: Vec<AlertKind> = recorder.shown.lock().unwrap().iter().map(|a| a.kind).collect();
+    assert_eq!(kinds, [AlertKind::Outbox]);
+}
+
 #[test]
 fn desktop_mail_alerts_can_be_muted_for_just_one_account() {
     let (mut app, recorder, quiet, inbox) = window();

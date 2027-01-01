@@ -873,7 +873,7 @@ pub(crate) fn open_imap_attempt<'a>(
     }
     let (mut stream, host) = transport::open(server, Service::Imap, patience)?;
     stream.watch(cancel);
-    let mut imap = Imap::connect(stream)?;
+    let mut imap = Imap::connect(stream).map_err(|e| crate::port_hint::no_greeting(server, Service::Imap, e))?;
     if server.security == Security::StartTls {
         // Never carry on in the clear when encryption was asked for.
         let offered = imap.capabilities();

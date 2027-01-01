@@ -382,3 +382,12 @@ fn a_new_item_picked_in_a_subscribed_calendars_block_goes_where_the_ribbons_new_
     let kept = crate::calendar_view::aimed(&app, json!({"title": "Dentist", "calendar": own}));
     assert_eq!(kept["calendar"], json!(own));
 }
+
+/// A calendar named `12.0` is the one a script means by 12: its removal is asked about too.
+#[test]
+fn a_calendar_named_by_a_decimal_number_is_asked_about_before_it_goes() {
+    let (mut app, _, _) = window(None, false);
+    let id = subscribe(&mut app);
+    assert_eq!(app.run("calendar.unsubscribe", json!({"id": id as f64})).unwrap()["pending"], "confirm");
+    assert!(app.session.mailbox.calendar(id).is_some());
+}

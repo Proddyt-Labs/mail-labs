@@ -491,8 +491,19 @@ fn a_message_id_two_messages_have_hands_on_no_time_and_loses_none() {
     for moved in [false, true] {
         let (mut s, account, _) = graph();
         told_otherwise(&mut s, account, moved, true);
-        apply_graph_mail(&mut s, GraphMailResult { whole: true, ..graph_piece(account) }).unwrap();
+        let said = apply_graph_mail(&mut s, GraphMailResult { whole: true, ..graph_piece(account) }).unwrap();
         assert!(s.mailbox.messages.values().all(|m| m.snooze.is_none()), "moved: {moved}");
+        // The owner hears of it, once.
+        let lines = said["said"].as_array().cloned().unwrap_or_default();
+        assert!(
+            matches!(&lines[..], [line] if line.as_str().unwrap().ends_with("Move it back yourself; you can then snooze it again.")),
+            "moved: {moved}: {said}"
+        );
+        assert_eq!(said["errors"], json!(lines));
+        let saved = serde_json::to_string(&s.mailbox).unwrap();
+        s.mailbox = serde_json::from_str(&saved).unwrap();
+        let again = apply_graph_mail(&mut s, GraphMailResult { whole: true, ..graph_piece(account) }).unwrap();
+        assert!(again["said"].is_null(), "moved: {moved}: {again}");
         assert_eq!(s.mailbox.account(account).unwrap().snoozes_kept.iter().map(|k| k.snooze.until).collect::<Vec<_>>(), [NOW + 600]);
         // The other one goes: whose time it is is plain now.
         let folder = if moved { "F-sn2" } else { "F-sn" };
@@ -502,6 +513,37 @@ fn a_message_id_two_messages_have_hands_on_no_time_and_loses_none() {
         assert_eq!(s.mailbox.account(account).unwrap().snoozes_kept, []);
         comes_back_once(&mut s, account, "Invoice 42", NOW + 600);
     }
+}
+
+#[test]
+fn a_time_kept_since_a_switch_that_is_unclear_is_told_of_once_too() {
+    let (mut s, account, _) = graph();
+    told_otherwise(&mut s, account, true, true);
+    // (The old message is gone for good, and its time alone is kept.)
+    s.mailbox.forget_gone_with_folders(account);
+    assert_eq!(s.mailbox.account(account).unwrap().snoozes_kept.len(), 1);
+    let mut whole = || apply_graph_mail(&mut s, GraphMailResult { whole: true, ..graph_piece(account) }).unwrap();
+    assert_eq!(whole()["said"].as_array().map(Vec::len), Some(1));
+    assert!(whole()["said"].is_null());
+}
+
+#[test]
+fn a_second_unclear_time_of_a_message_id_told_of_is_noted_in_the_saved_mailbox() {
+    let (mut s, account, _) = graph();
+    told_otherwise(&mut s, account, true, true);
+    s.mailbox.forget_gone_with_folders(account);
+    let whole = |s: &mut Session| apply_graph_mail(s, GraphMailResult { whole: true, ..graph_piece(account) }).unwrap();
+    assert_eq!(whole(&mut s)["said"].as_array().map(Vec::len), Some(1));
+    // (The same message was snoozed to another time too.)
+    let kept = &mut s.mailbox.account_mut(account).unwrap().snoozes_kept;
+    let mut more = kept[0].clone();
+    (more.told, more.snooze.until) = (false, more.snooze.until + 60);
+    kept.push(more);
+    s.dirty = false;
+    let rev = s.rev();
+    assert!(whole(&mut s)["said"].is_null(), "told of already");
+    assert!(s.mailbox.account(account).unwrap().snoozes_kept.iter().all(|k| k.told));
+    assert!(s.dirty && s.rev() != rev, "it is saved");
 }
 
 #[test]

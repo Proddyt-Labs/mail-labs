@@ -1178,3 +1178,52 @@ fn a_total_has_no_pill() {
     };
     assert!(totals.iter().all(|t| !pill(*t)), "{totals:?}");
 }
+
+/// Every row of the pane the keyboard comes to shows it, a folder's and a saved search's as the
+/// others do. (With `MAILCRAFT_SHOTS_DIR` set, the window is saved with the ring on each kind of
+/// row, light and dark.)
+#[test]
+fn a_folder_and_a_saved_search_show_that_the_keyboard_is_on_them() {
+    for theme in ["light", "dark"] {
+        let mut harness = window();
+        let app = harness.state_mut();
+        app.execute("ui.theme", json!({"value": theme})).unwrap();
+        app.execute("search.favorite", json!({"name": "From Ada", "query": "from:ada", "scope": "everywhere"})).unwrap();
+        harness.run_steps(4);
+        let saved = harness.state().session.mailbox.search_favorites.first().unwrap().id;
+        let drafts = harness.state().session.mailbox.folders.iter().find(|f| f.kind == FolderKind::Drafts).unwrap().id;
+        let inbox = harness.state().session.view.folder;
+        let rows = [("searchFavorite", saved, "saved-search"), ("folder", drafts, "folder"), ("folder", inbox, "folder-selected")];
+        let accent = Tokens::get(&harness.ctx).accent;
+        // Whether a ring is drawn in `row`, and whether the keyboard is on it.
+        let look = |harness: &egui_kittest::Harness<'static, MailApp>, row: Rect| {
+            let ringed = harness
+                .output()
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Rect(r) if r.stroke == Stroke::new(1.5, accent) && row.contains_rect(r.rect)));
+            let focused = harness.ctx.memory(|m| m.focused()).and_then(|id| harness.ctx.read_response(id)).is_some_and(|r| r.rect == row);
+            (ringed, focused)
+        };
+        let mut found = [false; 3];
+        for _ in 0..120 {
+            harness.key_press(egui::Key::Tab);
+            harness.run_steps(2);
+            for ((kind, id, name), found) in rows.iter().zip(&mut found) {
+                let row = harness.state().hit.rect(kind, *id).unwrap();
+                let (ringed, focused) = look(&harness, row);
+                assert_eq!(ringed, focused, "{theme}: {name}");
+                if focused && !*found {
+                    *found = true;
+                    if let Ok(dir) = std::env::var("MAILCRAFT_SHOTS_DIR") {
+                        harness.render().unwrap().save(std::path::Path::new(&dir).join(format!("{name}-{theme}.png"))).unwrap();
+                    }
+                }
+            }
+            if found == [true; 3] {
+                break;
+            }
+        }
+        assert_eq!(found, [true; 3], "{theme}: Tab comes to each");
+    }
+}

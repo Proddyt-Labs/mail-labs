@@ -117,6 +117,9 @@ pub mod compose;
 mod confirm_ids_tests;
 mod contact_pictures;
 pub mod control;
+mod control_leaving;
+#[cfg(test)]
+mod control_leaving_tests;
 #[cfg(test)]
 mod copy_to_folder_tests;
 pub mod credits;
@@ -3642,6 +3645,7 @@ impl MailApp {
     /// input the user hasn't given yet opens its dialog; one that writes a file asks where (or, in
     /// the browser, downloads it); a failure shows in the status bar.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let params = mailcraft_engine::p::plain_numbers(params);
         // Cleared again in `execute`. A refusal said before that (another window's mailbox, a
         // message that can't be left) must not repeat an earlier command's words.
         self.last_error = None;
@@ -3805,7 +3809,7 @@ impl MailApp {
             }
             return self.ask_in(Some(dialogs::Dialog::Confirm { command: id.to_string(), params, ask: Box::new(ask) }), "confirm");
         }
-        let named = params.get("id").and_then(Value::as_u64);
+        let named = mailcraft_engine::p::id(&params, "id");
         // (A move in the list is the owner's choice only when it moved: see below.)
         let focus_before = self.session.sel.focus();
         // The copy File › New or File › Open downloaded must still be what the browser keeps.
@@ -3987,6 +3991,7 @@ impl MailApp {
     /// Run a command for a script or an agent (control channel, MCP bridge): never asks first.
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let params = mailcraft_engine::p::plain_numbers(params);
         // A refusal belongs to the command running now. One left by an earlier command must not
         // be shown for this one, in a dialog or in the status bar.
         self.last_error = None;
@@ -4019,16 +4024,13 @@ impl MailApp {
         // (The main window's: the reading pane's message being written, #286.)
         let composing = windows::compose_window::pane_compose(self).is_some();
         // An account that goes takes what was remembered for it along.
-        let leaving = if id == "account.remove" {
-            params.get("id").and_then(Value::as_u64).and_then(|a| self.session.mailbox.account(a)).cloned()
-        } else {
-            None
-        };
+        let leaving =
+            if id == "account.remove" { mailcraft_engine::p::id(&params, "id").and_then(|a| self.session.mailbox.account(a)).cloned() } else { None };
         // (Restoring the default OAuth settings may change the client a sign-in is for, #1844 review.)
         let edited = if matches!(id, "account.edit" | "account.oauthRestoreDefaults" | "account.davSet" | "account.davOff" | "account.graphSwitch") {
             // (`account.graphSwitch` names its account `account`.)
             let key = if id == "account.graphSwitch" { "account" } else { "id" };
-            params.get(key).and_then(Value::as_u64).and_then(|a| self.session.mailbox.account(a)).cloned()
+            mailcraft_engine::p::id(&params, key).and_then(|a| self.session.mailbox.account(a)).cloned()
         } else {
             None
         };
@@ -4063,10 +4065,8 @@ impl MailApp {
             signature_files::after_command(self, id, &params, signature_change);
         }
         // (A contacts server no longer used may leave changes that were never sent, #209 D9.)
-        if edited.is_some()
-            && let Ok(answer) = &r
-        {
-            dav_settings::say_lost(self, params.get("id").and_then(Value::as_u64).unwrap_or_default(), answer);
+        if let (Some(before), Ok(answer)) = (&edited, &r) {
+            dav_settings::say_lost(self, before.id, answer);
             self.note_categories_answers();
         }
         // A request for the keyboard is the open signature's alone: one closed, replaced or
@@ -4143,6 +4143,7 @@ impl MailApp {
                 self.favorites_due(account);
             }
         }
+        let mut secrets_said = None;
         if let (Ok(_), Some(gone)) = (&r, leaving) {
             let account = gone.id;
             // The Google grants it holds in memory are taken before anything is forgotten (#2196).
@@ -4177,7 +4178,22 @@ impl MailApp {
             // told to check, unless the store gave a refresh token to send with it.)
             let unsure = unattributed || (access_alone && stored.is_empty());
             self.revoke_google_grants(held.into_iter().chain(stored).collect(), unsure);
+            let shown = self.status_msg.take();
             self.forget_account_secrets(&gone);
+            secrets_said = self.status_msg.as_ref().map(|(said, _)| said.clone());
+            self.status_msg = self.status_msg.take().or(shown);
+        }
+        // An appointment of its calendar server's that stays on this computer.
+        if let Ok(answer) = &r
+            && matches!(id, "account.remove" | "sync.forgetRemote")
+        {
+            let lines = dav_contacts_job::messages(answer);
+            if id == "sync.forgetRemote" {
+                self.say_dav(mailcraft_engine::p::id(&params, "account").unwrap_or_default(), lines);
+            } else if !lines.is_empty() {
+                // (No account is left to keep it with. After what was said of a sign-in that may have stayed.)
+                self.status(secrets_said.into_iter().chain(lines).collect::<Vec<_>>().join(" "));
+            }
         }
         // A calendar and contacts server changed or gone: what was kept for the old one is not
         // given to the new (#209).
@@ -4251,6 +4267,8 @@ impl MailApp {
                     self.graph_tokens.remove(&account);
                     self.jmap_refused.remove(&account);
                     self.ews_refused.remove(&account);
+                    self.ews_certificate.remove(&account);
+                    self.ews_signed_in.remove(&account);
                 } else if now.as_ref().is_none_or(|[_, _, smtp]| *smtp != was_smtp) {
                     self.outgoing_passwords.remove(&account);
                 }
@@ -7960,6 +7978,8 @@ impl MailApp {
         // Before anything can start or end a Send/Receive in this frame ([`alerts`]).
         alerts::tick(self, ctx);
         self.drain_control(ctx);
+        // An agent's question nobody answered in time is a no, minimized or not.
+        agent_gate::tick(self, ctx);
         // What is kept to show things again quickly goes once the window has been out of sight a while.
         out_of_sight::tick(self, ctx);
         // A window given back by the system while the main window is minimized.
@@ -7983,6 +8003,8 @@ impl MailApp {
         self.secrets_tick();
         self.poll_graph();
         self.drive_fetch();
+        // Agents' reads of messages that were only a preview here, once those are downloaded.
+        self.poll_agent_reads();
         self.offline_tick();
         self.drive_server_search();
         if self.server_searching.busy() {
@@ -8191,7 +8213,7 @@ impl MailApp {
     fn report_dirty(&self) {
         if let Some(f) = &self.services.on_dirty {
             // (A message being written keeps its changes to itself until it is saved to Drafts.)
-            f((self.session.dirty && self.session.rev() != self.saved_rev) || self.session.all_composing().any(|c| c.dirty));
+            f((self.session.dirty && self.session.rev() != self.saved_rev) || self.session.all_composing().any(|c| c.dirty || c.begun.is_some()));
         }
     }
 
@@ -8206,7 +8228,7 @@ impl MailApp {
     /// message an agent is writing doesn't become the owner's by being saved (#577).
     pub(crate) fn draft_autosave_tick(&mut self, ctx: &egui::Context) {
         const EVERY_SECS: i64 = 5 * 60;
-        let due: Vec<u64> = self.session.all_composing().filter(|c| c.dirty).map(|c| c.id).collect();
+        let due: Vec<u64> = self.session.all_composing().filter(|c| c.dirty || c.begun.is_some()).map(|c| c.id).collect();
         if due.is_empty() {
             // The five minutes start again with the next change.
             self.draft_saved_at = None;
@@ -8756,6 +8778,7 @@ impl MailApp {
     /// already, [`MailApp::close_requested`]: what is left is what changed since, a short one).
     /// `Err` says why the mailbox couldn't be saved.
     pub fn save_on_exit(&mut self) -> Result<(), String> {
+        self.answer_before_leaving();
         // Its data was removed from this computer: writing now would bring some of it back.
         // And a window that was still opening its mailbox has nothing to write.
         if self.data_removed || self.opening.is_some() {
@@ -8794,9 +8817,16 @@ impl MailApp {
     fn drain_control(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.control_rx.take() else { return };
         while let Ok(req) = rx.try_recv() {
+            // Its caller stopped waiting, and was told that it wasn't carried out.
+            if !req.ticket().take() {
+                log::info!("control: a request whose caller stopped waiting is left alone");
+                continue;
+            }
             let reply = req.reply.clone();
+            let before = self.session.last_begun();
             match control::handle(self, ctx, &req) {
                 control::Outcome::Done(v) => {
+                    self.note_written(&req, before, &v);
                     let _ = reply.send(v);
                 }
                 control::Outcome::Screenshot { path, inline } => {

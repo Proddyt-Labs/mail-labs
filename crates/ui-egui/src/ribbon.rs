@@ -85,7 +85,7 @@ impl Sizes {
 /// `ui.ribbonMode`): `Simplified`, one row of commands with what doesn't fit behind `…`, which
 /// is what a new installation starts with; or `Classic`, three rows in groups with their names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(from = "String", into = "String")]
+#[serde(from = "serde_json::Value", into = "String")]
 pub enum Mode {
     #[default]
     Simplified,
@@ -117,10 +117,11 @@ impl Mode {
     }
 }
 
-/// An unknown saved value reads as the default rather than discarding the whole `ui.json`.
-impl From<String> for Mode {
-    fn from(s: String) -> Self {
-        Mode::from_code(&s).unwrap_or_default()
+/// An unknown saved value, or one that isn't text, reads as the default rather than discarding the
+/// whole `ui.json`.
+impl From<serde_json::Value> for Mode {
+    fn from(v: serde_json::Value) -> Self {
+        v.as_str().and_then(Mode::from_code).unwrap_or_default()
     }
 }
 

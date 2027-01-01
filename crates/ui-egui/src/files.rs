@@ -79,7 +79,7 @@ pub(crate) fn invalidate_signature(app: &mut MailApp, name: Option<&str>) {
 }
 
 /// Commands that write a file, and the name they suggest.
-fn export_name(app: &MailApp, id: &str, params: &Value) -> Option<String> {
+pub(crate) fn export_name(app: &MailApp, id: &str, params: &Value) -> Option<String> {
     let s = &app.session;
     // The same names the commands give: made safe by `opening`, as every file named from mail is.
     let clean = mailcraft_engine::opening::export_name;
@@ -89,7 +89,7 @@ fn export_name(app: &MailApp, id: &str, params: &Value) -> Option<String> {
         // The message named (a Save As that waited for its download names it), else the selected,
         // by the name the command gives it.
         "file.exportMessage" => {
-            let message = params.get("id").and_then(Value::as_u64).and_then(|id| s.mailbox.message(id)).or_else(|| s.reading_message());
+            let message = mailcraft_engine::p::id(params, "id").and_then(|id| s.mailbox.message(id)).or_else(|| s.reading_message());
             message.map_or_else(|| clean("message", "eml"), mailcraft_engine::cmd::file::eml_name)
         }
         "file.saveAsPdf" => {
@@ -108,7 +108,7 @@ fn export_name(app: &MailApp, id: &str, params: &Value) -> Option<String> {
         "ui.reportProblem" if crate::report_problem::saves_file(params) => crate::report_problem::file_name(app),
         "mail.saveAttachment" => {
             let index = params.get("index").and_then(Value::as_u64)? as usize;
-            let id = params.get("id").and_then(Value::as_u64).or(s.reading())?;
+            let id = mailcraft_engine::p::id(params, "id").or(s.reading())?;
             // Only the file's own name, cleaned: a message can name its attachment anything. A
             // file inside an attached message (#3026) is saved under its own.
             match mailcraft_engine::cmd::mail::attached::inner_param(params).ok()? {
@@ -166,7 +166,7 @@ pub(crate) fn intercept(app: &mut MailApp, id: &str, params: &Value) -> Option<R
     // (Of the message named, which a window of its own names whatever is selected; one with no
     // files to save says so without a folder being asked for.)
     let has_files = |app: &mut MailApp| {
-        let named = params.get("id").and_then(Value::as_u64).or(app.session.reading());
+        let named = mailcraft_engine::p::id(params, "id").or(app.session.reading());
         match params.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()) {
             // The files of the message attached there (#3026), as its chip's menu listed them.
             Some(index) => named.is_some_and(|m| crate::attached_files::listing(app, m, index).is_ok_and(|files| !files.is_empty())),

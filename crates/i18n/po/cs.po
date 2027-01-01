@@ -173,6 +173,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "Zprávu '{subject}' se nepodařilo zašifrovat, proto nebyla odeslána: {why}. Zůstává v poště k odeslání."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "Zpráva ‚{subject}‘ je ve složce Odloženo bez času návratu: její Message-ID mají různé zprávy, takže MailCraft nepozná, kterou jste odložili. Přesuňte ji zpět sami; potom ji můžete znovu odložit."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -206,7 +212,7 @@ msgstr "‚{subject}‘ mohla být odeslána: podívejte se do Odeslané pošty.
 #: crates/engine/src/cmd/snooze.rs
 #, fuzzy
 msgid "'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."
-msgstr "‚{subject}‘ zůstává ve složce Odložené: server ji odmítl přesunout zpět, takže už není odložená."
+msgstr "‚{subject}‘ zůstává ve složce Odloženo: server ji odmítl přesunout zpět, takže už není odložená."
 
 #. what a command says
 #: crates/engine/src/undo.rs
@@ -5448,6 +5454,12 @@ msgstr "Složku na serveru se nepodařilo vytvořit: nemá použitelný název"
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "Složku „{name}“ se na serveru nepodařilo vytvořit"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "Složku „{name}“ se na serveru nepodařilo vytvořit. Možná už tam je, ale nemáte k ní přístup"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24279,6 +24291,12 @@ msgstr "Server je zaneprázdněn. Zkuste to za několik minut znovu."
 msgid "The server lists no other address."
 msgstr "Server neuvádí žádnou další adresu."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "Server složku „{name}“ vytvořil, ale nemáte k ní přístup. Zprávy počkají, dokud vám její vlastník nedá přístup."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28359,6 +28377,12 @@ msgstr "Zavřeli jste dotaz na váš PIN nebo heslo."
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "Tuto schůzku jste odmítli."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "Smazali jste {title} a vzali to zpět, ale kalendářový server ji mohl přesto smazat. Kopie zůstává v kalendáři {calendar} v tomto počítači."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36505,6 +36529,18 @@ msgstr "{read} z {total} MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} Použije se obvyklý podpis účtu."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. Port {port} používá STARTTLS, ne TLS: zvolte STARTTLS"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. Port {port} používá TLS, ne STARTTLS: zvolte TLS"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

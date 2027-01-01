@@ -132,6 +132,13 @@ pub struct KeptSnooze {
     #[serde(deserialize_with = "crate::sync::lenient_or_default")]
     pub seen: MailIdentity,
     pub snooze: Snooze,
+    /// Different mail has its Message-ID, so nothing says whose time this is
+    /// ([`Mailbox::resume_snoozes_by_id`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unclear: bool,
+    /// The owner was told of that ([`Mailbox::unclear_snoozes`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
 }
 
 impl KeptSnooze {
@@ -152,7 +159,12 @@ impl KeptSnooze {
         }
         let refusals = if z.returning { z.refusals.max(1) } else { z.refusals };
         let snooze = Snooze { until, returned: None, returning: false, opened: false, refusals, ..z };
-        Some(KeptSnooze { message_id: m.message_id.clone(), seen: MailIdentity::of(m), snooze })
+        Some(KeptSnooze { message_id: m.message_id.clone(), seen: MailIdentity::of(m), snooze, ..Default::default() })
+    }
+
+    /// Whether `other` is the same snooze, whatever the owner was told of it.
+    fn same(&self, other: &KeptSnooze) -> bool {
+        self.message_id == other.message_id && self.seen == other.seen && self.snooze == other.snooze
     }
 
     /// Whether `m` is the same mail.
@@ -409,7 +421,7 @@ impl Mailbox {
         let Ok(a) = self.account_mut(account) else { return };
         // (Before those left over from an earlier reading: the first that fits is taken.)
         let left = std::mem::take(&mut a.snoozes_kept);
-        let more: Vec<KeptSnooze> = left.into_iter().filter(|k| !found.contains(k)).collect();
+        let more: Vec<KeptSnooze> = left.into_iter().filter(|k| !found.iter().any(|f| f.same(k))).collect();
         found.extend(more);
         trim_kept(&mut found);
         a.snoozes_kept = found;
@@ -452,15 +464,45 @@ impl Mailbox {
             *plain.entry(&m.message_id).or_insert(true) &= same;
         }
         let ids: Vec<Id> = there.iter().filter(|m| plain.get(m.message_id.as_str()) == Some(&true)).map(|m| m.id).collect();
-        let unsure: Vec<KeptSnooze> =
-            of_gone.iter().filter(|k| plain.get(k.message_id.as_str()) == Some(&false) && !kept.contains(k)).cloned().collect();
-        if !unsure.is_empty()
+        let unclear: HashSet<String> = plain.iter().filter(|(_, plain)| !**plain).map(|(id, _)| id.to_string()).collect();
+        if !unclear.is_empty()
             && let Ok(a) = self.account_mut(account)
         {
-            a.snoozes_kept.extend(unsure);
+            for k in of_gone.into_iter().filter(|k| unclear.contains(&k.message_id)) {
+                if !a.snoozes_kept.iter().any(|has| has.same(&k)) {
+                    a.snoozes_kept.push(k);
+                }
+            }
+            a.snoozes_kept.iter_mut().filter(|k| unclear.contains(&k.message_id)).for_each(|k| k.unclear = true);
             trim_kept(&mut a.snoozes_kept);
         }
         self.hand_on_snoozes(account, &ids, KeptSnooze::has_id_of)
+    }
+
+    /// The messages that stay in a Snoozed folder without a time as nothing says whose the one kept for
+    /// their Message-ID is ([`KeptSnooze::unclear`]), and that the owner wasn't told of: one for each
+    /// Message-ID, each told of once. And whether that was noted of any ([`KeptSnooze::told`]), also with
+    /// none to tell of: then the mailbox is to be saved.
+    pub fn unclear_snoozes(&mut self) -> (Vec<Id>, bool) {
+        let untold = |k: &KeptSnooze| k.unclear && !k.told;
+        let (mut found, mut noted) = (Vec::new(), false);
+        for account in self.accounts.iter().filter(|a| a.snoozes_kept.iter().any(untold)).map(|a| a.id).collect::<Vec<_>>() {
+            let Some(snoozed) = self.snoozed_folder(account) else { continue };
+            let mut first: HashMap<String, Id> = HashMap::new();
+            for m in self.messages.values().filter(|m| m.folder == snoozed && m.snooze.is_none() && !m.draft) {
+                first.entry(m.message_id.clone()).or_insert(m.id);
+            }
+            let Ok(a) = self.account_mut(account) else { continue };
+            // (Told of before under that Message-ID: that said it.)
+            let said: HashSet<String> = a.snoozes_kept.iter().filter(|k| k.told).map(|k| k.message_id.clone()).collect();
+            for k in a.snoozes_kept.iter_mut().filter(|k| untold(k) && first.contains_key(&k.message_id)) {
+                (k.told, noted) = (true, true);
+                found.extend(first.get(&k.message_id).filter(|_| !said.contains(&k.message_id)));
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        (found, noted)
     }
 
     fn hand_on_snoozes(&mut self, account: Id, arrived: &[Id], is: fn(&KeptSnooze, &crate::Message) -> bool) -> usize {
@@ -484,10 +526,10 @@ impl Mailbox {
             // (The old message's first: one in the list may be left over from an earlier reading.)
             let Some(taken) = old.iter().map(|(k, _)| k).chain(&kept).find(|k| is(k, m)).cloned() else { continue };
             // (The same snooze may be both in the list and still on the old message.)
-            if let Some(at) = kept.iter().position(|k| *k == taken) {
+            if let Some(at) = kept.iter().position(|k| k.same(&taken)) {
                 kept.remove(at);
             }
-            if let Some(at) = old.iter().position(|(k, _)| *k == taken)
+            if let Some(at) = old.iter().position(|(k, _)| k.same(&taken))
                 && let Ok(m) = self.message_mut(old.remove(at).1)
             {
                 m.snooze = None;

@@ -190,7 +190,8 @@ pub(crate) fn tell(answer: &mut CmdResult, said: Vec<String>) {
 /// back the server refused, three times at most), and a message that waits comes back at once
 /// when mail of its conversation arrived since it was snoozed. The mailbox is marked changed when
 /// anything was. Answers what the run is to tell the owner: a snooze given up because the server
-/// would not move the message back.
+/// would not move the message back, or, once, a time that two messages could be meant by
+/// ([`mailcraft_model::Mailbox::unclear_snoozes`]).
 ///
 /// Mail only says what the owner did, and is no news, when it was sent, is a draft, lies in
 /// Deleted Items, Junk E-mail, Drafts, an Outbox or the Snoozed folder, or is from the account's
@@ -212,23 +213,26 @@ pub(crate) fn after(s: &mut Session) -> Vec<String> {
     // (Only the chunks of the map changed since the last look: this is asked at every page of a
     // download, and a walk through every message of a large mailbox at each one adds up.)
     s.due_rules.update(&s.mailbox.messages);
-    if !s.due_rules.any_snoozed() {
-        return Vec::new();
-    }
     let lang = s.interface_language;
+    let (unclear, noted) = s.mailbox.unclear_snoozes();
+    if noted {
+        s.mailbox_changed();
+    }
+    let of = |s: &Session, id: &Id, text: &str| {
+        let subject = s.mailbox.message(*id).map(|m| m.subject.clone()).unwrap_or_default();
+        let subject = if subject.trim().is_empty() { lang.t("(no subject)").to_string() } else { subject };
+        mailcraft_i18n::fmt(text, &[("subject", &subject)])
+    };
+    let text = lang.t(
+        "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again.",
+    );
+    let mut problems: Vec<String> = unclear.iter().map(|id| of(s, id, text)).collect();
+    if !s.due_rules.any_snoozed() {
+        return problems;
+    }
     let settled = s.mailbox.settle_snoozes();
-    let problems: Vec<String> = settled
-        .gave_up
-        .iter()
-        .map(|id| {
-            let subject = s.mailbox.message(*id).map(|m| m.subject.clone()).unwrap_or_default();
-            let subject = if subject.trim().is_empty() { lang.t("(no subject)").to_string() } else { subject };
-            mailcraft_i18n::fmt(
-                lang.t("'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."),
-                &[("subject", &subject)],
-            )
-        })
-        .collect();
+    let text = lang.t("'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed.");
+    problems.extend(settled.gave_up.iter().map(|id| of(s, id, text)));
     let mut changed = settled.any();
     let mb = &s.mailbox;
     let waiting: Vec<&Message> = mb.messages.values().map(|m| m.as_ref()).filter(|m| m.snooze.is_some_and(|z| z.waiting())).collect();

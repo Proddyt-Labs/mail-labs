@@ -7,6 +7,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
+use mailcraft_engine::agent::Unanswered;
 use serde_json::{Value, json};
 
 /// Something that answers control-channel methods (`engine.execute`, `mailbox.inspect`,
@@ -14,6 +15,11 @@ use serde_json::{Value, json};
 pub trait Backend {
     /// Call one method. `Ok` carries the `result`, `Err` the error message.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+    /// Why the last call failed, when it was never answered with what came of it: the error is no
+    /// refusal then.
+    fn unanswered(&self) -> Option<Unanswered> {
+        None
+    }
     /// True when a real UI is attached (`ui.screenshot`, `ui.click`, dialogs… work).
     fn has_ui(&self) -> bool;
     /// Short human description ("headless", "connected to 127.0.0.1:7981").
@@ -45,11 +51,16 @@ pub struct Remote {
     /// The app at the other end has proved it holds the key (`auth.challenge`): until it has,
     /// neither the key nor a request is sent.
     verified: bool,
+    /// A request with the key was accepted on this connection: the app reads a line longer than
+    /// [`MAX_LINE`] only then.
+    authorised: bool,
     find_key: KeyFinder,
     /// What the owner allowed the agent in advance (`--allow`). Every request carries it in its
     /// `agent` field, set here and never from a tool's arguments: the app knows the request is
     /// an agent's, and asks the owner about the rest.
     allow: Vec<mailcraft_engine::agent::Class>,
+    /// See [`Backend::unanswered`].
+    unanswered: Option<Unanswered>,
 }
 
 /// The control key: `env` (`MAILCRAFT_CONTROL_KEY`) when set, else the app's key file for
@@ -147,7 +158,18 @@ impl Remote {
     }
 
     fn connect_with(addr: &str, find_key: KeyFinder) -> std::io::Result<Self> {
-        let mut r = Self { addr: addr.to_string(), conn: None, next_id: 1, send_key: false, key: None, verified: false, find_key, allow: Vec::new() };
+        let mut r = Self {
+            addr: addr.to_string(),
+            conn: None,
+            next_id: 1,
+            send_key: false,
+            key: None,
+            verified: false,
+            authorised: false,
+            find_key,
+            allow: Vec::new(),
+            unanswered: None,
+        };
         r.reconnect()?;
         if let Some(w) = r.key_warning() {
             log::warn!("{w}");
@@ -187,6 +209,7 @@ impl Remote {
         self.conn = None;
         self.key = None;
         self.verified = false;
+        self.authorised = false;
         let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {}", self.addr));
         for sa in self.addr.to_socket_addrs()? {
             match TcpStream::connect_timeout(&sa, Duration::from_millis(800)) {
@@ -260,6 +283,24 @@ impl Remote {
         Ok(req.to_string())
     }
 
+    /// Before a `line` longer than the app reads from a connection it doesn't know (one with a
+    /// file in it, #2862): a request that only shows the key. The app's answer when it refused it.
+    fn authorise_for(&mut self, line: &str) -> std::io::Result<Option<Value>> {
+        if line.len() < MAX_LINE || self.authorised || !self.verified {
+            return Ok(None);
+        }
+        let Some(key) = &self.key else { return Ok(None) };
+        let auth = json!({"id": 0, "method": "auth", "key": key}).to_string();
+        let reply = match self.roundtrip(&auth, MAX_LINE) {
+            Ok(reply) => reply,
+            Err(Trip::NotSent(e) | Trip::Lost(e)) => return Err(e),
+            Err(Trip::TooLong) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "too long an answer")),
+        };
+        let v: Value = serde_json::from_str(reply.trim()).unwrap_or(Value::Null);
+        self.authorised = v.get("ok").and_then(Value::as_bool) == Some(true);
+        Ok((!self.authorised).then_some(v))
+    }
+
     /// Write one line and read its answer, of at most `max` bytes (over that, the connection is
     /// dropped).
     fn roundtrip(&mut self, line: &str, max: usize) -> Result<String, Trip> {
@@ -297,7 +338,10 @@ impl Remote {
                 Ok(()) if self.send_key && !self.verified => match self.authenticate() {
                     Ok(()) => Ok(()),
                     Err(Auth::Io(e)) => Err(e),
-                    Err(Auth::Refused(why)) => return Err(why),
+                    Err(Auth::Refused(why)) => {
+                        self.unanswered = Some(Unanswered::NotTakenIn);
+                        return Err(why);
+                    }
                 },
                 other => other,
             };
@@ -305,7 +349,13 @@ impl Remote {
                 Ok(()) => {
                     let line = self.request_line(id, method, params)?;
                     let max = if self.verified { MAX_REPLY } else { MAX_LINE };
-                    self.roundtrip(&line, max)
+                    match self.authorise_for(&line) {
+                        Ok(None) => self.roundtrip(&line, max),
+                        // Refused: said as a request's own refusal is (a key gone stale is read again).
+                        Ok(Some(refusal)) => return Ok(refusal),
+                        // The request itself never left.
+                        Err(e) => Err(Trip::NotSent(e)),
+                    }
                 }
                 Err(e) => Err(Trip::NotSent(e)),
             };
@@ -314,12 +364,14 @@ impl Remote {
                 Err(Trip::NotSent(e)) => {
                     self.conn = None;
                     if !first {
+                        self.unanswered = Some(Unanswered::NotTakenIn);
                         return Err(unreachable(&self.addr, e));
                     }
                     first = false;
                 }
                 Err(Trip::Lost(e)) => {
                     self.conn = None;
+                    self.unanswered = Some(Unanswered::MaybeDone);
                     return Err(format!(
                         "the MailCraft app at {} did not answer ({e}): it may have run the request, so it was not sent again; look at the app before trying again",
                         self.addr
@@ -339,6 +391,7 @@ impl Backend for Remote {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
+        self.unanswered = None;
         let unauthorized = |v: &Value| v.get("error").and_then(Value::as_str) == Some("unauthorized");
         let mut v = self.exchange(id, method, &params)?;
         if unauthorized(&v) && self.send_key {
@@ -361,8 +414,13 @@ impl Backend for Remote {
                 |w| format!("unauthorized: {w}"),
             ))
         } else {
+            self.unanswered = v.get("reason").and_then(Value::as_str).and_then(Unanswered::parse);
             Err(v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string())
         }
+    }
+
+    fn unanswered(&self) -> Option<Unanswered> {
+        self.unanswered
     }
 
     fn has_ui(&self) -> bool {

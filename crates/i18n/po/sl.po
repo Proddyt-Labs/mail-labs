@@ -173,6 +173,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "Sporočila „{subject}“ ni bilo mogoče šifrirati, zato ni bilo poslano: {why}. Zadržano je v mapi Odpošlji."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "Sporočilo „{subject}“ je v mapi Odloženo brez časa vrnitve: različna sporočila imajo isti Message-ID, zato MailCraft ne more vedeti, katero ste odložili. Premaknite ga nazaj sami; nato ga lahko znova odložite."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -5457,6 +5463,12 @@ msgstr "Mape na strežniku ni bilo mogoče ustvariti: nima uporabnega imena"
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "Mape „{name}“ na strežniku ni bilo mogoče ustvariti"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "Mape »{name}« ni bilo mogoče ustvariti v strežniku. Morda je tam že, vendar nimate dostopa"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24321,6 +24333,12 @@ msgstr "Strežnik je zaseden. Čez nekaj minut poskusite znova."
 msgid "The server lists no other address."
 msgstr "Strežnik ne navaja nobenega drugega naslova."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "Strežnik je ustvaril mapo »{name}«, vendar nimate dostopa do nje. Sporočila čakajo, dokler vam lastnik ne da dostopa."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28426,6 +28444,12 @@ msgstr "Zaprli ste vprašanje za vaš PIN ali šifrirno frazo."
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "To srečanje je zavrnjeno."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "Izbrisali ste {title} in to razveljavili, vendar ga je koledarski strežnik morda vseeno izbrisal. Kopija ostane v koledarju {calendar} v tem računalniku."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36743,6 +36767,18 @@ msgstr "{read} od {total} MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} Namesto tega se uporabi običajni podpis računa."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. Vrata {port} uporabljajo STARTTLS, ne TLS: izberite STARTTLS"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. Vrata {port} uporabljajo TLS, ne STARTTLS: izberite TLS"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

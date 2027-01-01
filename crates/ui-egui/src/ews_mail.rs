@@ -292,7 +292,7 @@ impl MailApp {
         (self.signer(self.ews_credential_account(account)), secret.to_string())
     }
 
-    /// The server of `account` turned down `used`, what a look-up went with: its password is
+    /// The server of `account` turned down `used`, what a look-up or a download went with: its password is
     /// forgotten as [`Self::ews_password_refused`] says, unless the owner has given another
     /// meanwhile, which is kept, or changed how the account signs in (#1556).
     pub(crate) fn ews_password_refused_with(&mut self, account: Id, used: &SignedInWith) {

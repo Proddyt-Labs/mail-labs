@@ -665,6 +665,7 @@ fn a_busy_server_the_network_and_the_sign_in_each_stop_the_batch_with_their_word
         assert_eq!(ids_of(&got.fetched), [ids[0].as_str()], "{what}");
         assert!(got.missing.is_empty() && got.failed.is_empty(), "{what}");
         assert_eq!((got.offline, got.busy_for), (offline, busy_for), "{what}");
+        assert_eq!(got.auth_refused, what == "the sign-in", "{what}");
         assert_eq!(got.errors.len(), 1, "{what}: {:?}", got.errors);
         assert!(got.errors[0].starts_with("Couldn't download the messages from the server: "), "{}", got.errors[0]);
     }

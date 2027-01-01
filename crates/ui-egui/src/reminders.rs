@@ -185,7 +185,7 @@ pub fn tick(app: &mut MailApp, ctx: &egui::Context) {
         }
     }
     let fresh_mail: Vec<MailRow> = app.reminders.mail.iter().filter(|m| app.reminders.announced.insert(mail_key(m.id, m.at))).cloned().collect();
-    if !(fresh.is_empty() && fresh_mail.is_empty()) && !ctx.input(|i| i.focused) {
+    if !(fresh.is_empty() && fresh_mail.is_empty()) && !crate::out_of_sight::window_in_front(ctx) {
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
     }
     // And a desktop alert for each, in front or not ([`crate::alerts`]).

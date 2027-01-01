@@ -733,7 +733,7 @@ pub struct GraphFetchResult {
     /// The server could not be reached: whatever wasn't fetched waits until it can.
     #[serde(skip_serializing_if = "is_false")]
     pub offline: bool,
-    /// An IMAP server refused the sign-in itself (a wrong password, a token it no longer takes):
+    /// An IMAP, Exchange or JMAP server refused the sign-in itself (a wrong password, a token it no longer takes):
     /// the window asks for no more of that account's messages this session, until the owner
     /// signs in again with Send/Receive (#653).
     #[serde(skip_serializing_if = "is_false")]
@@ -1143,7 +1143,9 @@ pub struct SyncResult {
     /// it stays, and is shown again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub delete_refused: Vec<Deleted>,
-    /// Mailboxes made on the server, whether or not the move they were made for went through.
+    /// Mailboxes made on the server, whether or not the move they were made for went through. Not one
+    /// that the server made without access for this account: it is no folder's mailbox until a list
+    /// has it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub created: Vec<Created>,
     /// What became of [`SyncRequest::places`]: the messages the server took. One that isn't here

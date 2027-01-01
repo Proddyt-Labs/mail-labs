@@ -472,6 +472,11 @@ pub struct ImapWorld {
     pub idles: usize,
     /// The mailboxes subscribed to.
     pub subscribed: Vec<String>,
+    /// Mailboxes the client makes are another person's, who alone has access to them: they go to
+    /// [`ImapWorld::hidden`], and the client is told there are none such.
+    pub hide_made: bool,
+    /// The mailboxes that are there without the client having access to them.
+    pub hidden: Vec<String>,
     /// Personal IMAP namespace `(prefix, delimiter)` to advertise via `NAMESPACE`.
     pub namespace: Option<(String, String)>,
     /// What follows the personal namespace in the `NAMESPACE` answer: the other users' and the
@@ -1169,6 +1174,11 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
                 let name = words(args).into_iter().next().unwrap_or_default();
                 if name.is_empty() || world.mailboxes.iter().any(|m| m.raw.eq_ignore_ascii_case(&name)) {
                     reply.extend(format!("{tag} NO [ALREADYEXISTS] there is such a mailbox\r\n").bytes());
+                } else if world.hidden.contains(&name) {
+                    reply.extend(format!("{tag} NO [CONTACTADMIN] that key is taken\r\n").bytes());
+                } else if world.hide_made {
+                    world.hidden.push(name);
+                    reply.extend(format!("{tag} OK made\r\n").bytes());
                 } else {
                     let uid_validity = 900 + world.mailboxes.len() as u32;
                     world.mailboxes.push(FakeMailbox {
@@ -1184,8 +1194,12 @@ fn serve_imap(stream: TcpStream, shared: Arc<Mutex<ImapWorld>>) {
             }
             "SUBSCRIBE" => {
                 let name = words(args).into_iter().next().unwrap_or_default();
-                world.subscribed.push(name);
-                reply.extend(format!("{tag} OK done\r\n").bytes());
+                if world.hidden.contains(&name) {
+                    reply.extend(format!("{tag} NO [NONEXISTENT] no such mailbox\r\n").bytes());
+                } else {
+                    world.subscribed.push(name);
+                    reply.extend(format!("{tag} OK done\r\n").bytes());
+                }
             }
             "APPEND" => {
                 // `"name" (flags) "date" {size}`, flags and date as the client likes: the message

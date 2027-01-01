@@ -176,6 +176,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "'{subject}'을(를) 암호화할 수 없어 보내지 않았습니다: {why}. 보낼 편지함에 보관됩니다."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "'{subject}'이(가) 돌아올 시간 없이 '다시 알림 보류' 폴더에 있습니다. 서로 다른 메시지의 Message-ID가 같아서 MailCraft는 어떤 메시지에 다시 알림을 설정했는지 알 수 없습니다. 직접 원래 위치로 옮기면 다시 알림을 다시 설정할 수 있습니다."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -209,7 +215,7 @@ msgstr "'{subject}'이(가) 전송되었을 수 있습니다. 보낸 항목을 �
 #: crates/engine/src/cmd/snooze.rs
 #, fuzzy
 msgid "'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."
-msgstr "'{subject}'은(는) 다시 알림 폴더에 유지됩니다. 서버는 이를 뒤로 이동하지 않으므로 더 이상 다시 알림이 설정되지 않습니다."
+msgstr "'{subject}'은(는) '다시 알림 보류' 폴더에 유지됩니다. 서버는 이를 뒤로 이동하지 않으므로 더 이상 다시 알림이 설정되지 않습니다."
 
 #. what a command says
 #: crates/engine/src/undo.rs
@@ -5437,6 +5443,12 @@ msgstr "서버에 폴더를 만들 수 없습니다. 사용할 수 있는 이름
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "서버에 \"{name}\" 폴더를 만들 수 없습니다."
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "서버에 \"{name}\" 폴더를 만들 수 없습니다. 액세스 권한 없이 이미 있을 수 있습니다"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24201,6 +24213,12 @@ msgstr "서버가 사용량이 많습니다. 몇 분 후에 다시 시도해 보
 msgid "The server lists no other address."
 msgstr "서버에 다른 주소가 없습니다."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "서버가 \"{name}\" 폴더를 만들었지만 액세스 권한이 없습니다. 폴더 소유자가 권한을 줄 때까지 메시지는 대기합니다."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28231,6 +28249,12 @@ msgstr "PIN 또는 암호 문구를 묻는 창을 닫았습니다."
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "이 모임을 거부하셨습니다."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "{title} 삭제를 실행 취소했지만 캘린더 서버에서는 이미 삭제되었을 수 있습니다. 사본은 이 컴퓨터의 캘린더 {calendar}에 보관됩니다."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36036,6 +36060,18 @@ msgstr "{read}/{total}MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} 대신 계정의 일반 서명을 사용합니다."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. 포트 {port}은(는) TLS가 아니라 STARTTLS를 사용합니다. STARTTLS를 선택하세요"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. 포트 {port}은(는) STARTTLS가 아니라 TLS를 사용합니다. TLS를 선택하세요"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

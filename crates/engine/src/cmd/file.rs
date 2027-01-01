@@ -460,7 +460,9 @@ fn export_message(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::message_strict(v)?.or(s.reading()).ok_or_else(|| fail("select a message first"))?;
     let Some(m) = s.mailbox.message(id) else { return Err(failed!("no message with id {id}", id)) };
     let (name, kind) = (eml_name(m), s.mailbox.account(m.account).map(|a| a.kind));
-    let copy = s.take_for_save(id);
+    // (The server's copy held for a save is the owner's Save Message As's: an agent's export of the
+    // same message, while the owner's dialog is open, leaves it for the owner's, #3099 review.)
+    let copy = if s.agent.is_some() { None } else { s.take_for_save(id) };
     if let Some(as_received::ServerCopy::Came(bytes)) = copy {
         return saved_as_received(v, &name, bytes, "server");
     }

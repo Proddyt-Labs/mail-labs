@@ -176,6 +176,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "'{subject}' Şifrelenemediği için gönderilmedi: {why}. Giden Kutusu'nda tutuluyor."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "'{subject}' geri dönüş zamanı olmadan Ertelendi klasöründe duruyor: farklı iletiler aynı Message-ID değerini taşıdığından MailCraft hangisini ertelediğinizi bilemiyor. İletiyi kendiniz geri taşıyın; ardından yeniden erteleyebilirsiniz."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -209,7 +215,7 @@ msgstr "'{subject}' gönderilmiş olabilir: Gönderilen Öğeler klasörüne bak
 #: crates/engine/src/cmd/snooze.rs
 #, fuzzy
 msgid "'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."
-msgstr "'{subject}' Ertelenenler klasöründe kalıyor: sunucu iletiyi geri taşımadı, bu nedenle artık ertelenmiş değil."
+msgstr "'{subject}' Ertelendi klasöründe kalıyor: sunucu iletiyi geri taşımadı, bu nedenle artık ertelenmiş değil."
 
 #. what a command says
 #: crates/engine/src/undo.rs
@@ -5446,6 +5452,12 @@ msgstr "Sunucuda klasör oluşturulamadı: kullanılabilir bir adı yok"
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "Sunucuda \"{name}\" klasörü oluşturulamadı"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "\"{name}\" klasörü sunucuda oluşturulamadı. Orada zaten bulunuyor olabilir, ancak erişiminiz olmayabilir"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24244,6 +24256,12 @@ msgstr "Sunucu meşgul. Birkaç dakika sonra yeniden deneyin."
 msgid "The server lists no other address."
 msgstr "Sunucu başka bir adres listelemiyor."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "Sunucu \"{name}\" klasörünü oluşturdu, ancak klasöre erişiminiz yok. İletiler, sahibi size erişim verene kadar bekler."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28297,6 +28315,12 @@ msgstr "PIN'iniz veya parolanız için sorulan soruyu kapattınız."
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "Bu toplantıyı reddettiniz."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "{title} öğesini silip bu işlemi geri aldınız, ancak takvim sunucusu öğeyi yine de silmiş olabilir. Bir kopyası bu bilgisayardaki {calendar} takviminde saklanıyor."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36272,6 +36296,18 @@ msgstr "{read} / {total} MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} Bunun yerine hesabın olağan imzası kullanılıyor."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. {port} numaralı bağlantı noktası TLS değil STARTTLS kullanır: STARTTLS seçin"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. {port} numaralı bağlantı noktası STARTTLS değil TLS kullanır: TLS seçin"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

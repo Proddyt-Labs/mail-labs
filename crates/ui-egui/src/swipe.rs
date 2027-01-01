@@ -10,15 +10,22 @@ use serde::{Deserialize, Serialize};
 mod tests;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "serde_json::Value")]
 pub enum Action {
     Delete,
     Archive,
     Read,
     Flag,
     #[default]
-    #[serde(other)]
     None,
+}
+
+/// An unknown saved value, or one that isn't text, reads as no action rather than discarding the
+/// whole `ui.json`.
+impl From<serde_json::Value> for Action {
+    fn from(v: serde_json::Value) -> Self {
+        v.as_str().and_then(Self::from_code).unwrap_or_default()
+    }
 }
 
 impl Action {

@@ -362,6 +362,28 @@ fn wait_for_the_read(s: &mut Session, account: Id, href: &str, took: &mut Took) 
     true
 }
 
+/// The server refused to delete `href`, and the owner undid the deletion meanwhile: it has it still, so
+/// what the undo left waiting ([`after_undo`]) is a change like any other, or, with nothing else
+/// changed, nothing at all. Unless it was asked before without an answer: it may have deleted it then, and
+/// refuse what is gone, so a read is to say ([`wait_for_the_read`]). Whether anything waited for it.
+fn still_there(s: &mut Session, account: Id, href: &str, took: &mut Took) -> bool {
+    let undone = |c: &EventChange| c.account == account && c.kind == EventChangeKind::Update && c.remote == href && c.asked;
+    let Some(at) = s.mailbox.event_changes.iter().position(undone) else { return false };
+    if s.mailbox.event_changes.get(at).is_some_and(|c| s.dav_again.contains(&c.event)) {
+        return wait_for_the_read(s, account, href, took);
+    }
+    let offset_at = super::remote::offset_of(s);
+    let Some(c) = s.mailbox.event_changes.get_mut(at) else { return false };
+    c.asked = false;
+    let (id, settled) = (c.event, !c.unsettled());
+    let differs = |now: &Event| c.base.as_deref().is_none_or(|base| super::remote::dav_differs(base, now, &offset_at));
+    if settled && s.mailbox.events.get(&id).is_some_and(|now| !differs(now)) {
+        s.mailbox.event_changes.remove(at);
+    }
+    s.dav_sent.remove(&id);
+    true
+}
+
 /// What is here of the resource `href`, which its server has deleted though the owner undid that:
 /// an appointment is made anew there; a series, or one that can't be, is kept in a calendar on this
 /// computer, and the owner told. Never lost.
@@ -393,7 +415,7 @@ fn anew(s: &mut Session, account: Id, href: &str, took: &mut Took) {
 fn deletes(s: &Session, account: Id, collections: &[DavAskCollection]) -> Vec<DavDelete> {
     let now = s.now();
     let mut out = Vec::new();
-    for change in s.mailbox.event_changes.iter().filter(|c| c.account == account && c.kind == EventChangeKind::Delete && c.retry_at <= now) {
+    for change in s.mailbox.event_changes.iter().filter(|c| c.account == account && c.kind == EventChangeKind::Delete && is_due(c, now)) {
         if out.len() >= MAX_EVENT_OPS {
             break;
         }
@@ -416,7 +438,7 @@ fn updates(s: &Session, account: Id, collections: &[DavAskCollection]) -> Vec<Da
     let Some(file) = s.path.as_deref() else { return Vec::new() };
     let now = s.now();
     let mut out = Vec::new();
-    for change in s.mailbox.event_changes.iter().filter(|c| c.account == account && c.kind == EventChangeKind::Update && c.retry_at <= now) {
+    for change in s.mailbox.event_changes.iter().filter(|c| c.account == account && c.kind == EventChangeKind::Update && is_due(c, now)) {
         if out.len() >= MAX_EVENT_OPS {
             break;
         }
@@ -555,6 +577,11 @@ fn take_updated(s: &mut Session, account: Id, updated: &[DavUpdated], offset_at:
             changed = true;
             continue;
         }
+        // (Refused, as it may be gone there: its deletion was asked for and undone here.)
+        if answer.outcome == DavPutOver::Refused && wait_for_the_read(s, account, &answer.href, took) {
+            changed = true;
+            continue;
+        }
         let change = s.mailbox.event_changes.remove(at);
         took.told = true;
         if answer.outcome != DavPutOver::Done {
@@ -602,6 +629,36 @@ fn give_up(s: &mut Session, change: &EventChange, offset_at: &dyn Fn(i64) -> i32
     let copy = here.filter(wrote).map(|now| super::remote::keep_copy(&mut s.mailbox, &now));
     took.keeps(title, copy);
     took.told = true;
+}
+
+/// [`give_up`] for the `change` of an event that goes here, with its calendar or its server, and that
+/// no read says anything of any more. Where its deletion was asked of the server and undone here, the
+/// server may have it no longer, whether anything else was changed or not: all of its resource stays
+/// as it is here, in a calendar on this computer, and the owner is told so. Whether that was it.
+fn give_up_unread(s: &mut Session, change: &EventChange, offset_at: &dyn Fn(i64) -> i32, took: &mut Took) -> bool {
+    let of_it = |e: &&std::sync::Arc<Event>| e.origin.account == change.account && resource_of(&e.origin.id) == resource_of(&change.remote);
+    let undone = change.kind == EventChangeKind::Update && change.asked && !change.remote.is_empty();
+    let here: Vec<Event> = s.mailbox.events.values().filter(of_it).filter(|_| undone).map(|e| (**e).clone()).collect();
+    // (A day of a series that is an event of its own goes by the series.)
+    let Some(title) = here.iter().find(|e| e.origin.id == change.remote).or(here.first()).map(|e| e.title.clone()) else {
+        give_up(s, change, offset_at, took);
+        return false;
+    };
+    let calendar = here.iter().map(|e| super::remote::keep_copy(&mut s.mailbox, e)).last().unwrap_or_default();
+    took.told = true;
+    took.messages.push(kept_undone(&title, &calendar));
+    true
+}
+
+/// What the owner is told of an appointment `title` whose deletion was asked of its server and undone
+/// here, and that is kept in the calendar `calendar` on this computer as nothing says whether the server has it.
+pub(super) fn kept_undone(title: &str, calendar: &str) -> String {
+    said!(
+        "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer.",
+        title = in_quotes(title),
+        calendar = in_quotes(calendar)
+    )
+    .to_string()
 }
 
 /// Whether the calendar server gives no version of the event `e` that a change could be made on: a
@@ -682,6 +739,10 @@ fn without_document(
         .cloned()
         .collect();
     for change in &lost {
+        // (Its deletion may have gone through before it was undone: the read says so first.)
+        if change.kind == EventChangeKind::Update && wait_for_the_read(s, account, &change.remote, took) {
+            continue;
+        }
         s.mailbox.event_changes.retain(|c| !(c.account == account && c.kind == change.kind && c.remote == change.remote));
         give_up(s, change, offset_at, took);
         if let Ok(e) = s.mailbox.event_mut(change.event)
@@ -841,6 +902,15 @@ fn settle_update(s: &mut Session, account: Id, id: Id, theirs: &Event, own_days:
     true
 }
 
+/// The longest a server is left alone for as it asks, in seconds ([`DavDownload::wait`]).
+const MOST_ASKED: u32 = 600;
+
+/// Whether what waits after a failure ([`held_back`]) goes again at `now`. (One that waits longer
+/// than it was ever given was held back by a clock that was ahead, and put right since.)
+fn is_due(c: &EventChange, now: i64) -> bool {
+    c.retry_at <= now || c.retry_at > now.saturating_add(super::remote::wait_after(c.failures, Some(MOST_ASKED)))
+}
+
 /// What the server failed to take (a 5xx, [`DavProblem::ServerErrors`]) waits before it goes
 /// again, longer after each failure, as a change for Microsoft's calendars does. Not after a run
 /// that stopped short (offline, a refused password): the account as a whole waits for that.
@@ -849,7 +919,7 @@ fn held_back(s: &mut Session, account: Id, download: &DavDownload) -> bool {
         return false;
     }
     let now = s.now();
-    let asked = Some(u32::try_from(download.wait).unwrap_or(u32::MAX));
+    let asked = Some(u32::try_from(download.wait).unwrap_or(u32::MAX).min(MOST_ASKED));
     let failed = |c: &EventChange| match c.kind {
         EventChangeKind::Create => download.created.iter().any(|a| a.outcome == DavPut::NotNow && a.event == c.event),
         EventChangeKind::Update => download.updated.iter().any(|a| a.outcome == DavPutOver::NotNow && a.href == c.remote),
@@ -998,6 +1068,8 @@ fn take_deleted(s: &mut Session, account: Id, deleted: &[DavDeleted], took: &mut
             changed |= match answer.outcome {
                 DavGone::Missing if wait_for_the_read(s, account, &answer.href, took) => true,
                 DavGone::Deleted | DavGone::Missing => make_anew(s, account, &answer.href, took),
+                // (Refused: [`still_there`], before this. Changed: a server may say so of what is gone,
+                // too; the put or a read tells.)
                 _ => false,
             };
             continue;
@@ -1033,7 +1105,7 @@ fn creates(s: &Session, account: Id, collections: &[DavAskCollection]) -> Vec<Da
     let now = s.now();
     let mb = &s.mailbox;
     let mut out = Vec::new();
-    for change in mb.event_changes.iter().filter(|c| c.account == account && c.kind == EventChangeKind::Create && c.retry_at <= now) {
+    for change in mb.event_changes.iter().filter(|c| c.account == account && c.kind == EventChangeKind::Create && is_due(c, now)) {
         if out.len() >= MAX_EVENT_OPS {
             break;
         }
@@ -1066,6 +1138,8 @@ pub(super) struct Ended {
     pub kept: Vec<String>,
     /// Deleted here, or a day of the series was: nothing is left to keep, and the server has them.
     pub dropped: Vec<String>,
+    /// What else the owner is to hear, a line each.
+    pub messages: Vec<String>,
 }
 
 /// The account has no calendar server any more, or another one, or fewer homes: what it gave in
@@ -1075,7 +1149,7 @@ pub(super) struct Ended {
 /// (calendars, events, to-dos, contacts) and what waits to be sent to it stay, as does whatever
 /// was made here. Answers the titles ([`Ended`]) of the events whose change or deletion still waited for the old
 /// server and never goes there: what was changed in them stays as an event of its own in a calendar
-/// on this computer ([`give_up`]), and the owner is told.
+/// on this computer ([`give_up_unread`]), and the owner is told.
 pub(super) fn forget_account(s: &mut Session, account: Id, collections: &[String]) -> Ended {
     let some_stay = s.mailbox.account(account).and_then(|a| a.dav.as_ref()).is_some_and(|d| !d.collections.is_empty());
     if some_stay {
@@ -1100,7 +1174,10 @@ pub(super) fn forget_account(s: &mut Session, account: Id, collections: &[String
     let offset_at = super::remote::offset_of(s);
     for (change, title) in ended {
         let mut took = Took::default();
-        give_up(s, &change, &offset_at, &mut took);
+        if give_up_unread(s, &change, &offset_at, &mut took) {
+            lost.messages.append(&mut took.messages);
+            continue;
+        }
         let kept = took.copies.iter().any(Option::is_some);
         if kept { &mut lost.kept } else { &mut lost.dropped }.push(title);
     }
@@ -1158,7 +1235,7 @@ pub(super) fn forget_account(s: &mut Session, account: Id, collections: &[String
     if some_stay {
         s.let_dav_go(LetGo::Events(account));
     }
-    if !followed.is_empty() || books || !(lost.kept.is_empty() && lost.dropped.is_empty()) {
+    if !followed.is_empty() || books || !(lost.kept.is_empty() && lost.dropped.is_empty() && lost.messages.is_empty()) {
         s.dirty = true;
         s.mailbox_changed();
     }
@@ -1550,8 +1627,31 @@ pub(crate) fn after_undo(out: &mut Mailbox, now: &Mailbox) -> usize {
             None => out.event_changes.push(c),
         }
     }
+    still_settled(out, now);
     read_since(out, now);
     gone
+}
+
+/// Whether the server deleted an appointment is its to say, and no undo's: a deletion asked of it in
+/// `out` that an answer or a read has settled since is in no doubt again. So `now` says, of an appointment
+/// it has or has a change of; of any other `out` keeps the doubt. A change that waited for that alone
+/// has nothing left to send.
+fn still_settled(out: &mut Mailbox, now: &Mailbox) {
+    let served = now.events.values().map(|e| (e.origin.account, e.origin.id.as_str())).filter(|(_, id)| !id.is_empty());
+    let mut settled: HashSet<(Id, &str)> = served.chain(now.event_changes.iter().map(|c| (c.account, c.remote.as_str()))).collect();
+    for c in now.event_changes.iter().filter(|c| c.asked) {
+        settled.remove(&(c.account, c.remote.as_str()));
+    }
+    let mut changes = std::mem::take(&mut out.event_changes);
+    changes.retain_mut(|c| {
+        if !c.asked || !settled.contains(&(c.account, c.remote.as_str())) {
+            return true;
+        }
+        c.asked = false;
+        let as_it_was = |b: &Event| out.event(c.event).is_some_and(|e| *e == Event { origin: e.origin.clone(), ..b.clone() });
+        c.unsettled() || c.kind != EventChangeKind::Update || !c.base.as_deref().is_some_and(as_it_was)
+    });
+    out.event_changes = changes;
 }
 
 /// The appointment whose put `made` may have reached the server isn't to be there after an undo:
@@ -1749,6 +1849,10 @@ fn take_in(s: &mut Session, download: &DavDownload) -> Result<Took, CmdError> {
     let homes = server.home_origins();
     let ok_collection = |href: &str| DavServer::check_home(href).is_ok() && origin_of(href).is_some_and(|o| homes.contains(&o));
 
+    // (Before a listing lets a calendar go: what the server refused to delete is in no doubt.)
+    for refused in download.deleted.iter().take(MAX_EVENT_OPS).filter(|d| d.outcome == DavGone::Refused) {
+        changed |= still_there(s, account, &refused.href, &mut took);
+    }
     if let Some(listing) = &download.listing {
         changed |= take_listing(s, account, listing, &ok_collection, &offset_at, &mut took, file.as_deref());
         if listing.complete {
@@ -1907,7 +2011,7 @@ fn no_state_gone(s: &mut Session, account: Id, href: &str, offset_at: &dyn Fn(i6
                 took.refused.push(title);
             }
         } else if c.kind == EventChangeKind::Update {
-            give_up(s, &c, offset_at, took);
+            give_up_unread(s, &c, offset_at, took);
         } else if c.kind == EventChangeKind::Respond {
             if c.out.is_none() { &mut took.unsent } else { &mut took.unanswered }.push(title);
         }
@@ -1985,16 +2089,21 @@ fn take_listing(
                     .to_string(),
                 );
             }
-            let (ended, left): (Vec<EventChange>, Vec<EventChange>) = std::mem::take(&mut s.mailbox.event_changes)
-                .into_iter()
-                .partition(|c| c.account == account && within(&href, &c.remote) && (c.kind == EventChangeKind::Delete || asks(c)));
+            let ids: HashSet<Id> = s.mailbox.calendars.iter().filter(|c| c.origin.account == account && c.origin.id == href).map(|c| c.id).collect();
+            // (While something else keeps the calendar here, below, what an undone deletion left waiting
+            // stays in it too: a copy beside it would be a second one.)
+            let in_it = |c: &EventChange| s.mailbox.event(c.event).is_some_and(|e| ids.contains(&e.calendar));
+            let stays = s.mailbox.event_changes.iter().any(|c| c.kind != EventChangeKind::Delete && !asks(c) && in_it(c));
+            let (ended, left): (Vec<EventChange>, Vec<EventChange>) = std::mem::take(&mut s.mailbox.event_changes).into_iter().partition(|c| {
+                let over = c.kind == EventChangeKind::Delete || (asks(c) && !(stays && c.asked));
+                c.account == account && within(&href, &c.remote) && over
+            });
             s.mailbox.event_changes = left;
             took.told |= !ended.is_empty();
             for c in ended.iter().filter(|c| asks(c)) {
-                give_up(s, c, offset_at, took);
+                give_up_unread(s, c, offset_at, took);
             }
             let pending: HashSet<Id> = s.mailbox.event_changes.iter().map(|c| c.event).collect();
-            let ids: HashSet<Id> = s.mailbox.calendars.iter().filter(|c| c.origin.account == account && c.origin.id == href).map(|c| c.id).collect();
             // (Only what the server gave goes, as when the server is put away: anything else in
             // the calendar stays, and the calendar with it, as the mailbox's own.)
             let events: Vec<Id> = s

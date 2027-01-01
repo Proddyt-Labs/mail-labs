@@ -407,6 +407,7 @@ pub fn ews_resolve_request_for(s: &Session, account: Id, texts: &[String]) -> Re
         address_list: false,
         address_list_held: None,
         own_not_held: false,
+        quiet: false,
     })
 }
 

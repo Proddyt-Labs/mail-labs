@@ -1570,3 +1570,65 @@ fn a_yes_to_letting_changes_go_is_not_for_settings_changed_since() {
     assert_eq!(d.waits, Some(1));
     assert!(d.save(&mut a, true));
 }
+
+/// An appointment whose deletion was asked of the calendar server and undone here.
+fn undone_deletion(a: &mut MailApp, id: Id) {
+    use mailcraft_model::remote::{EventChange, EventChangeKind};
+    let home = format!("{CAL}/calendars/ada/");
+    a.execute("account.davSet", json!({"id": id, "calendarHomes": [home]})).unwrap();
+    let mb = &mut a.session.mailbox;
+    let calendar = mb.alloc_id();
+    let origin = |href: &str| mailcraft_model::Origin { account: id, id: href.into(), ..Default::default() };
+    mb.calendars.push(mailcraft_model::Calendar { id: calendar, name: "Work".into(), origin: origin(&format!("{home}work/")), ..Default::default() });
+    let remote = format!("{home}work/a.ics");
+    let event = mb.add_event(mailcraft_model::Event { calendar, title: "Dentist".into(), origin: origin(&remote), ..Default::default() }).unwrap();
+    let base = mb.event(event).cloned().map(Box::new);
+    mb.event_changes.push(EventChange { account: id, kind: EventChangeKind::Update, event, remote, base, asked: true, ..Default::default() });
+}
+
+#[test]
+fn an_appointment_that_stays_when_its_account_or_calendars_go_is_told_of_in_the_window() {
+    for command in ["account.remove", "sync.forgetRemote"] {
+        let (mut a, id) = app();
+        undone_deletion(&mut a, id);
+        a.execute(command, if command == "account.remove" { json!({"id": id}) } else { json!({"account": id}) }).unwrap();
+        let said = a.status_msg.clone().map(|(text, _)| text).unwrap_or_default();
+        assert!(said.contains("\"Dentist\"") && said.contains("A copy is kept"), "{command}: {said}");
+        assert_eq!(a.has_sync_problems(), command == "sync.forgetRemote", "{command}: kept to read later");
+        assert!(a.session.mailbox.events.values().any(|e| e.title == "Dentist" && e.origin.account == 0), "{command}");
+    }
+}
+
+/// A store that deletes nothing.
+struct Stuck;
+
+impl mailcraft_host::SecretStore for Stuck {
+    fn get(&self, _: &str) -> Option<String> {
+        Some("invented".into())
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), mailcraft_host::SecretError> {
+        Ok(())
+    }
+    fn delete(&self, _: &str) {}
+}
+
+/// Neither line takes the other's place in the status bar.
+#[test]
+fn an_appointment_that_stays_leaves_the_word_of_a_sign_in_that_may_have_stayed() {
+    let (mut a, id) = app();
+    a.services.secrets = Some(std::sync::Arc::new(Stuck));
+    a.ui.remember_sign_in = true;
+    a.remember("password", id, "invented");
+    undone_deletion(&mut a, id);
+    a.execute("account.remove", json!({"id": id})).unwrap();
+    let said = a.status_msg.clone().map(|(text, _)| text).unwrap_or_default();
+    assert!(said.contains("may still be in the system's credential store") && said.contains("\"Dentist\""), "{said}");
+}
+
+#[test]
+fn an_account_id_written_as_a_decimal_number_gets_its_own_report() {
+    let (mut a, id) = app();
+    undone_deletion(&mut a, id);
+    a.execute("sync.forgetRemote", json!({"account": id as f64})).unwrap();
+    assert_eq!(a.session.mailbox.dav_said.iter().map(|said| said.account).collect::<Vec<_>>(), [id]);
+}

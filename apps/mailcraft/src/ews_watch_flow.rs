@@ -8,15 +8,16 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mailcraft_ews::Secret;
 use mailcraft_model::sync::{IdleEnd, IdleNote, SyncRequest};
 use mailcraft_model::{Account, AccountKind, EwsServer};
 
+use crate::ews_known_sign_in::{Refusal, of_this_run};
 use crate::ews_watch::{Timing, watch_timed};
 
 const USER: &str = "CORP\\ada";
@@ -68,6 +69,15 @@ struct Server {
     /// One token makes the server send new mail (in the stream, or to the next `GetEvents`).
     release: Sender<()>,
     stop: Arc<AtomicBool>,
+    password: Arc<Password>,
+}
+
+/// What became of the right password: whether it was changed since (an open stream then ends), and
+/// how often it was refused.
+#[derive(Default)]
+struct Password {
+    changed: AtomicBool,
+    refused: AtomicUsize,
 }
 
 impl Drop for Server {
@@ -97,7 +107,8 @@ fn serve(mode: Mode) -> Server {
     let (release, release_rx) = channel();
     let release_rx = Arc::new(Mutex::new(release_rx));
     let stop = Arc::new(AtomicBool::new(false));
-    let halt = stop.clone();
+    let password = Arc::new(Password::default());
+    let (halt, kept) = (stop.clone(), password.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if halt.load(Ordering::Relaxed) {
@@ -105,12 +116,13 @@ fn serve(mode: Mode) -> Server {
             }
             let Ok(stream) = stream else { continue };
             let (opened_tx, ended_tx, release_rx, halt) = (opened_tx.clone(), ended_tx.clone(), release_rx.clone(), halt.clone());
+            let kept = kept.clone();
             std::thread::spawn(move || {
-                let _ = answer(stream, mode, &opened_tx, &ended_tx, &release_rx, &halt);
+                let _ = answer(stream, mode, &opened_tx, &ended_tx, &release_rx, &halt, &kept);
             });
         }
     });
-    Server { url, opened, ended, release, stop }
+    Server { url, opened, ended, release, stop, password }
 }
 
 fn chunk(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
@@ -125,6 +137,7 @@ fn answer(
     ended: &Sender<()>,
     release: &Mutex<Receiver<()>>,
     halt: &AtomicBool,
+    password: &Password,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut head = Vec::new();
@@ -143,7 +156,10 @@ fn answer(
     stream.read_exact(&mut body)?;
     let body = String::from_utf8_lossy(&body).into_owned();
     // The first request of a run goes with no credential: the server says how to sign in.
-    if field("authorization").as_deref() != Some(Secret::basic(USER, PASSWORD).unwrap().expose()) {
+    let right = field("authorization").as_deref() == Some(Secret::basic(USER, PASSWORD).unwrap().expose());
+    let changed = right && password.changed.load(Ordering::Relaxed);
+    password.refused.fetch_add(usize::from(changed), Ordering::Relaxed);
+    if !right || changed {
         return stream
             .write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"exchange\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
@@ -183,7 +199,7 @@ fn answer(
         }
         // Open until the test says there is mail, then until the client goes away or the test is over.
         for _ in 0..300 {
-            if halt.load(Ordering::Relaxed) {
+            if halt.load(Ordering::Relaxed) || password.changed.load(Ordering::Relaxed) {
                 return Ok(());
             }
             if release.lock().unwrap().recv_timeout(Duration::from_millis(100)).is_ok() {
@@ -278,4 +294,57 @@ fn a_wrong_password_ends_the_watch_as_refused() {
         let _ = tx.send(note);
     });
     assert_eq!(rx.try_iter().last(), Some(IdleNote::Ended(IdleEnd::Refused)));
+}
+
+/// How the one more try of another account with the same sign-in ends (#2325).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Try {
+    /// Not before the watch is told to stop.
+    Slow,
+    Refused,
+    Taken,
+}
+
+#[test]
+fn a_watch_refused_while_another_account_tries_sends_nothing_before_that_is_over() {
+    for became in [Try::Slow, Try::Refused, Try::Taken] {
+        let server = serve(Mode::Streaming);
+        let wait = Duration::from_millis(50);
+        let timing = Timing { poll: wait, backoff: wait, backoff_most: wait, attempts: 10_000, ..Timing::default() };
+        let (stop, notes, handle) = start(&server, timing);
+        server.opened.recv_timeout(soon()).expect("the stream is opened");
+        // The password is changed. Another account is refused first, and tries once more.
+        let known = of_this_run();
+        let asked = known.asking(&server.url, Secret::basic(USER, PASSWORD).unwrap().expose());
+        let Refusal::TryOnce(trial) = known.refused(&asked, Some(b"".as_slice()), true, Instant::now()) else { panic!("it is tried") };
+        server.password.changed.store(true, Ordering::Relaxed);
+        let refused = || server.password.refused.load(Ordering::Relaxed);
+        let began = Instant::now();
+        while refused() == 0 && began.elapsed() < soon() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The watch would ask for the stream again many times over.
+        assert!(notes.recv_timeout(wait * 10).is_err());
+        assert_eq!(refused(), 1);
+        match became {
+            Try::Slow => {
+                stop.store(true, Ordering::Relaxed);
+                assert_eq!(notes.recv_timeout(soon()), Ok(IdleNote::Ended(IdleEnd::Stopped)));
+            }
+            Try::Refused => {
+                trial.refused();
+                assert_eq!(notes.recv_timeout(soon()), Ok(IdleNote::Ended(IdleEnd::Refused)));
+            }
+            Try::Taken => {
+                server.password.changed.store(false, Ordering::Relaxed);
+                trial.taken(None);
+                server.opened.recv_timeout(soon()).expect("the watch goes on");
+                stop.store(true, Ordering::Relaxed);
+                assert_eq!(notes.recv_timeout(soon()), Ok(IdleNote::Ended(IdleEnd::Stopped)));
+            }
+        }
+        handle.join().unwrap();
+        assert_eq!(refused(), 1, "no `Unsubscribe` with the refused password");
+        assert_eq!(server.ended.try_recv().is_ok(), became == Try::Taken);
+    }
 }

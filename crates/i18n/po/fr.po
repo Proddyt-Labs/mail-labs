@@ -155,6 +155,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "'{subject}' n'a pas pu être chiffré et n'a donc pas été envoyé : {why}. Il reste dans la Boîte d'envoi."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "'{subject}' est dans le dossier « Reporté » sans heure de retour : des messages différents portent son Message-ID, MailCraft ne peut donc pas savoir lequel vous avez mis en attente. Replacez-le vous-même ; vous pourrez ensuite le remettre en attente."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -183,7 +189,7 @@ msgstr "'{subject}' a peut-être été envoyé : vérifiez dans Éléments env
 #. what a command says
 #: crates/engine/src/cmd/snooze.rs
 msgid "'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."
-msgstr "'{subject}' reste dans le dossier « En attente » : le serveur ne l'a pas replacé dans son dossier d'origine, il n'est donc plus en attente."
+msgstr "'{subject}' reste dans le dossier « Reporté » : le serveur ne l'a pas replacé dans son dossier d'origine, il n'est donc plus en attente."
 
 #. what a command says
 #: crates/engine/src/undo.rs
@@ -5095,6 +5101,12 @@ msgstr "Impossible de créer un dossier sur le serveur : il n'a pas de nom utili
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "Impossible de créer le dossier « {name} » sur le serveur"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "Impossible de créer le dossier « {name} » sur le serveur. Il y est peut-être déjà, sans accès pour vous"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -23639,6 +23651,12 @@ msgstr "Le serveur est occupé. Réessayez dans quelques minutes."
 msgid "The server lists no other address."
 msgstr "Le serveur n’indique aucune autre adresse."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "Le serveur a créé le dossier « {name} », mais vous n’y avez pas accès. Les messages attendent que son propriétaire vous y donne accès."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -27650,6 +27668,12 @@ msgstr "Vous avez fermé la question sur votre code PIN ou votre phrase secrète
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "Vous avez refusé cette réunion."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "Vous avez supprimé {title} puis annulé cette suppression, mais le serveur de calendrier l’a peut-être supprimé malgré tout. Une copie est conservée dans le calendrier {calendar} sur cet ordinateur."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -35597,6 +35621,18 @@ msgstr "{read} sur {total} Mo"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} La signature habituelle du compte est utilisée à la place."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. Le port {port} utilise STARTTLS, pas TLS : choisissez STARTTLS"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. Le port {port} utilise TLS, pas STARTTLS : choisissez TLS"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

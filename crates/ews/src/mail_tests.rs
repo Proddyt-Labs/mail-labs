@@ -704,11 +704,17 @@ fn a_fetch_stops_asking_once_the_batch_holds_as_much_as_it_may_and_leaves_the_re
 #[test]
 fn a_fetch_with_a_refused_sign_in_says_so() {
     let standin = StandIn::new();
-    let id = standin.state().deliver("inbox", "Kickoff", false);
+    let ids = ["Kickoff", "Minutes", "Agenda"].map(|subject| standin.state().deliver("inbox", subject, false)).to_vec();
     let wrong = Client::new(URL, Secret::basic("ada", "nope").unwrap()).unwrap();
-    let fetch = EwsFetchRequest { ids: vec![id], ..Default::default() };
+    let fetch = EwsFetchRequest { ids, ..Default::default() };
     let got = block_on(fetch_messages(&wrong, &standin, &fetch, &AtomicBool::new(false), &mut |_| true)).unwrap();
     assert!(got.fetched.is_empty() && got.errors.len() == 1);
+    assert_eq!(standin.state().requests.len(), 1, "the other messages don't try it again");
+    assert!(got.auth_refused, "the window lets the password go");
+    // A server that doesn't let the account in at all turned no password down.
+    standin.state().refuse_ops = Some((vec!["GetItem".into()], 403));
+    let got = block_on(fetch_messages(&client(), &standin, &fetch, &AtomicBool::new(false), &mut |_| true)).unwrap();
+    assert!(!got.auth_refused && got.errors.len() == 1);
 }
 
 #[test]

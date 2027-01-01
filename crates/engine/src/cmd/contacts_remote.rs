@@ -648,16 +648,38 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
             extra.push(c.id);
         }
     }
-    // Deleted here and not told yet: still listed there, and not brought back. (With the server's
-    // mark of the version that was deleted.)
-    let deleting: HashMap<String, String> = mailbox
+    // Deleted here and not told yet: still listed there, and not brought back. (With the version
+    // that was deleted.)
+    let deleting: HashMap<String, Contact> = mailbox
         .contact_changes
         .iter()
         .filter(|c| c.folder == folder && c.kind == ContactChangeKind::Delete)
-        .map(|c| (c.remote.clone(), c.base.as_deref().map(|base| base.origin.change_key.clone()).unwrap_or_default()))
+        .map(|c| (c.remote.clone(), c.base.as_deref().cloned().unwrap_or_default()))
         .collect();
     // (An Exchange server's folder not read whole since what read it is kept, after #2302.)
     let unread = mailbox.contact_folder(folder).is_none_or(|f| f.read_as == 0);
+    // Whether the server's version of a contact deleted here isn't the one that was deleted. Its
+    // mark alone doesn't say: after a change of the owner's went up, what was deleted has the mark
+    // of the answer and only what was sent, not what another device changed before; and a JMAP
+    // server gives a contact no mark (#3394).
+    let is_newer = |deleted: &Contact, fresh: &Contact, categories_said: bool| {
+        if deleted.origin.change_key != fresh.origin.change_key {
+            return true;
+        }
+        let mut there = fresh.clone();
+        if !categories_said {
+            there.categories.clone_from(&deleted.categories);
+        }
+        if ews && deleted.display_name.is_empty() && there.display_name == mailcraft_model::full_name(&there.first, &there.middle, &there.last) {
+            there.display_name.clear();
+        }
+        if graph {
+            mailcraft_model::contact_sync::keep_graph_overflow(&mut there, deleted);
+        } else if ews {
+            mailcraft_model::contact_sync::keep_ews_overflow(&mut there, deleted, unread);
+        }
+        !ContactField::changed(deleted, &there).is_empty()
+    };
     let mut newer_passed_over = false;
     let mut seen: HashSet<String> = HashSet::new();
     // (The ids taken in for merging, kept apart from the ids seen: a row with nothing to show
@@ -682,9 +704,10 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
         // merge slot, so a later row that names the id is no duplicate of it (#1270 review
         // round 40).
         if fresh.name().is_empty() {
-            // (A newer version of it is passed over here too, below.)
+            // (A newer version of it is passed over here too, below. With so little said of it, its
+            // mark tells; a server that gives none says it now has no name.)
             if let Some(deleted) = deleting.get(&remote.id) {
-                newer_passed_over |= *deleted != remote.change_key;
+                newer_passed_over |= remote.change_key.is_empty() || deleted.origin.change_key != remote.change_key;
                 seen.insert(remote.id.clone());
             }
             merged.skipped += 1;
@@ -696,7 +719,7 @@ pub fn merge_contacts(mailbox: &mut Mailbox, download: &ContactsDownload) -> Res
         }
         seen.insert(remote.id.clone());
         if let Some(deleted) = deleting.get(&remote.id) {
-            newer_passed_over |= *deleted != remote.change_key;
+            newer_passed_over |= is_newer(deleted, &fresh, remote.categories.is_some());
             merged.unchanged += 1;
             continue;
         }

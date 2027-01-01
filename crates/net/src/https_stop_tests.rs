@@ -21,6 +21,11 @@ fn ask(url: &str) -> Request<'_> {
 /// A server that answers its first request with half of the answer it promised, then sets the flag
 /// it gives and says nothing more: its address, the flag, and word of when the client hung up.
 fn half_sent() -> (String, Arc<AtomicBool>, Receiver<bool>) {
+    half_sent_of("200 OK")
+}
+
+/// [`half_sent`], the answer's status being `status`.
+fn half_sent_of(status: &'static str) -> (String, Arc<AtomicBool>, Receiver<bool>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let sent = Arc::new(AtomicBool::new(false));
@@ -28,7 +33,8 @@ fn half_sent() -> (String, Arc<AtomicBool>, Receiver<bool>) {
     std::thread::spawn(move || {
         let Ok((mut stream, _)) = listener.accept() else { return };
         read_head(&mut stream);
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n").and_then(|()| stream.write_all(&[b'x'; 500]));
+        let head = format!("HTTP/1.1 {status}\r\nContent-Length: 1000\r\n\r\n");
+        let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&[b'x'; 500]));
         flag.store(true, Ordering::Relaxed);
         let _ = tx.send(hung_up(&mut stream));
     });
@@ -56,18 +62,46 @@ fn hung_up(stream: &mut TcpStream) -> bool {
 fn an_answer_half_come_is_given_up_on_when_told_to_stop() {
     let (url, sent, gone) = half_sent();
     let began = std::time::Instant::now();
-    let error = send_heard(&ask(&url), MOST_PATIENCE, &|| true, &|| sent.load(Ordering::Relaxed)).unwrap_err();
+    let error = send_heard(&ask(&url), MOST_PATIENCE, &|| true, &|| sent.load(Ordering::Relaxed), &mut |_, _| {}).unwrap_err();
     assert!(is_stopped(&error), "{error}");
     assert!(!is_too_long(&error) && !is_closed(&error) && !is_too_slow(&error));
     assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
     assert!(gone.recv().unwrap(), "the connection is closed");
 }
 
+/// A refusal stopped in its body is stopped like any other answer, and its status was told.
+#[test]
+fn a_refusal_half_come_is_given_up_on_when_told_to_stop() {
+    for held in [false, true] {
+        let (url, _, gone) = half_sent_of("401 Unauthorized");
+        // (Stopped once the head was read, which the server can't tell.)
+        let read = AtomicBool::new(false);
+        let stop = || read.load(Ordering::Relaxed);
+        let mut heard = Vec::new();
+        let answer = if held {
+            let mut connection = Connection::open(&url, "").unwrap();
+            connection.send_heard(&ask(&url), MOST_PATIENCE, &|| true, &stop, &mut |status| {
+                heard.push(status);
+                read.store(true, Ordering::Relaxed);
+            })
+        } else {
+            send_heard(&ask(&url), MOST_PATIENCE, &|| true, &stop, &mut |status, _| {
+                heard.push(status);
+                read.store(true, Ordering::Relaxed);
+            })
+        };
+        let error = answer.unwrap_err();
+        assert!(is_stopped(&error), "{error}");
+        assert_eq!(heard, [401]);
+        assert!(gone.recv().unwrap());
+    }
+}
+
 #[test]
 fn a_held_connection_stopped_in_an_answer_is_not_used_again() {
     let (url, sent, gone) = half_sent();
     let mut connection = Connection::open(&url, "").unwrap();
-    let error = connection.send_heard(&ask(&url), MOST_PATIENCE, &|| true, &|| sent.load(Ordering::Relaxed)).unwrap_err();
+    let error = connection.send_heard(&ask(&url), MOST_PATIENCE, &|| true, &|| sent.load(Ordering::Relaxed), &mut |_| {}).unwrap_err();
     assert!(is_stopped(&error), "{error}");
     assert!(!connection.is_open());
     assert!(is_closed(&connection.send(&ask(&url)).unwrap_err()), "the rest of that answer is never taken for another's");
@@ -79,9 +113,9 @@ fn a_held_connection_stopped_in_an_answer_is_not_used_again() {
 fn told_to_stop_before_it_begins_nothing_is_sent() {
     let server = FakeHttp::answering(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec());
     let url = server.url("/");
-    assert!(is_stopped(&send_heard(&ask(&url), MOST_PATIENCE, &|| true, &|| true).unwrap_err()));
+    assert!(is_stopped(&send_heard(&ask(&url), MOST_PATIENCE, &|| true, &|| true, &mut |_, _| {}).unwrap_err()));
     let mut connection = Connection::open(&url, "").unwrap();
-    assert!(is_stopped(&connection.send_heard(&ask(&url), MOST_PATIENCE, &|| true, &|| true).unwrap_err()));
+    assert!(is_stopped(&connection.send_heard(&ask(&url), MOST_PATIENCE, &|| true, &|| true, &mut |_| {}).unwrap_err()));
     assert!(!connection.is_open());
 }
 
@@ -99,7 +133,7 @@ fn an_answer_that_is_not_stopped_comes_whole_and_leaves_its_connection_open() {
         }
     });
     let mut connection = Connection::open(&url, "").unwrap();
-    assert_eq!(connection.send_heard(&ask(&url), MOST_PATIENCE, &|| true, &|| false).unwrap().body, b"abcdef");
+    assert_eq!(connection.send_heard(&ask(&url), MOST_PATIENCE, &|| true, &|| false, &mut |_| {}).unwrap().body, b"abcdef");
     assert!(connection.is_open());
     assert_eq!(connection.send(&ask(&url)).unwrap().body, b"abcdef");
 }
@@ -116,7 +150,7 @@ fn a_tls_record_that_drips_does_not_hold_off_a_stop() {
     // Stopped once it has been looked at a few times: the head has come, and some of the record.
     let looks = AtomicUsize::new(0);
     let began = std::time::Instant::now();
-    let error = send_heard(&request, MOST_PATIENCE, &|| true, &|| looks.fetch_add(1, Ordering::Relaxed) > 20).unwrap_err();
+    let error = send_heard(&request, MOST_PATIENCE, &|| true, &|| looks.fetch_add(1, Ordering::Relaxed) > 20, &mut |_, _| {}).unwrap_err();
     assert!(is_stopped(&error), "{error}");
     assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
 }

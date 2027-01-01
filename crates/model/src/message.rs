@@ -971,6 +971,13 @@ impl Message {
         self.held_unsent = false;
     }
 
+    /// Whether what is here of it is only its headers and its server's preview, or an older version:
+    /// not fetched whole yet. (One whose bytes as they came are asked for alone,
+    /// [`Message::original_wanted`], waits for those and has its text and files here.)
+    pub fn preview_only(&self) -> bool {
+        self.unfetched && (!self.original_wanted || self.stale)
+    }
+
     /// Whether it isn't fetched and never will be: too large to take ([`Message::not_downloaded`]), of
     /// an account whose server knows it by an id (#3129). An IMAP message with that mark may be asked
     /// for again: its server says anew how large it is.

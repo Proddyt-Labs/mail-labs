@@ -175,6 +175,9 @@ pub struct EwsResolveRequest {
     /// its organisation all the same, as it would be with the list downloaded again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub own_not_held: bool,
+    /// Nobody asked for it: when the password is turned down, the owner isn't asked for it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
 }
 
 /// Counts only: no address, and no name looked up.
@@ -187,6 +190,7 @@ impl std::fmt::Debug for EwsResolveRequest {
             .field("address_list", &self.address_list)
             .field("address_list_held", &self.address_list_held)
             .field("own_not_held", &self.own_not_held)
+            .field("quiet", &self.quiet)
             .finish()
     }
 }

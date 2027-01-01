@@ -550,6 +550,7 @@ fn an_agent_emptying_an_ordinary_folder_is_described_as_a_move() {
 
 #[test]
 fn folder_delete_questions_match_the_move_and_permanent_delete() {
+    let _restore = crate::i18n::RestoreLanguage::hold();
     let mut a = app();
     let i = ids(&a);
     let folder = a.execute("folder.new", json!({"name": "Old", "parent": i.inbox})).unwrap()["id"].as_u64().unwrap();

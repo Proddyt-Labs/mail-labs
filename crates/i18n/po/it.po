@@ -173,6 +173,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "«{subject}» non è stato crittografato, quindi non è stato inviato: {why}. Viene trattenuto in Posta in uscita."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "«{subject}» è nella cartella Posticipato senza un orario di ritorno: messaggi diversi hanno il suo Message-ID, quindi MailCraft non può sapere quale è stato posticipato. Riportarlo indietro manualmente; in seguito sarà possibile posticiparlo di nuovo."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -206,7 +212,7 @@ msgstr "«{subject}» potrebbe essere già stato inviato: controllare in Posta i
 #: crates/engine/src/cmd/snooze.rs
 #, fuzzy
 msgid "'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."
-msgstr "«{subject}» resta nella cartella Posticipata: il server non ha voluto riportarlo indietro, quindi non è più posticipato."
+msgstr "«{subject}» resta nella cartella Posticipato: il server non ha voluto riportarlo indietro, quindi non è più posticipato."
 
 #. what a command says
 #: crates/engine/src/undo.rs
@@ -5434,6 +5440,12 @@ msgstr "Impossibile creare una cartella sul server: non ha un nome utilizzabile"
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "Impossibile creare la cartella «{name}» sul server"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "Impossibile creare la cartella \"{name}\" sul server. Potrebbe esserci già, senza accesso per te"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24193,6 +24205,12 @@ msgstr "Il server è occupato. Riprova tra qualche minuto."
 msgid "The server lists no other address."
 msgstr "Il server non elenca nessun altro indirizzo."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "Il server ha creato la cartella \"{name}\", ma non hai accesso. I messaggi attendono finché il proprietario non ti dà accesso."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28237,6 +28255,12 @@ msgstr "Hai chiuso la richiesta del PIN o della passphrase."
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "Questa riunione è stata rifiutata."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "L'eliminazione di {title} è stata annullata, ma il server di calendario potrebbe averlo eliminato comunque. Una copia è conservata nel calendario {calendar} su questo computer."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36206,6 +36230,18 @@ msgstr "{read} di {total} MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} Viene usata al suo posto la firma abituale dell'account."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. La porta {port} usa STARTTLS, non TLS: scegliere STARTTLS"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. La porta {port} usa TLS, non STARTTLS: scegliere TLS"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

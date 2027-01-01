@@ -173,6 +173,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "„{subject}” nu a putut fi criptat, deci nu a fost trimis: {why}. Este păstrat în Mesaje de trimis."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "„{subject}” este în folderul Amânate fără o oră de revenire: mesaje diferite au același Message-ID, deci MailCraft nu poate ști pe care l-ați amânat. Mutați-l înapoi manual; apoi îl puteți amâna din nou."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -5448,6 +5454,12 @@ msgstr "Nu s-a putut crea un dosar pe server: nu are un nume utilizabil"
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "Dosarul „{name}” nu a putut fi creat pe server"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "Dosarul „{name}” nu a putut fi creat pe server. Poate că există deja acolo, fără acces pentru dvs."
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24277,6 +24289,12 @@ msgstr "Serverul este ocupat. Încercați din nou peste câteva minute."
 msgid "The server lists no other address."
 msgstr "Serverul nu indică nicio altă adresă."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "Serverul a creat dosarul „{name}”, dar nu aveți acces la el. Mesajele așteaptă până când proprietarul vă dă acces."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28355,6 +28373,12 @@ msgstr "Ați închis întrebarea pentru PIN sau fraza de acces."
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "Ați refuzat această întâlnire."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "Ați șters {title} și ați anulat ștergerea, dar este posibil ca serverul de calendare să îl fi șters totuși. O copie este păstrată în calendarul {calendar} de pe acest computer."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36499,6 +36523,18 @@ msgstr "{read} din {total} MB"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} Se folosește în schimb semnătura obișnuită a contului."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. Portul {port} folosește STARTTLS, nu TLS: alegeți STARTTLS"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. Portul {port} folosește TLS, nu STARTTLS: alegeți TLS"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

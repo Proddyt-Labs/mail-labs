@@ -83,6 +83,24 @@ fn an_accounts_first_download_is_not_new_mail() {
     assert!(arrivals(&s.mailbox, &before).is_empty());
 }
 
+/// An Inbox that was empty when it was first read has no UID seen, and was read all the same: the
+/// first mail to come to it is new (#3456).
+#[test]
+fn the_first_mail_in_an_inbox_that_was_empty_is_new_mail() {
+    let (mut s, account, inbox) = session();
+    let first = mark(&s.mailbox);
+    apply(&mut s, account, vec![inbox_delta(inbox, vec![])]);
+    let before = mark(&s.mailbox);
+    apply(&mut s, account, vec![inbox_delta(inbox, vec![message(1, "Rowan Pike", "Lunch?")])]);
+    assert_eq!(subjects(&arrivals(&s.mailbox, &before)), ["Lunch?"]);
+    assert!(arrivals(&s.mailbox, &first).is_empty(), "marked before the first download");
+    // Read to its end but numbered by no server (its account now follows another kind of
+    // server, say): what comes next is a first download.
+    let f = s.mailbox.folder_mut(inbox).unwrap();
+    (f.uid_seen, f.uid_validity, f.whole) = (0, 0, Some(true));
+    assert!(mark(&s.mailbox).inboxes.is_empty());
+}
+
 #[test]
 fn mail_a_rule_moves_out_of_the_inbox_is_not_new_mail() {
     let (mut s, account, inbox) = read_once();

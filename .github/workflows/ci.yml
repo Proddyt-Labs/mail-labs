@@ -162,11 +162,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A system and the part of the tests it runs (`xtask/src/test_parts.rs`): Windows and macOS
-        # in parts, a machine each. Every system, whole, on a commit the merge queue passed: each
-        # has a cache to keep, and a part's build would leave out what the others need.
+        # A system and the part of the tests it runs (`xtask/src/test_parts.rs`): in parts, a machine
+        # each, but for Linux in the merge queue, which builds the whole workspace together. Every
+        # system, whole, on a commit the merge queue passed: each has a cache to keep, and a part's
+        # build would leave out what the others need.
         include: ${{ fromJSON(needs.changes.outputs.tested == 'true' && '[{"os":"ubuntu-24.04","part":"all"},{"os":"macos-latest","part":"all"},{"os":"windows-latest","part":"all"}]' || needs.changes.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
+    # Tests are built without debug information: less to compile, link and keep. A failed test still
+    # says its file and line; a backtrace doesn't. For the whole job, as the build cache's key has these
+    # in it.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_STRIP: symbols
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -227,10 +235,15 @@ jobs:
       # mailcraft` alone leaves out the features other members' tests turn on (test-support,
       # stand-in, test-writer), and built two dozen crates again (5 minutes). One at a time: the
       # two tests share the one bus. Only when the whole suite runs (main, the merge queue,
-      # `full-ci`) or the app's own files changed.
+      # `full-ci`) or the app's own files changed. In parts, beside `rest`, which has the app, and
+      # with that part's packages (a test in `test_parts_tests.rs` holds the two lists together).
       - name: Test GNOME account linking on an isolated session bus
-        if: runner.os == 'Linux' && (needs.changes.outputs.tested != 'true' || steps.cache.outputs.cache-hit != 'true') && (needs.changes.outputs.filter == '' || contains(needs.changes.outputs.filter, 'rdeps(=mailcraft)'))
-        run: dbus-run-session -- env MAILCRAFT_TEST_PRIVATE_BUS=1 cargo nextest run --locked --workspace --no-fail-fast --run-ignored only --no-tests=fail -E 'binary_id(mailcraft::bin/mailcraft) & test(/private_bus_/)' --test-threads=1
+        if: runner.os == 'Linux' && (matrix.part == 'all' || matrix.part == 'rest') && (needs.changes.outputs.tested != 'true' || steps.cache.outputs.cache-hit != 'true') && (needs.changes.outputs.filter == '' || contains(needs.changes.outputs.filter, 'rdeps(=mailcraft)'))
+        env:
+          PACKAGES: ${{ matrix.part == 'rest' && '--workspace --exclude mailcraft-engine --exclude mailcraft-model --exclude mailcraft-ews --exclude mailcraft-ui-egui' || '--workspace' }}
+        run: |
+          # shellcheck disable=SC2086 # $PACKAGES is several arguments
+          dbus-run-session -- env MAILCRAFT_TEST_PRIVATE_BUS=1 cargo nextest run --locked $PACKAGES --no-fail-fast --run-ignored only --no-tests=fail -E 'binary_id(mailcraft::bin/mailcraft) & test(/private_bus_/)' --test-threads=1
 
   # cargo-deny (deny.toml): RustSec advisories, licences, duplicate crates, sources. Its own job,
   # since it needs no build; `ci` skips the step it would otherwise run.

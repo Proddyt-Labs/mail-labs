@@ -173,6 +173,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "„{subject}“ ვერ დაიშიფრა, ამიტომ არ გაიგზავნა: {why}. წერილი გასაგზავნებში რჩება."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "„{subject}“ საქაღალდეში „გადადებულია“ არის დაბრუნების დროის გარეშე: სხვადასხვა წერილს ერთი და იგივე Message-ID აქვს, ამიტომ MailCraft ვერ ადგენს, რომელი გადადეთ. თავად დააბრუნეთ ის უკან; შემდეგ შეგიძლიათ ხელახლა გადადოთ."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -206,7 +212,7 @@ msgstr "„{subject}“ შესაძლოა გაიგზავნა: �
 #: crates/engine/src/cmd/snooze.rs
 #, fuzzy
 msgid "'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."
-msgstr "„{subject}“ გადადებულების საქაღალდეში რჩება: სერვერმა ის უკან არ გადაიტანა, ამიტომ ის აღარ არის გადადებული."
+msgstr "„{subject}“ საქაღალდეში „გადადებულია“ რჩება: სერვერმა ის უკან არ გადაიტანა, ამიტომ ის აღარ არის გადადებული."
 
 #. what a command says
 #: crates/engine/src/undo.rs
@@ -5443,6 +5449,12 @@ msgstr "სერვერზე საქაღალდე ვერ შეი
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "სერვერზე საქაღალდე „{name}“ ვერ შეიქმნა"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "სერვერზე საქაღალდის „{name}“ შექმნა ვერ მოხერხდა. შესაძლოა, ის იქ უკვე არის, მაგრამ წვდომა არ გაქვთ"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -24240,6 +24252,12 @@ msgstr "სერვერი დაკავებულია. სცადე
 msgid "The server lists no other address."
 msgstr "სერვერი სხვა მისამართს არ ასახელებს."
 
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "სერვერმა შექმნა საქაღალდე „{name}“, მაგრამ მასზე წვდომა არ გაქვთ. შეტყობინებები დაელოდება, სანამ მფლობელი წვდომას მოგცემთ."
+
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
 #, fuzzy
@@ -28295,6 +28313,12 @@ msgstr "თქვენ დახურეთ კითხვა PIN-ის ა�
 #, fuzzy
 msgid "You declined this meeting."
 msgstr "თქვენ ეს შეხვედრა უარყავით."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "თქვენ წაშალეთ {title} და წაშლა გააუქმეთ, მაგრამ კალენდრის სერვერს ის შეიძლება მაინც წაეშალა. ასლი ინახება ამ კომპიუტერის კალენდარში {calendar}."
 
 #. interface
 #: crates/ui-egui/src/dav_find.rs
@@ -36270,6 +36294,18 @@ msgstr "{read} / {total} მბ"
 #, fuzzy
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} სანაცვლოდ გამოიყენება ანგარიშის ჩვეულებრივი ხელმოწერა."
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. პორტი {port} იყენებს STARTTLS-ს და არა TLS-ს: აირჩიეთ STARTTLS"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. პორტი {port} იყენებს TLS-ს და არა STARTTLS-ს: აირჩიეთ TLS"
 
 #. interface
 #: crates/ui-egui/src/sync_panel.rs

@@ -174,6 +174,21 @@ fn a_run_called_off_while_a_whole_message_is_waited_for_ends_at_once() {
     }
 }
 
+/// Called off in the middle of a refusal: the password was turned down all the same, and that is not
+/// lost with the rest, or it would go out once more.
+#[test]
+fn a_refusal_called_off_half_way_is_still_a_refusal() {
+    for server in [Server::basic(), Server::ntlm()] {
+        let server = Server { stops: Some(At::Half), status: 401, ..server };
+        let (ntlm, asked) = (server.ntlm, server.asked.clone());
+        // (Once the run has read that it is refused, and not by the server, which can't tell when.)
+        let transport = Transport { stops_at_head: true, ..transport().with_stop(&Arc::default()) };
+        let answer = transport.send(&asking(&server.start(), Some(1 << 20)));
+        assert_eq!(answer.unwrap().status(), 401, "ntlm {ntlm}");
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "ntlm {ntlm}");
+    }
+}
+
 /// Nor is it taken for a message too large, or for the server's error, when what came was too long
 /// as well: the message is one still to be downloaded.
 #[test]

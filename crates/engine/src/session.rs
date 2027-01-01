@@ -1058,6 +1058,11 @@ pub struct Compose {
     /// (Don't Save) takes that copy out of Drafts again. A draft opened from Drafts never is.
     #[serde(skip)]
     pub autosaved: bool,
+    /// Begun with something written in it through the control channel (`mail.new` with a subject
+    /// and a body), and by whom, until it is saved ([`Session::note_begun`], #3298): whatever
+    /// closes it keeps it as it keeps one with changes, unless an agent closes one an agent began.
+    #[serde(skip)]
+    pub begun: Option<crate::composing::BegunBy>,
     /// Which message being written this is, among those open at once (#286): given when it opens
     /// ([`Session::open_compose`]), never read from a file.
     #[serde(skip)]
@@ -7240,7 +7245,7 @@ fn changes_owners_message(before: Option<&Compose>, now: Option<&Compose>) -> bo
         return false;
     }
     let mut saved = before.clone();
-    (saved.dirty, saved.draft, saved.autosaved) = (now.dirty, now.draft, now.autosaved);
+    (saved.dirty, saved.draft, saved.autosaved, saved.begun) = (now.dirty, now.draft, now.autosaved, now.begun);
     // (What a save kept of it, and of a copy a server had, is the save's, not the owner's edit.)
     (saved.draft_sealed, saved.clear_copy_deleted) = (now.draft_sealed, now.clear_copy_deleted);
     (saved.names_left_out, saved.earlier_draft) = (now.names_left_out, now.earlier_draft);

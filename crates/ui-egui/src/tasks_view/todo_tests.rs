@@ -243,3 +243,30 @@ fn with_nothing_selected_two_presses_in_a_frame_go_to_the_second_row() {
     w.run_steps(2);
     assert_eq!(selected_row(w.state()), Some(second));
 }
+
+/// The Start and Due of a task are written as every other date is: in the owner's language.
+#[test]
+fn a_tasks_dates_are_in_the_owners_language() {
+    let _language = crate::i18n::RestoreLanguage::hold();
+    for (lang, start, due) in [("en", "Oct 20, 2026", "Oct 28, 2026"), ("de", "20. Okt. 2026", "28. Okt. 2026")] {
+        let mut w = testing::window("view.tasks");
+        w.state_mut().execute("ui.language", json!({"language": lang})).unwrap();
+        let task = json!({"title": "Book the hall", "start": "2026-10-20", "due": "2026-10-28"});
+        let id = w.state_mut().execute("tasks.new", task).unwrap()["id"].as_u64().unwrap();
+        w.state_mut().execute("tasks.select", json!({"id": id})).unwrap();
+        w.run_steps(3);
+        let output = w.output();
+        let painted: Vec<(&str, f32)> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some((text.galley.text(), text.pos.x)),
+                _ => None,
+            })
+            .collect();
+        // (The row in the list says the due date too: the one meant stands under the start, which
+        // only the details say.)
+        let x = painted.iter().find(|(said, _)| *said == start).unwrap_or_else(|| panic!("{lang}: {painted:?}")).1;
+        assert!(painted.iter().any(|(said, at)| *said == due && (at - x).abs() < 1.0), "{lang}: {painted:?}");
+    }
+}

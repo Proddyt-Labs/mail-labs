@@ -10,7 +10,7 @@
 //! released), unread, and was not in the mailbox before counts. So these never do:
 //!
 //! - an account's first download (its Inbox had never been read from its server when the run
-//!   began: no UID seen, or for a Microsoft account no round of the folder ever ended; a run that
+//!   began: no UID seen and not found empty, or for a Microsoft account no round of the folder ever ended; a run that
 //!   stopped partway through a later round does not make it one again, #609);
 //! - mail a rule moved out of the Inbox as it arrived, and mail in Junk E-mail or any other
 //!   folder;
@@ -73,7 +73,11 @@ pub fn mark(mailbox: &Mailbox) -> InboxMark {
         .folders
         .iter()
         .filter(|f| f.kind == FolderKind::Inbox && own(mailbox, f.account))
-        .filter(|f| f.uid_seen > 0 || f.server.as_ref().is_some_and(|s| s.round_ended || s.caught_up))
+        // (An IMAP Inbox that was empty when it was read has no UID seen, #3456.)
+        .filter(|f| {
+            let empty_when_read = f.uid_validity > 0 && f.whole == Some(true);
+            f.uid_seen > 0 || empty_when_read || f.server.as_ref().is_some_and(|s| s.round_ended || s.caught_up)
+        })
         .map(|f| (f.id, f.uid_validity))
         .collect();
     InboxMark { last_id, inboxes }
