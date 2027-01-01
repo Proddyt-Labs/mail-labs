@@ -114,8 +114,8 @@ pub struct Read {
 pub const MAX_HIDDEN_TEXT: usize = 16 * 1024;
 
 /// [`parse`], without decoding the pictures written into the message: for when only the text
-/// and the look are wanted (plain text, an HTML draft or a paste in the composer). It uses
-/// the composer's smaller font limit.
+/// and the look are wanted (plain text or a paste in the composer). It uses the smaller font limit
+/// of a paste; a draft written here keeps its larger sizes ([`parse_text_own`]).
 pub fn parse_text(html: &str) -> Vec<Block> {
     build(html, false, &Env::default(), false).blocks
 }
@@ -310,7 +310,7 @@ pub(crate) fn seen_by_composer(html: &str) -> Seen {
 
 /// [`parse_text`] for HTML the owner wrote (a draft of this program's): a link's address is
 /// judged by `accept` (which gives the address to keep, or `None` for no link) instead of the
-/// reading rule ([`is_safe_url`]). Never for received mail.
+/// reading rule ([`is_safe_url`]), and sizes up to [`crate::MAX_FONT_PX`] stay. Never for received mail.
 pub fn parse_text_own(html: &str, accept: fn(&str) -> Option<String>) -> Vec<Block> {
     build_with(html, false, &Env::default(), false, Some(accept), ComposeTables::Off, Record::No).blocks
 }
