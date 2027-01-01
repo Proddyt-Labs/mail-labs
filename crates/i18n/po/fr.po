@@ -563,7 +563,13 @@ msgid "A calendar link was left alone: close the open dialog, then open the link
 msgstr "Un lien de calendrier n'a pas été ouvert : fermez la boîte de dialogue ouverte, puis rouvrez le lien"
 
 #. what a command says
-#: crates/engine/src/cmd/remote.rs
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "A calendar server sends your answer without a note. Nothing was sent: answer without one, and write to the organizer instead."
+msgstr "Un serveur de calendrier envoie votre réponse sans note. Rien n'a été envoyé : répondez sans note et écrivez plutôt à l'organisateur."
+
+#. interface, what a command says
+#: crates/engine/src/cmd/remote.rs crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "A calendar server's calendar takes appointments from here, not meetings yet: the server could send invitations by itself. Keep the meeting in a calendar on this computer."
 msgstr "Un calendrier d'un serveur de calendriers accepte des rendez-vous depuis ici, mais pas encore de réunions : le serveur pourrait envoyer lui-même des invitations. Gardez la réunion dans un calendrier de cet ordinateur."
@@ -1085,8 +1091,8 @@ msgstr "Couleur d'accent"
 msgid "Accent colour as hex"
 msgstr "Couleur d'accentuation en hexadécimal"
 
-#. android, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 msgid "Accept"
 msgstr "Accepter"
 
@@ -1094,6 +1100,18 @@ msgstr "Accepter"
 #: crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/reading/invitation.rs
 msgid "Accept Proposal"
 msgstr "Accepter la proposition"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Accept this meeting tentatively?"
+msgstr "Accepter cette réunion provisoirement ?"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Accept this meeting?"
+msgstr "Accepter cette réunion ?"
 
 #. android, interface, name
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/meeting_dialogs/share.rs
@@ -1955,6 +1973,12 @@ msgstr "Un agent a créé ce contact ou lui a ajouté une adresse. Tant que vous
 msgid "An agent wants to {what}."
 msgstr "Un agent veut {what}."
 
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "An answer to this meeting is still on its way to the calendar server. Let Send/Receive finish, then answer again."
+msgstr "Une réponse à cette réunion est encore en route vers le serveur de calendrier. Laissez Envoyer/Recevoir se terminer, puis répondez de nouveau."
+
 #. interface
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -2092,6 +2116,12 @@ msgid "Another time can be proposed for a meeting that the account's server keep
 msgstr "Un autre horaire peut être proposé pour une réunion conservée par le serveur du compte, ou depuis l'invitation reçue dans le courrier."
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Another time can't be proposed through a calendar server: write to the organizer instead."
+msgstr "Impossible de proposer un autre horaire par un serveur de calendrier : écrivez plutôt à l'organisateur."
+
+#. what a command says
 #: crates/engine/src/cmd/calendar/meeting.rs
 #, fuzzy
 msgid "Another time is proposed with a tentative answer or with a decline."
@@ -2120,6 +2150,12 @@ msgstr "Une autre fenêtre est ouverte : le rapport n'a pas été rempli."
 #, fuzzy
 msgid "Answer the invitation in your calendar. The organizer can't be written to from this account."
 msgstr "Répondez à l'invitation dans votre calendrier. Impossible d'écrire à l'organisateur depuis ce compte."
+
+#. interface
+#: crates/ui-egui/src/reading/invitation.rs
+#, fuzzy
+msgid "Answer the invitation. You are asked first: the calendar server tells the organizer."
+msgstr "Répondre à l'invitation. La question vous est d'abord posée : le serveur de calendrier informe l'organisateur."
 
 #. interface
 #: crates/ui-egui/src/reading/invitation.rs
@@ -5467,8 +5503,8 @@ msgstr "déc."
 msgid "December"
 msgstr "décembre"
 
-#. android, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 msgid "Decline"
 msgstr "Refuser"
 
@@ -5487,6 +5523,12 @@ msgstr "Refuser et prévenir l'organisateur"
 #, fuzzy
 msgid "Decline the Others and Tell Their Organizers"
 msgstr "Refuser les autres et prévenir leurs organisateurs"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Decline this meeting?"
+msgstr "Refuser cette réunion ?"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -9666,6 +9708,18 @@ msgstr "Elle est aussi supprimée sur le serveur de {address} dès que MailCraft
 #, fuzzy
 msgid "It is deleted on the server of {address} too."
 msgstr "Elle est aussi supprimée sur le serveur de {address}."
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "It is for the entire series."
+msgstr "Elle vaut pour toute la série."
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "It is for the series, but not for the days of it that were changed on their own: they are answered separately."
+msgstr "Elle vaut pour la série, mais pas pour les jours modifiés séparément : on y répond à part."
 
 #. interface
 #: crates/ui-egui/src/security.rs
@@ -14164,7 +14218,7 @@ msgid "Nothing was done: what the agent asked about changed after you were asked
 msgstr "Rien n'a été fait : ce dont l'agent parlait a changé après que la question vous a été posée."
 
 #. interface
-#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/dialogs.rs
+#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/move_items.rs crates/ui-egui/src/send_later.rs
 #, fuzzy
 msgid "Nothing was done: what you were asked about has changed since. Ask again."
 msgstr "Rien n'a été fait : ce sur quoi vous avez été interrogé a changé depuis. Recommencez."
@@ -14484,6 +14538,12 @@ msgstr "Une fois pleine, le serveur n’accepte plus de nouveau courrier. Suppri
 #, fuzzy
 msgid "Once the server has taken it, MailCraft keeps it in your system's credential store, as File › Options lets it."
 msgstr "Une fois que le serveur l’a accepté, MailCraft le garde dans le magasin d’identifiants de votre système, comme Fichier › Options le permet."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "One day of a series on a calendar server can be answered from here only when that day was changed on its own. Answer the whole series, or that day on the server."
+msgstr "On ne peut répondre d'ici à un seul jour d'une série sur un serveur de calendrier que si ce jour a été modifié séparément. Répondez à toute la série, ou à ce jour sur le serveur."
 
 #. what a command says
 #: crates/engine/src/cmd/calendar.rs
@@ -21066,7 +21126,7 @@ msgid "Tenant"
 msgstr "Locataire"
 
 #. android, interface, name, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/ribbon.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/ribbon.rs
 msgid "Tentative"
 msgstr "Provisoire"
 
@@ -21817,10 +21877,34 @@ msgid "The calendar server doesn't say which version of this appointment it has,
 msgstr "Le serveur de calendrier n’indique pas quelle version de ce rendez-vous il possède ; le modifier ou le supprimer d’ici pourrait annuler la modification de quelqu’un d’autre : faites-le sur le serveur."
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server doesn't send your answer to the organizer of this meeting, so it can't be answered from the calendar: answer it on the server."
+msgstr "Le serveur de calendrier n'envoie pas votre réponse à l'organisateur de cette réunion ; il est donc impossible d'y répondre depuis le calendrier : répondez-y sur le serveur."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server doesn't show your answer to \"{title}\": the meeting was changed there, or the answer wasn't taken. Look at the meeting and answer it again if you need to."
+msgstr "Le serveur de calendrier ne montre pas votre réponse à « {title} » : la réunion y a été modifiée, ou la réponse n'a pas été acceptée. Regardez la réunion et répondez de nouveau si nécessaire."
+
+#. what a command says
 #: crates/engine/src/cmd/remote.rs
 #, fuzzy
 msgid "The calendar server has more of this than MailCraft shows (a very long text, or very many categories), and changing it here would lose the rest: change it on the server."
 msgstr "Le serveur de calendrier en contient plus que ce que MailCraft affiche (un texte très long ou de très nombreuses catégories) ; le modifier ici ferait perdre le reste : modifiez-le sur le serveur."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server has this answer already, so nothing was sent."
+msgstr "Le serveur de calendrier a déjà cette réponse : rien n’a été envoyé."
+
+#. interface, what a command says
+#: crates/engine/src/cmd/dav_answers.rs crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server has your answer to \"{title}\", but says that it couldn't tell the organizer. Write to the organizer yourself."
+msgstr "Le serveur de calendrier a votre réponse à « {title} », mais indique qu’il n’a pas pu prévenir l’organisateur. Écrivez vous-même à l’organisateur."
 
 #. interface
 #: crates/ui-egui/src/dav_job.rs
@@ -21833,6 +21917,12 @@ msgstr "Le serveur de calendrier a gardé « {title} » : il y a été modifié,
 #, fuzzy
 msgid "The calendar server kept its own \"{title}\": it was changed or deleted there, or can't be changed from here. Your version is in the calendar \"{calendar}\" on this computer."
 msgstr "Le serveur de calendrier a gardé sa propre version de « {title} » : il y a été modifié ou supprimé, ou ne peut pas être modifié d’ici. Votre version est dans le calendrier « {calendar} » sur cet ordinateur."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server may not have your answer to \"{title}\": its settings were changed before that was known. Look at the meeting there and answer it if you need to."
+msgstr "Le serveur de calendrier n'a peut-être pas votre réponse à « {title} » : ses paramètres ont été modifiés avant qu'on le sache. Regardez la réunion sur le serveur et répondez-y si nécessaire."
 
 #. interface
 #: crates/ui-egui/src/dav_password_ask.rs
@@ -21863,6 +21953,18 @@ msgstr "Le serveur de calendrier de {account} a un certificat qui n’est pas ap
 #, fuzzy
 msgid "The calendar server of {account} wouldn't sign in. MailCraft will try again later, or when the password changes."
 msgstr "Le serveur de calendrier de {account} n’a pas accepté la connexion. MailCraft réessaiera plus tard, ou quand le mot de passe changera."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server tells the organizer your answer by itself. Nothing was changed or sent. Say that this is meant with \"send\": true."
+msgstr "Le serveur de calendrier communique lui-même votre réponse à l'organisateur. Rien n'a été modifié ni envoyé. Confirmez que c'est voulu avec \"send\": true."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server's document of this meeting doesn't say plainly which answer is yours, so it can't be answered from here: answer it on the server."
+msgstr "Le document de cette réunion sur le serveur de calendrier n'indique pas clairement quelle réponse est la vôtre ; il est donc impossible d'y répondre d'ici : répondez-y sur le serveur."
 
 #. interface
 #: crates/ui-egui/src/calendar_sync.rs
@@ -25207,6 +25309,12 @@ msgid "This meeting"
 msgstr "Cette réunion"
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "This meeting hasn't been read whole from the calendar server yet. Let Send/Receive finish, then answer it."
+msgstr "Cette réunion n'a pas encore été lue en entier depuis le serveur de calendrier. Laissez Envoyer/Recevoir se terminer, puis répondez-y."
+
+#. what a command says
 #: crates/engine/src/cmd/calendar.rs
 #, fuzzy
 msgid "This meeting hasn't reached the server of {who} yet."
@@ -27273,8 +27381,8 @@ msgstr "Désactivée, cette option n'écrit rien des images du web sur le disque
 #. interface
 #: crates/ui-egui/src/dav_settings.rs
 #, fuzzy
-msgid "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
-msgstr "Sans coche, ils ne peuvent être que lus ici. Les réunions avec d’autres personnes ne peuvent pas encore être modifiées dans MailCraft : modifiez-les dans le calendrier de votre fournisseur."
+msgid "Without a tick, these can only be read here. Meetings with other people can be answered here, but not changed yet: change them in your provider's own calendar."
+msgstr "Sans coche, ils peuvent seulement être lus ici. On peut répondre ici aux réunions avec d’autres personnes, mais pas encore les modifier : modifiez-les dans le calendrier de votre fournisseur."
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -27616,7 +27724,7 @@ msgid "You organize this meeting, so there is nobody to propose another time to.
 msgstr "Vous organisez cette réunion ; il n'y a donc personne à qui proposer un autre horaire."
 
 #. what a command says
-#: crates/engine/src/cmd/calendar.rs
+#: crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/dav_answers.rs
 #, fuzzy
 msgid "You organize this meeting, so there is nobody to send an answer to."
 msgstr "Vous organisez cette réunion ; il n'y a donc personne à qui envoyer une réponse."
@@ -27669,6 +27777,12 @@ msgstr "Vous travaillez hors connexion. Désactivez Travailler hors connexion (E
 msgid "Your Organisation"
 msgstr "Votre organisation"
 
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Your address isn't among the people invited to this meeting, so it can't be answered from here."
+msgstr "Votre adresse ne figure pas parmi les personnes invitées à cette réunion ; il est donc impossible d'y répondre d'ici."
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
 #, fuzzy
@@ -27680,6 +27794,18 @@ msgstr "Le domaine de votre adresse indique des serveurs de messagerie d’un au
 #, fuzzy
 msgid "Your addresses here: {addresses}"
 msgstr "Vos adresses ici : {addresses}"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Your answer is saved on the calendar server, and the server tells the organizer."
+msgstr "Votre réponse est enregistrée sur le serveur de calendrier, et le serveur la communique à l'organisateur."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your answer to \"{title}\" wasn't sent: the meeting or the calendar server's settings were changed before it could go. Look at the meeting and answer it again if you need to."
+msgstr "Votre réponse à « {title} » n'a pas été envoyée : la réunion ou les paramètres du serveur de calendrier ont été modifiés avant son départ. Regardez la réunion et répondez-y de nouveau si nécessaire."
 
 #. interface
 #: crates/ui-egui/src/auto_replies.rs
@@ -27746,6 +27872,24 @@ msgstr "Le DNS de votre domaine ne désigne aucun serveur pour la configuration 
 #, fuzzy
 msgid "Your domain's DNS points its autodiscover name at {host}, but doesn't name it in the record for Exchange's automatic setup. It may be a web host rather than your organisation's mail server."
 msgstr "Le DNS de votre domaine redirige son nom autodiscover vers {host}, mais ne le désigne pas dans l'enregistrement de la configuration automatique d'Exchange. Il peut s'agir d'un hébergeur web plutôt que du serveur de messagerie de votre organisation."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to \"{title}\" may have been sent, so the organizer may have it already. It was moved from the Outbox to Deleted Items. This can't be undone."
+msgstr "Votre réponse précédente à « {title} » a peut-être déjà été envoyée : l'organisateur l'a peut-être déjà. Elle a été déplacée de la boîte d'envoi vers « Éléments supprimés ». Cette action est irréversible."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to \"{title}\" was still in the Outbox. It was moved to Deleted Items and won't be sent. This can't be undone."
+msgstr "Votre réponse précédente à « {title} » était encore dans la boîte d'envoi. Elle a été déplacée vers « Éléments supprimés » et ne sera pas envoyée. Cette action est irréversible."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to this meeting is being sent by mail right now. Let that finish, then answer again."
+msgstr "Votre réponse précédente à cette réunion est en cours d'envoi par e-mail. Attendez la fin de l'envoi, puis répondez de nouveau."
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -30892,7 +31036,7 @@ msgid "the account has no user name or e-mail address to sign in with"
 msgstr "le compte n'a ni nom d'utilisateur ni adresse e-mail pour se connecter"
 
 #. what a command says
-#: crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/calendar_opened.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/unsubscribe.rs
+#: crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/calendar_opened.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/dav_answers.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/unsubscribe.rs
 #, fuzzy
 msgid "the account is gone"
 msgstr "le compte n'existe plus"
@@ -34099,6 +34243,14 @@ msgstr[0] "{n} carnet d'adresses"
 msgstr[1] "{n} carnets d'adresses"
 
 #. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "{n} answer to a meeting may not have reached the calendar server yet: look at the meeting there afterwards."
+msgid_plural "{n} answers to meetings may not have reached the calendar server yet: look at the meetings there afterwards."
+msgstr[0] "{n} réponse à une réunion n’est peut-être pas encore arrivée au serveur de calendrier : vérifiez ensuite la réunion là-bas."
+msgstr[1] "{n} réponses à des réunions ne sont peut-être pas encore arrivées au serveur de calendrier : vérifiez ensuite les réunions là-bas."
+
+#. interface
 #: crates/ui-egui/src/calendar_view.rs
 #, fuzzy
 msgid "{n} appointment"
@@ -35725,6 +35877,18 @@ msgstr "−Bin"
 #: crates/ui-egui/src/credits.rs
 msgid "−Lines"
 msgstr "−Lignes"
+
+#, fuzzy
+#~ msgid "Your earlier answer to \"{title}\" was still in the Outbox. It was taken out and won't go any more."
+#~ msgstr "Votre réponse précédente à « {title} » était encore dans la boîte d'envoi. Elle en a été retirée et ne partira plus."
+
+#, fuzzy
+#~ msgid "Your answer to \"{title}\" wasn't sent: the calendar server's settings were changed before it could go. Answer the meeting again if you need to."
+#~ msgstr "Votre réponse à « {title} » n'a pas été envoyée : les paramètres du serveur de calendrier ont été modifiés avant son départ. Répondez de nouveau à la réunion si nécessaire."
+
+#, fuzzy
+#~ msgid "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
+#~ msgstr "Sans coche, ils ne peuvent être que lus ici. Les réunions avec d’autres personnes ne peuvent pas encore être modifiées dans MailCraft : modifiez-les dans le calendrier de votre fournisseur."
 
 #, fuzzy
 #~ msgid "A change still waiting to be sent to the previous calendar server is lost: {titles}."

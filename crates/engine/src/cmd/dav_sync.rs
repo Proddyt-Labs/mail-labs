@@ -40,7 +40,8 @@
 //! what went (`sent`), what it wouldn't take, kept on this computer (`refused`), and what the
 //! server kept as it had it (`kept`), with where the owner's version of it is now (`copies`:
 //! [`give_up`]). A change is written into the document the server sent, so
-//! an event whose document isn't kept here isn't changed from here.
+//! an event whose document isn't kept here isn't changed from here. Answers to meetings go with them:
+//! [`super::dav_answers`].
 //!
 //! The commands are the host's, never an agent's, and disabled while [`Session::dav_enabled`] is off.
 
@@ -104,11 +105,11 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("sync.davRequest", "Send/Receive Calendars and Contacts Server", "Send / Receive", request)
             .pure()
-            .params(r#"{"account"?: number, "skip"?: [number] (accounts to pass over), "relist"?: bool (look for calendars that came or went now), "contacts"?: bool (the account's contacts server, its address books, in place of its calendars: one read in the last quarter of an hour is passed over unless `account` names it)} — answers what a host should read from an account's calendar server: its homes, the calendars known with their sync token, change tag and what is here (by address and ETag), and the settings the read is made under (`server`, handed back in the download); and what to write there: `creates` (put only where nothing is, If-None-Match: *), `updates` (put over the ETag given, If-Match) and `deletes` (delete only with the ETag given), whose outcomes go back in the download. Answers {"ask": DavAsk} or {"ask": null} when no account has one."#)
+            .params(r#"{"account"?: number, "skip"?: [number] (accounts to pass over), "relist"?: bool (look for calendars that came or went now), "contacts"?: bool (the account's contacts server, its address books, in place of its calendars: one read in the last quarter of an hour is passed over unless `account` names it)} — answers what a host should read from an account's calendar server: its homes, the calendars known with their sync token, change tag and what is here (by address and ETag), and the settings the read is made under (`server`, handed back in the download); and what to write there: `creates` (put only where nothing is, If-None-Match: *), `updates` (put over the ETag given, If-Match) and `deletes` (delete only with the ETag given), and `answers` (the owner's answers to meetings, put over the ETag given, once: each counts as given with this answer), whose outcomes go back in the download. Answers {"ask": DavAsk} or {"ask": null} when no account has one."#)
             .when(available),
         CommandSpec::new("sync.applyDav", "Apply Calendars and Contacts Server", "Send / Receive", apply)
             .pure()
-            .params(r#"{"result": DavDownload} — takes in what a host read from a calendar server: the calendars its homes list, each collection's changed or gone resources, and what the server made of the request's `creates`, `updates` and `deletes` (`created`, `updated`, `deleted`). Refused, and nothing taken in, when the download was read under settings that have changed since. Answers {"added", "updated", "removed", "calendars", "sent", "refused": [title] (kept on this computer), "kept": [title] (the server kept its own), "copies": [string | null] (for each of "kept", the calendar on this computer that has what was changed here, as an event of its own; null: there was no more to keep than the deletion), "skipped", "problem", "wait", "messages": [string]}."#)
+            .params(r#"{"result": DavDownload} — takes in what a host read from a calendar server: the calendars its homes list, each collection's changed or gone resources, and what the server made of the request's `creates`, `updates`, `deletes` and `answers` (`created`, `updated`, `deleted`, `answered`). Refused, and nothing taken in, when the download was read under settings that have changed since. Answers {"added", "updated", "removed", "calendars", "sent", "refused": [title] (kept on this computer), "kept": [title] (the server kept its own), "copies": [string | null] (for each of "kept", the calendar on this computer that has what was changed here, as an event of its own; null: there was no more to keep than the deletion), "unanswered": [title] (meetings whose answer the server doesn't show), "unsent": [title] (meetings whose answer was given up before it went), "undelivered": [title] (meetings whose answer the server has, and couldn't tell the organizer), "skipped", "problem", "wait", "messages": [string]}."#)
             .when(super::dav_account::switched_on),
         CommandSpec::new("sync.davChanges", "Calendar and Contacts Changes to Send", "Send / Receive", changes)
             .pure()
@@ -1091,7 +1092,9 @@ pub(super) fn forget_account(s: &mut Session, account: Id, collections: &[String
     // (By address: a deletion's event is here no more.)
     let theirs = |c: &EventChange| c.account == account && collections.iter().any(|home| within(home, resource_of(&c.remote)));
     let title = |c: &EventChange| s.mailbox.event(c.event).or(c.base.as_deref()).map(|e| e.title.clone()).unwrap_or_default();
-    let ended: Vec<(EventChange, String)> = s.mailbox.event_changes.iter().filter(|c| theirs(c)).map(|c| (c.clone(), title(c))).collect();
+    // (Of an answer to a meeting it is not known: its command says so, [`super::dav_answers::unsettled`].)
+    let ended = s.mailbox.event_changes.iter().filter(|c| theirs(c) && c.kind != EventChangeKind::Respond);
+    let ended: Vec<(EventChange, String)> = ended.map(|c| (c.clone(), title(c))).collect();
     let mut lost = Ended::default();
     s.mailbox.event_changes.retain(|c| !theirs(c));
     let offset_at = super::remote::offset_of(s);
@@ -1170,17 +1173,20 @@ pub fn waiting(s: &Session, account: Id, of: Option<&[String]>) -> (usize, usize
     let calendars: HashSet<String> = calendars_here(mb, account).into_iter().chain(known.map(|c| c.href.clone())).collect();
     let in_one = |href: &str| calendars.iter().any(|home| (href == home || within(home, resource_of(href))) && of.is_none_or(|of| of.contains(home)));
     let made_in = |c: &EventChange| mb.event(c.event).and_then(|e| mb.calendar(e.calendar)).map_or("", |c| c.origin.id.as_str());
-    let events = mb.event_changes.iter().filter(|c| c.account == account);
+    // (An answer to a meeting is neither kept here nor lost: [`super::dav_answers::under_way`].)
+    let events = mb.event_changes.iter().filter(|c| c.account == account && c.kind != EventChangeKind::Respond);
     let events = events.filter(|c| in_one(if c.kind == EventChangeKind::Create { made_in(c) } else { &c.remote })).count();
     let books = super::dav_contacts::books_here(mb, account);
     let books: Vec<String> = books.into_iter().filter(|b| of.is_none_or(|of| of.contains(b))).collect();
     (events, super::dav_contacts::unsent(mb, account, &books).len())
 }
 
-/// The events here that wait to go to a calendar server, new or changed.
+/// The events here that wait to go to a calendar server, new or changed, and the meetings whose answer does.
 pub fn waiting_events(mailbox: &Mailbox) -> HashSet<Id> {
     let on_dav = |id: Id| mailbox.event(id).and_then(|e| mailbox.calendar(e.calendar)).is_some_and(|c| super::remote::from_dav(mailbox, c));
-    mailbox.event_changes.iter().map(|c| c.event).filter(|id| on_dav(*id)).collect()
+    // (An answer that is out has been sent: it waits to be seen there.)
+    let waits = |c: &&EventChange| c.kind != EventChangeKind::Respond || c.out.is_none();
+    mailbox.event_changes.iter().filter(waits).map(|c| c.event).filter(|id| on_dav(*id)).collect()
 }
 
 /// The account's calendars here that are from its calendar server, whatever its settings say it has: an
@@ -1346,6 +1352,7 @@ fn request(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         Default::default()
     };
+    let answers = super::dav_answers::asked(s, account.id, &mut collections);
     // What each event is as it goes, for its answer to be taken against; and kept with the change
     // that waits, for a read to settle it by when no answer comes ([`EventChange::tried`]).
     let changed = |href: &str| {
@@ -1382,8 +1389,11 @@ fn request(s: &mut Session, v: &Value) -> CmdResult {
         creates,
         deletes,
         updates,
+        answers,
+        scheduling: list_homes && s.sends_calendar_changes(account.id),
         writes: Vec::new(),
     };
+    super::dav_answers::handed_out(s, &ask);
     // (After every other, even within one second.)
     let turn = now.max(s.dav_asked.values().map(|(at, _)| *at).max().map_or(i64::MIN, |last| last.saturating_add(1)));
     s.dav_asked.insert(ask.account, (turn, times.wrapping_add(1)));
@@ -1615,10 +1625,10 @@ pub(super) struct Took {
     /// Something found no room here (events, their text, or a calendar).
     pub full: bool,
     /// Events made here that the server took ([`DavDownload::created`]).
-    sent: usize,
+    pub(super) sent: usize,
     /// A change made here was settled with the server. The undo history goes, as it does for mail
     /// and Microsoft's calendars: what was before is not what the server has.
-    told: bool,
+    pub(super) told: bool,
     /// The titles of those it wouldn't take, kept on this computer instead.
     refused: Vec<String>,
     /// The titles of events changed or deleted here that the server kept (changed there, or refused).
@@ -1627,7 +1637,13 @@ pub(super) struct Took {
     copies: Vec<Option<String>>,
     /// Resources whose collection is to be read whole at the next run: what the server kept of a
     /// change or a deletion made here. Done once the run's reads are taken in, which move the token.
-    reread: Vec<String>,
+    pub(super) reread: Vec<String>,
+    /// The titles of meetings whose answer the server doesn't show ([`super::dav_answers`]).
+    pub(super) unanswered: Vec<String>,
+    /// And those of answers given up before they were sent.
+    pub(super) unsent: Vec<String>,
+    /// The titles of meetings whose answer the server has, and couldn't tell the organizer.
+    pub(super) undelivered: Vec<String>,
     /// What the owner should hear, a line each.
     pub messages: Vec<String>,
     /// The new and changed events that repeat in a way that can't be kept.
@@ -1680,6 +1696,7 @@ fn apply(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({
         "added": took.added, "updated": took.updated, "removed": took.removed, "calendars": took.calendars,
         "sent": took.sent, "refused": took.refused, "kept": took.kept, "copies": took.copies,
+        "unanswered": took.unanswered, "unsent": took.unsent, "undelivered": took.undelivered,
         "skipped": took.skipped.saturating_add(download.skipped as usize),
         "problem": serde_json::to_value(problem).unwrap_or(Value::Null),
         "wait": download.wait.min(600), "messages": took.messages,
@@ -1748,6 +1765,7 @@ fn take_in(s: &mut Session, download: &DavDownload) -> Result<Took, CmdError> {
     changed |= take_updated(s, account, &download.updated, &offset_at, &mut took);
     changed |= held_back(s, account, download);
     changed |= without_document(s, account, &server, file.as_deref(), &offset_at, &mut took);
+    changed |= super::dav_answers::settle(s, account, download, &mut took);
     // (Counted once: each read adds to it. What waits to be sent is looked at once, too. Not what
     // the account has from another server, Microsoft's say.)
     let calendars: HashSet<Id> =
@@ -1890,6 +1908,8 @@ fn no_state_gone(s: &mut Session, account: Id, href: &str, offset_at: &dyn Fn(i6
             }
         } else if c.kind == EventChangeKind::Update {
             give_up(s, &c, offset_at, took);
+        } else if c.kind == EventChangeKind::Respond {
+            if c.out.is_none() { &mut took.unsent } else { &mut took.unanswered }.push(title);
         }
         s.dav_sent.remove(&c.event);
     }
@@ -2058,6 +2078,13 @@ fn take_listing(
                 took.skipped += 1;
                 continue;
             }
+        }
+        // (Whether its server tells an organizer the owner's answers (#209); not said, as known.)
+        if let Some(schedules) = item.schedules.or(item.read_only.then_some(false))
+            && let Some(c) = d.collections.iter_mut().find(|c| c.href == item.href && c.schedules != schedules)
+        {
+            c.schedules = schedules;
+            changed = true;
         }
         // The calendar here.
         let mailbox = &mut s.mailbox;

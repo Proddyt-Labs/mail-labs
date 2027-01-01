@@ -123,6 +123,9 @@ pub mod credits;
 pub mod data_removal;
 pub mod date_picker;
 pub mod dates;
+mod dav_answers;
+#[cfg(test)]
+mod dav_answers_tests;
 mod dav_contacts_job;
 #[cfg(test)]
 mod dav_contacts_job_tests;
@@ -9171,6 +9174,7 @@ fn feedback(id: &str, v: &Value) -> Option<String> {
         "calendar.edit" if v.get("moved").and_then(Value::as_bool) == Some(true) => {
             Some(tl!("Moving it to the other calendar: the account's server makes it there, then takes it out of this one").to_string())
         }
+        "calendar.respond" => dav_answers::answered(v),
         // What went into the account's calendar, what was there already, and what stayed.
         "calendar.moveToAccount" => {
             let mut parts =

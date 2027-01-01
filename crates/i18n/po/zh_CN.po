@@ -637,7 +637,13 @@ msgid "A calendar link was left alone: close the open dialog, then open the link
 msgstr "日历链接未打开：请关闭已打开的对话框，然后重新打开该链接"
 
 #. what a command says
-#: crates/engine/src/cmd/remote.rs
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "A calendar server sends your answer without a note. Nothing was sent: answer without one, and write to the organizer instead."
+msgstr "日历服务器发送您的答复时不附说明。未发送任何内容：请不附说明进行答复，并另外写信给组织者。"
+
+#. interface, what a command says
+#: crates/engine/src/cmd/remote.rs crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "A calendar server's calendar takes appointments from here, not meetings yet: the server could send invitations by itself. Keep the meeting in a calendar on this computer."
 msgstr "日历服务器上的日历可以从这里接受约会，但暂不接受会议：服务器可能会自行发送邀请。请将会议保留在此计算机上的日历中。"
@@ -1229,8 +1235,8 @@ msgstr "强调色"
 msgid "Accent colour as hex"
 msgstr "强调色（十六进制）"
 
-#. android, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Accept"
 msgstr "接受"
@@ -1240,6 +1246,18 @@ msgstr "接受"
 #, fuzzy
 msgid "Accept Proposal"
 msgstr "接受提案"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Accept this meeting tentatively?"
+msgstr "暂时接受此会议？"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Accept this meeting?"
+msgstr "接受此会议？"
 
 #. android, interface, name
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/meeting_dialogs/share.rs
@@ -2196,6 +2214,12 @@ msgstr "此联系人由代理创建，或由代理为其添加了地址。在您
 msgid "An agent wants to {what}."
 msgstr "智能体请求执行：{what}。"
 
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "An answer to this meeting is still on its way to the calendar server. Let Send/Receive finish, then answer again."
+msgstr "对此会议的答复仍在发往日历服务器的途中。请等待“发送/接收”完成，然后再次答复。"
+
 #. interface
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -2331,6 +2355,12 @@ msgid "Another time can be proposed for a meeting that the account's server keep
 msgstr "可为账户服务器上的会议或邮件邀请提议其他时间。"
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Another time can't be proposed through a calendar server: write to the organizer instead."
+msgstr "无法通过日历服务器建议其他时间：请改为写信给组织者。"
+
+#. what a command says
 #: crates/engine/src/cmd/calendar/meeting.rs
 #, fuzzy
 msgid "Another time is proposed with a tentative answer or with a decline."
@@ -2359,6 +2389,12 @@ msgstr "另一个窗口已打开，未能填写报告。"
 #, fuzzy
 msgid "Answer the invitation in your calendar. The organizer can't be written to from this account."
 msgstr "请在日历中回复邀请。此账户无法向组织者发送邮件。"
+
+#. interface
+#: crates/ui-egui/src/reading/invitation.rs
+#, fuzzy
+msgid "Answer the invitation. You are asked first: the calendar server tells the organizer."
+msgstr "答复邀请。会先询问您：日历服务器会告知组织者。"
 
 #. interface
 #: crates/ui-egui/src/reading/invitation.rs
@@ -5811,8 +5847,8 @@ msgstr "12月"
 msgid "December"
 msgstr "12月"
 
-#. android, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Decline"
 msgstr "拒绝"
@@ -5834,6 +5870,12 @@ msgstr "拒绝并通知组织者"
 #, fuzzy
 msgid "Decline the Others and Tell Their Organizers"
 msgstr "拒绝其余会议并通知其组织者"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Decline this meeting?"
+msgstr "谢绝此会议？"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -10083,6 +10125,18 @@ msgstr "待 MailCraft 获准更改服务器规则后（文件 › 信息 › 再
 #, fuzzy
 msgid "It is deleted on the server of {address} too."
 msgstr "它也会从 {address} 的服务器上删除。"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "It is for the entire series."
+msgstr "它适用于整个系列。"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "It is for the series, but not for the days of it that were changed on their own: they are answered separately."
+msgstr "它适用于该系列，但不适用于单独更改过的日期：这些日期需分别答复。"
 
 #. interface
 #: crates/ui-egui/src/security.rs
@@ -14635,7 +14689,7 @@ msgid "Nothing was done: what the agent asked about changed after you were asked
 msgstr "未执行任何操作：在征求您的确认后，智能体询问的内容发生了变化。"
 
 #. interface
-#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/dialogs.rs
+#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/move_items.rs crates/ui-egui/src/send_later.rs
 #, fuzzy
 msgid "Nothing was done: what you were asked about has changed since. Ask again."
 msgstr "未执行任何操作：询问您的内容此后已发生变化。请重试。"
@@ -14957,6 +15011,12 @@ msgstr "邮箱满后，服务器将不再接收新邮件。请删除不再需要
 #, fuzzy
 msgid "Once the server has taken it, MailCraft keeps it in your system's credential store, as File › Options lets it."
 msgstr "服务器接受后，MailCraft 会按“文件 › 选项”的设置，将其保存在系统的凭据存储中。"
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "One day of a series on a calendar server can be answered from here only when that day was changed on its own. Answer the whole series, or that day on the server."
+msgstr "对于日历服务器上的系列，只有当某一天被单独更改过时，才能从这里答复该天。请答复整个系列，或在服务器上答复该天。"
 
 #. what a command says
 #: crates/engine/src/cmd/calendar.rs
@@ -21617,7 +21677,7 @@ msgid "Tenant"
 msgstr "租户"
 
 #. android, interface, name, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/ribbon.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Tentative"
 msgstr "暂定"
@@ -22373,10 +22433,34 @@ msgid "The calendar server doesn't say which version of this appointment it has,
 msgstr "日历服务器没有说明它持有此约会的哪个版本，因此从这里更改或删除可能会撤销他人的更改：请在服务器上操作。"
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server doesn't send your answer to the organizer of this meeting, so it can't be answered from the calendar: answer it on the server."
+msgstr "日历服务器不会将您的答复发送给此会议的组织者，因此无法从日历中答复：请在服务器上答复。"
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server doesn't show your answer to \"{title}\": the meeting was changed there, or the answer wasn't taken. Look at the meeting and answer it again if you need to."
+msgstr "日历服务器未显示您对“{title}”的答复：会议在服务器上已被更改，或答复未被接受。请查看会议，如有需要请再次答复。"
+
+#. what a command says
 #: crates/engine/src/cmd/remote.rs
 #, fuzzy
 msgid "The calendar server has more of this than MailCraft shows (a very long text, or very many categories), and changing it here would lose the rest: change it on the server."
 msgstr "日历服务器上的内容多于 MailCraft 所显示的内容（文本很长或类别很多），在此处更改会丢失其余内容：请在服务器上更改。"
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server has this answer already, so nothing was sent."
+msgstr "日历服务器上已有此答复，因此未发送任何内容。"
+
+#. interface, what a command says
+#: crates/engine/src/cmd/dav_answers.rs crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server has your answer to \"{title}\", but says that it couldn't tell the organizer. Write to the organizer yourself."
+msgstr "日历服务器上已有您对“{title}”的答复，但它表示无法通知组织者。请您自行写信给组织者。"
 
 #. interface
 #: crates/ui-egui/src/dav_job.rs
@@ -22389,6 +22473,12 @@ msgstr "日历服务器保留了“{title}”：它在服务器上已被更改�
 #, fuzzy
 msgid "The calendar server kept its own \"{title}\": it was changed or deleted there, or can't be changed from here. Your version is in the calendar \"{calendar}\" on this computer."
 msgstr "日历服务器保留了自己的“{title}”：它在服务器上已被更改或删除，或无法从此处更改。您的版本位于此计算机上的日历“{calendar}”中。"
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server may not have your answer to \"{title}\": its settings were changed before that was known. Look at the meeting there and answer it if you need to."
+msgstr "日历服务器可能没有您对“{title}”的答复：在确认之前，其设置已被更改。请在服务器上查看会议，如有需要请答复。"
 
 #. interface
 #: crates/ui-egui/src/dav_password_ask.rs
@@ -22419,6 +22509,18 @@ msgstr "{account} 的日历服务器的证书不受信任，因此未向其发�
 #, fuzzy
 msgid "The calendar server of {account} wouldn't sign in. MailCraft will try again later, or when the password changes."
 msgstr "{account} 的日历服务器未接受登录。MailCraft 稍后会重试，或在密码更改后重试。"
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server tells the organizer your answer by itself. Nothing was changed or sent. Say that this is meant with \"send\": true."
+msgstr "日历服务器会自行将您的答复告知组织者。未更改或发送任何内容。请用 \"send\": true 表明这是您的本意。"
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server's document of this meeting doesn't say plainly which answer is yours, so it can't be answered from here: answer it on the server."
+msgstr "日历服务器上此会议的文档没有清楚说明哪个答复是您的，因此无法从这里答复：请在服务器上答复。"
 
 #. interface
 #: crates/ui-egui/src/calendar_sync.rs
@@ -25744,6 +25846,12 @@ msgid "This meeting"
 msgstr "这次会议"
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "This meeting hasn't been read whole from the calendar server yet. Let Send/Receive finish, then answer it."
+msgstr "此会议尚未从日历服务器完整读取。请等待“发送/接收”完成，然后再答复。"
+
+#. what a command says
 #: crates/engine/src/cmd/calendar.rs
 #, fuzzy
 msgid "This meeting hasn't reached the server of {who} yet."
@@ -27828,8 +27936,8 @@ msgstr "关闭后，来自网络的图片不会写入此电脑的磁盘。它们
 #. interface
 #: crates/ui-egui/src/dav_settings.rs
 #, fuzzy
-msgid "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
-msgstr "不勾选时，此处只能读取。目前还不能在 MailCraft 中更改与他人的会议：请在您的提供商自己的日历中更改。"
+msgid "Without a tick, these can only be read here. Meetings with other people can be answered here, but not changed yet: change them in your provider's own calendar."
+msgstr "不勾选时，这里只能读取它们。与他人的会议可以在这里答复，但还不能更改：请在您的提供商自己的日历中更改。"
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -28186,7 +28294,7 @@ msgid "You organize this meeting, so there is nobody to propose another time to.
 msgstr "您是会议组织者，因此没有其他人可供您向其提议新时间。"
 
 #. what a command says
-#: crates/engine/src/cmd/calendar.rs
+#: crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/dav_answers.rs
 #, fuzzy
 msgid "You organize this meeting, so there is nobody to send an answer to."
 msgstr "您是此会议的组织者，无需向他人发送回复。"
@@ -28239,6 +28347,12 @@ msgstr "您正在离线工作。请在“发送/接收”中关闭“离线工�
 msgid "Your Organisation"
 msgstr "您的组织"
 
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Your address isn't among the people invited to this meeting, so it can't be answered from here."
+msgstr "您的地址不在此会议的受邀者之中，因此无法从这里答复。"
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
 #, fuzzy
@@ -28250,6 +28364,18 @@ msgstr "您的地址所在的域指向另一个域的邮件服务器：{hosts}�
 #, fuzzy
 msgid "Your addresses here: {addresses}"
 msgstr "您在此处的地址：{addresses}"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Your answer is saved on the calendar server, and the server tells the organizer."
+msgstr "您的答复将保存在日历服务器上，并由服务器告知组织者。"
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your answer to \"{title}\" wasn't sent: the meeting or the calendar server's settings were changed before it could go. Look at the meeting and answer it again if you need to."
+msgstr "您对“{title}”的答复未发送：在发出之前，会议或日历服务器的设置已被更改。请查看会议，如有需要请重新答复。"
 
 #. interface
 #: crates/ui-egui/src/auto_replies.rs
@@ -28316,6 +28442,24 @@ msgstr "您域名的 DNS 没有指定自动设置所用的服务器。MailCraft 
 #, fuzzy
 msgid "Your domain's DNS points its autodiscover name at {host}, but doesn't name it in the record for Exchange's automatic setup. It may be a web host rather than your organisation's mail server."
 msgstr "您域名的 DNS 将其 autodiscover 名称指向 {host}，但在 Exchange 自动设置的记录中没有指定它。它可能是一台网站主机，而不是您组织的邮件服务器。"
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to \"{title}\" may have been sent, so the organizer may have it already. It was moved from the Outbox to Deleted Items. This can't be undone."
+msgstr "您之前对“{title}”的答复可能已经发送，因此组织者可能已收到。它已从发件箱移至“已删除邮件”。此操作无法撤消。"
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to \"{title}\" was still in the Outbox. It was moved to Deleted Items and won't be sent. This can't be undone."
+msgstr "您之前对“{title}”的答复仍在发件箱中。它已移至“已删除邮件”，不会发送。此操作无法撤消。"
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to this meeting is being sent by mail right now. Let that finish, then answer again."
+msgstr "您之前对此会议的答复正在通过邮件发送。请等待发送完成，然后重新答复。"
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -31472,7 +31616,7 @@ msgid "the account has no user name or e-mail address to sign in with"
 msgstr "此账户没有可用于登录的用户名或电子邮件地址"
 
 #. what a command says
-#: crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/calendar_opened.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/unsubscribe.rs
+#: crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/calendar_opened.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/dav_answers.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/unsubscribe.rs
 #, fuzzy
 msgid "the account is gone"
 msgstr "此账户已不存在"
@@ -34675,6 +34819,13 @@ msgid_plural "{n} address books"
 msgstr[0] "{n} 个通讯录"
 
 #. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "{n} answer to a meeting may not have reached the calendar server yet: look at the meeting there afterwards."
+msgid_plural "{n} answers to meetings may not have reached the calendar server yet: look at the meetings there afterwards."
+msgstr[0] "可能有 {n} 个会议答复尚未到达日历服务器：请之后在那里查看会议。"
+
+#. interface
 #: crates/ui-egui/src/calendar_view.rs
 #, fuzzy
 msgid "{n} appointment"
@@ -36152,6 +36303,18 @@ msgstr "−二进制"
 #, fuzzy
 msgid "−Lines"
 msgstr "−行"
+
+#, fuzzy
+#~ msgid "Your earlier answer to \"{title}\" was still in the Outbox. It was taken out and won't go any more."
+#~ msgstr "您之前对“{title}”的答复仍在发件箱中。它已被取出，不会再发送。"
+
+#, fuzzy
+#~ msgid "Your answer to \"{title}\" wasn't sent: the calendar server's settings were changed before it could go. Answer the meeting again if you need to."
+#~ msgstr "您对“{title}”的答复未发送：在发出之前，日历服务器的设置已被更改。如有需要，请重新答复会议。"
+
+#, fuzzy
+#~ msgid "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
+#~ msgstr "不勾选时，此处只能读取。目前还不能在 MailCraft 中更改与他人的会议：请在您的提供商自己的日历中更改。"
 
 #, fuzzy
 #~ msgid "A change still waiting to be sent to the previous calendar server is lost: {titles}."

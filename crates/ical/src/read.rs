@@ -11,7 +11,7 @@ use mailcraft_time::{Date, DateTime, Timestamp, Zone};
 use crate::IcsFile;
 use crate::lines::{ContentLine, Lines, prefix};
 use crate::rrule;
-use crate::values::{When, parse_duration, split_list, unescape_text};
+use crate::values::{When, format_date, format_local, format_utc, parse_duration, split_list, unescape_text};
 use crate::zones::{FileZones, MAX_NOTES, Source};
 
 /// Most events and to-dos read from one text.
@@ -237,6 +237,13 @@ impl Reader<'_> {
                 let mut notes = Vec::new();
                 if let Some((event, changed)) = event.finish(self.offset_at, &mut notes) {
                     if let Some((series, at)) = changed {
+                        if self.file.events.is_empty() {
+                            self.file.first_day = Some(match at.when {
+                                When::Date(day) => format_date(day),
+                                _ if event.uid.ends_with(['Z', 'z']) => format_utc(at.written.to_timestamp(0)),
+                                _ => format_local(at.written),
+                            });
+                        }
                         self.changed.push((self.file.events.len(), series, at));
                     }
                     self.file.events.push(event);
@@ -471,7 +478,8 @@ fn person(line: &ContentLine) -> Option<Address> {
     let mailto = value.get(..7).filter(|scheme| scheme.eq_ignore_ascii_case("mailto:")).and_then(|_| value.get(7..));
     let email = match mailto {
         Some(rest) => rest,
-        None if value.contains(':') => "",
+        // (A calendar server may write a person as the path of a principal on it, #209.)
+        None if value.contains(':') || value.starts_with('/') => "",
         None => value,
     };
     let email = if email.trim().is_empty() { line.param("EMAIL").unwrap_or("") } else { email };

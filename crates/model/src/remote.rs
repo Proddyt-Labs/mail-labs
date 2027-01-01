@@ -655,6 +655,28 @@ pub struct EventChange {
     /// within one account.
     #[serde(skip_serializing_if = "is_no_id")]
     pub copy_account: Id,
+    /// For an answer to a meeting on a calendar server (#209): the address the owner answered as.
+    /// It goes, and is looked for in the server's document, for that one and no other.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub answered_as: String,
+    /// For an answer to a meeting on a calendar server (#209): it was given to the server, and
+    /// this is what the server said (`NotNow`: nothing). It is not given again before the meeting was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out: Option<crate::DavPutOver>,
+    /// For such an answer: the owner's yes to changes there ended while it was out. It is still looked
+    /// for on the server, and not given again, whatever they say later.
+    #[serde(skip_serializing_if = "is_false")]
+    pub withdrawn: bool,
+    /// For such an answer: the runs in a row that the server answered without its calendar being
+    /// read to the end. Counted apart from `failures`, the times it was tried.
+    #[serde(skip_serializing_if = "is_none_yet")]
+    pub unread: u32,
+    /// When the last of those runs was (Unix seconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_at: Option<i64>,
+    /// The time between those runs, added up (seconds).
+    #[serde(skip_serializing_if = "is_none_yet")]
+    pub unread_for: u32,
     /// For a calendar server (#209 D6): the event as each put of it went that brought no answer.
     /// The server may have taken one of them, which the next read of the event shows. Oldest
     /// first, [`MAX_TRIED`] at most, and empty once a read or an answer has settled it.
@@ -674,6 +696,10 @@ impl EventChange {
     pub fn unsettled(&self) -> bool {
         self.asked || !self.tried.is_empty()
     }
+}
+
+fn is_none_yet(count: &u32) -> bool {
+    *count == 0
 }
 
 fn is_no_id(id: &Id) -> bool {

@@ -251,6 +251,17 @@ impl Endpoint {
         self.xml(Method::Propfind, principal, Some("0"), body)
     }
 
+    /// `PROPFIND` Depth 0 of a calendar for the principal it belongs to (RFC 3744 §5.1).
+    pub fn propfind_owner(&self, calendar: &str) -> Result<HttpRequest, RequestError> {
+        self.xml(Method::Propfind, calendar, Some("0"), document("d:propfind", "<d:prop><d:owner/></d:prop>"))
+    }
+
+    /// `PROPFIND` Depth 0 of a principal for the addresses the server schedules for it (RFC 6638
+    /// §2.4.1).
+    pub fn propfind_addresses(&self, principal: &str) -> Result<HttpRequest, RequestError> {
+        self.xml(Method::Propfind, principal, Some("0"), document("d:propfind", "<d:prop><c:calendar-user-address-set/></d:prop>"))
+    }
+
     /// `PROPFIND` Depth 0 of a principal for the mail addresses its server knows it by, and whether it
     /// is a person ([`crate::own::addresses`]).
     pub fn propfind_own_addresses(&self, principal: &str) -> Result<HttpRequest, RequestError> {

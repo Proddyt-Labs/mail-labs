@@ -640,7 +640,13 @@ msgid "A calendar link was left alone: close the open dialog, then open the link
 msgstr "캘린더 링크를 그대로 두었습니다. 열려 있는 대화 상자를 닫은 다음 링크를 다시 여세요"
 
 #. what a command says
-#: crates/engine/src/cmd/remote.rs
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "A calendar server sends your answer without a note. Nothing was sent: answer without one, and write to the organizer instead."
+msgstr "캘린더 서버는 메모 없이 응답을 보냅니다. 아무것도 보내지 않았습니다. 메모 없이 응답하고 주최자에게 따로 메일을 쓰세요."
+
+#. interface, what a command says
+#: crates/engine/src/cmd/remote.rs crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "A calendar server's calendar takes appointments from here, not meetings yet: the server could send invitations by itself. Keep the meeting in a calendar on this computer."
 msgstr "캘린더 서버의 캘린더에는 여기서 약속만 추가할 수 있고 아직 모임은 추가할 수 없습니다. 서버가 스스로 초대를 보낼 수 있습니다. 모임은 이 컴퓨터의 캘린더에 보관하세요."
@@ -1232,8 +1238,8 @@ msgstr "강조 색"
 msgid "Accent colour as hex"
 msgstr "강조 색(16진수)"
 
-#. android, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Accept"
 msgstr "수락"
@@ -1243,6 +1249,18 @@ msgstr "수락"
 #, fuzzy
 msgid "Accept Proposal"
 msgstr "제안 수락"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Accept this meeting tentatively?"
+msgstr "이 모임을 미정으로 수락할까요?"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Accept this meeting?"
+msgstr "이 모임을 수락할까요?"
 
 #. android, interface, name
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/meeting_dialogs/share.rs
@@ -2199,6 +2217,12 @@ msgstr "에이전트가 이 연락처를 만들었거나 주소를 지정했습�
 msgid "An agent wants to {what}."
 msgstr "에이전트가 {what}하려고 합니다."
 
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "An answer to this meeting is still on its way to the calendar server. Let Send/Receive finish, then answer again."
+msgstr "이 모임에 대한 응답이 아직 캘린더 서버로 전송되는 중입니다. 보내기/받기가 끝난 다음 다시 응답하세요."
+
 #. interface
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -2334,6 +2358,12 @@ msgid "Another time can be proposed for a meeting that the account's server keep
 msgstr "계정의 서버가 유지하는 모임 또는 메일의 초대를 통해 다른 시간을 제안할 수 있습니다."
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Another time can't be proposed through a calendar server: write to the organizer instead."
+msgstr "캘린더 서버를 통해서는 다른 시간을 제안할 수 없습니다. 대신 주최자에게 메일을 쓰세요."
+
+#. what a command says
 #: crates/engine/src/cmd/calendar/meeting.rs
 #, fuzzy
 msgid "Another time is proposed with a tentative answer or with a decline."
@@ -2362,6 +2392,12 @@ msgstr "다른 창이 열려 있습니다. 보고서가 작성되지 않았습�
 #, fuzzy
 msgid "Answer the invitation in your calendar. The organizer can't be written to from this account."
 msgstr "캘린더에서 초대에 응답하세요. 이 계정에서는 주최자에게 메시지를 보낼 수 없습니다."
+
+#. interface
+#: crates/ui-egui/src/reading/invitation.rs
+#, fuzzy
+msgid "Answer the invitation. You are asked first: the calendar server tells the organizer."
+msgstr "초대에 응답합니다. 먼저 확인을 묻습니다. 캘린더 서버가 주최자에게 알립니다."
 
 #. interface
 #: crates/ui-egui/src/reading/invitation.rs
@@ -5814,8 +5850,8 @@ msgstr "12월"
 msgid "December"
 msgstr "12월"
 
-#. android, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Decline"
 msgstr "거절"
@@ -5837,6 +5873,12 @@ msgstr "거절하고 주최자에게 알립니다."
 #, fuzzy
 msgid "Decline the Others and Tell Their Organizers"
 msgstr "다른 사람을 거절하고 주최자에게 알립니다."
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Decline this meeting?"
+msgstr "이 모임을 거절할까요?"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -10088,6 +10130,18 @@ msgstr "MailCraft가 서버 규칙을 변경할 수 있게 되면 {address}의 �
 #, fuzzy
 msgid "It is deleted on the server of {address} too."
 msgstr "{address}의 서버에서도 삭제됩니다."
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "It is for the entire series."
+msgstr "전체 시리즈에 적용됩니다."
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "It is for the series, but not for the days of it that were changed on their own: they are answered separately."
+msgstr "시리즈에 적용되지만 따로 변경된 날짜에는 적용되지 않습니다. 그 날짜에는 따로 응답합니다."
 
 #. interface
 #: crates/ui-egui/src/security.rs
@@ -14642,7 +14696,7 @@ msgid "Nothing was done: what the agent asked about changed after you were asked
 msgstr "아무 작업도 수행되지 않았습니다. 상담원이 요청한 내용이 귀하에게 요청한 후 변경되었습니다."
 
 #. interface
-#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/dialogs.rs
+#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/move_items.rs crates/ui-egui/src/send_later.rs
 #, fuzzy
 msgid "Nothing was done: what you were asked about has changed since. Ask again."
 msgstr "아무런 조치도 취하지 않았습니다. 귀하가 요청한 내용이 그 이후로 변경되었습니다. 다시 물어보세요."
@@ -14964,6 +15018,12 @@ msgstr "가득 차면 서버는 새 메일을 받지 않습니다. 필요 없는
 #, fuzzy
 msgid "Once the server has taken it, MailCraft keeps it in your system's credential store, as File › Options lets it."
 msgstr "서버가 받아들이면 파일 › 옵션에서 허용하는 대로 MailCraft가 시스템의 자격 증명 저장소에 보관합니다."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "One day of a series on a calendar server can be answered from here only when that day was changed on its own. Answer the whole series, or that day on the server."
+msgstr "캘린더 서버에 있는 시리즈의 하루에는 그 날짜가 따로 변경된 경우에만 여기서 응답할 수 있습니다. 전체 시리즈에 응답하거나 그 날짜에는 서버에서 응답하세요."
 
 #. what a command says
 #: crates/engine/src/cmd/calendar.rs
@@ -21628,7 +21688,7 @@ msgid "Tenant"
 msgstr "임차인"
 
 #. android, interface, name, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/ribbon.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Tentative"
 msgstr "잠정"
@@ -22384,10 +22444,34 @@ msgid "The calendar server doesn't say which version of this appointment it has,
 msgstr "캘린더 서버가 이 약속의 어느 버전을 가지고 있는지 알려 주지 않으므로 여기서 변경하거나 삭제하면 다른 사람의 변경을 되돌릴 수 있습니다. 서버에서 하세요."
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server doesn't send your answer to the organizer of this meeting, so it can't be answered from the calendar: answer it on the server."
+msgstr "캘린더 서버가 이 모임의 주최자에게 응답을 보내지 않으므로 캘린더에서 응답할 수 없습니다. 서버에서 응답하세요."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server doesn't show your answer to \"{title}\": the meeting was changed there, or the answer wasn't taken. Look at the meeting and answer it again if you need to."
+msgstr "캘린더 서버에 \"{title}\"에 대한 응답이 표시되지 않습니다. 서버에서 모임이 변경되었거나 응답이 받아들여지지 않았습니다. 모임을 확인하고 필요하면 다시 응답하세요."
+
+#. what a command says
 #: crates/engine/src/cmd/remote.rs
 #, fuzzy
 msgid "The calendar server has more of this than MailCraft shows (a very long text, or very many categories), and changing it here would lose the rest: change it on the server."
 msgstr "캘린더 서버에 MailCraft가 표시하는 것보다 많은 내용(아주 긴 텍스트 또는 아주 많은 범주)이 있어 여기서 변경하면 나머지가 손실됩니다. 서버에서 변경하세요."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server has this answer already, so nothing was sent."
+msgstr "캘린더 서버에 이미 이 응답이 있으므로 아무것도 보내지 않았습니다."
+
+#. interface, what a command says
+#: crates/engine/src/cmd/dav_answers.rs crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server has your answer to \"{title}\", but says that it couldn't tell the organizer. Write to the organizer yourself."
+msgstr "캘린더 서버에 \"{title}\"에 대한 응답이 있지만 주최자에게 알리지 못했다고 합니다. 주최자에게 직접 메일을 쓰세요."
 
 #. interface
 #: crates/ui-egui/src/dav_job.rs
@@ -22400,6 +22484,12 @@ msgstr "캘린더 서버가 \"{title}\"을(를) 유지했습니다. 서버에서
 #, fuzzy
 msgid "The calendar server kept its own \"{title}\": it was changed or deleted there, or can't be changed from here. Your version is in the calendar \"{calendar}\" on this computer."
 msgstr "캘린더 서버가 자체 \"{title}\"을(를) 유지했습니다. 서버에서 변경 또는 삭제되었거나 여기서 변경할 수 없습니다. 작성한 버전은 이 컴퓨터의 캘린더 \"{calendar}\"에 있습니다."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server may not have your answer to \"{title}\": its settings were changed before that was known. Look at the meeting there and answer it if you need to."
+msgstr "캘린더 서버에 \"{title}\"에 대한 응답이 없을 수 있습니다. 이를 확인하기 전에 서버 설정이 변경되었습니다. 서버에서 모임을 확인하고 필요하면 응답하세요."
 
 #. interface
 #: crates/ui-egui/src/dav_password_ask.rs
@@ -22430,6 +22520,18 @@ msgstr "{account}의 캘린더 서버에 신뢰할 수 없는 인증서가 있�
 #, fuzzy
 msgid "The calendar server of {account} wouldn't sign in. MailCraft will try again later, or when the password changes."
 msgstr "{account}의 캘린더 서버가 로그인하지 않습니다. MailCraft는 나중에 또는 비밀번호가 변경되면 다시 시도합니다."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server tells the organizer your answer by itself. Nothing was changed or sent. Say that this is meant with \"send\": true."
+msgstr "캘린더 서버가 스스로 주최자에게 응답을 알립니다. 아무것도 변경하거나 보내지 않았습니다. 의도한 것이라면 \"send\": true로 알려 주세요."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server's document of this meeting doesn't say plainly which answer is yours, so it can't be answered from here: answer it on the server."
+msgstr "캘린더 서버의 이 모임 문서에서 어느 응답이 내 것인지 분명하지 않아 여기서 응답할 수 없습니다. 서버에서 응답하세요."
 
 #. interface
 #: crates/ui-egui/src/calendar_sync.rs
@@ -25755,6 +25857,12 @@ msgid "This meeting"
 msgstr "이번 모임"
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "This meeting hasn't been read whole from the calendar server yet. Let Send/Receive finish, then answer it."
+msgstr "이 모임을 아직 캘린더 서버에서 전부 읽지 못했습니다. 보내기/받기가 끝난 다음 응답하세요."
+
+#. what a command says
 #: crates/engine/src/cmd/calendar.rs
 #, fuzzy
 msgid "This meeting hasn't reached the server of {who} yet."
@@ -27839,8 +27947,8 @@ msgstr "이 옵션을 끄면 웹의 그림에 관한 것은 이 컴퓨터의 디
 #. interface
 #: crates/ui-egui/src/dav_settings.rs
 #, fuzzy
-msgid "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
-msgstr "선택하지 않으면 여기서 읽기만 할 수 있습니다. 다른 사람과의 모임은 아직 MailCraft에서 변경할 수 없습니다. 공급자 자체 캘린더에서 변경하세요."
+msgid "Without a tick, these can only be read here. Meetings with other people can be answered here, but not changed yet: change them in your provider's own calendar."
+msgstr "선택하지 않으면 여기서는 읽을 수만 있습니다. 다른 사람과의 모임에는 여기서 응답할 수 있지만 아직 변경할 수는 없습니다. 공급자의 자체 캘린더에서 변경하세요."
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -28197,7 +28305,7 @@ msgid "You organize this meeting, so there is nobody to propose another time to.
 msgstr "당신이 이 모임을 조직했기 때문에 다른 시간을 제안할 사람이 아무도 없습니다."
 
 #. what a command says
-#: crates/engine/src/cmd/calendar.rs
+#: crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/dav_answers.rs
 #, fuzzy
 msgid "You organize this meeting, so there is nobody to send an answer to."
 msgstr "당신이 이 모임을 조직했기 때문에 답변을 보낼 사람이 아무도 없습니다."
@@ -28250,6 +28358,12 @@ msgstr "오프라인으로 작업 중입니다. 연결하려면 오프라인 작
 msgid "Your Organisation"
 msgstr "조직"
 
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Your address isn't among the people invited to this meeting, so it can't be answered from here."
+msgstr "내 주소가 이 모임에 초대된 사람 중에 없으므로 여기서 응답할 수 없습니다."
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
 #, fuzzy
@@ -28261,6 +28375,18 @@ msgstr "주소의 도메인이 다른 도메인의 메일 서버를 지정합니
 #, fuzzy
 msgid "Your addresses here: {addresses}"
 msgstr "여기의 내 주소: {addresses}"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Your answer is saved on the calendar server, and the server tells the organizer."
+msgstr "응답은 캘린더 서버에 저장되고 서버가 주최자에게 알립니다."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your answer to \"{title}\" wasn't sent: the meeting or the calendar server's settings were changed before it could go. Look at the meeting and answer it again if you need to."
+msgstr "\"{title}\"에 대한 응답을 보내지 않았습니다. 보내기 전에 모임이나 캘린더 서버 설정이 변경되었습니다. 모임을 확인하고 필요하면 다시 응답하세요."
 
 #. interface
 #: crates/ui-egui/src/auto_replies.rs
@@ -28327,6 +28453,24 @@ msgstr "도메인의 DNS 이름에는 자동 설정을 위한 서버가 없습�
 #, fuzzy
 msgid "Your domain's DNS points its autodiscover name at {host}, but doesn't name it in the record for Exchange's automatic setup. It may be a web host rather than your organisation's mail server."
 msgstr "도메인의 DNS는 자동 검색 이름을 {host}(으)로 지정하지만 Exchange의 자동 설정 기록에는 이름을 지정하지 않습니다. 조직의 메일 서버가 아닌 웹 호스트일 수 있습니다."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to \"{title}\" may have been sent, so the organizer may have it already. It was moved from the Outbox to Deleted Items. This can't be undone."
+msgstr "\"{title}\"에 대한 이전 응답이 이미 전송되었을 수 있어 주최자가 이미 받았을 수 있습니다. 보낼 편지함에서 지운 편지함으로 옮겼습니다. 실행 취소할 수 없습니다."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to \"{title}\" was still in the Outbox. It was moved to Deleted Items and won't be sent. This can't be undone."
+msgstr "\"{title}\"에 대한 이전 응답이 아직 보낼 편지함에 있었습니다. 지운 편지함으로 옮겼으며 보내지 않습니다. 실행 취소할 수 없습니다."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to this meeting is being sent by mail right now. Let that finish, then answer again."
+msgstr "이 모임에 대한 이전 응답을 지금 메일로 보내는 중입니다. 끝난 다음 다시 응답하세요."
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -31484,7 +31628,7 @@ msgid "the account has no user name or e-mail address to sign in with"
 msgstr "계정에 로그인에 사용할 사용자 이름이나 이메일 주소가 없습니다."
 
 #. what a command says
-#: crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/calendar_opened.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/unsubscribe.rs
+#: crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/calendar_opened.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/dav_answers.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/unsubscribe.rs
 #, fuzzy
 msgid "the account is gone"
 msgstr "계정이 사라졌어요"
@@ -34687,6 +34831,13 @@ msgid_plural "{n} address books"
 msgstr[0] "주소록 {n}개"
 
 #. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "{n} answer to a meeting may not have reached the calendar server yet: look at the meeting there afterwards."
+msgid_plural "{n} answers to meetings may not have reached the calendar server yet: look at the meetings there afterwards."
+msgstr[0] "모임 응답 {n}개가 아직 캘린더 서버에 도착하지 않았을 수 있습니다. 나중에 서버에서 모임을 확인하세요."
+
+#. interface
 #: crates/ui-egui/src/calendar_view.rs
 #, fuzzy
 msgid "{n} appointment"
@@ -36164,4 +36315,8 @@ msgstr "−빈"
 #, fuzzy
 msgid "−Lines"
 msgstr "−라인"
+
+#, fuzzy
+#~ msgid "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
+#~ msgstr "선택하지 않으면 여기서 읽기만 할 수 있습니다. 다른 사람과의 모임은 아직 MailCraft에서 변경할 수 없습니다. 공급자 자체 캘린더에서 변경하세요."
 

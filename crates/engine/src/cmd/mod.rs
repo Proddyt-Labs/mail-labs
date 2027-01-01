@@ -68,6 +68,9 @@ mod conversation_thread_tests;
 pub mod dav_account;
 #[cfg(test)]
 mod dav_account_tests;
+pub mod dav_answers;
+#[cfg(test)]
+mod dav_answers_tests;
 #[cfg(test)]
 mod dav_aside_tests;
 #[cfg(test)]

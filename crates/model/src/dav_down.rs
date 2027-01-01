@@ -218,6 +218,14 @@ pub struct DavAsk {
     /// Events changed here: each document put over the resource only while it still has the
     /// ETag it was read with (`If-Match`), after the creates and before the read.
     pub updates: Vec<DavUpdate>,
+    /// The owner's answers to meetings (#209): each document put over its resource as an update
+    /// is, after the updates. The server tells the organizer, so each is here once: one whose
+    /// outcome isn't known is not given again until its resource was read.
+    pub answers: Vec<DavUpdate>,
+    /// Ask the server whether it sends such answers, when the homes are listed
+    /// ([`DavCalendar::schedules`]): only while answers may go to calendar servers.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scheduling: bool,
     /// The owner's changes to send (contacts). A job that has some sends them, and reads nothing
     /// else.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -394,6 +402,12 @@ pub struct DavCalendar {
     /// What it holds (`VEVENT`), when it said; of an address book, the vCard versions it takes
     /// (`3.0`, `4.0`).
     pub components: Vec<String>,
+    /// Whether the server sends the organizer the owner's answer to a meeting in it
+    /// (`calendar-auto-schedule` in the `DAV` header of an `OPTIONS` answer, RFC 6638 section 2,
+    /// and the account's address among those of the principal the calendar belongs to).
+    /// `None` when it wasn't asked, or gave no answer to go by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<bool>,
 }
 
 /// The calendars found in the homes.
@@ -537,6 +551,8 @@ pub struct DavDownload {
     pub deleted: Vec<DavDeleted>,
     /// What became of the documents the request gave to be put over ([`DavAsk::updates`]).
     pub updated: Vec<DavUpdated>,
+    /// What became of the answers to meetings the request gave ([`DavAsk::answers`]).
+    pub answered: Vec<DavUpdated>,
     /// The mail addresses the server knows who is signed in by ([`DavAsk::own_addresses`]); none when
     /// it didn't answer, and an empty list when it did and there are none to go by.
     #[serde(skip_serializing_if = "Option::is_none")]

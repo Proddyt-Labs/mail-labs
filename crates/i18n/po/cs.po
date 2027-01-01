@@ -641,7 +641,13 @@ msgid "A calendar link was left alone: close the open dialog, then open the link
 msgstr "Odkaz na kalendář zůstal nepoužit: zavřete otevřené dialogové okno a otevřete odkaz znovu"
 
 #. what a command says
-#: crates/engine/src/cmd/remote.rs
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "A calendar server sends your answer without a note. Nothing was sent: answer without one, and write to the organizer instead."
+msgstr "Kalendářový server odesílá vaši odpověď bez poznámky. Nic nebylo odesláno: odpovězte bez ní a napište místo toho organizátorovi."
+
+#. interface, what a command says
+#: crates/engine/src/cmd/remote.rs crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "A calendar server's calendar takes appointments from here, not meetings yet: the server could send invitations by itself. Keep the meeting in a calendar on this computer."
 msgstr "Kalendář na kalendářovém serveru odsud přijímá schůzky, zatím ne porady: server by mohl sám rozesílat pozvánky. Ponechte poradu v kalendáři v tomto počítači."
@@ -1235,8 +1241,8 @@ msgstr "Barva zvýraznění"
 msgid "Accent colour as hex"
 msgstr "Barva zvýraznění jako hex"
 
-#. android, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Accept"
 msgstr "Přijmout"
@@ -1246,6 +1252,18 @@ msgstr "Přijmout"
 #, fuzzy
 msgid "Accept Proposal"
 msgstr "Přijmout návrh"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Accept this meeting tentatively?"
+msgstr "Předběžně přijmout tuto schůzku?"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Accept this meeting?"
+msgstr "Přijmout tuto schůzku?"
 
 #. android, interface, name
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/meeting_dialogs/share.rs
@@ -2204,6 +2222,12 @@ msgstr "Tento kontakt vytvořil agent nebo mu přidal adresu. Dokud kontakt neup
 msgid "An agent wants to {what}."
 msgstr "Agent chce {what}."
 
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "An answer to this meeting is still on its way to the calendar server. Let Send/Receive finish, then answer again."
+msgstr "Odpověď na tuto schůzku je ještě na cestě na kalendářový server. Nechte dokončit Odeslat/přijmout a pak odpovězte znovu."
+
 #. interface
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -2343,6 +2367,12 @@ msgid "Another time can be proposed for a meeting that the account's server keep
 msgstr "Jiný čas lze navrhnout u schůzky, kterou uchovává server účtu, nebo z pozvánky v poště."
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Another time can't be proposed through a calendar server: write to the organizer instead."
+msgstr "Přes kalendářový server nelze navrhnout jiný čas: napište místo toho organizátorovi."
+
+#. what a command says
 #: crates/engine/src/cmd/calendar/meeting.rs
 #, fuzzy
 msgid "Another time is proposed with a tentative answer or with a decline."
@@ -2371,6 +2401,12 @@ msgstr "Je otevřené jiné okno: zpráva nebyla vyplněna."
 #, fuzzy
 msgid "Answer the invitation in your calendar. The organizer can't be written to from this account."
 msgstr "Odpovězte na pozvánku ve svém kalendáři. Organizátorovi nelze z tohoto účtu napsat."
+
+#. interface
+#: crates/ui-egui/src/reading/invitation.rs
+#, fuzzy
+msgid "Answer the invitation. You are asked first: the calendar server tells the organizer."
+msgstr "Odpovědět na pozvánku. Nejdříve budete dotázáni: organizátorovi to sdělí kalendářový server."
 
 #. interface
 #: crates/ui-egui/src/reading/invitation.rs
@@ -5825,8 +5861,8 @@ msgstr "pro"
 msgid "December"
 msgstr "prosince"
 
-#. android, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Decline"
 msgstr "Odmítnout"
@@ -5848,6 +5884,12 @@ msgstr "Odmítnout a informovat organizátora"
 #, fuzzy
 msgid "Decline the Others and Tell Their Organizers"
 msgstr "Odmítnout ostatní a informovat jejich organizátory"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Decline this meeting?"
+msgstr "Odmítnout tuto schůzku?"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -10128,6 +10170,18 @@ msgstr "Odstraní se i na serveru účtu {address}, jakmile MailCraft smí měni
 #, fuzzy
 msgid "It is deleted on the server of {address} too."
 msgstr "Odstraní se i na serveru účtu {address}."
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "It is for the entire series."
+msgstr "Platí pro celou řadu."
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "It is for the series, but not for the days of it that were changed on their own: they are answered separately."
+msgstr "Platí pro řadu, ale ne pro její dny, které byly změněny samostatně: na ty se odpovídá zvlášť."
 
 #. interface
 #: crates/ui-egui/src/security.rs
@@ -14690,7 +14744,7 @@ msgid "Nothing was done: what the agent asked about changed after you were asked
 msgstr "Nic se neprovedlo: to, na co se agent ptal, se po vašem dotazu změnilo."
 
 #. interface
-#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/dialogs.rs
+#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/move_items.rs crates/ui-egui/src/send_later.rs
 #, fuzzy
 msgid "Nothing was done: what you were asked about has changed since. Ask again."
 msgstr "Nic se neudělalo: to, na co jste byli dotázáni, se mezitím změnilo. Zkuste to znovu."
@@ -15012,6 +15066,12 @@ msgstr "Jakmile bude plná, server nepřijme žádnou novou poštu. Odstraňte p
 #, fuzzy
 msgid "Once the server has taken it, MailCraft keeps it in your system's credential store, as File › Options lets it."
 msgstr "Jakmile ho server přijme, MailCraft ho uloží do úložiště přihlašovacích údajů vašeho systému, jak to dovolí Soubor › Možnosti."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "One day of a series on a calendar server can be answered from here only when that day was changed on its own. Answer the whole series, or that day on the server."
+msgstr "Na jeden den řady na kalendářovém serveru lze odsud odpovědět, jen když byl tento den změněn samostatně. Odpovězte na celou řadu, nebo na tento den na serveru."
 
 #. what a command says
 #: crates/engine/src/cmd/calendar.rs
@@ -21694,7 +21754,7 @@ msgid "Tenant"
 msgstr "Tenant"
 
 #. android, interface, name, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/ribbon.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Tentative"
 msgstr "Předběžně"
@@ -22450,10 +22510,34 @@ msgid "The calendar server doesn't say which version of this appointment it has,
 msgstr "Kalendářový server neříká, kterou verzi této události má, takže změna nebo odstranění odsud by mohly zrušit změnu někoho jiného: udělejte to na serveru."
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server doesn't send your answer to the organizer of this meeting, so it can't be answered from the calendar: answer it on the server."
+msgstr "Kalendářový server neodesílá vaši odpověď organizátorovi této schůzky, takže na ni nelze odpovědět z kalendáře: odpovězte na serveru."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server doesn't show your answer to \"{title}\": the meeting was changed there, or the answer wasn't taken. Look at the meeting and answer it again if you need to."
+msgstr "Kalendářový server neukazuje vaši odpověď na „{title}“: schůzka tam byla změněna, nebo odpověď nebyla přijata. Podívejte se na schůzku a v případě potřeby odpovězte znovu."
+
+#. what a command says
 #: crates/engine/src/cmd/remote.rs
 #, fuzzy
 msgid "The calendar server has more of this than MailCraft shows (a very long text, or very many categories), and changing it here would lose the rest: change it on the server."
 msgstr "Server kalendáře má víc, než MailCraft zobrazuje (velmi dlouhý text nebo velmi mnoho kategorií), a změnou odsud by se zbytek ztratil: změňte to na serveru."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server has this answer already, so nothing was sent."
+msgstr "Kalendářový server už tuto odpověď má, takže se nic neodeslalo."
+
+#. interface, what a command says
+#: crates/engine/src/cmd/dav_answers.rs crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server has your answer to \"{title}\", but says that it couldn't tell the organizer. Write to the organizer yourself."
+msgstr "Kalendářový server má vaši odpověď na „{title}“, ale hlásí, že ji nemohl předat organizátorovi. Napište organizátorovi sami."
 
 #. interface
 #: crates/ui-egui/src/dav_job.rs
@@ -22466,6 +22550,12 @@ msgstr "Kalendářový server si ponechal \"{title}\": událost tam byla změně
 #, fuzzy
 msgid "The calendar server kept its own \"{title}\": it was changed or deleted there, or can't be changed from here. Your version is in the calendar \"{calendar}\" on this computer."
 msgstr "Kalendářový server si ponechal vlastní verzi \"{title}\": událost tam byla změněna nebo odstraněna, nebo ji odsud nelze změnit. Vaše verze je v kalendáři \"{calendar}\" v tomto počítači."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server may not have your answer to \"{title}\": its settings were changed before that was known. Look at the meeting there and answer it if you need to."
+msgstr "Kalendářový server možná nemá vaši odpověď na „{title}“: jeho nastavení bylo změněno dřív, než to bylo známo. Podívejte se na schůzku tam a v případě potřeby odpovězte."
 
 #. interface
 #: crates/ui-egui/src/dav_password_ask.rs
@@ -22496,6 +22586,18 @@ msgstr "Kalendářový server účtu {account} má certifikát, kterému se ned�
 #, fuzzy
 msgid "The calendar server of {account} wouldn't sign in. MailCraft will try again later, or when the password changes."
 msgstr "Kalendářový server účtu {account} odmítl přihlášení. MailCraft to zkusí znovu později nebo po změně hesla."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server tells the organizer your answer by itself. Nothing was changed or sent. Say that this is meant with \"send\": true."
+msgstr "Kalendářový server sděluje vaši odpověď organizátorovi sám. Nic nebylo změněno ani odesláno. Potvrďte, že to tak má být, pomocí \"send\": true."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server's document of this meeting doesn't say plainly which answer is yours, so it can't be answered from here: answer it on the server."
+msgstr "Dokument této schůzky na kalendářovém serveru neříká jasně, která odpověď je vaše, takže na ni odsud nelze odpovědět: odpovězte na serveru."
 
 #. interface
 #: crates/ui-egui/src/calendar_sync.rs
@@ -25867,6 +25969,12 @@ msgid "This meeting"
 msgstr "Tato schůzka"
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "This meeting hasn't been read whole from the calendar server yet. Let Send/Receive finish, then answer it."
+msgstr "Tato schůzka ještě nebyla z kalendářového serveru načtena celá. Nechte dokončit Odeslat/přijmout a pak odpovězte."
+
+#. what a command says
 #: crates/engine/src/cmd/calendar.rs
 #, fuzzy
 msgid "This meeting hasn't reached the server of {who} yet."
@@ -27967,8 +28075,8 @@ msgstr "Když je to vypnuto, nic z obrázků z webu se nezapisuje na disk tohoto
 #. interface
 #: crates/ui-egui/src/dav_settings.rs
 #, fuzzy
-msgid "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
-msgstr "Bez zaškrtnutí je zde lze jen číst. Schůzky s dalšími lidmi zatím v MailCraftu změnit nelze: změňte je v kalendáři svého poskytovatele."
+msgid "Without a tick, these can only be read here. Meetings with other people can be answered here, but not changed yet: change them in your provider's own calendar."
+msgstr "Bez zaškrtnutí je zde lze jen číst. Na schůzky s dalšími lidmi zde můžete odpovědět, ale zatím je nelze měnit: změňte je v kalendáři svého poskytovatele."
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -28325,7 +28433,7 @@ msgid "You organize this meeting, so there is nobody to propose another time to.
 msgstr "Tuto schůzku organizujete vy, takže není komu navrhnout jiný čas."
 
 #. what a command says
-#: crates/engine/src/cmd/calendar.rs
+#: crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/dav_answers.rs
 #, fuzzy
 msgid "You organize this meeting, so there is nobody to send an answer to."
 msgstr "Tuto schůzku organizujete vy, takže není komu poslat odpověď."
@@ -28378,6 +28486,12 @@ msgstr "Pracujete offline. Chcete-li se připojit, vypněte Pracovat offline (Od
 msgid "Your Organisation"
 msgstr "Vaše organizace"
 
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Your address isn't among the people invited to this meeting, so it can't be answered from here."
+msgstr "Vaše adresa není mezi pozvanými na tuto schůzku, takže na ni odsud nelze odpovědět."
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
 #, fuzzy
@@ -28389,6 +28503,18 @@ msgstr "Doména vaší adresy uvádí poštovní servery jiné domény: {hosts}.
 #, fuzzy
 msgid "Your addresses here: {addresses}"
 msgstr "Vaše adresy zde: {addresses}"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Your answer is saved on the calendar server, and the server tells the organizer."
+msgstr "Vaše odpověď se uloží na kalendářový server a server ji sdělí organizátorovi."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your answer to \"{title}\" wasn't sent: the meeting or the calendar server's settings were changed before it could go. Look at the meeting and answer it again if you need to."
+msgstr "Vaše odpověď na „{title}“ nebyla odeslána: schůzka nebo nastavení kalendářového serveru se změnily dřív, než mohla odejít. Podívejte se na schůzku a v případě potřeby odpovězte znovu."
 
 #. interface
 #: crates/ui-egui/src/auto_replies.rs
@@ -28455,6 +28581,24 @@ msgstr "DNS vaší domény neuvádí žádný server pro automatické nastavení
 #, fuzzy
 msgid "Your domain's DNS points its autodiscover name at {host}, but doesn't name it in the record for Exchange's automatic setup. It may be a web host rather than your organisation's mail server."
 msgstr "DNS vaší domény směruje název autodiscover na {host}, ale neuvádí ho v záznamu pro automatické nastavení Exchange. Může jít spíš o webhosting než o poštovní server vaší organizace."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to \"{title}\" may have been sent, so the organizer may have it already. It was moved from the Outbox to Deleted Items. This can't be undone."
+msgstr "Vaše dřívější odpověď na „{title}“ už mohla být odeslána, takže ji organizátor možná už má. Byla přesunuta z Pošty k odeslání do složky „Odstraněná pošta“. Tuto akci nelze vrátit zpět."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to \"{title}\" was still in the Outbox. It was moved to Deleted Items and won't be sent. This can't be undone."
+msgstr "Vaše dřívější odpověď na „{title}“ byla ještě v Poště k odeslání. Byla přesunuta do složky „Odstraněná pošta“ a neodešle se. Tuto akci nelze vrátit zpět."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to this meeting is being sent by mail right now. Let that finish, then answer again."
+msgstr "Vaše dřívější odpověď na tuto schůzku se právě odesílá poštou. Počkejte, až se to dokončí, a pak odpovězte znovu."
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -31625,7 +31769,7 @@ msgid "the account has no user name or e-mail address to sign in with"
 msgstr "účet nemá uživatelské jméno ani e-mailovou adresu k přihlášení"
 
 #. what a command says
-#: crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/calendar_opened.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/unsubscribe.rs
+#: crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/calendar_opened.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/dav_answers.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/unsubscribe.rs
 #, fuzzy
 msgid "the account is gone"
 msgstr "účet už neexistuje"
@@ -34854,6 +34998,15 @@ msgstr[1] "{n} adresáře"
 msgstr[2] "{n} adresářů"
 
 #. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "{n} answer to a meeting may not have reached the calendar server yet: look at the meeting there afterwards."
+msgid_plural "{n} answers to meetings may not have reached the calendar server yet: look at the meetings there afterwards."
+msgstr[0] "{n} odpověď na schůzku možná ještě nedorazila na kalendářový server: podívejte se tam poté na schůzku."
+msgstr[1] "{n} odpovědi na schůzky možná ještě nedorazily na kalendářový server: podívejte se tam poté na schůzky."
+msgstr[2] "{n} odpovědí na schůzky možná ještě nedorazilo na kalendářový server: podívejte se tam poté na schůzky."
+
+#. interface
 #: crates/ui-egui/src/calendar_view.rs
 #, fuzzy
 msgid "{n} appointment"
@@ -36637,6 +36790,18 @@ msgstr "−Binární"
 #, fuzzy
 msgid "−Lines"
 msgstr "−Řádky"
+
+#, fuzzy
+#~ msgid "Your earlier answer to \"{title}\" was still in the Outbox. It was taken out and won't go any more."
+#~ msgstr "Vaše dřívější odpověď na „{title}“ byla ještě v Poště k odeslání. Byla odtud odebrána a už se neodešle."
+
+#, fuzzy
+#~ msgid "Your answer to \"{title}\" wasn't sent: the calendar server's settings were changed before it could go. Answer the meeting again if you need to."
+#~ msgstr "Vaše odpověď na „{title}“ nebyla odeslána: nastavení kalendářového serveru bylo změněno dřív, než mohla odejít. V případě potřeby na schůzku odpovězte znovu."
+
+#, fuzzy
+#~ msgid "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
+#~ msgstr "Bez zaškrtnutí je zde lze jen číst. Schůzky s dalšími lidmi zatím v MailCraftu změnit nelze: změňte je v kalendáři svého poskytovatele."
 
 #, fuzzy
 #~ msgid "A change still waiting to be sent to the previous calendar server is lost: {titles}."

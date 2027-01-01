@@ -470,6 +470,8 @@ impl MailApp {
             };
             lines.push(line);
         }
+        // Answers to meetings that the server doesn't show (#209): given up, and the owner is told.
+        lines.extend(crate::dav_answers::given_up(&applied, false));
         lines.extend(messages(&applied));
         self.say_dav(account, lines);
         // A password the server took is held for the session (the one that was sent, not what

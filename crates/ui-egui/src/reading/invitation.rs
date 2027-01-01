@@ -134,6 +134,12 @@ pub(crate) struct Info {
     /// Another time may be proposed with an answer: the organizer takes proposals, and the
     /// answer can be sent.
     can_propose: bool,
+    /// The calendar server the meeting is on tells the organizer, whatever is answered (#209).
+    server_tells: bool,
+    /// What it takes the answer to is a series there, also when it shows as one day here.
+    whole_series: bool,
+    /// Days of the series there were changed on their own, and keep the answer they have.
+    changed_days: bool,
     /// For a message that proposes another time: the time it proposes.
     proposed: Option<Proposed>,
     /// How many proposals of another time are known for the meeting, this message's among them.
@@ -449,6 +455,14 @@ pub(crate) fn question(app: &mut MailApp, id: &str, params: &Value) -> Option<Op
     // Who the answer goes to, by name and by address: the name is anything the sender wrote.
     let organizer = info.people.organizer.as_ref().map(person_text).filter(|who| !who.is_empty());
     let who = organizer.unwrap_or_else(|| tl!("Somebody else").to_string());
+    if info.server_tells {
+        // (One that is on its way: the command says so, and nothing is asked.)
+        let there = info.event.and_then(|event| app.session.mailbox.event(event));
+        if there.is_some_and(|event| mailcraft_engine::cmd::dav_answers::is_out(&app.session, event)) {
+            return Some(None);
+        }
+        return Some(Some(crate::dialogs::server_tells_question(params, &who, info.whole_series, info.changed_days)));
+    }
     let lead = crate::i18n::fmt(tl!("{name} organizes this meeting; you are invited to it."), &[("name", &who)]);
     let mut text = format!("{lead} {}", tl!("Send your answer to the organizer? You can write a note to go with it."));
     if !info.from_organizer {
@@ -731,7 +745,8 @@ fn run(app: &mut MailApp, ui: &Ui, command: &str, params: Value) {
     }
 }
 
-/// The ways to answer: Accept, Tentative, Decline, each with its menu.
+/// The ways to answer: Accept, Tentative, Decline, each with its menu. None where the calendar server
+/// tells the organizer: the question has the one way there is, and what goes with it is said after it.
 fn answers(app: &mut MailApp, ui: &mut Ui, t: &Tokens, message: Id, info: &Info, place: Place, native: bool) {
     let given = info.answered.as_ref().map(|answer| answer.response);
     for (said, icon, label, code) in [
@@ -739,8 +754,10 @@ fn answers(app: &mut MailApp, ui: &mut Ui, t: &Tokens, message: Id, info: &Info,
         (Said::Tentative, "tentative", "Tentative", "tentative"),
         (Said::Declined, "decline", "Decline", "decline"),
     ] {
-        let (main, more) = button(ui, t, icon, tl!(label), given == Some(said), true);
-        let tip = if info.can_send {
+        let (main, more) = button(ui, t, icon, tl!(label), given == Some(said), !info.server_tells);
+        let tip = if info.server_tells {
+            tl!("Answer the invitation. You are asked first: the calendar server tells the organizer.")
+        } else if info.can_send {
             tl!("Answer the invitation. You are asked whether to tell the organizer.")
         } else {
             tl!("Answer the invitation in your calendar. The organizer can't be written to from this account.")
