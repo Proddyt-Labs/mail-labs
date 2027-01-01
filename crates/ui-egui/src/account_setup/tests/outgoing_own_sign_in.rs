@@ -45,8 +45,8 @@ fn account_settings_keeps_the_outgoing_sign_in_with_its_server() {
 fn a_new_account_needs_the_outgoing_password_and_is_checked_with_it() {
     let mut w = AccountSetup::blank(Page::Password);
     w.email = "noor@lumen.example".into();
-    w.incoming = ServerFields { host: "imap.lumen.example".into(), port: String::new(), security: Security::Tls };
-    w.outgoing = ServerFields { host: "smtp.lumen.example".into(), port: String::new(), security: Security::StartTls };
+    w.incoming = ServerFields { host: "imap.lumen.example".into(), port: String::new(), security: Security::Tls, ..Default::default() };
+    w.outgoing = ServerFields { host: "smtp.lumen.example".into(), port: String::new(), security: Security::StartTls, ..Default::default() };
     w.outgoing_own_sign_in = true;
     w.outgoing_username = "relay@lumen.example".into();
     // Said, rather than an account added with a password nobody gave.

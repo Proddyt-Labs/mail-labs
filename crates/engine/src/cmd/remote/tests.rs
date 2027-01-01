@@ -2204,6 +2204,44 @@ fn nobody_is_written_to_unless_the_owner_says_so() {
     assert!(applied.messages[0].starts_with("The invitations to \"Sync\" were already sent"), "{}", applied.messages[0]);
 }
 
+/// Undo and redo that would have the organizer told another answer than the one that waits, or
+/// another note or time with it, are a send: an agent asks for them (#2781 review).
+#[test]
+fn an_answer_brought_back_in_place_of_another_is_a_send() {
+    use crate::agent::{Class, Verdict, check, overstep};
+    let asks = |s: &Session, id: &str| matches!(check(s, id, &json!({}), &[]), Verdict::Ask(Class::Send, _));
+    for kind in [mailcraft_model::AccountKind::Imap, mailcraft_model::AccountKind::Exchange, mailcraft_model::AccountKind::Jmap] {
+        for second in [json!({"response": "accept"}), json!({"response": "tentative", "comment": "Late"})] {
+            let (mut s, account, _, theirs) = meetings();
+            s.mailbox.account_mut(account).unwrap().kind = kind;
+            run(&mut s, "calendar.respond", json!({"id": theirs, "response": "tentative", "send": true, "comment": "Perhaps"}));
+            let first = s.mailbox.clone();
+            let mut second = second;
+            (second["id"], second["send"]) = (json!(theirs), json!(true));
+            run(&mut s, "calendar.respond", second);
+            assert!(asks(&s, "edit.undo"), "{kind:?}");
+            assert_eq!((overstep(&s.mailbox, &first, &[]), overstep(&first, &first, &[])), (Some(Class::Send), None));
+            let before = s.mailbox.clone();
+            s.agent = Some(Vec::new());
+            assert!(s.run("edit.undo", &json!({})).is_err() && s.mailbox == before);
+            s.agent = None;
+            assert!(s.undo() && asks(&s, "edit.redo"), "{kind:?}");
+        }
+    }
+    // The same answer to another day of a series.
+    let (mut s, _, _, theirs) = meetings();
+    run(&mut s, "calendar.respond", json!({"id": theirs, "response": "tentative", "send": true}));
+    let mut other = s.mailbox.clone();
+    (other.event_changes[0].series, other.event_changes[0].occurrence) = ("g-1".into(), 7);
+    assert_eq!(overstep(&other, &s.mailbox, &[]), Some(Class::Send));
+    // Another time proposed with the same answer.
+    let (mut s, _, _, theirs) = meetings();
+    run(&mut s, "calendar.respond", json!({"id": theirs, "response": "tentative", "send": true}));
+    let mut other = s.mailbox.clone();
+    other.event_changes[0].proposed = Some(Default::default());
+    assert_eq!(overstep(&other, &s.mailbox, &[]), Some(Class::Send));
+}
+
 #[test]
 fn an_invitation_is_answered_on_the_server() {
     let (mut s, account, own, theirs) = meetings();
@@ -2432,10 +2470,10 @@ fn an_invitation_in_the_mail_is_read_and_answered_on_this_computer() {
     let reply = &waiting[0].2;
     assert!(reply.contains("METHOD:REPLY\r\n") && reply.contains("UID:uid-1\r\n"), "{reply}");
     assert!(reply.contains("PARTSTAT=TENTATIVE") && reply.contains("mailto:ada@example.org") && !reply.contains("cy@example.org"), "{reply}");
-    // Declined: out of the calendar, and the organizer told that too.
+    // Declined: out of the calendar, and the organizer told that and not the answer that still waited.
     run(&mut s, "calendar.respond", json!({"message": request, "response": "decline", "send": true}));
     assert!(s.mailbox.event(event).is_none());
-    assert_eq!(outbox(&s, account).iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["Tentative: Design review", "Declined: Design review"]);
+    assert_eq!(outbox(&s, account).iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["Declined: Design review"]);
 
     // The organizer calls it off: that is no invitation to answer, and takes the meeting out
     // of the calendar when the owner says so.

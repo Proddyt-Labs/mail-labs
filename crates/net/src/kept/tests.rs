@@ -292,7 +292,7 @@ impl Write for Wire {
 
 /// A connection is kept after an answer only when the reader knows where it ended.
 fn kept_after(bytes: &[u8]) -> Option<(Reply, bool)> {
-    read_reply_kept(&mut &bytes[..], Instant::now(), SOON, MAX_BODY).ok()
+    read_reply_kept(&mut &bytes[..], Instant::now(), SOON, MAX_BODY, &mut |_| {}).ok()
 }
 
 #[test]

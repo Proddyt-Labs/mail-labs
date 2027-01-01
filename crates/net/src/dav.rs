@@ -82,6 +82,8 @@ pub const MAX_REDIRECTS: usize = 5;
 
 #[path = "dav_cards.rs"]
 mod cards;
+#[path = "dav_own.rs"]
+mod own;
 
 /// What one run may spend.
 #[derive(Clone, Debug)]
@@ -599,6 +601,7 @@ impl Run<'_> {
         self.put_creates(ask, out);
         self.deletes(ask, out);
         self.updates(ask, out);
+        self.answers(ask, out);
         // The calendars of the homes, when they are to be listed.
         let mut found: Vec<Found> = Vec::new();
         let mut stopped = None;
@@ -669,7 +672,22 @@ impl Run<'_> {
         } else {
             ask.collections.iter().take(DavServer::MAX_COLLECTIONS).map(|c| (c.clone(), None)).collect()
         };
-        for (collection, listed) in &targets {
+        let ended = self.read_all(&targets, out);
+        // (After the calendars, so that a server that stumbles over it has been read; and before the
+        // questions about answers, which end an origin that fails at them. This one leaves no mark.)
+        if ended.is_ok() && ask.own_addresses {
+            out.own_addresses = self.ask_own_addresses(homes, &ask.email);
+        }
+        // (Also after a run that brought as much as it may: the next listing is an hour away.)
+        if ask.scheduling && self.kind == Kind::Calendar && matches!(ended, Ok(()) | Err(Fail::Stop(DavProblem::Limits))) {
+            self.ask_scheduling(&ask.email, out);
+        }
+        ended
+    }
+
+    /// Reads each collection in its turn, until the run has brought as much as it may.
+    fn read_all(&mut self, targets: &[(DavAskCollection, Option<&Found>)], out: &mut DavDownload) -> Result<(), Fail> {
+        for (collection, listed) in targets {
             self.room()?;
             let mut read = DavRead { href: collection.href.clone(), ..Default::default() };
             let ended = self.read_collection(collection, *listed, &mut read);
@@ -1489,12 +1507,16 @@ fn found_of(entry: &Entry) -> Found {
             // (A server that says nothing of the owner's rights is taken as read-only.)
             read_only: entry.read_only.unwrap_or(true),
             components: if entry.is_addressbook { versions_of(&entry.address_data) } else { entry.components.clone().unwrap_or_default() },
+            schedules: None,
         },
         ctag: entry.ctag.clone(),
         token: entry.sync_token.clone(),
         sync: (!entry.reports.is_empty()).then(|| entry.supports_sync()),
     }
 }
+
+#[path = "dav_answers.rs"]
+mod answers;
 
 #[cfg(test)]
 #[path = "dav_tests.rs"]

@@ -113,7 +113,7 @@ fn a_conversation_opens_and_closes_with_its_messages_listed_under_it() {
 #[test]
 fn right_and_left_open_and_close_the_conversation_the_focus_is_on() {
     let (mut s, newer, _, reply) = release_checklist();
-    let key = |s: &Session, k: &str| s.registry.by_shortcut(k).map(|c| c.id);
+    let key = |s: &Session, k: &str| s.registry.by_shortcut(k, s.key_set()).map(|c| c.id);
     assert_eq!((key(&s, "ArrowRight"), key(&s, "ArrowLeft")), (Some("mail.expandConversation"), Some("mail.collapseConversation")));
     run(&mut s, "mail.select", json!({"id": newer}));
     assert!(s.enabled("mail.expandConversation") && !s.enabled("mail.collapseConversation"));

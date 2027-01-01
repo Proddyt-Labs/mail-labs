@@ -243,6 +243,11 @@ pub struct Shown {
     /// text of the question names none of it, and a yes must not reach another server than the
     /// owner was asked about (#209).
     dav: u64,
+    /// Which meeting an answer goes to through its calendar server, as the server had it when the question
+    /// was asked, or that it goes another way ([`answer`]).
+    answer: u64,
+    /// Whether that is all the yes is held to: for the window's own question about an answer.
+    answer_only: bool,
     /// The calendar items (or the one event a legacy one-event command names) and the destination
     /// state, independent of unrelated UI selection.
     pinned: Option<Pinned>,
@@ -367,6 +372,7 @@ impl Shown {
             return None;
         }
         let encryption = encryption(&keys, s, id, params);
+        let answer = answer(&keys, s, id, params);
         Some(Shown {
             object,
             what: what.to_string(),
@@ -378,9 +384,17 @@ impl Shown {
             held,
             people: people(s, id, object, params),
             dav,
+            answer,
+            answer_only: false,
             pinned,
             encryption,
         })
+    }
+
+    /// For the window's question before `calendar.respond`: the yes is held to the meeting on a calendar
+    /// server it was asked about, or to there being none, and not to what is selected meanwhile.
+    pub fn new_for_answer(s: &Session, params: &Value) -> Option<Shown> {
+        Self::new(s, "calendar.respond", params, "").map(|shown| Shown { answer_only: true, ..shown })
     }
 
     pub fn object(&self) -> Object {
@@ -395,6 +409,12 @@ impl Shown {
                 "what `{id}` would do has changed since the owner was asked (or what it names is gone): nothing was done. Ask the owner again"
             ))
         };
+        if answer(&self.keys, s, id, params) != self.answer {
+            return changed();
+        }
+        if self.answer_only {
+            return Ok(Reach::All);
+        }
         if let Some(pinned) = &self.pinned {
             // The same reader that pinned it, batch or legacy, so that an untouched question is
             // answered and one whose event, destination or routing changed is not.
@@ -890,6 +910,19 @@ fn dav_identity(keys: &RandomState, s: &Session, id: &str, params: &Value) -> u6
             out.write_u8(u8::from(dav.send_contacts == Some(true)));
         }
     }
+    out.finish()
+}
+
+/// What an answer through a calendar server is to ([`crate::cmd::dav_answers::asked_about`]), as one number
+/// keyed by `keys`: a run that brings the meeting anew, a series now, say, makes it another. That it goes no
+/// such way is a number too; 0 for any other command.
+fn answer(keys: &RandomState, s: &Session, id: &str, params: &Value) -> u64 {
+    if id != "calendar.respond" {
+        return 0;
+    }
+    let mut out = keys.build_hasher();
+    out.write_u64(s.openings());
+    crate::cmd::dav_answers::asked_about(s, params).map(|about| about.to_string()).hash(&mut out);
     out.finish()
 }
 

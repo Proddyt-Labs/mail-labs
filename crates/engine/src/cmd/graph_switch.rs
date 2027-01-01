@@ -14,7 +14,8 @@
 //!    Nothing is changed unless that worked.
 //! 3. **The account becomes a Microsoft account** (`AccountKind::Microsoft`): no mail servers,
 //!    its sign-in kept. Every message the IMAP server has is dropped here, to come down afresh
-//!    through Graph; nothing is told to any server.
+//!    through Graph; nothing is told to any server. The Return times of snoozed mail are kept for
+//!    it ([`mailcraft_model::KeptSnooze`]).
 //! 4. **What is only here stays.** A draft that never went to the server stays in Drafts and goes
 //!    up as a server draft with the next run (R3.4.1); the Outbox stays the Outbox, sent through
 //!    Graph (R3.4.2). A folder that only ever was here, and any other message the server hasn't
@@ -41,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("account.graphSwitch", "Switch to Microsoft Graph", "File › Info", graph_switch)
             .pure()
             .params(
-                r#"{"account"?: number (default: the first Microsoft account still on IMAP), "answer": "switch"|"switchWithout"|"later"} — for a Microsoft account kept in step by IMAP. later: it stays on IMAP. switch: once nothing waits for the IMAP server (else answers how much does, and a Send/Receive goes first); switchWithout: at once, leaving what waits for the IMAP server in the backup (answers how many changes as `leftBehind`). Either backs the mailbox file up beside itself with the date in its name, and makes the account one kept in step through Microsoft Graph; its mail comes down afresh, what is only on this computer stays"#,
+                r#"{"account"?: number (default: the first Microsoft account still on IMAP), "answer": "switch"|"switchWithout"|"later"} — for a Microsoft account kept in step by IMAP. later: it stays on IMAP. switch: once nothing waits for the IMAP server (else answers how much does, and a Send/Receive goes first); switchWithout: at once, leaving what waits for the IMAP server in the backup (answers how many changes as `leftBehind`). Either backs the mailbox file up beside itself with the date in its name, and makes the account one kept in step through Microsoft Graph; its mail comes down afresh (snoozed mail keeps its Return times), what is only on this computer stays"#,
             )
             .when(has_imap_microsoft),
     ]
@@ -244,7 +245,8 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
     if !a.on_imap_with_microsoft() {
         return Err(failed!("{name} isn't a Microsoft account kept in step by IMAP", name = a.shown_name(120)));
     }
-    let now = u64::try_from(s.now()).unwrap_or_default();
+    let at = s.now();
+    let now = u64::try_from(at).unwrap_or_default();
     let mb = &mut s.mailbox;
     let mut done = Switched::default();
     let ours: Vec<Folder> = mb.folders.iter().filter(|f| f.account == account).cloned().collect();
@@ -293,6 +295,8 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
             loose.push(m.id);
         }
     }
+    // What is snoozed comes down afresh too, and waits on to its Return time (#949).
+    mb.keep_snoozes(account);
     for id in &drop {
         mb.forget_message(*id).map_err(|e| fail(e.to_string()))?;
     }
@@ -330,6 +334,10 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
         for m in mb.messages.values_mut().filter(|m| m.folder == kept.folder || leaving.contains(&m.folder)) {
             let m = std::sync::Arc::make_mut(m);
             m.account = kept.account;
+            // Snoozed and only here: its Snoozed folder is none any more, so it is back now (#949).
+            if let Some(z) = m.snooze.as_mut().filter(|z| z.waiting()) {
+                (z.returned, m.read) = (Some(at), false);
+            }
         }
         done.kept_in = Some(kept.folder);
     }
@@ -351,6 +359,8 @@ pub fn switch(s: &mut Session, account: Id) -> Result<Switched, CmdError> {
     let a = mb.account_mut(account).map_err(|e| fail(e.to_string()))?;
     a.kind = AccountKind::Microsoft;
     (a.incoming, a.outgoing) = (None, None);
+    // (How full the IMAP server said the mailbox is: nothing asks that of Graph yet, #2089.)
+    a.quota = None;
     // (Microsoft keeps its calendars through Graph: no calendar and contacts server of its own.
     // What one gave is kept as the mailbox's own, #2280 review.)
     let dav_collections: Vec<String> = a.dav.take().into_iter().flat_map(|d| d.collections).map(|c| c.href).chain(calendars).collect();

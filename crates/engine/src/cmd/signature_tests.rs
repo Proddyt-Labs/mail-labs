@@ -1585,6 +1585,45 @@ fn a_signature_put_back_goes_above_an_original_in_html_made_text() {
     }
 }
 
+/// Edit Original undone, or followed by Remove Original, leaves no original in the text: a copy of
+/// its first lines there is the owner's. Done again, the signature goes above the original again.
+#[test]
+fn a_signature_put_back_knows_when_the_original_left_the_text() {
+    let mut s = session();
+    let a = account(&s);
+    let none = run(&mut s, "account.add", json!({"email": "bo@example.org", "name": "Bo"}))["id"].as_u64().unwrap();
+    run(&mut s, "signature.defaults", json!({"account": none, "new": "", "reply": ""}));
+    let id = s.mailbox.messages.values().find(|m| m.account == a && m.body.html.is_some() && !m.draft).unwrap().id;
+    let body = |s: &Session| s.compose.as_ref().unwrap().body.plain();
+    let mut wrong = Vec::new();
+    for steps in [&["compose.undo"][..], &["compose.undo", "compose.removeQuote"], &["compose.undo", "compose.redo", "compose.undo"]] {
+        run(&mut s, "mail.reply", json!({"id": id}));
+        run(&mut s, "compose.editQuote", json!({}));
+        let made = body(&s);
+        let from = made.lines().find(|line| line.starts_with("From: ")).unwrap().to_string();
+        for step in steps {
+            run(&mut s, step, json!({}));
+        }
+        run(&mut s, "compose.set", json!({"account": none, "from": ""}));
+        let own = format!("Hi\n\n-----Original Message-----\n{from}\nThis is my text\nBye");
+        run(&mut s, "compose.set", json!({"body": own}));
+        run(&mut s, "compose.set", json!({"account": a, "from": ""}));
+        if body(&s) != format!("{own}\n\nAvery Quinn\nLumen Studio") {
+            wrong.push((steps, body(&s)));
+        }
+        run(&mut s, "compose.discard", json!({}));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    run(&mut s, "mail.reply", json!({"id": id}));
+    run(&mut s, "compose.editQuote", json!({}));
+    let made = body(&s);
+    run(&mut s, "compose.undo", json!({}));
+    run(&mut s, "compose.redo", json!({}));
+    run(&mut s, "compose.set", json!({"account": none, "from": ""}));
+    run(&mut s, "compose.set", json!({"account": a, "from": ""}));
+    assert_eq!(body(&s), made);
+}
+
 /// The original is found by its From line as it is written there: a sender's name with characters
 /// that aren't shown, or too long to be shown whole, reads otherwise there than in the message.
 #[test]

@@ -19,6 +19,12 @@ internal class ReadingTools(
     /** The messages either side of this one in the list it was opened from; null: no list, no swiping. */
     val swipe: MessageSwipe? = null,
 ) {
+    /** Archive, delete or junk of the open message: it leaves its folder, so the view goes back to the list. */
+    fun putAway(triage: Triage, row: InboxRow) {
+        onTriage(triage, row)
+        onLeave()
+    }
+
     companion object {
         val None = ReadingTools(null, { _, _ -> }, {}, ReadingPrefs(), {})
     }

@@ -504,6 +504,41 @@ pub struct ContactOp {
     pub known_emails: Vec<Labeled>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub known_phones: Vec<Labeled>,
+    /// For a change: [`Contact::list_edits`] as this was handed out. Never sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_edits: Option<[u32; 3]>,
+}
+
+/// The lists a read can change here while the owner's change to them waits: it gives them the
+/// server's order ([`in_their_order`]) and what another device added ([`addresses_merged`]).
+const READ_INTO: [ContactField; 3] = [ContactField::Emails, ContactField::Phones, ContactField::Addresses];
+
+/// The owner changed `c`, which was `was`: counted for each of those lists that isn't the same now
+/// ([`Contact::list_edits`]). One that no server has isn't read, and has no such count.
+pub fn count_edits(was: &Contact, c: &mut Contact) {
+    let mut count = was.list_edits;
+    for (edits, field) in count.iter_mut().zip(READ_INTO) {
+        if !was.origin.id.is_empty() && field.differs(was, c) {
+            *edits = edits.wrapping_add(1);
+        }
+    }
+    c.list_edits = count;
+}
+
+impl ContactOp {
+    /// `sent`, the contact this carried, with each list the owner hasn't changed since as reads left
+    /// it `here`: that is still what was sent, and no change to send.
+    pub fn as_read_since(&self, sent: &Contact, here: &Contact) -> Contact {
+        let mut out = sent.clone();
+        let Some(edits) = self.list_edits else { return out };
+        for ((field, then), now) in READ_INTO.iter().zip(edits).zip(here.list_edits) {
+            if then == now && self.fields.contains(field) {
+                field.copy(here, &mut out);
+            }
+        }
+        out.waiting = Waiting::default();
+        out
+    }
 }
 
 /// Whether two e-mail addresses or phone numbers are the same one, whatever their labels.

@@ -48,6 +48,9 @@ pub(crate) use help::Help;
 pub const WIDTH: f32 = 520.0;
 /// The most characters an address, a name or a user name takes.
 const LINE: usize = 254;
+/// Longest Always Cc line: the addresses it takes, each as long as it may be with a name as long as
+/// it is kept (escaped, a letter of it takes two), and `"" <>; ` round them.
+const ALWAYS_CC: usize = mailcraft_engine::cmd::account::MAX_ALWAYS_CC * (LINE + 2 * mailcraft_model::MAX_NAME + 7);
 /// The most characters a host name takes.
 const HOST: usize = 253;
 /// The most characters a password takes.
@@ -312,14 +315,46 @@ pub struct ServerFields {
     /// Digits; empty for the usual port.
     port: String,
     security: Security,
+    /// The encryption there was before a port typed chose another ([`ServerFields::port_typed`]):
+    /// it is back when the port goes on to be another one. None once the owner chose.
+    before_port: Option<Security>,
 }
 
 impl ServerFields {
+    /// The port was typed: one that goes with one way of encryption alone chooses that way
+    /// (`ports`: with TLS from the first byte, and with STARTTLS). While it is being typed on (143
+    /// on the way to 1430) the choice there was before comes back. A choice made after the port
+    /// stands until the port is typed again; a server on this computer set to use no encryption
+    /// is left as it is.
+    fn port_typed(&mut self, ports: (u16, u16)) {
+        if self.security == Security::None {
+            return;
+        }
+        let goes_with = match self.port() {
+            Some(port) if port == ports.0 => Some(Security::Tls),
+            Some(port) if port == ports.1 => Some(Security::StartTls),
+            _ => None,
+        };
+        match goes_with {
+            Some(security) => {
+                self.before_port.get_or_insert(self.security);
+                self.security = security;
+            }
+            None => self.security = self.before_port.take().unwrap_or(self.security),
+        }
+    }
+
+    /// The owner chose how the connection is encrypted.
+    fn encryption_chosen(&mut self, security: Security) {
+        (self.security, self.before_port) = (security, None);
+    }
+
     /// The fields for an account's server.
     fn of(server: Option<&Server>) -> ServerFields {
         match server {
             Some(s) => {
-                ServerFields { host: line(&s.host, HOST), port: if s.port == 0 { String::new() } else { s.port.to_string() }, security: s.security }
+                let port = if s.port == 0 { String::new() } else { s.port.to_string() };
+                ServerFields { host: line(&s.host, HOST), port, security: s.security, before_port: None }
             }
             None => ServerFields::default(),
         }
@@ -332,6 +367,7 @@ impl ServerFields {
             host: line(v.get("host").and_then(Value::as_str).unwrap_or_default(), HOST),
             port: v.get("port").and_then(Value::as_u64).filter(|p| (1..=65_535).contains(p)).map(|p| p.to_string()).unwrap_or_default(),
             security: v.get("security").and_then(Value::as_str).and_then(Security::parse).unwrap_or_default(),
+            before_port: None,
         }
     }
 
@@ -467,6 +503,8 @@ pub struct AccountSetup {
     /// For the settings of an account: the name the folder pane calls it by, empty while that is
     /// its address (#1017).
     account_name: String,
+    /// **Always Cc** (#1996), as typed; `account.edit` checks it.
+    always_cc: String,
     /// Advanced options are shown.
     advanced: bool,
     /// Skip detection and ask for the kind of account.
@@ -684,6 +722,7 @@ impl AccountSetup {
             email: String::new(),
             name: String::new(),
             account_name: String::new(),
+            always_cc: String::new(),
             advanced: false,
             manual: false,
             picked: false,
@@ -808,6 +847,7 @@ impl AccountSetup {
         if !a.named_by_address() {
             w.account_name = line(&a.name, LINE);
         }
+        w.always_cc = line(&mailcraft_model::format_list(&a.always_cc), ALWAYS_CC);
         w.username = line(&a.username, LINE);
         w.incoming = ServerFields::of(a.incoming.as_ref());
         w.outgoing = ServerFields::of(a.outgoing.as_ref());
@@ -1014,6 +1054,7 @@ impl AccountSetup {
         let mut m = object(json!({
             "name": self.account_name.trim(),
             "displayName": self.name.trim(),
+            "alwaysCc": self.always_cc.trim(),
             "username": self.username.trim(),
             "incoming": self.incoming.value(),
             "outgoing": self.outgoing.value(),
@@ -2842,6 +2883,7 @@ impl AccountSetup {
             field(ui, pass, "accountName", tl!("Account name"), &mut self.account_name, &address, LINE);
             note(ui, tl!("Shown in the folder pane, such as Work or Home. Leave it empty to show the address."), t.text_dim);
             field(ui, pass, "name", tl!("Your name"), &mut self.name, tl!("The name people you write to will see"), LINE);
+            self.always_cc_field(ui, pass);
             if let Some(account) = managed_account {
                 caption(ui, tl!("Signatures"), &t);
                 let fields = [(tl!("New messages"), account.signature.as_str()), (tl!("Replies and forwards"), account.reply_signature())];
@@ -2973,6 +3015,16 @@ impl AccountSetup {
         }
     }
 
+    /// Always Cc (#1996): who is put on the Cc line of what is written from the account.
+    fn always_cc_field(&mut self, ui: &mut Ui, pass: &mut Pass) {
+        field(ui, pass, "alwaysCc", tl!("Always Cc"), &mut self.always_cc, tl!("(none)"), ALWAYS_CC);
+        note(
+            ui,
+            tl!("Put on the Cc line of each new message, reply and forward from this account. You can take them out before sending."),
+            pass.t.text_dim,
+        );
+    }
+
     /// The time zone the times of the account's mail are shown in (#1903): ticked, the one picked
     /// here; unticked, the one in File › Options, this computer's unless another is chosen there.
     fn zone_row(&mut self, ui: &mut Ui, session: &mailcraft_engine::Session, t: &Tokens) {
@@ -2991,8 +3043,8 @@ impl AccountSetup {
         note(ui, tl!("For the times of this account's mail in the list and the reading pane. Without one, they follow File › Options."), t.text_dim);
     }
 
-    /// The settings of a shared mailbox (#1385): what the folder pane calls it and its colour,
-    /// kept on this computer. Its sign-in, servers and mail to keep offline are the account's it
+    /// The settings of a shared mailbox (#1385): what the folder pane calls it, its Always Cc
+    /// and its colour, kept on this computer. Its sign-in, servers and mail to keep offline are the account's it
     /// is opened through (`owner`).
     fn shared_page(&mut self, app: &MailApp, ui: &mut Ui, pass: &mut Pass, owner: &str) -> Option<Action> {
         let t = pass.t;
@@ -3011,6 +3063,7 @@ impl AccountSetup {
                 tl!("Shown in the folder pane, such as Team or Support. Leave it empty to show the address. Kept on this computer only."),
                 t.text_dim,
             );
+            self.always_cc_field(ui, pass);
             if let Some((_, color)) = self.color.as_mut() {
                 caption(ui, tl!("Colour"), &t);
                 if let Some(picked) = crate::widgets::color_swatch(ui, 24.0, *color, Some(tl!("No colour"))) {
@@ -3223,6 +3276,7 @@ fn server_row(ui: &mut Ui, pass: &mut Pass, label: &str, key: &'static str, serv
         let usual = if server.security == Security::Tls { ports.0 } else { ports.1 };
         // (What is pasted into it is its digits, or nothing: `text_menu::digits_only`.)
         crate::text_menu::digits_only(ui.ctx(), field_id(("account", key, "port")));
+        let was = server.port.clone();
         let port = TextEdit::singleline(&mut server.port)
             .id(field_id(("account", key, "port")))
             .desired_width(64.0)
@@ -3235,18 +3289,24 @@ fn server_row(ui: &mut Ui, pass: &mut Pass, label: &str, key: &'static str, serv
         if server.port.chars().any(|c| !c.is_ascii_digit()) || server.port.chars().count() > 5 {
             server.port = server.port.chars().filter(char::is_ascii_digit).take(5).collect();
         }
-        encryption(ui, key, &mut server.security, &choices, resp.rect.height(), &pass.t);
+        if server.port != was {
+            server.port_typed(ports);
+        }
+        if let Some(chosen) = encryption(ui, key, server.security, &choices, resp.rect.height(), &pass.t) {
+            server.encryption_chosen(chosen);
+        }
     });
 }
 
 /// How the connection to a server is encrypted: a choice as buttons joined in a row, as tall as
-/// the fields beside them.
-fn encryption(ui: &mut Ui, key: &'static str, value: &mut Security, choices: &[(Security, &str)], height: f32, t: &Tokens) {
+/// the fields beside them. The one clicked, if one was.
+fn encryption(ui: &mut Ui, key: &'static str, value: Security, choices: &[(Security, &str)], height: f32, t: &Tokens) -> Option<Security> {
+    let mut clicked = None;
     let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 0.0);
     for (i, (choice, label)) in choices.iter().enumerate() {
         let (_, r) = ui.allocate_space(vec2(78.0, height));
         let resp = ui.interact(r, ui.scope_id().with((key, choice.code())), Sense::click());
-        let on = *value == *choice;
+        let on = value == *choice;
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));
         let (left, right) = (if i == 0 { 4 } else { 0 }, if i + 1 == choices.len() { 4 } else { 0 });
         let corners = egui::CornerRadius { nw: left, sw: left, ne: right, se: right };
@@ -3260,10 +3320,11 @@ fn encryption(ui: &mut Ui, key: &'static str, value: &mut Security, choices: &[(
         ui.painter().rect(r, corners, fill, Stroke::new(1.0, if on || resp.has_focus() { t.accent } else { t.input_border }), StrokeKind::Inside);
         ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, regular(12.0), if on { t.text } else { t.text_dim });
         if resp.clicked() {
-            *value = *choice;
+            clicked = Some(*choice);
         }
     }
     ui.spacing_mut().item_spacing.x = gap;
+    clicked
 }
 
 /// What sits under a disclosure, set in from it.
@@ -3459,6 +3520,8 @@ mod exchange_tests;
 #[cfg(test)]
 mod pop_tests;
 #[cfg(test)]
+mod port_tests;
+#[cfg(test)]
 mod senders_tests;
 
 #[cfg(test)]
@@ -3480,6 +3543,8 @@ mod tests {
 
     /// The account's name in the folder pane (#1017).
     mod account_name;
+    /// Always Cc, for an account and a shared mailbox (#1996).
+    mod always_cc;
     /// The per-provider app-password table, steps and refusal.
     mod app_password_pages_tests;
     /// An Exchange server found from the domain's Autodiscover records.
@@ -3511,6 +3576,8 @@ mod tests {
     mod own_provider;
     /// "Your name" on the password page of a new account (#1628).
     mod owners_name_tests;
+    /// The encryption that follows the port typed.
+    mod port_encryption;
     /// An outgoing server that needs no sign-in (#836).
     mod relay_without_sign_in;
     /// The password's eye (#438).
@@ -3828,7 +3895,7 @@ mod tests {
         w.take(Preset::read(&s.run(guess.0, &guess.1).unwrap()));
         assert_eq!((w.service.as_str(), w.oauth.is_none(), w.incoming.host.as_str()), ("", true, "imap.lumen.example"));
         w.username = " ada ".into();
-        w.incoming = ServerFields { host: " mail.lumen.example ".into(), port: String::new(), security: Security::StartTls };
+        w.incoming = ServerFields { host: " mail.lumen.example ".into(), port: String::new(), security: Security::StartTls, ..Default::default() };
         w.outgoing.host.clear();
         let add = w.add_command("").unwrap();
         assert_eq!(
@@ -3883,7 +3950,7 @@ mod tests {
 
         // A good address, and servers that can't be.
         w.email = "noor@example.org".into();
-        w.incoming = ServerFields { host: "imap.example.org".into(), port: "993".into(), security: Security::Tls };
+        w.incoming = ServerFields { host: "imap.example.org".into(), port: "993".into(), security: Security::Tls, ..Default::default() };
         assert!(w.add_command("").is_some() && w.account().is_some());
         for port in ["0", "65536", "99999", "-1", "12a", "\u{ff11}\u{ff12}", "9 9", junk.as_str()] {
             w.incoming.port = port.into();
@@ -3923,7 +3990,10 @@ mod tests {
         let p = Preset::read(&odd);
         assert!(p.service.chars().count() <= 60 && p.note.chars().count() <= 300 && p.username.chars().count() <= LINE);
         assert!(p.incoming.host.chars().count() <= HOST && p.incoming.port.is_empty() && p.incoming.security == Security::Tls);
-        assert_eq!(p.outgoing, ServerFields { host: "smtp.example.org".into(), port: String::new(), security: Security::StartTls });
+        assert_eq!(
+            p.outgoing,
+            ServerFields { host: "smtp.example.org".into(), port: String::new(), security: Security::StartTls, ..Default::default() }
+        );
         assert_eq!(p.oauth, Some(OAuthProvider::Microsoft));
 
         // What a hostile name server answers is cut down before it is passed on.
@@ -4722,6 +4792,8 @@ mod tests {
         // session's Send/Receive, and neither into the other's place.
         wizard_mut(&mut h).name = "Noor Haddad".into();
         assert_eq!(wizard(&h).unwrap().skip_sent_append, Some(false));
+        h.get_by_role_and_label(Role::CheckBox, "Skip uploading sent copies").scroll_to_me();
+        h.run_steps(3);
         h.get_by_role_and_label(Role::CheckBox, "Skip uploading sent copies").click();
         h.run_steps(3);
         type_password(&mut h);

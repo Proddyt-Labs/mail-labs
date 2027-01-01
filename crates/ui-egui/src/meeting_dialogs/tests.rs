@@ -778,3 +778,42 @@ fn the_organizers_name_is_shown_without_what_shows_nothing() {
     assert_eq!(dialog(&harness), Some("proposeTime"));
     assert!(says(&harness, "Bo Marsh organizes \"Board\"."));
 }
+
+/// The ribbon's commands name no meeting: a yes is for the one the question was about, though another is
+/// selected (which an agent may do unasked) while it is open.
+#[test]
+fn a_yes_is_for_the_meeting_that_was_selected_when_it_was_asked() {
+    let other = |e: RemoteEvent, id: &str, title: &str| {
+        let e = RemoteEvent {
+            attendees: e.attendees.clone(),
+            organizer: e.organizer.clone(),
+            is_organizer: e.is_organizer,
+            ..event(id, title, NOW + 70 * HOUR)
+        };
+        RemoteEvent {
+            organizer: e.organizer.clone().map(|who| if who.email == "bo@example.org" { Address::new("Eve", "eve@example.org") } else { who }),
+            ..e
+        }
+    };
+    for (command, params, first) in [
+        ("calendar.respond", json!({"response": "accept"}), "Board"),
+        ("calendar.private", json!({"value": true}), "Planning"),
+        ("calendar.importance", json!({"value": "high"}), "Planning"),
+        ("calendar.responseOptions", json!({"requestResponses": false}), "Planning"),
+    ] {
+        let (mut harness, _) = served(vec![board(), planning(), other(board(), "g-2", "Other board"), other(planning(), "m-2", "Other planning")]);
+        let second = id_of(&harness, if first == "Board" { "Other board" } else { "Other planning" });
+        let id = id_of(&harness, first);
+        let app = harness.state_mut();
+        app.session.driver.set_auto_sync(false);
+        app.execute("calendar.select", json!({"id": id})).unwrap();
+        app.run(command, params).unwrap();
+        harness.run_steps(3);
+        assert_eq!(dialog(&harness), Some("confirm"), "{command}");
+        harness.state_mut().execute("calendar.select", json!({"id": second})).unwrap();
+        harness.run_steps(3);
+        hit(&mut harness, "questionAction", 0);
+        let waiting: Vec<Id> = harness.state().session.mailbox.event_changes.iter().map(|c| c.event).collect();
+        assert_eq!(waiting, [id], "{command}");
+    }
+}

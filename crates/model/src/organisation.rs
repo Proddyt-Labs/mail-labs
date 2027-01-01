@@ -139,6 +139,19 @@ impl Account {
             && login(self) == login(other)
     }
 
+    /// Whether `other` is the same mailbox on the same IMAP server as this account, as far as what
+    /// that server said of its room ([`Account::quota`]) goes (#2089).
+    pub fn same_imap_mailbox(&self, other: &Account) -> bool {
+        // (No port is the default one, as connecting has it.)
+        let port = |s: &crate::Server| match s.port {
+            0 if s.security == crate::Security::Tls => 993,
+            0 => 143,
+            port => port,
+        };
+        let server = |a: &Account| a.incoming.as_ref().map(|s| (s.host.trim().to_lowercase(), port(s)));
+        self.kind == other.kind && server(self) == server(other) && self.login() == other.login()
+    }
+
     /// Keep what a file says its server said to what can be kept ([`clean_server_addresses`]).
     pub fn clamp_server_addresses(&mut self) {
         if let Some(list) = self.server_addresses.take() {

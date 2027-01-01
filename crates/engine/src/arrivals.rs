@@ -10,7 +10,7 @@
 //! released), unread, and was not in the mailbox before counts. So these never do:
 //!
 //! - an account's first download (its Inbox had never been read from its server when the run
-//!   began: no UID seen, or for a Microsoft account no round of the folder ever ended; a run that
+//!   began: no UID seen and not found empty, or for a Microsoft account no round of the folder ever ended; a run that
 //!   stopped partway through a later round does not make it one again, #609);
 //! - mail a rule moved out of the Inbox as it arrived, and mail in Junk E-mail or any other
 //!   folder;
@@ -73,7 +73,11 @@ pub fn mark(mailbox: &Mailbox) -> InboxMark {
         .folders
         .iter()
         .filter(|f| f.kind == FolderKind::Inbox && own(mailbox, f.account))
-        .filter(|f| f.uid_seen > 0 || f.server.as_ref().is_some_and(|s| s.round_ended || s.caught_up))
+        // (An IMAP Inbox that was empty when it was read has no UID seen, #3456.)
+        .filter(|f| {
+            let empty_when_read = f.uid_validity > 0 && f.whole == Some(true);
+            f.uid_seen > 0 || empty_when_read || f.server.as_ref().is_some_and(|s| s.round_ended || s.caught_up)
+        })
         .map(|f| (f.id, f.uid_validity))
         .collect();
     InboxMark { last_id, inboxes }
@@ -168,6 +172,18 @@ fn collect(mailbox: &Mailbox, before: &InboxMark, hold: bool) -> (Vec<Arrival>, 
 /// them to be here whole acted on them, [`crate::cmd::graph_mail::apply_graph_fetch`].)
 pub fn alerted(mailbox: &Mailbox, ids: &[Id]) -> Vec<Arrival> {
     ids.iter().filter_map(|id| mailbox.message(*id)).filter(|m| m.rule_alert && !m.draft && own(mailbox, m.account)).take(MOST).map(arrival).collect()
+}
+
+/// Of `ids`, snoozed mail that came back at its time (#949) and is still unread: it is told of as
+/// new mail is, in whichever folder it went back to and whatever kind of account it is in. Once: a
+/// return the server refused is tried again, and was told of the first time.
+pub fn returned(mailbox: &Mailbox, ids: &[Id]) -> Vec<Arrival> {
+    ids.iter()
+        .filter_map(|id| mailbox.message(*id))
+        .filter(|m| !m.draft && m.came_back() && m.snooze.is_some_and(|z| z.refusals == 0))
+        .take(MOST)
+        .map(|m| Arrival { rule: false, ..arrival(m) })
+        .collect()
 }
 
 /// The messages an answer the engine took in (`said`) names in its `alerts`: a rule that waited for

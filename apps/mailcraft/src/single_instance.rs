@@ -457,7 +457,8 @@ pub(crate) fn link_from_system(url: &str) -> Option<String> {
 /// 6068 says, and takes nothing but the recipients, the subject and the body from it), a
 /// `webcal://` link whose address Subscribe to Internet Calendar would take, or the
 /// whole path of a file of a kind MailCraft opens (`file://` as desktops write one is read as
-/// its path) that is there, is a file (not a folder, a device or a pipe) and can be read.
+/// its path), or of one with what another program shared (#3374), that is there, is a file (not a
+/// folder, a device or a pipe) and can be read.
 /// Nothing with a control character in it passes, nor anything over [`MAX_ARG`] bytes.
 pub(crate) fn checked(arg: &str) -> Option<String> {
     if arg.is_empty() || arg.len() > MAX_ARG || arg.chars().any(char::is_control) {
@@ -478,7 +479,7 @@ pub(crate) fn checked(arg: &str) -> Option<String> {
     // A mailbox only by its own extension (`.json` is a mailbox to the import, not to a file
     // manager).
     let mailbox = path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(mailcraft_engine::io::MAILBOX_EXT));
-    if Format::from_extension(&path)? == Format::Mailbox && !mailbox {
+    if !mailcraft_ui_egui::shared_in::is_share(&path) && Format::from_extension(&path)? == Format::Mailbox && !mailbox {
         return None;
     }
     // Opened without waiting and checked through that handle: a pipe or a device where a file was

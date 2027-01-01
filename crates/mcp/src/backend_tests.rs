@@ -130,6 +130,29 @@ fn every_request_is_marked_as_an_agents() {
 }
 
 #[test]
+fn shows_the_key_before_a_line_with_a_file_in_it() {
+    // The app has a new key when the file is sent: the first try is refused, the second goes.
+    let asked = AtomicUsize::new(0);
+    let (port, seen) = fake_app(move |req| {
+        Some(match req["method"].as_str() {
+            Some("auth.challenge") => (prove(req, "k1"), false),
+            Some("auth") if asked.fetch_add(1, Ordering::SeqCst) == 0 => (json!({"ok": false, "error": "unauthorized"}), true),
+            _ => (json!({"ok": true, "result": 1}), false),
+        })
+    });
+    let mut r = Remote::connect_with(&format!("127.0.0.1:{port}"), fixed_key("k1")).unwrap();
+    let methods = |n: usize| -> Vec<String> { (0..n).map(|_| seen.recv_timeout(WAIT).unwrap()["method"].as_str().unwrap().into()).collect() };
+    let file = json!({"command": "compose.attach", "params": {"data": "x".repeat(MAX_LINE)}});
+    r.call("mailbox.inspect", json!({})).unwrap();
+    assert_eq!(methods(1), ["mailbox.inspect"], "an ordinary request needs nothing before it");
+    r.call("engine.execute", file.clone()).unwrap();
+    assert_eq!(methods(3), ["auth", "auth", "engine.execute"]);
+    // Once a connection.
+    r.call("engine.execute", file).unwrap();
+    assert_eq!(methods(1), ["engine.execute"]);
+}
+
+#[test]
 fn reads_the_key_again_on_a_new_connection() {
     // The app restarted with a new key: the old key is refused (and the connection closed).
     let (port, seen) = fake_app(|req| {
@@ -183,6 +206,7 @@ fn a_request_without_an_answer_is_never_sent_twice() {
     let mut r = Remote::connect_with(&format!("127.0.0.1:{port}"), fixed_key("k1")).unwrap();
     let e = r.call("engine.execute", json!({"command": "mail.delete", "params": {"id": 7}})).unwrap_err();
     assert!(e.contains("may have run") && e.contains("not sent again"), "{e}");
+    assert_eq!(r.unanswered(), Some(mailcraft_engine::agent::Unanswered::MaybeDone));
     std::thread::sleep(Duration::from_millis(200));
     let sent: Vec<Value> = seen.try_iter().collect();
     assert_eq!(sent.len(), 1, "{sent:?}");
@@ -238,4 +262,64 @@ fn read_line_within(line: &str) -> Option<usize> {
     });
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     read_reply(&mut BufReader::new(stream), MAX_LINE).ok().map(|r| r.len())
+}
+
+/// A bridge whose connection is gone by the time it sends the message.
+struct Cut(Remote);
+
+impl Backend for Cut {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if params["command"] == "compose.send" {
+            self.0.conn = None;
+        }
+        self.0.call(method, params)
+    }
+    fn unanswered(&self) -> Option<Unanswered> {
+        self.0.unanswered()
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        self.0.describe()
+    }
+}
+
+/// The app takes in the message and then can't be reached: the send never got to it, so the
+/// message goes to Drafts once the app answers again, rather than being closed.
+#[test]
+fn a_send_that_never_reached_the_app_is_not_carried_out_and_the_message_goes_to_drafts() {
+    // How the app fails the two connections made for the send: it goes, or it proves nothing.
+    for gone in [true, false] {
+        let failing = Arc::new(AtomicUsize::new(0));
+        let left = failing.clone();
+        let (port, seen) = fake_app(move |req| {
+            if req["method"] == "auth.challenge" {
+                let fails = left.load(Ordering::SeqCst) > 0;
+                if fails {
+                    left.fetch_sub(1, Ordering::SeqCst);
+                }
+                return match (fails, gone) {
+                    (true, true) => None,
+                    (true, false) => Some((prove(req, "another"), false)),
+                    (false, _) => Some((prove(req, "k1"), false)),
+                };
+            }
+            if req["params"]["command"] == "mail.new" {
+                left.store(2, Ordering::SeqCst);
+            }
+            Some((json!({"ok": true, "result": {"compose": 1}}), false))
+        });
+        let mut r = Cut(Remote::connect_with(&format!("127.0.0.1:{port}"), fixed_key("k1")).unwrap());
+        let message = json!({"to": "ines@example.org", "subject": "Half past two", "body": "At the usual place."});
+        let answer = crate::tools::call_tool(&mut r, &crate::tools::Policy::default(), "send_message", &message);
+        let said = answer.content[0]["text"].as_str().unwrap().to_string();
+        let commands: Vec<Value> = seen.try_iter().map(|req| req["params"]["command"].clone()).collect();
+        assert_eq!(commands, ["mail.new", "compose.saveDraft", "compose.close"], "gone: {gone}: {said}");
+        assert!(answer.is_error && said.contains("in Drafts"), "gone: {gone}: {said}");
+        // The send asked for again by itself: the caller is told the same by the code.
+        failing.store(2, Ordering::SeqCst);
+        assert!(r.call("engine.execute", json!({"command": "compose.send"})).is_err());
+        assert_eq!(r.unanswered(), Some(Unanswered::NotTakenIn), "gone: {gone}");
+    }
 }

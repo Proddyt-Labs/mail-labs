@@ -226,6 +226,8 @@ fn remove_quote(s: &mut Session, _: &Value) -> CmdResult {
     let drawn = mailcraft_mime_model::drawn_parts(&quote.html, &parts);
     let files: Vec<Attachment> = parts.into_iter().enumerate().filter(|(i, _)| *i >= own && drawn.contains(i)).map(|(_, a)| a).collect();
     c.body.push_mark(Mark { picture: QUOTE_STEP, width: None });
+    // (Of an Edit Original that was undone: it can't be done again after this step.)
+    (c.original_in_text, c.original_lines) = (None, None);
     take_out(c, quote, files, Vec::new());
     Ok(json!({}))
 }

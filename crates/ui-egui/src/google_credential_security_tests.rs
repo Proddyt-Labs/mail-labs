@@ -686,3 +686,18 @@ fn google_security_microsoft_command_accepts_explicit_microsoft_accounts() {
         assert!(a.signing_in.as_ref().unwrap().browser);
     }
 }
+
+/// An account named `12.0` is that account, and not "none named", which would take the first of Microsoft's.
+#[test]
+fn an_account_named_by_a_decimal_number_is_the_one_a_window_command_takes() {
+    let store = Store::default();
+    let mut a = app(&store);
+    let google = add_google(&mut a, "google@example.org");
+    add_microsoft(&mut a, true);
+    let requests = record_sign_in(&mut a);
+    for ask in [MailApp::execute, MailApp::run] {
+        let said = ask(&mut a, "ui.connectMicrosoft", json!({"account": google as f64}));
+        assert_eq!(said, Err("This account doesn't sign in with Microsoft".to_string()));
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}

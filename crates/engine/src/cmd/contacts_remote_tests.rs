@@ -1194,6 +1194,79 @@ fn an_edited_address_with_another_addresss_key_keeps_neither() {
     assert_eq!(edited([("a1", "work", "3 Hill Street", "York"), ("a2", "home", "4 Dock Road", "Hull")]), ["", ""]);
 }
 
+/// An address another device added, read before the owner's change goes up and deleted here while that is
+/// on its way, is deleted there too, though the list is as the owner first wrote it then.
+#[test]
+fn an_address_that_came_and_is_deleted_during_the_send_stays_deleted() {
+    for result in [ContactResult::Done, ContactResult::Refused] {
+        let (mut s, account) = session();
+        let (a1, a2) = (keyed("a1", "home", "1 Hill Street", "Hull"), keyed("a2", "work", "2 Dock Road", "York"));
+        let read = |s: &mut Session, key: &str, addresses: Vec<PostalAddress>| {
+            let bo = RemoteContact { addresses, change_key: key.into(), ..person("c-bo", "Bo") };
+            run(s, "sync.applyContacts", json!({"download": download(account, vec![bo])}));
+        };
+        read(&mut s, "k1", vec![a1.clone()]);
+        let bo = called(&s, "Bo");
+        let mut listed = run(&mut s, "people.get", json!({"id": bo}))["addresses"].clone();
+        listed.as_array_mut().unwrap().push(json!({"label": "other", "street": "9 Mill Lane"}));
+        run(&mut s, "people.edit", json!({"id": bo, "addresses": listed}));
+        read(&mut s, "k2", vec![a1, a2]);
+        let op = upload(&mut s, account).ops.remove(0);
+        assert_eq!(op.values.addresses.len(), 3);
+        let mut listed = run(&mut s, "people.get", json!({"id": bo}))["addresses"].clone();
+        listed.as_array_mut().unwrap().retain(|a| a["street"] != "2 Dock Road");
+        run(&mut s, "people.edit", json!({"id": bo, "addresses": listed}));
+        answer(&mut s, account, &op, result, "");
+        assert_eq!(notes(&s), [(bo, ContactChangeKind::Change, vec![ContactField::Addresses])], "{result:?}");
+        let sent = upload(&mut s, account).ops.remove(0);
+        assert!(!addresses_sent(&sent).iter().any(|(street, _)| *street == "2 Dock Road"), "{result:?}");
+    }
+}
+
+/// More refusals than are said one by one: how many more there were is said.
+#[test]
+fn refusals_past_the_last_line_are_counted() {
+    let (mut s, account) = session();
+    let many: Vec<RemoteContact> = (0..22).map(|n| person(&format!("c-{n}"), &format!("Person{n}"))).collect();
+    run(&mut s, "sync.applyContacts", json!({"download": download(account, many)}));
+    for n in 0..22 {
+        let id = called(&s, &format!("Person{n}"));
+        run(&mut s, "people.edit", json!({"id": id, "notes": "Met in May"}));
+    }
+    let outcomes = upload(&mut s, account).ops.into_iter().map(|op| ContactOutcome { op, result: ContactResult::Refused, ..Default::default() });
+    let uploaded = ContactsUploaded { account, email: EMAIL.into(), outcomes: outcomes.collect(), ..Default::default() };
+    let applied = run(&mut s, "sync.applyContactChanges", json!({"result": uploaded}));
+    let said = applied["messages"].as_array().unwrap();
+    assert_eq!((said.len(), said[20].as_str().unwrap()), (21, "And 2 more changes were put back."));
+}
+
+/// An address another device adds while the owner's change of another is on its way is no change of the
+/// owner's: once that change is refused nothing waits, and an address deleted there isn't sent back.
+#[test]
+fn an_address_that_came_while_a_refused_change_was_on_its_way_sends_nothing_back() {
+    let (mut s, account) = session();
+    let mut addresses = vec![keyed("a1", "home", "1 Hill Street", "Hull"), keyed("a2", "work", "2 Dock Road", "York")];
+    let read = |s: &mut Session, key: &str, addresses: &[PostalAddress]| {
+        let bo = RemoteContact { addresses: addresses.to_vec(), change_key: key.into(), ..person("c-bo", "Bo") };
+        run(s, "sync.applyContacts", json!({"download": download(account, vec![bo])}));
+    };
+    read(&mut s, "k1", &addresses);
+    let bo = called(&s, "Bo");
+    let mut listed = run(&mut s, "people.get", json!({"id": bo}))["addresses"].clone();
+    listed[0]["street"] = json!("3 Hill Street");
+    run(&mut s, "people.edit", json!({"id": bo, "addresses": listed}));
+    let op = upload(&mut s, account).ops.remove(0);
+    addresses.push(keyed("a3", "other", "9 Mill Lane", "Leeds"));
+    read(&mut s, "k2", &addresses);
+    answer(&mut s, account, &op, ContactResult::Refused, "");
+    assert_eq!(notes(&s), [], "refused, and that is said");
+    addresses.remove(1);
+    read(&mut s, "k3", &addresses);
+    assert_eq!(notes(&s), []);
+    let here: Vec<String> = s.mailbox.contact(bo).unwrap().addresses.iter().map(|a| a.street.clone()).collect();
+    assert_eq!(here, ["1 Hill Street", "9 Mill Lane"]);
+}
+
 /// #3105: two addresses that say the same, one of them edited: it keeps its key.
 #[test]
 fn one_of_two_addresses_that_say_the_same_is_edited_under_its_key() {
@@ -1710,4 +1783,74 @@ fn a_deleted_contact_that_didnt_change_elsewhere_holds_no_position() {
     let list = ContactsDownload { delta: position(1), ..download(account, vec![person("c-bo", "Bo"), person("c-cy", "Cy")]) };
     run(&mut s, "sync.applyContacts", json!({"download": list}));
     assert_eq!(s.mailbox.contact_folder(main).unwrap().delta, position(1));
+}
+
+/// What a list of changes since where the folder was read up to brings: `cy`, and position 2;
+/// nothing once the folder was read up to there.
+fn changes_since(s: &mut Session, account: Id, cy: &RemoteContact) {
+    let main = s.mailbox.main_contact_folder(account).unwrap();
+    let contacts = if s.mailbox.contact_folder(main).unwrap().delta == position(2) { vec![] } else { vec![cy.clone()] };
+    let email = s.mailbox.account(account).unwrap().email.clone();
+    let changes = ContactsDownload { account, email, contacts, delta: position(2), ..Default::default() };
+    run(s, "sync.applyContacts", json!({"download": changes}));
+}
+
+/// An edit of Cy went up and was answered with the server's newest mark, and only then did what
+/// another device had changed come down, with Cy deleted here since: the marks are the same, what
+/// Cy says isn't. Refused, Cy comes back with both (#3394).
+#[test]
+fn a_change_made_elsewhere_before_our_own_edit_comes_back_with_a_refused_deletion() {
+    for elsewhere in ["Cyan", ""] {
+        let (mut s, account) = session();
+        let main = s.mailbox.main_contact_folder(account).unwrap();
+        let cy = called(&s, "Cy");
+        run(&mut s, "people.edit", json!({"id": cy, "last": "Marsh"}));
+        let edit = upload(&mut s, account).ops.remove(0);
+        run(&mut s, "people.delete", json!({"id": cy}));
+        answer(&mut s, account, &edit, ContactResult::Done, "");
+        let there = RemoteContact { change_key: "ck-new".into(), last: "Marsh".into(), nickname: elsewhere.into(), ..person("c-cy", "Cy") };
+        let deletion = upload(&mut s, account).ops.remove(0);
+        assert_eq!(deletion.kind, ContactChangeKind::Delete);
+        answer(&mut s, account, &deletion, ContactResult::Failed, "");
+        changes_since(&mut s, account, &there);
+        // (Nothing was changed elsewhere: nothing is held.)
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta == position(2), elsewhere.is_empty());
+        answer(&mut s, account, &deletion, ContactResult::Refused, "");
+        changes_since(&mut s, account, &there);
+        let here = s.mailbox.contact(called(&s, "Cy")).unwrap();
+        assert_eq!((here.last.as_str(), here.nickname.as_str()), ("Marsh", elsewhere));
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta, position(2));
+        assert!(s.mailbox.contact_changes.is_empty(), "{:?}", s.mailbox.contact_changes);
+    }
+}
+
+/// A JMAP server gives a contact no mark of its version, so what it says tells (#3394).
+#[test]
+fn a_jmap_contact_changed_elsewhere_comes_back_so_once_its_deletion_is_refused() {
+    for elsewhere in ["Marsh", ""] {
+        let (mut s, _) = session();
+        let email = "jo@example.org";
+        let session = "https://jmap.example.org/session";
+        let account = run(&mut s, "account.add", json!({"email": email, "kind": "jmap", "jmap": {"session": session}}))["id"].as_u64().unwrap();
+        let mut dee = RemoteContact { change_key: String::new(), categories: Some(vec!["Work".into()]), ..person("c-dee", "Dee") };
+        let first = ContactsDownload { email: email.into(), delta: position(1), ..download(account, vec![dee.clone()]) };
+        run(&mut s, "sync.applyContacts", json!({"download": first}));
+        let main = s.mailbox.main_contact_folder(account).unwrap();
+        let id = called(&s, "Dee");
+        run(&mut s, "people.delete", json!({"id": id}));
+        dee.last = elsewhere.into();
+        // (One with nothing to show any more holds it too.)
+        let nameless = RemoteContact { id: "c-dee".into(), ..Default::default() };
+        changes_since(&mut s, account, &nameless);
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta, position(1));
+        changes_since(&mut s, account, &dee);
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta == position(2), elsewhere.is_empty());
+        let op = upload(&mut s, account).ops.remove(0);
+        let outcome = ContactOutcome { op, result: ContactResult::Refused, ..Default::default() };
+        let uploaded = ContactsUploaded { account, email: email.into(), outcomes: vec![outcome], ..Default::default() };
+        run(&mut s, "sync.applyContactChanges", json!({"result": uploaded}));
+        changes_since(&mut s, account, &dee);
+        assert_eq!(s.mailbox.contact(called(&s, "Dee")).unwrap().last, elsewhere);
+        assert_eq!(s.mailbox.contact_folder(main).unwrap().delta, position(2));
+    }
 }

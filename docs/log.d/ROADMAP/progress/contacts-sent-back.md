@@ -1,0 +1,1 @@
+| 2027-01-01 | contacts-sent-back: what a read does to a contact's list while a change of it is on its way is no longer taken for another change of the owner's, which sent the whole list again after a refusal, with entries deleted on the server since; and a refusal names the entries it takes away |

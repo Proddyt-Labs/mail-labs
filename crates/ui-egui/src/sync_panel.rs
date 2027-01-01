@@ -318,9 +318,7 @@ pub(crate) fn show(app: &mut MailApp, ctx: &egui::Context) {
                     app.hit.add("syncPanelClose", 0, shut.rect);
                     close |= shut.clicked();
                     if stoppable {
-                        let r = ui
-                            .add(egui::Button::new(tl!("Stop")).min_size(vec2(60.0, 24.0)))
-                            .on_hover_text(tl!("Stop this Send/Receive; what has arrived stays"));
+                        let r = ui.add(egui::Button::new(tl!("Stop")).min_size(vec2(60.0, 24.0))).on_hover_text(app.stop_tip());
                         app.hit.add("syncStop", 0, r.rect);
                         stop |= r.clicked();
                     }

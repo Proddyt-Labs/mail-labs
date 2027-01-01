@@ -961,7 +961,7 @@ fn details(app: &mut MailApp, ui: &mut Ui, task: &Task) {
                 detail(ui, label_w, "account", tl!("Account"), &widgets::place_name(&app.session.mailbox, task.origin.account), t.text);
             }
             let none = tl!("None");
-            let date = |day: Option<Date>| day.map(Date::medium);
+            let date = |day: Option<Date>| day.map(crate::dates::medium);
             detail(
                 ui,
                 label_w,

@@ -77,6 +77,8 @@ pub struct DavSettings {
     focused: Option<egui::Id>,
     /// How many changes still wait for the server Save would put away: the owner is asked first.
     pub(crate) waits: Option<usize>,
+    /// The settings that question was about, and how many changes: a yes is for those alone.
+    asked_about: Option<(usize, Value)>,
     /// The mailbox it was opened in ([`mailcraft_engine::Session::openings`]): in another, whose
     /// account may have the same id (#503), it does nothing and goes (#2412).
     opening: u64,
@@ -163,6 +165,7 @@ impl DavSettings {
             below: 0.0,
             focused: None,
             waits: None,
+            asked_about: None,
             opening: app.session.openings(),
         })
     }
@@ -453,8 +456,9 @@ impl DavSettings {
             "separatePassword": self.own_password(),
         });
         let waits = mailcraft_engine::cmd::dav_account::would_drop(&app.session, &params);
-        if waits > 0 && !discard {
-            self.waits = Some(waits);
+        let about = Some((waits, params.clone()));
+        if waits > 0 && !(discard && self.asked_about == about) {
+            (self.waits, self.asked_about) = (Some(waits), about);
             return false;
         }
         if waits > 0
@@ -533,6 +537,7 @@ pub(crate) fn say_lost(app: &mut MailApp, account: Id, said: &Value) {
         );
         lines.push(crate::i18n::fmt(&text, &[("titles", &deleted)]));
     }
+    lines.extend(crate::dav_answers::given_up(said, true));
     lines.extend(crate::dav_contacts_job::messages(said));
     app.say_dav(account, lines);
 }
@@ -582,14 +587,15 @@ pub(crate) fn sending(app: &MailApp, a: &Account) -> Option<String> {
     (!said.is_empty()).then(|| said.join(" "))
 }
 
-/// The question before the account's servers are put away while `n` changes still wait for them.
+/// The question before the account's servers are put away while changes, or answers to meetings, still wait for them.
 /// `None` when none does.
 pub(crate) fn stop_question(app: &MailApp, a: &Account) -> Option<Question> {
     let (events, contacts) = mailcraft_engine::cmd::dav_sync::waiting(&app.session, a.id, None);
     let n = events.saturating_add(contacts);
-    (n > 0).then(|| Question {
+    let text: Vec<String> = (n > 0).then(|| waits_text(n)).into_iter().chain(crate::dav_answers::under_way(&app.session.mailbox, a.id)).collect();
+    (!text.is_empty()).then(|| Question {
         cancel: Some(tl!("Keep Using Them").to_string()),
-        ..Question::new(tl!("Stop Using These Servers?"), waits_text(n), tl!("Stop Without Sending"), json!({"discard": true}))
+        ..Question::new(tl!("Stop Using These Servers?"), text.join(" "), tl!("Stop Without Sending"), json!({"discard": true}))
     })
 }
 
@@ -728,12 +734,13 @@ impl MailApp {
     }
 
     /// The owner's answer for `account`, from the question or its settings. Nobody else's.
-    fn answer_dav(&mut self, account: Id, calendars: Option<bool>, contacts: Option<bool>) -> Result<(), String> {
+    pub(crate) fn answer_dav(&mut self, account: Id, calendars: Option<bool>, contacts: Option<bool>) -> Result<(), String> {
         if !by_owner(self) {
             self.ask_dav_again(account);
             return Err(only_you().to_string());
         }
-        answer_sending(&mut self.session, account, calendars, contacts).map_err(|e| e.to_string())?;
+        let ended = answer_sending(&mut self.session, account, calendars, contacts).map_err(|e| e.to_string())?;
+        self.say_dav(account, crate::dav_answers::given_up(&json!({"unsent": ended}), true));
         // (Should the answer be taken away again, by another server and back, it is asked again.)
         if let Some(about) = self.dav_asked_about(account) {
             let said = |kind: bool| if kind { contacts.is_some() } else { calendars.is_some() };
@@ -956,7 +963,7 @@ pub fn show(ctx: &egui::Context, d: &mut DavSettings, app: &mut MailApp, t: &Tok
                 ui,
                 t,
                 tl!(
-                    "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
+                    "Without a tick, these can only be read here. Meetings with other people can be answered here, but not changed yet: change them in your provider's own calendar."
                 ),
             );
             if let Some(line) = icloud_password(&account, d.password_origin().as_deref()) {

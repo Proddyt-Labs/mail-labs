@@ -1047,7 +1047,7 @@ fn mark_read(s: &mut Session, v: &Value) -> CmdResult {
 fn mark_unread(s: &mut Session, v: &Value) -> CmdResult {
     let ids = targets(s, v)?;
     keep_unread(s, &ids);
-    each(s, v, |m| m.read = false)
+    each(s, v, mailcraft_model::Message::mark_unread)
 }
 
 fn toggle_read(s: &mut Session, v: &Value) -> CmdResult {
@@ -1057,7 +1057,7 @@ fn toggle_read(s: &mut Session, v: &Value) -> CmdResult {
     if !any_unread {
         keep_unread(s, &ids);
     }
-    each(s, v, |m| m.read = any_unread)
+    each(s, v, |m| if any_unread { m.read = true } else { m.mark_unread() })
 }
 
 /// A message marked unread on purpose stays unread: it no longer waits to be marked read when
@@ -1285,7 +1285,7 @@ fn remove_attachment(s: &mut Session, v: &Value) -> CmdResult {
     // download, and the bytes it came as with it: refused until it has come. (One whose original
     // alone is asked for keeps its files, [`check_again::ask`], unless its server has had another
     // version of it since, [`Message::stale`]: what comes is then taken whole, `take_mime`.)
-    if s.mailbox.message(id).is_some_and(|m| m.unfetched && (!m.original_wanted || m.stale)) {
+    if s.mailbox.message(id).is_some_and(|m| m.preview_only()) {
         return Err(fail("the message waits to be downloaded again from its server; an attachment can be removed once it has come"));
     }
     let m = s.mailbox.message_mut(id)?;

@@ -426,7 +426,9 @@ fn edit(s: &mut Session, v: &Value) -> CmdResult {
     // The owner's edit confirms a contact an agent made or gave an address (#891); an agent's
     // edit doesn't, and leaves it as it was.
     c.by_agent = s.agent.is_some() && c.by_agent;
-    *s.mailbox.contact_mut(id)? = c;
+    let now = s.mailbox.contact_mut(id)?;
+    mailcraft_model::contact_sync::count_edits(now, &mut c);
+    *now = c;
     contacts_remote::note_contact(&mut s.mailbox, id, server)?;
     Ok(json!({"id": id}))
 }

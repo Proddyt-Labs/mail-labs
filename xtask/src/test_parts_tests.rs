@@ -34,3 +34,12 @@ fn no_part_is_the_whole_workspace_and_an_unknown_one_is_refused() {
     assert_eq!(args(ALL).unwrap(), ["--workspace"]);
     assert!(args("cor").is_err());
 }
+
+/// The step that tests GNOME account linking runs beside `rest` on a pull request. With other
+/// packages than that part's, it would build the workspace again.
+#[test]
+fn the_gnome_step_builds_what_the_rest_built() {
+    let ci = std::fs::read_to_string(crate::root().join(".github/workflows/ci.yml")).unwrap();
+    let line = ci.lines().find(|l| l.trim_start().starts_with("PACKAGES:")).unwrap();
+    assert!(line.contains(&format!("matrix.part == 'rest' && '{}' || '--workspace'", args(REST).unwrap().join(" "))), "{line}");
+}

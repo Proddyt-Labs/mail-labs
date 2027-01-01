@@ -168,7 +168,7 @@ pub(crate) fn open_smtp_noting<'a>(
     }
     let (mut stream, host) = transport::open(server, Service::Smtp, patience)?;
     stream.watch(cancel);
-    let mut smtp = Smtp::connect(stream)?;
+    let mut smtp = Smtp::connect(stream).map_err(|e| crate::port_hint::no_greeting(server, Service::Smtp, e))?;
     // The account's domain goes only inside TLS (#1885). A connection that isn't encrypted yet
     // (before STARTTLS, or a plain one, which goes only to this machine) is greeted with the
     // literal, so the greeting itself names nothing of the owner's in the clear; RFC 3207 has the

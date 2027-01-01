@@ -45,7 +45,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
-          all="assuan attext autoconfig dav_xml dav_answers dav_apply dav_discovery dav_document mime html sheet ical vcard charset link imap smtp po jmap_address jmap_discovery jmap_event_stream jmap_response jmap_session ews ews_autodiscover ews_ntlm pst oab rtf mailbox_file header_block openpgp openpgp_decrypt keylock smime smime_decrypt pkcs12 tnef sasl_failure spell zimbra svg"
+          all="assuan attext autoconfig dav_xml dav_answers dav_apply dav_discovery dav_document mime html sheet ical vcard charset link imap smtp po jmap_address jmap_discovery jmap_event_stream jmap_response jmap_session ews ews_autodiscover ews_ntlm pst oab rtf mailbox_file header_block openpgp openpgp_decrypt keylock smime smime_decrypt pkcs12 tnef sasl_failure share spell zimbra svg"
           paths_of() {
             case "$1" in
               assuan) echo crates/assuan/ ;;
@@ -68,6 +68,7 @@ jobs:
               pst|rtf) echo crates/pst/ ;;
               oab) echo crates/oab/ ;;
               mailbox_file) echo crates/engine/ crates/model/ ;;
+              share) echo crates/engine/src/shared.rs crates/engine/src/opening.rs ;;
               mime) echo crates/mime/ crates/mime-model/ ;;
               openpgp|openpgp_decrypt) echo crates/openpgp/ crates/ber/ ;;
               keylock) echo crates/keylock/ ;;

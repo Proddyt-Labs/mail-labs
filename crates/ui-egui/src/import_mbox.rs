@@ -58,7 +58,7 @@ pub(crate) fn start(app: &mut MailApp, params: &Value) -> Option<Result<Value, S
     {
         return None;
     }
-    let folder: Option<Id> = params.get("folder").and_then(Value::as_u64);
+    let folder: Option<Id> = mailcraft_engine::p::id(params, "folder");
     let job = match mailcraft_engine::import_mbox::job(&app.session, path, path, folder) {
         Ok(job) => job,
         Err(e) => {

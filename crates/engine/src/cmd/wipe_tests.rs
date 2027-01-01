@@ -192,7 +192,7 @@ fn content_past_the_hashing_budget_is_left_to_the_sweep_and_said() {
     s.path = Some(path.clone());
     s.run("file.save", &json!({})).unwrap();
     // A budget of one byte: no message's content is hashed, both are left to the sweep.
-    let left = super::account::remove_within(&mut s, going, 1).unwrap();
+    let (left, _) = super::account::remove_within(&mut s, going, 1).unwrap();
     assert_eq!(left, 2);
     // The answer of the command itself says it too (here, within the real budget: none).
 }

@@ -1187,6 +1187,42 @@ fn a_terminal_page_counting_fewer_contacts_than_the_walk_read_is_not_whole() {
     assert!(!whole, "the count holds less than the walk read: the listing says nothing about deletions: {ids:?}");
 }
 
+#[test]
+fn a_fitting_contact_still_comes_after_one_that_is_too_large() {
+    struct DifferentSizes;
+    impl crate::http::HttpExchange for DifferentSizes {
+        async fn exchange(&self, request: &crate::http::HttpRequest) -> Result<crate::http::HttpResponse, crate::http::TransportError> {
+            let body = String::from_utf8_lossy(request.body());
+            assert!(body.contains("<m:GetItem") && body.contains(r#"Id="large""#) && body.contains(r#"Id="small""#));
+            let reply: String = [("large", "x".repeat(2048)), ("small", String::new())]
+                .into_iter()
+                .map(|(id, notes)| {
+                    format!(r#"<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Contact><t:ItemId Id="{id}" ChangeKey="new"/><t:DisplayName>{id}</t:DisplayName><t:Body BodyType="Text">{notes}</t:Body></t:Contact></m:Items></m:GetItemResponseMessage>"#)
+                })
+                .collect();
+            Ok(crate::http::HttpResponse::new(200, crate::standin::response("GetItem", &reply).into_bytes()))
+        }
+    }
+
+    let client = calendar_client();
+    let mut run = directory_run(&client, &DifferentSizes);
+    let mut room = ContactsRoom::sized(2, 1024);
+    let Some(Ok((found, whole, out_of_room, _hole, missing))) = crate::standin::block_on(run.read_contacts_whole_reporting(
+        &[("large".into(), "old".into()), ("small".into(), "old".into())],
+        &mut room,
+        false,
+        false,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut 0u32,
+    )) else {
+        panic!("the read didn't answer")
+    };
+    assert!(!whole && out_of_room && missing.is_empty(), "the oversized card leaves the read incomplete, not a deletion");
+    assert_eq!(found.iter().map(|contact| (contact.id.as_str(), contact.change_key.as_str())).collect::<Vec<_>>(), [("small", "new")]);
+}
+
 /// A stable own book can fill the run's room exactly and leave no slot for the confirmation of a
 /// deleted contact — yet a confirmed Gone needs no slot: the confirmation asks on, and only a
 /// live answer that can't be kept marks the read cut, never authorizing a removal (#1270

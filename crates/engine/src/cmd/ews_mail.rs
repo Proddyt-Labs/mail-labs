@@ -407,6 +407,7 @@ pub fn ews_resolve_request_for(s: &Session, account: Id, texts: &[String]) -> Re
         address_list: false,
         address_list_held: None,
         own_not_held: false,
+        quiet: false,
     })
 }
 
@@ -771,6 +772,7 @@ fn take_in(s: &mut Session, result: EwsMailResult) -> CmdResult {
         }
     }
     s.graph_index = index;
+    s.filled.append(&mut down.filled);
     down.end_piece(s, account, result.partial);
     // The calendars the run brought after its mail. A part that goes wrong is
     // said and leaves the mail it brought as it is.

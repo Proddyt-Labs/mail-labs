@@ -173,6 +173,7 @@ fn only_mail_links_and_readable_files_of_kinds_mailcraft_opens_pass() {
     let vcf = file_beside(&mailbox, "c.vcf");
     let mbox = file_beside(&mailbox, "d.mbox");
     let kept = file_beside(&mailbox, "e.mailcraft");
+    let shared = file_beside(&mailbox, "i.MailCraftShare");
     // Links: mailto in any case, as it came (the compose command reads it).
     assert_eq!(checked("mailto:maya@lumen.example?subject=Hi").as_deref(), Some("mailto:maya@lumen.example?subject=Hi"));
     assert_eq!(checked("MAILTO:maya@lumen.example").as_deref(), Some("MAILTO:maya@lumen.example"));
@@ -183,7 +184,7 @@ fn only_mail_links_and_readable_files_of_kinds_mailcraft_opens_pass() {
     // the message files opened at once.
     assert!(!is_message_file("webcal://lumen.example/feed.eml") && !is_message_file("mailto:maya@lumen.example?subject=a.eml"));
     assert!(is_message_file(&eml));
-    for path in [&eml, &ics, &vcf, &mbox, &kept] {
+    for path in [&eml, &ics, &vcf, &mbox, &kept, &shared] {
         assert_eq!(checked(path).as_deref(), Some(path.as_str()), "{path}");
     }
     // A file URL as a desktop writes one is its path.
@@ -209,6 +210,7 @@ fn only_mail_links_and_readable_files_of_kinds_mailcraft_opens_pass() {
         json_mailbox,
         // Not there, a folder, relative, with a line break in it.
         dir.join("missing.eml").to_string_lossy().into_owned(),
+        dir.join("missing.mailcraftshare").to_string_lossy().into_owned(),
         folder.to_string_lossy().into_owned(),
         "a.eml".to_string(),
         format!("{eml}\n"),

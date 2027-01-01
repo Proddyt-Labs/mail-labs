@@ -114,10 +114,7 @@ internal fun menuEntries(
     pick: (SheetPage) -> Unit,
 ): List<MenuEntry> {
     val row = rowOf(view)
-    val leave = { triage: Triage ->
-        tools.onTriage(triage, row)
-        tools.onLeave()
-    }
+    val leave = { triage: Triage -> tools.putAway(triage, row) }
     val sort = texts.t("Sort")
     val mark = texts.t("Mark")
     val look = texts.t("View")

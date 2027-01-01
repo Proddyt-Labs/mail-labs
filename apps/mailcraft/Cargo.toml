@@ -70,6 +70,9 @@ mailcraft-jmap = { workspace = true, features = ["stand-in"] }
 mailcraft-ews = { workspace = true, features = ["stand-in"] }
 # A sign-in the provider refuses, as `mailcraft-net` says it.
 mailcraft-proto = { workspace = true }
+# An agent's bridge to the control port, to test what it does with the window's own answers, and
+# that a file an agent names goes all the way (#2862).
+mailcraft-mcp = { workspace = true }
 mailcraft-charset = { workspace = true }
 # Digital signatures made at Send checked by verifiers that aren't MailCraft's (#30 part 5):
 # rPGP's own for OpenPGP, RustCrypto's CMS reader and ECDSA for S/MIME; the keys and the
@@ -154,7 +157,7 @@ windows-native-keyring-store = "1.1"
 # the system's ANSI code page, for the names in recent-file shortcuts (`recent_attachments.rs`).
 winreg = "0.56"
 # A message dragged out of the window and dropped on the desktop or a folder becomes an `.eml`
-# there (`drag_out.rs`, #2306): Windows' OLE drag source needs `unsafe`, which this program forbids,
+# there, and an attachment its file (`drag_out.rs`, #2306, #626): Windows' OLE drag source needs `unsafe`, which this program forbids,
 # so it stays in this Apache-2.0 OR MIT wrapper (CrabNebula's). Windows only for now.
 drag = "2.1"
 # Desktop alerts as toasts (`alerts.rs`): Windows.UI.Notifications and the XML they are made of.
@@ -225,8 +228,10 @@ ksni = { version = "0.4", default-features = false, features = ["zruntime", "blo
 # on these systems: read from the XDG desktop portal's settings over the session's D-Bus, and
 # followed as it changes (`desktop_theme.rs`, #73). Already in the tree (the Secret Service store's,
 # the tray's): the client side on its own runtime, nothing more. 6.9 at least: before it, one
-# message with an unknown header field cut the program off from the bus (RUSTSEC-2026-0724).
-zbus = { version = "6.9", default-features = false, features = ["default-rt", "proxy"] }
+# message with an unknown header field cut the program off from the bus (RUSTSEC-2026-0724), and before 6.10 one
+# message could also use up its memory (RUSTSEC-2026-0740). Before 6.12 a service (the tray icon) could
+# lock up for good while another program asked for its properties (RUSTSEC-2026-0752).
+zbus = { version = "6.12", default-features = false, features = ["default-rt", "proxy"] }
 # The next signal of a zbus stream (`StreamExt`). Already in the tree (zbus's users'), MIT OR Apache-2.0.
 futures-util = { version = "0.3", default-features = false }
 

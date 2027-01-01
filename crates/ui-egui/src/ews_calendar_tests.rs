@@ -345,3 +345,28 @@ fn a_stretch_that_came_in_part_is_not_read() {
     list.calendars.iter_mut().for_each(|calendars| calendars.complete = false);
     assert_eq!(read_stretch(&list), None);
 }
+
+/// A question about the certificate of a server the account no longer names goes with it, when Undo
+/// or Redo changed the server as when an edit did: the calendar is read again.
+#[test]
+fn a_certificate_question_goes_when_undo_or_redo_puts_another_server_back() {
+    let (mut a, account, asked) = app(found);
+    let other = "https://mail.elsewhere.example/EWS/Exchange.asmx";
+    a.execute("account.edit", json!({"id": account, "ews": {"url": other}})).unwrap();
+    for (command, server, now) in [("edit.undo", "https://mail.example.org/EWS/Exchange.asmx", 0.0), ("edit.redo", other, 60.0 * MINUTE)] {
+        // The run with the server named now stopped at its certificate.
+        a.ews_certificate.insert(account, "ab".repeat(32));
+        a.jmap_refused.insert(account);
+        a.ews_signed_in.insert(account, "ntlm".into());
+        a.execute(command, json!({})).unwrap();
+        assert_eq!(a.session.mailbox.account(account).and_then(|x| x.ews.as_ref()).map(|e| e.url.as_str()), Some(server), "{command}");
+        assert!(!a.ews_certificate.contains_key(&account), "{command}: the question was the other server's");
+        assert!(!a.ews_signed_in.contains_key(&account), "{command}: how it signed in was too");
+        a.passwords.insert(account, "not-a-real-password".into());
+        a.session.view.module = Module::Calendar;
+        let before = asked.borrow().len();
+        assert!(a.ews_calendar_tick_at(now), "{command}: the calendar is read");
+        assert_eq!(asked.borrow().len(), before + 1);
+        a.poll_ews_calendar(now);
+    }
+}

@@ -604,8 +604,9 @@ impl Session {
         let view = self.row_view(stored)?;
         // (The owner's own addresses, as `cmd::compose` leaves them out of a Reply-To and of a Cc.)
         let account = compose::composing_account(self, stored.account);
-        let reply_to = view.reply_to.iter().filter(|a| !compose::is_owners(self, &a.email));
-        let cc = view.cc.iter().filter(|a| all && !compose::reply_all_skips(self, account, &stored.from, a));
+        let told = |a: &Address| all && compose::told_own(self, account, stored, a);
+        let reply_to = view.reply_to.iter().filter(|a| !compose::is_owners(self, &a.email) && !told(a));
+        let cc = view.cc.iter().filter(|a| all && !compose::reply_all_skips(self, account, &stored.from, a) && !told(a));
         let inside = reply_to.chain(cc).filter(|a| !stored.reply_to.iter().chain(&stored.cc).any(|x| x.same_mailbox(a)));
         Some(inside.map(|a| self.decryptions.name(a)).collect())
     }

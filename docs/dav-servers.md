@@ -20,7 +20,8 @@ Both are on for a server you set up now, in that window. An account that had its
 were there is asked, at each start until you answer. The question names every server it is about. Until
 then, and after a no, the calendars and contacts can only be read here. (An account whose server lets
 you change nothing isn't asked. If you used `MAILCRAFT_DAV=1` before, you are asked too.) Taking a tick
-away loses nothing: what waits stays, and goes when the tick is back.
+away loses no change: what waits stays, and goes when the tick is back. An answer to a meeting that waits is
+given up instead, and MailCraft says so: it would be weeks old by then.
 
 The answer is for that server and that user name. Give the account another server, user name,
 certificate or mail address, and you are asked again. Only your own hand gives it: no script, command
@@ -35,7 +36,7 @@ ticks say. `MAILCRAFT_DAV=0` turns all of it off.
 |---|---|---|
 | Appointments | new, changed, deleted | moving one out of a server's calendar |
 | Repeating appointments | the whole series changed or deleted; one day left out | a new series; one day changed on its own; a series that has such days |
-| Meetings (with other people) | | all changes: they are made on the server. An invitation is answered by mail |
+| Meetings (with other people) | your answer to somebody else's: Accept, Tentative or Decline, each only after you say yes to it, and only where the server says it tells the organizer itself. Otherwise an invitation in the mail is answered by mail, as before | all other changes: they are made on the server |
 | Contacts (IMAP accounts) | new, changed, deleted, moved between address books | an address book the server lets you only read |
 
 - A change is written into the document the server sent, so what MailCraft doesn't show stays in it.
@@ -56,7 +57,7 @@ nothing waiting): 0.18 can make a waiting new contact twice.
 
 ## Servers
 
-MailCraft's own tests use a stand-in server. The project has not tried sending on a real server itself, so
+MailCraft's own tests use a stand-in server. The project has not tried sending, or answering a meeting, on a real server itself, so
 this stays a preview: keep a backup of calendars and contacts you can't lose.
 
 What people have reported in [#209](https://github.com/UCSLabs/mailcraft/issues/209). "Not tried" means nobody has said,
@@ -68,7 +69,7 @@ not that it fails.
 | Nextcloud | Yes | Not reported | Yes | Not reported | The user name is the short login, not the mail address. Address: `https://<host>/remote.php/dav/` |
 | Radicale | Yes | Not reported | Yes | Not reported | |
 | Synology (Calendar and Contacts, DSM 7.4) | Yes | Yes | Not tried | Not tried | |
-| mailcow, SOGo | Yes | Not reported | Not tried | Not tried | The user name is the whole address. Address: `https://<host>/SOGo/dav/<address>/Calendar/`. Most of its events may be meetings, which can't be changed from here |
+| mailcow, SOGo | Yes | Not reported | Not tried | Not tried | The user name is the whole address. Address: `https://<host>/SOGo/dav/<address>/Calendar/`. Most of its events may be meetings, which can be answered from here at most |
 | Infomaniak | Yes | Not reported | Not tried | Not tried | Has a user name and password of its own |
 | Baïkal, Stalwart, Fastmail | Not reported | Not reported | Not tried | Not tried | |
 | Google, Microsoft | No | No | No | No | Sign in to those accounts instead |
@@ -84,7 +85,8 @@ second program on the same account to compare with (the server's own web page or
 
 1. On the server, make a **new calendar and a new address book for the trial only**. Never use your real
    ones: something may go wrong. Delete both when you are done.
-2. Fill them with invented things: two appointments, one weekly series, three contacts. Invite nobody.
+2. Fill them with invented things: two appointments, one weekly series, three contacts. Invite nobody
+   but yourself, from a second address of your own (only for part F).
 3. In MailCraft: File › Info › Calendars and Contacts. Give the addresses, leave both ticks on, save. Wait
    until the calendar and the address book show.
 4. Look in both places after each step below. "There" is the server's page or the phone, "here" is
@@ -99,7 +101,7 @@ second program on the same account to compare with (the server's own web page or
 | Make an appointment here. Change its title and time, then delete it | Each change shows there, once. No second copy after the next read |
 | Make one there. Give it a second alarm, a long note and an attachment, if the server can. Change its title here | There, the alarm, the note and the attachment are as they were |
 | Change an appointment twice within ten seconds | The second change is what stays, in both places |
-| Change something in a meeting, or in a calendar you may only read | MailCraft refuses and says why |
+| Change the title or time of a meeting, or something in a calendar you may only read (don't answer the meeting here: that writes to its organizer, see F) | MailCraft refuses and says why |
 | If MailCraft says of every appointment that the server doesn't say which version it has | Stop here and report it. That server can't be written to safely |
 
 **B. The weekly series** (made there)
@@ -139,7 +141,17 @@ second program on the same account to compare with (the server's own web page or
 | Delete the calendar there | It goes here. What waited is kept on this computer, and what you had deleted is named in the problems |
 | If the server is down for maintenance | Nothing disappears here, and it goes on by itself later |
 
-**F. Contacts**
+**F. Answering a meeting** (only between two addresses of your own: a real organizer would get your answers)
+
+| Do this | Look for this |
+|---|---|
+| From your second address, invite the trial account to a meeting. Accept it here, in the calendar | MailCraft asks first and says that the server tells the organizer. The second address hears once, and the server shows Accepted. No mail about it in your Sent Items |
+| Change your answer to Decline here | The second address hears of it, once. The meeting stays in the calendar, declined |
+| Accept another meeting from the invitation in the mail | One answer arrives, not two, whichever way it went |
+| Go offline, answer, close MailCraft, go online, start it | One answer arrives |
+| Answer by mail while offline, and then answer the same meeting again | You are told that the earlier answer was moved from the Outbox to Deleted Items. Online again, only the second arrives |
+
+**G. Contacts**
 
 | Do this | Look for this |
 |---|---|

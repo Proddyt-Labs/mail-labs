@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use mailcraft_engine::Session;
-use mailcraft_model::sync::{EwsMailRequest, EwsMailResult, EwsMessagePage, EwsScope};
+use mailcraft_model::sync::{EwsMailRequest, EwsMailResult, EwsMessagePage, EwsScope, ServerMessage};
 use mailcraft_model::{Account, AccountKind, Address, EwsServer, FolderKind, Id, Mailbox, Message, ServerFolder};
 use serde_json::json;
 
@@ -552,6 +552,32 @@ fn a_change_that_called_off_the_look_goes_up_after_the_folder_is_left() {
     assert_eq!(app.folder_look_tick_at(T0 + 5_000.0), None, "the folder is no longer on screen");
     look_for_changes(&mut app);
     assert!(app.session.driver.round.queue.iter().any(|(whose, _)| *whose == account), "the change goes up now");
+}
+
+/// The same when the look then breaks off, and nothing waits but what did as it began (what called
+/// it off had gone): that goes at the next look too (CodeRabbit on #3558).
+#[test]
+fn a_look_called_off_that_breaks_off_leaves_nothing_waiting_for_minutes() {
+    let (mut app, account, projects, travel, jobs) = window();
+    let server = ServerMessage { id: "M1".into(), folder: "TRAVEL-ID".into(), ..Default::default() };
+    let read = Message { account, folder: travel, subject: "Tickets".into(), read: true, server: Some(server), ..Default::default() };
+    app.session.mailbox.add_message(read).unwrap();
+    let as_it_began = app.waiting_to_go(account);
+    assert!(as_it_began > 0);
+    assert_eq!(show(&mut app, projects, T0), Some(account));
+    queue_one(&mut app, account);
+    look_for_changes(&mut app);
+    assert!(app.services.sync_cancel.load(std::sync::atomic::Ordering::Relaxed), "the look is called off");
+    app.session.view.module = mailcraft_engine::Module::Calendar;
+    let outbox = app.session.mailbox.folder_of_kind(account, FolderKind::Outbox).unwrap();
+    let sent = app.session.mailbox.messages_in(outbox).map(|m| m.id).collect::<Vec<_>>();
+    app.session.mailbox.remove_messages(&sent).unwrap();
+    assert_eq!(app.waiting_to_go(account), as_it_began);
+    jobs.lock().unwrap().clear();
+    app.poll_ews(&mut crate::ews_mail::EwsFrame::new(std::time::Duration::from_secs(3_600)));
+    assert!(app.sync_rx.is_none(), "the run is let go of");
+    look_for_changes(&mut app);
+    assert!(app.session.driver.round.queue.iter().any(|(whose, _)| *whose == account), "the read mark goes up now");
 }
 
 /// While the folder on screen is read by itself, Send/Receive isn't greyed: pressing it has the

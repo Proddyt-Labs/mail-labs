@@ -1,0 +1,1 @@
+- On Linux and the BSDs, MailCraft uses a version of its message bus (D-Bus) library in which a question from another program can no longer leave the tray icon or screen reader support stuck until MailCraft is started again ([#3717](https://github.com/UCSLabs/mailcraft/pull/3717), [RUSTSEC-2026-0752](https://rustsec.org/advisories/RUSTSEC-2026-0752.html)).

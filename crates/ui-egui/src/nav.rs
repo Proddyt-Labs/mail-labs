@@ -671,8 +671,8 @@ pub(crate) struct FolderDrag {
 }
 
 /// What a folder's row moves among (#1514), top to bottom, it among them: under Favorites
-/// (`favorite`) the favourites kept in MailCraft, in its account's list the folders beside it
-/// but Inbox, Drafts, Sent Items and Deleted Items, which lead. Empty where it doesn't move.
+/// (`favorite`) the favourites kept in MailCraft, in its account's list the folders beside it.
+/// Empty where it doesn't move.
 fn reorder_peers(app: &MailApp, id: Id, favorite: bool) -> Vec<Id> {
     if favorite {
         let own = mailcraft_engine::cmd::folder::own_favorites(&app.session);
@@ -881,7 +881,7 @@ fn folder_row(app: &mut MailApp, ui: &mut Ui, f: &Folder, depth: usize, has_chil
     let from_outlook = mailcraft_engine::cmd::folder::favorites_from_server(&app.session, f.account);
     // Dragged up or down among the folders beside it, or among the Favorites kept here (#1514).
     let favorite_row = key == "fav";
-    let movable = if favorite_row { f.favorite && !from_outlook } else { !mailcraft_model::leads(f) };
+    let movable = !favorite_row || (f.favorite && !from_outlook);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let resp = ui.interact(r, ui.scope_id().with((key, f.id)), if movable { Sense::click_and_drag() } else { Sense::click() });
     app.hit.add("folder", f.id, r);
@@ -913,12 +913,17 @@ fn folder_row(app: &mut MailApp, ui: &mut Ui, f: &Folder, depth: usize, has_chil
     // In the Folders view (#2727), an icon of its kind before its name.
     let name_x = if app.session.view.folder_list {
         let ink = if selected { t.accent_soft_text } else { t.text_dim };
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(x + NAME_LEFT + 7.0, y), vec2(14.0, 14.0)), kind_icon(f.kind), ink, t.accent);
+        let icon = if app.session.mailbox.snoozed_folder(f.account) == Some(f.id) { "snooze" } else { kind_icon(f.kind) };
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(x + NAME_LEFT + 7.0, y), vec2(14.0, 14.0)), icon, ink, t.accent);
         x + NAME_LEFT + ICON_ROOM
     } else {
         x + NAME_LEFT
     };
     paint_clipped(ui.painter(), pos2(name_x, y), (name_end - name_x).max(0.0), &name, font, if selected { t.accent_soft_text } else { t.text });
+    // Where the keyboard is, as [`row_backdrop`] shows it on the other rows.
+    if resp.has_focus() {
+        ui.painter().rect_stroke(row, 6.0, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    }
     if resp.clicked() {
         let _ = app.run("folder.select", json!({"id": f.id}));
     }
@@ -1215,6 +1220,10 @@ fn search_favorite_row(app: &mut MailApp, ui: &mut Ui, fav: &SearchFavorite, sel
         _ => fav.name.clone(),
     };
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, selected, &said));
+    // Where the keyboard is, as [`row_backdrop`] shows it on the other rows.
+    if resp.has_focus() {
+        ui.painter().rect_stroke(row, 6.0, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    }
     if resp.clicked() {
         app.search_text = fav.query.clone();
         if fav.folder != 0 && app.session.mailbox.folder(fav.folder).is_some() {

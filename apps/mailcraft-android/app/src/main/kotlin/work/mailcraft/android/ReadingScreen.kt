@@ -16,6 +16,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LocalContentColor
@@ -36,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -84,8 +87,6 @@ internal fun ReadingPane(
     actions: ReadingActions,
     modifier: Modifier = Modifier,
     attachments: AttachmentUi = AttachmentUi(),
-    /** The message is a draft: it is continued rather than answered. */
-    draft: Boolean = false,
     tools: ReadingTools = ReadingTools.None,
 ) {
     val dark = appIsDark()
@@ -96,6 +97,7 @@ internal fun ReadingPane(
     var menu by remember(id) { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     var details by remember { mutableStateOf<LinkInfo?>(null) }
+    val context = LocalContext.current
     LaunchedEffect(notice) {
         notice?.let {
             snackbar.showSnackbar(it)
@@ -109,8 +111,8 @@ internal fun ReadingPane(
     Box(modifier = modifier.fillMaxSize()) {
         SwipeStrip(
             texts, swipe, { to -> swipedTo = to.id }, Modifier.fillMaxSize(),
-            before = { NeighbourPage(texts, swipe?.previous, ui, actions, tools, draft, light) },
-            after = { NeighbourPage(texts, swipe?.next, ui, actions, tools, draft, light) },
+            before = { NeighbourPage(texts, swipe?.previous, ui, actions, tools, light) },
+            after = { NeighbourPage(texts, swipe?.next, ui, actions, tools, light) },
         ) {
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val bodyWidth = maxWidth - Gutter * 2
@@ -134,8 +136,9 @@ internal fun ReadingPane(
                     NotThere(texts, tools, ui.load == LoadState.Failed && ui.id == id)
                 } else {
                     MessagePage(
-                        texts, id, shown, actions, tools, draft, light, bodyWidth,
+                        texts, id, shown, actions, tools, light, bodyWidth,
                         { link -> notice = followed(texts, actions, link) }, { details = it },
+                        onCopy = { copyToClipboard(context, it) },
                     ) { menu = true }
                     MessageMenu(
                         texts, tools, shown.opened.view, dark, light, menu, { menu = false }, actions.onTriaged,
@@ -147,8 +150,13 @@ internal fun ReadingPane(
     }
     AttachmentLayers(texts, attachments, actions.attachments) { notice = it }
     details?.let { link ->
-        LinkDetails(texts, link, onOpen = {
-            notice = followed(texts, actions, link)
+        LinkDetails(texts, link, onChoose = { choice ->
+            when (choice) {
+                LinkChoice.Open -> notice = followed(texts, actions, link)
+                LinkChoice.CopyLink -> copyToClipboard(context, link.shown)
+                LinkChoice.OpenOriginal -> notice = followed(texts, actions, link.asWritten())
+                LinkChoice.CopyOriginal -> copyToClipboard(context, link.asWritten().shown)
+            }
             details = null
         }) { details = null }
     }
@@ -264,12 +272,22 @@ private fun Page(page: androidx.compose.ui.graphics.Color?, content: @Composable
 }
 
 @Composable
-private fun LinkDetails(texts: Texts, link: LinkInfo, onOpen: () -> Unit, onDismiss: () -> Unit) {
+internal fun LinkDetails(texts: Texts, link: LinkInfo, onChoose: (LinkChoice) -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(texts.t("This link goes to")) },
-        text = { Text(link.shown, style = MaterialTheme.typography.bodyLarge) },
-        confirmButton = { TextButton(onClick = onOpen) { Text(texts.t("Open")) } },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(link.shown, style = MaterialTheme.typography.bodyLarge)
+                if (link.original != null) {
+                    Text(texts.t("Tracking codes removed"), style = MaterialTheme.typography.bodyMedium)
+                }
+                linkChoices(link).filter { it != LinkChoice.Open }.forEach { choice ->
+                    TextButton(onClick = { onChoose(choice) }) { Text(choice.label(texts)) }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onChoose(LinkChoice.Open) }) { Text(texts.t("Open")) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(texts.t("Cancel")) } },
     )
 }

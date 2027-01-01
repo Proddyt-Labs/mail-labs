@@ -172,6 +172,26 @@ fn an_answer_held_for_a_save_is_nobodys_in_another_mailbox_and_goes_with_a_cance
     assert_eq!(s.run("file.exportMessage", &json!({"id": id})).unwrap()["asReceived"], false);
 }
 
+/// The server's copy held for the owner's Save Message As is the owner's: an agent's export of the
+/// same message while the owner's dialog is open is written from what this computer keeps, and
+/// the owner's save still writes the message as it came (#3099 review).
+#[test]
+fn an_agents_export_leaves_the_copy_held_for_the_owners_save() {
+    let (mut s, account, id) = exchange(Some(RECEIVED));
+    let plan = s.fetch_first_plan("file.exportMessage", &json!({"id": id})).unwrap().unwrap();
+    s.fetch_waiting(plan);
+    s.fetch_now_answered(&[id], s.openings(), fetched(account, RECEIVED));
+    s.agent = Some(Vec::new());
+    let agents = s.run("file.exportMessage", &json!({"id": id}));
+    s.agent = None;
+    let agents = agents.unwrap();
+    assert_eq!((agents["asReceived"].as_bool(), agents["why"].as_str()), (Some(false), Some("notAsked")));
+    let owners = s.run("file.exportMessage", &json!({"id": id})).unwrap();
+    assert_eq!((owners["asReceived"].as_bool(), owners["from"].as_str()), (Some(true), Some("server")));
+    let data = mailcraft_charset::base64::STANDARD.decode(owners["data"].as_str().unwrap()).unwrap();
+    assert_eq!(data, RECEIVED);
+}
+
 #[test]
 fn a_signed_message_saved_as_it_came_still_verifies() {
     // Kept with the bytes it came as (#30): those are what is saved, header and all.

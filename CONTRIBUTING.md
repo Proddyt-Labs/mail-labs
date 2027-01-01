@@ -128,11 +128,13 @@ Issues labelled `post-beta` are parked: they aren't open to claims until beta is
   on Linux, macOS and Windows before anything reaches `main`: macOS's runners are few and shared by
   every UCSLabs repository, so a busy pull request queue here can't hold up another repository's
   release. A change that breaks only macOS is caught there and leaves the queue.
-- **Windows and macOS test in parts**, a machine each, on a pull request and in the merge queue:
+- **The tests run in parts**, a machine each, on a pull request and in the merge queue:
   `core` (the engine, the mailbox model and Exchange), `ui` (the window) and `rest` (every other
-  package, new ones included). Linux tests everything together. To run a part here:
+  package, new ones included). In the merge queue Linux tests everything together, so that the
+  whole workspace is built as one before a merge. To run a part here:
   `XTASK_TEST_PART=core XTASK_CI_ONLY=test cargo xtask ci`. The parts are in
-  `xtask/src/test_parts.rs`.
+  `xtask/src/test_parts.rs`. CI builds the tests without debug information: a failed test says its
+  file and line, a backtrace doesn't.
 - **A push to `main`** of a commit the merge queue passed runs the suite again only on a system
   (macOS included) that has no build cache for the lock file, to make one: a cache saved in the
   queue can't be read by any other run. If that fails, `ci-ok` doesn't: the queue has passed the

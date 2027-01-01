@@ -20,13 +20,15 @@
 //! So a key is shown only where the item may have it: never one a text field needs for editing
 //! (⌘A, ⌘C, ⌘X, ⌘V, ⌘Z, ⌘Y) or ⌘Q, W, H and M, which the system's own items have; and never a key
 //! without ⌘ (Delete, Escape, the arrows), which a text field needs as well. Those items still
-//! work with their keys, as before: the window handles them. ⌘F goes from Forward to Find while a
-//! message is being written ([`shared_key`]).
+//! work with their keys, as before: the window handles them. The keys are those of the key set in
+//! force (#2833). One that a command on a message being written shares with another command goes to
+//! the first while a message is being written, and to the other otherwise ([`shared_keys`]): ⌘F is
+//! Find's, then Forward's.
 
 use std::collections::HashSet;
 
 use egui::{Event, Key, Modifiers, ViewportId};
-use mailcraft_engine::Module;
+use mailcraft_engine::{CommandSpec, Module};
 use mailcraft_model::Id;
 use serde_json::Value;
 
@@ -174,7 +176,7 @@ const EDIT: &[Row] = &[
     O(Own::Edit(EditKey::Paste)),
     O(Own::Edit(EditKey::SelectAll)),
     Sep,
-    Cmd(FIND),
+    Cmd("edit.find"),
     Cmd("view.search"),
     Cmd("view.clearSearch"),
 ];
@@ -224,7 +226,7 @@ const MESSAGE: &[Row] = &[
     Cmd("mail.reply"),
     Cmd("mail.replyAll"),
     Cmd("mail.replyAndDelete"),
-    Cmd(FORWARD),
+    Cmd("mail.forward"),
     Cmd("mail.forwardAsAttachment"),
     Cmd("mail.viewSource"),
     Sep,
@@ -256,10 +258,6 @@ const MESSAGE: &[Row] = &[
     Cmd("insert.businessCard"),
     Cmd("compose.checkNames"),
 ];
-
-/// The two commands that have ⌘F in turn ([`shared_key`]).
-const FIND: &str = "edit.find";
-const FORWARD: &str = "mail.forward";
 
 const HELP: &[Row] = &[O(Own::HelpTab), O(Own::About)];
 
@@ -382,12 +380,14 @@ pub fn chord(shortcut: &str) -> Option<Chord> {
 /// doesn't have is left out.
 pub fn menus(app: &MailApp) -> Vec<MenuBlock> {
     let mut taken: HashSet<Chord> = HashSet::new();
-    let mut blocks: Vec<MenuBlock> = TABLES.iter().map(|(menu, rows)| block(app, tl!(menu.title()), rows, &mut taken)).collect();
-    blocks.push(block(app, tl!("Help"), HELP, &mut taken));
+    // (A command on a message being written has a key it shares only while one is written.)
+    let waits: Vec<&'static str> = shared(app).into_iter().map(|s| s.writing).collect();
+    let mut blocks: Vec<MenuBlock> = TABLES.iter().map(|(menu, rows)| block(app, tl!(menu.title()), rows, &waits, &mut taken)).collect();
+    blocks.push(block(app, tl!("Help"), HELP, &waits, &mut taken));
     blocks
 }
 
-fn block(app: &MailApp, title: &str, rows: &[Row], taken: &mut HashSet<Chord>) -> MenuBlock {
+fn block(app: &MailApp, title: &str, rows: &[Row], waits: &[&str], taken: &mut HashSet<Chord>) -> MenuBlock {
     let mut entries: Vec<Entry> = Vec::new();
     for row in rows {
         let found = match row {
@@ -401,8 +401,7 @@ fn block(app: &MailApp, title: &str, rows: &[Row], taken: &mut HashSet<Chord>) -
             Row::Own(own) => Some(item(*own)),
             Row::Cmd(id) => app.session.registry.get(id).map(|spec| Item {
                 label: tl!(spec.label).to_string(),
-                // (Find has its key only while a message is written: [`shared_key`].)
-                chord: chord(spec.shortcut).filter(|_| *id != FIND),
+                chord: chord(app.session.key_set().of(spec)).filter(|_| !waits.contains(id)),
                 action: Action::Command { id: spec.id, params: "{}" },
             }),
         };
@@ -420,16 +419,51 @@ fn block(app: &MailApp, title: &str, rows: &[Row], taken: &mut HashSet<Chord>) -
     MenuBlock { title: title.to_string(), entries }
 }
 
-/// The items that share ⌘F and the key each has now, the one without it first. As in the window
-/// ([`keys::resolve`]), it is Find's while the window with the keyboard writes a message, and
-/// Forward's otherwise (#3376). `None` while no window reports the keyboard (another program is in
-/// front): the items stay as they are.
-pub fn shared_key(app: &MailApp, ctx: &egui::Context) -> Option<[(&'static str, Option<Chord>); 2]> {
+/// A key two items have in turn: `writing`'s while a message is being written, `other`'s otherwise.
+struct Shared {
+    writing: &'static str,
+    other: &'static str,
+    key: Chord,
+}
+
+/// The keys of the menus that a command on a message being written shares with one that isn't, in
+/// the key set in force. (Of several commands of a kind with one key, the first in the menus.)
+fn shared(app: &MailApp) -> Vec<Shared> {
+    let keys = app.session.key_set();
+    let commands = TABLES.iter().flat_map(|(_, rows)| rows.iter()).filter_map(|row| match row {
+        Row::Cmd(id) => app.session.registry.get(id),
+        _ => None,
+    });
+    let keyed: Vec<(&CommandSpec, Chord)> = commands.filter_map(|c| Some((c, chord(keys.of(c))?))).collect();
+    let mut found: Vec<Shared> = Vec::new();
+    for (writing, key) in keyed.iter().filter(|(c, _)| c.writing) {
+        if let Some((other, _)) = keyed.iter().find(|(c, k)| !c.writing && k == key)
+            && !found.iter().any(|s| s.key == *key)
+        {
+            found.push(Shared { writing: writing.id, other: other.id, key: key.clone() });
+        }
+    }
+    found
+}
+
+/// The items that share a key and the key each has now, for each such key the one without it
+/// first. As in the window ([`keys::resolve`]), it is that of the command on the message being
+/// written while the window with the keyboard writes one, and the other's otherwise (#3376). `None`
+/// while no window reports the keyboard (another program is in front): the items stay as they are.
+pub fn shared_keys(app: &MailApp, ctx: &egui::Context) -> Option<Vec<(&'static str, Option<Chord>)>> {
     if !ctx.embed_viewports() && !ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true))) {
         return None;
     }
-    let key = app.session.registry.get(FIND).and_then(|spec| chord(spec.shortcut));
-    Some(if writes_here(app, ctx).is_some() { [(FORWARD, None), (FIND, key)] } else { [(FIND, None), (FORWARD, key)] })
+    let writes = writes_here(app, ctx).is_some();
+    Some(
+        shared(app)
+            .into_iter()
+            .flat_map(|s| {
+                let (has, hasnt) = if writes { (s.writing, s.other) } else { (s.other, s.writing) };
+                [(hasnt, None), (has, Some(s.key))]
+            })
+            .collect(),
+    )
 }
 
 /// The window with the keyboard this frame, as the main window and the others report it: whether

@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"value"?: bool (default: toggle), "id"?: number} | {"value"?: bool (default: toggle), "allAccounts": "inbox"|"drafts"|"sent"|"deleted"|"archive"} — refused for a folder of an account whose Favorites come from its server (Outlook's list, which is changed in Outlook; `view.favorites` says which accounts those are). A shared mailbox's folders are favourites kept in MailCraft, whatever the account it is opened through has: nothing is written to any server for them. With `allAccounts`, that row of All Accounts (#625; All Inboxes for `inbox`) instead (#2904): listed under Favorites after the saved searches, it opens every account's folder of that kind as the row does (`view.allAccounts`). It is kept in the mailbox alone and never written to a server, whoever's Favorites come from Outlook; added only with two mailboxes at least, and hidden while there is one. Answers {"allAccounts", "favorite"}"#,
         ),
         CommandSpec::new("folder.reorder", "Move Folder Up or Down", "Folder Pane", reorder).params(
-            r#"{"id": number, "before"?: number | null} — puts the folder in another place among the folders that share its parent, as dragging it there in the folder pane does (#1514): right before the folder `before` names, which has the same parent, or last among them without one. Inbox, Drafts, Sent Items and Deleted Items lead an account's top level and stay there: they aren't moved, nor named as `before`. The order is kept in the mailbox, never sent to a server, and followed by the folder pane and folder.list; a folder put under another parent, or added since, goes among those placed by its name (#1960). Answers {"moved": bool, "order": [id] (the folders beside it, it among them, as the pane lists them)}"#,
+            r#"{"id": number, "before"?: number | null} — puts the folder in another place among the folders that share its parent, as dragging it there in the folder pane does (#1514): right before the folder `before` names, which has the same parent, or last among them without one. Inbox, Drafts, Sent Items and Deleted Items lead an account's top level until they are moved, or a folder is put before one of them: they move, and are named as `before`, like any other. The order is kept in the mailbox, never sent to a server, and followed by the folder pane and folder.list; a folder put under another parent, or added since, goes among those placed by its name (#1960). Answers {"moved": bool, "order": [id] (the folders beside it, it among them, as the pane lists them)}"#,
         ),
         CommandSpec::new("folder.reorderFavorite", "Move Favorite Up or Down", "Folder Pane", reorder_favorite).params(
             r#"{"id": number, "before"?: number | null} — puts a favourite kept in MailCraft in another place under Favorites, as dragging it there does (#1514): right before the favourite `before` names, or last without one. Refused for the Favorites of an account whose Favorites come from its server (Outlook's list, in Outlook's order, changed in Outlook; `view.favorites` says which accounts those are), as `id` or as `before`. The order is kept in the mailbox, never sent to a server; a folder taken off Favorites and put back goes last. Answers {"moved": bool, "favorites": [id] (what the pane lists under Favorites, in its order)}"#,
@@ -108,17 +108,8 @@ fn opt_id(v: &Value, key: &str) -> Result<Option<Id>, CmdError> {
 fn reorder(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::req_id(v, "id")?;
     let before = opt_id(v, "before")?;
-    for named in std::iter::once(Some(id)).chain([before]).flatten() {
-        if let Some(f) = s.mailbox.folder(named).filter(|f| mailcraft_model::leads(f)) {
-            return Err(failed!("{name} stays at the top of its account's folders", name = f.name.as_str()));
-        }
-    }
     let moved = s.mailbox.reorder_folder(id, before)?;
-    let (account, parent) = s.mailbox.folder(id).map(|f| (f.account, f.parent)).unwrap_or_default();
-    let mut siblings: Vec<&Folder> = s.mailbox.folders.iter().filter(|f| f.account == account && f.parent == parent).collect();
-    sort_as_listed(&mut siblings, parent.is_none());
-    let order: Vec<Id> = siblings.into_iter().map(|f| f.id).collect();
-    Ok(json!({"moved": moved, "order": order}))
+    Ok(json!({"moved": moved, "order": s.mailbox.reorder_siblings(id)}))
 }
 
 /// Put a favourite kept in MailCraft in another place among the others (#1514).
@@ -512,8 +503,8 @@ fn move_folder(s: &mut Session, v: &Value) -> CmdResult {
             let id = b;
             failed!("no folder with id {id}", id)
         })?;
-        if b == id || Some(bf.account) != account || bf.parent != parent || mailcraft_model::leads(bf) {
-            return Err(bad("`before` is one of the folders it goes among, other than itself and Inbox, Drafts, Sent Items and Deleted Items"));
+        if b == id || Some(bf.account) != account || bf.parent != parent {
+            return Err(bad("`before` is one of the folders it goes among, other than itself"));
         }
     }
     s.mailbox.move_folder(id, parent)?;

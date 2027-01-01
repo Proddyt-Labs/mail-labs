@@ -177,6 +177,22 @@ fn a_domain_both_of_an_address_and_added_keeps_its_fixed_chip() {
     assert_eq!(added, ["corvid.example", "lumen.example"]);
 }
 
+/// The host is told which download nobody asked for: the owner isn't asked for a password that one
+/// is turned down with (#2325).
+#[test]
+fn the_host_is_told_which_download_nobody_asked_for() {
+    let quiet: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let log = quiet.clone();
+    let (mut app, _, _, _) = window_answering(move |_, request| {
+        log.lock().unwrap().push(request.quiet);
+        Some(list(request.account, Some(vec!["avery@corvid.example"])))
+    });
+    poll(&mut app);
+    app.run("ui.readOrganisation", json!({})).unwrap();
+    poll(&mut app);
+    assert_eq!(*quiet.lock().unwrap(), [true, false]);
+}
+
 /// A read again that fails is said, though an earlier one was read; what that one said stays.
 #[test]
 fn a_read_again_that_fails_is_said_though_an_earlier_one_was_read() {

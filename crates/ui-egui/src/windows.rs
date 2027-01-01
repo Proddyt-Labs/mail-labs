@@ -1215,15 +1215,34 @@ struct Keys {
     mine: bool,
 }
 
+/// The keys an appointment's window shares with a message being written: those of Save Draft and
+/// of Send in the key set in force (#2833), with their modifiers. (Alt+S is the window's own, on
+/// every system.)
+struct FormKeys {
+    save: Vec<(Modifiers, Key)>,
+    send: Vec<(Modifiers, Key)>,
+}
+
+impl FormKeys {
+    fn now(app: &MailApp) -> Self {
+        let of = |id: &str| {
+            let keys = app.session.registry.get(id).map(|spec| app.session.key_set().each(spec));
+            keys.into_iter().flatten().filter_map(keys::parse).filter(|(held, _)| held.command).collect()
+        };
+        FormKeys { save: of("compose.saveDraft"), send: of("compose.send") }
+    }
+}
+
 /// The keys of a window, taken out of what was pressed so that they are nobody else's: Escape
-/// (when it is the window's, [`crate::keys`]) and Ctrl+W close it; in an appointment's, Ctrl+S
-/// saves, and Ctrl+Enter and Alt+S send (a meeting) or save and close (an appointment); on a Mac,
-/// Option+S in a text field is the letter it types, not the key (#2697). A window with a module of
+/// (when it is the window's, [`crate::keys`]) and Ctrl+W close it; in an appointment's, the keys of
+/// Save Draft save, and the keys of Send send (a meeting) or save and close (an appointment), as
+/// `form_keys` lists them; Alt+S does as well, except on a Mac in a text field, where Option+S is
+/// the letter it types, not the key (#2697). A window with a module of
 /// its own stays on Escape, which is the module's, as in the main window (#287). While a window asks
 /// about its unsaved changes, or its form has a dialog of its own open, Escape and Enter are that
 /// question's or that dialog's, and the others are nobody's. A held key is one press: its repeats
 /// are taken, and do nothing (#406). `layer` is the window's.
-fn keys_of(ctx: &egui::Context, window: &Open, layer: egui::LayerId) -> Keys {
+fn keys_of(ctx: &egui::Context, form_keys: &FormKeys, window: &Open, layer: egui::LayerId) -> Keys {
     let engaged = window.asking || window.what.form().is_some_and(Form::engaged);
     let form = window.what.form().is_some();
     let escape = !matches!(window.what, What::Module(_)) && crate::keys::take_escape(ctx, layer);
@@ -1232,11 +1251,12 @@ fn keys_of(ctx: &egui::Context, window: &Open, layer: egui::LayerId) -> Keys {
         let typed = crate::keys::key_typed(typing_mac, &i.events, Key::S);
         let mut keys = Keys { close: take_key(i, Modifiers::COMMAND, Key::W) | escape, ask: None, mine: true };
         if form {
-            if take_key(i, Modifiers::COMMAND, Key::S) {
+            // (Taken before a text field could see them; each of them, not the first alone.)
+            let mut taken = |keys: &[(Modifiers, Key)]| keys.iter().fold(false, |any, &(held, key)| take_key(i, held, key) | any);
+            if taken(&form_keys.save) {
                 keys.ask = Some(Ask::Save);
             }
-            // (Taken before a text field could see them.)
-            if take_key(i, Modifiers::COMMAND, Key::Enter) | (!typed && take_key(i, Modifiers::ALT, Key::S)) {
+            if taken(&form_keys.send) | (!typed && taken(&[(Modifiers::ALT, Key::S)])) {
                 keys.ask = Some(Ask::Send);
             }
         }
@@ -1782,7 +1802,7 @@ fn show_native(app: &mut MailApp, ctx: &egui::Context, window: &mut Open, last: 
             _ => None,
         };
         let dialog_here = |app: &MailApp| !inside && owner.is_some() && dialog_owner(app) == owner;
-        let wish = if dialog_here(app) { Keys::default() } else { keys_of(&ctx, window, ui.layer_id()) };
+        let wish = if dialog_here(app) { Keys::default() } else { keys_of(&ctx, &FormKeys::now(app), window, ui.layer_id()) };
         if !inside {
             place_native(app, &ctx, window, kind);
         }
@@ -1951,7 +1971,7 @@ fn show_embedded(app: &mut MailApp, ctx: &egui::Context, window: &mut Open, behi
         ctx.move_to_top(embedded_layer(window.id));
     }
     // The keys are the window's when it is the active one.
-    let wish = if behind { Keys::default() } else { keys_of(ctx, window, embedded_layer(window.id)) };
+    let wish = if behind { Keys::default() } else { keys_of(ctx, &FormKeys::now(app), window, embedded_layer(window.id)) };
     if window.behind {
         crate::keys::opens_behind(ctx, embedded_layer(window.id));
     }
@@ -2117,8 +2137,8 @@ fn actions(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, id: u64, own_keys: 
             keys.take(8).collect()
         });
         for (.., command, action, _) in &row {
-            let bound = app.session.registry.get(command).map(|spec| spec.shortcut).unwrap_or_default();
-            if !bound.is_empty() && bound.split(" / ").any(|key| pressed.iter().any(|p| p.eq_ignore_ascii_case(key))) {
+            let keys = app.session.key_set();
+            if app.session.registry.get(command).is_some_and(|spec| pressed.iter().any(|p| keys.has(spec, p))) {
                 asked = Some(*action);
             }
         }

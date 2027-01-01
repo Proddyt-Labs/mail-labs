@@ -3333,7 +3333,7 @@ mod event {
                         for link in links.iter() {
                             let target = rules.clean(link).unwrap_or_else(|| link.clone());
                             let shown = target.strip_prefix("https://").or_else(|| target.strip_prefix("http://")).unwrap_or(&target);
-                            let response = ui.add(egui::Link::new(kit::shown(shown, 80))).on_hover_text(rules.tip(link));
+                            let response = ui.add(egui::Link::new(kit::shown(shown, 80))).on_hover_text(crate::links::tip(&rules, link));
                             crate::links::menu(&response, link, &rules);
                             if response.clicked() {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(target.clone()));

@@ -73,7 +73,9 @@ can be avoided, no `TODO`); each file carries the SPDX lines (`cargo xtask spdx`
    shortcuts, command search, CLI, control channel and MCP all dispatch by id). `Session::run`
    snapshots the mailbox for undo — items are `Arc`-shared, so a snapshot copies pointers, not mail —
    restores it if the command fails, and catches an escaped panic the same way (never-crash
-   standard).
+   standard). A command's own shortcut is Outlook's; the keys it has now are those of the key set
+   in force (`engine::keys::KeySet`, a table of what the set changes; `Session::key_set`), and
+   everything that shows a key or acts on one asks the set.
 3. **Show:** the front end reads session state each frame. The message list is computed by
    `engine::list` (filter, search, sort, conversations, group headings) and cached on the mailbox
    revision and the view; only the rows on screen are laid out. A message's body is turned into
@@ -408,7 +410,7 @@ a made-up mailbox of 64,000 messages (ignored by `cargo test`).
 - Unit tests in every crate; property tests feeding arbitrary bytes to the readers (`mime`,
   `ical`, `vcard`, `pst`, `tnef`, `oab`, `openpgp`, `proto`) and round-tripping what the writers produce; in-process fake IMAP and
   SMTP servers on loopback for `net`; cargo-fuzz targets in `fuzz/` (its own workspace, nightly)
-  for each reader (`mime`, `html`, `ical`, `vcard`, `pst`, `tnef`, `oab`, `openpgp`, `keylock`, `charset`, `dav_xml`, `dav_answers`, `dav_discovery`, `dav_document`, mailbox files in every form (`mailbox_file`), IMAP and SMTP replies), run a minute
+  for each reader (`mime`, `html`, `ical`, `vcard`, `pst`, `tnef`, `oab`, `openpgp`, `keylock`, `charset`, `dav_xml`, `dav_answers`, `dav_discovery`, `dav_document`, mailbox files in every form (`mailbox_file`), what another program shared (`share`), IMAP and SMTP replies), run a minute
   each by `fuzz.yml` weekly and when a pull request changes a reader; `engine/src/tests.rs::hostile_params_never_panic` runs every
   command with junk params; an MCP acceptance test drives a realistic triage through the protocol.
 - `cargo xtask ci`: fmt, clippy `-D warnings`, tests, asset attribution, layering, wasm build,

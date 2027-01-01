@@ -23,7 +23,7 @@ msgid "\"{address}\" isn't an address mail can be sent to"
 msgstr "„{address}“ ისეთი მისამართი არ არის, რომელზეც ფოსტის გაგზავნა შეიძლება"
 
 #. interface, what a command says
-#: crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/senders.rs crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/senders.rs
+#: crates/engine/src/cmd/account.rs crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/senders.rs crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/senders.rs
 #, fuzzy
 msgid "\"{address}\" isn't an e-mail address"
 msgstr "„{address}“ ელფოსტის მისამართი არ არის"
@@ -173,6 +173,12 @@ msgid "'{subject}' couldn't be Encrypted, so it wasn't sent: {why}. It is held i
 msgstr "„{subject}“ ვერ დაიშიფრა, ამიტომ არ გაიგზავნა: {why}. წერილი გასაგზავნებში რჩება."
 
 #. what a command says
+#: crates/engine/src/cmd/snooze.rs
+#, fuzzy
+msgid "'{subject}' is in the Snoozed folder without a time to come back: different messages have its Message-ID, so MailCraft can't tell which one you snoozed. Move it back yourself; you can then snooze it again."
+msgstr "„{subject}“ საქაღალდეში „გადადებულია“ არის დაბრუნების დროის გარეშე: სხვადასხვა წერილს ერთი და იგივე Message-ID აქვს, ამიტომ MailCraft ვერ ადგენს, რომელი გადადეთ. თავად დააბრუნეთ ის უკან; შემდეგ შეგიძლიათ ხელახლა გადადოთ."
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "'{subject}' isn't moved on its mail server, which has moved or removed it since: it's kept on this computer only."
@@ -206,7 +212,7 @@ msgstr "„{subject}“ შესაძლოა გაიგზავნა: �
 #: crates/engine/src/cmd/snooze.rs
 #, fuzzy
 msgid "'{subject}' stays in the Snoozed folder: the server would not move it back, so it is no longer snoozed."
-msgstr "„{subject}“ გადადებულების საქაღალდეში რჩება: სერვერმა ის უკან არ გადაიტანა, ამიტომ ის აღარ არის გადადებული."
+msgstr "„{subject}“ საქაღალდეში „გადადებულია“ რჩება: სერვერმა ის უკან არ გადაიტანა, ამიტომ ის აღარ არის გადადებული."
 
 #. what a command says
 #: crates/engine/src/undo.rs
@@ -639,7 +645,13 @@ msgid "A calendar link was left alone: close the open dialog, then open the link
 msgstr "კალენდრის ბმული არ გაიხსნა: დახურეთ ღია დიალოგი და ხელახლა გახსენით ბმული"
 
 #. what a command says
-#: crates/engine/src/cmd/remote.rs
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "A calendar server sends your answer without a note. Nothing was sent: answer without one, and write to the organizer instead."
+msgstr "კალენდრის სერვერი თქვენს პასუხს შენიშვნის გარეშე აგზავნის. არაფერი გაგზავნილა: უპასუხეთ შენიშვნის გარეშე და ამის ნაცვლად მისწერეთ ორგანიზატორს."
+
+#. interface, what a command says
+#: crates/engine/src/cmd/remote.rs crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "A calendar server's calendar takes appointments from here, not meetings yet: the server could send invitations by itself. Keep the meeting in a calendar on this computer."
 msgstr "კალენდრის სერვერის კალენდარი აქედან იღებს შეხვედრებს, მაგრამ ჯერ არა თათბირებს: სერვერს შეუძლია თავად გაგზავნოს მოწვევები. შეინახეთ თათბირი ამ კომპიუტერის კალენდარში."
@@ -995,6 +1007,12 @@ msgid "A preview may omit some content from the original file."
 msgstr "წინასწარ ნახვაში ორიგინალი ფაილის ნაწილი შეიძლება არ ჩანდეს."
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "A quote is opened and not closed."
+msgstr "ბრჭყალი გახსნილია და არ არის დახურული."
+
+#. interface
 #: crates/ui-egui/src/import_pst.rs
 #, fuzzy
 msgid "A report is written beside your mailbox."
@@ -1226,8 +1244,8 @@ msgstr "აქცენტის ფერი"
 msgid "Accent colour as hex"
 msgstr "აქცენტის ფერის hex-კოდი"
 
-#. android, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Accept"
 msgstr "მიღება"
@@ -1237,6 +1255,18 @@ msgstr "მიღება"
 #, fuzzy
 msgid "Accept Proposal"
 msgstr "შეთავაზების მიღება"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Accept this meeting tentatively?"
+msgstr "პირობითად მიიღებთ ამ შეხვედრას?"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Accept this meeting?"
+msgstr "მიიღებთ ამ შეხვედრას?"
 
 #. android, interface, name
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/meeting_dialogs/share.rs
@@ -1771,6 +1801,12 @@ msgid "After Send, a message waits in the Outbox for this long and shows Undo. O
 msgstr "„გაგზავნის“ შემდეგ წერილი ამდენ ხანს ელოდება „გასაგზავნებში“ და ჩანს „დაბრუნება“. „გამორთული“ მას მომდევნო „გაგზავნა/მიღებისას“ აგზავნის."
 
 #. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "After a time from now"
+msgstr "ამ მომენტიდან გარკვეული დროის შემდეგ"
+
+#. interface
 #: crates/ui-egui/src/backstage.rs
 #, fuzzy
 msgid "After moving or deleting"
@@ -2046,6 +2082,18 @@ msgstr "ასევე"
 msgid "Also Hotmail, Live and MSN"
 msgstr "ასევე Hotmail, Live და MSN"
 
+#. interface
+#: crates/ui-egui/src/account_setup.rs
+#, fuzzy
+msgid "Always Cc"
+msgstr "ყოველთვის ასლი"
+
+#. what a command says
+#: crates/engine/src/cmd/account.rs
+#, fuzzy
+msgid "Always Cc takes at most {n} addresses"
+msgstr "„ყოველთვის ასლი“ იტევს არაუმეტეს {n} მისამართს"
+
 #. command label
 #: crates/ui-egui/src/lib.rs
 #, fuzzy
@@ -2178,6 +2226,12 @@ msgstr "ეს კონტაქტი აგენტმა შექმნა
 msgid "An agent wants to {what}."
 msgstr "აგენტს სურს: {what}."
 
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "An answer to this meeting is still on its way to the calendar server. Let Send/Receive finish, then answer again."
+msgstr "ამ შეხვედრაზე პასუხი ჯერ კიდევ გზაშია კალენდრის სერვერისკენ. დაელოდეთ „გაგზავნა/მიღების“ დასრულებას და შემდეგ კვლავ უპასუხეთ."
+
 #. interface
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
@@ -2262,8 +2316,8 @@ msgstr "ონლაინ არქივს საკუთარი ავტ
 msgid "An unsubscribe is already on its way."
 msgstr "გამოწერის გაუქმების მოთხოვნა უკვე გზაშია."
 
-#. interface
-#: crates/ui-egui/src/lib.rs
+#. interface, what a command says
+#: crates/engine/src/cmd/contacts_remote.rs crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "And {n} more change was put back."
 msgid_plural "And {n} more changes were put back."
@@ -2315,6 +2369,12 @@ msgid "Another time can be proposed for a meeting that the account's server keep
 msgstr "სხვა დროის შეთავაზება შეიძლება შეხვედრისთვის, რომელსაც ანგარიშის სერვერი ინახავს, ან ფოსტით მიღებული მოწვევიდან."
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Another time can't be proposed through a calendar server: write to the organizer instead."
+msgstr "კალენდრის სერვერის მეშვეობით სხვა დროის შეთავაზება შეუძლებელია: ამის ნაცვლად მისწერეთ ორგანიზატორს."
+
+#. what a command says
 #: crates/engine/src/cmd/calendar/meeting.rs
 #, fuzzy
 msgid "Another time is proposed with a tentative answer or with a decline."
@@ -2343,6 +2403,12 @@ msgstr "სხვა ფანჯარაა გახსნილი: მო�
 #, fuzzy
 msgid "Answer the invitation in your calendar. The organizer can't be written to from this account."
 msgstr "უპასუხეთ მოწვევას თქვენს კალენდარში. ამ ანგარიშიდან ორგანიზატორს ვერ მისწერთ."
+
+#. interface
+#: crates/ui-egui/src/reading/invitation.rs
+#, fuzzy
+msgid "Answer the invitation. You are asked first: the calendar server tells the organizer."
+msgstr "მოწვევაზე პასუხი. ჯერ შეკითხვა გამოჩნდება: ორგანიზატორს კალენდრის სერვერი ატყობინებს."
 
 #. interface
 #: crates/ui-egui/src/reading/invitation.rs
@@ -2615,7 +2681,7 @@ msgid "Aqua"
 msgstr "ზღვისფერი"
 
 #. android, command label, interface, name, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingToolbar.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt crates/engine/src/cmd/mail.rs crates/model/src/mailbox.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/swipe.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingToolbar.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/Reply.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt crates/engine/src/cmd/mail.rs crates/model/src/mailbox.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/swipe.rs
 #, fuzzy
 msgid "Archive"
 msgstr "არქივი"
@@ -3441,6 +3507,12 @@ msgid "Bring in"
 msgstr "შემოტანა"
 
 #. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "Bring it back:"
+msgstr "დაბრუნება:"
+
+#. interface
 #: crates/ui-egui/src/gnome_accounts.rs
 #, fuzzy
 msgid "Bring mail from your GNOME accounts into MailCraft."
@@ -3723,6 +3795,12 @@ msgid "Call {number}"
 msgstr "დარეკვა: {number}"
 
 #. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "Came back {back}, due {due}"
+msgstr "დაბრუნდა {back}, ვადა {due}"
+
+#. interface
 #: crates/ui-egui/src/address_book.rs
 #, fuzzy
 msgid "Can only be read"
@@ -3771,7 +3849,7 @@ msgid "Can't sign"
 msgstr "ხელმოწერა შეუძლებელია"
 
 #. android, interface
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MovePerson.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/PersonEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/help.rs crates/ui-egui/src/chrome.rs crates/ui-egui/src/close_to_tray.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/encryption.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/gnome_accounts.rs crates/ui-egui/src/import_mbox.rs crates/ui-egui/src/import_pst.rs crates/ui-egui/src/import_tree.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/printing.rs crates/ui-egui/src/report_problem.rs crates/ui-egui/src/security.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountDialogs.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ComposerScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/LinkList.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MovePerson.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/PersonEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/ui-egui/src/account_setup.rs crates/ui-egui/src/account_setup/help.rs crates/ui-egui/src/chrome.rs crates/ui-egui/src/close_to_tray.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/encryption.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/gnome_accounts.rs crates/ui-egui/src/import_mbox.rs crates/ui-egui/src/import_pst.rs crates/ui-egui/src/import_tree.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/meeting_dialogs.rs crates/ui-egui/src/printing.rs crates/ui-egui/src/report_problem.rs crates/ui-egui/src/security.rs
 #, fuzzy
 msgid "Cancel"
 msgstr "გაუქმება"
@@ -4435,6 +4513,12 @@ msgstr "ხელმოწერის ფაილის არჩევა"
 #, fuzzy
 msgid "Choose a category"
 msgstr "აირჩიეთ კატეგორია"
+
+#. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "Choose a date and time…"
+msgstr "აირჩიეთ თარიღი და დრო…"
 
 #. interface
 #: crates/ui-egui/src/ribbon.rs
@@ -5126,8 +5210,8 @@ msgstr "ღონისძიების კოპირება"
 msgid "Copy Items"
 msgstr "ელემენტების კოპირება"
 
-#. interface
-#: crates/ui-egui/src/forms.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/LinkChoice.kt crates/ui-egui/src/forms.rs
 #, fuzzy
 msgid "Copy Link"
 msgstr "ბმულის კოპირება"
@@ -5138,8 +5222,8 @@ msgstr "ბმულის კოპირება"
 msgid "Copy Link Address"
 msgstr "ბმულის მისამართის კოპირება"
 
-#. interface
-#: crates/ui-egui/src/links.rs crates/ui-egui/src/reading/select.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/LinkChoice.kt crates/ui-egui/src/links.rs crates/ui-egui/src/reading/select.rs
 #, fuzzy
 msgid "Copy Original Link"
 msgstr "თავდაპირველი ბმულის კოპირება"
@@ -5239,6 +5323,12 @@ msgstr "GNOME ანგარიშების წაკითხვა ვე�
 #, fuzzy
 msgid "Could not read GNOME accounts. Check access to GNOME Online Accounts and try again."
 msgstr "GNOME ანგარიშების წაკითხვა ვერ მოხერხდა. შეამოწმეთ წვდომა GNOME ონლაინ ანგარიშებზე და სცადეთ ხელახლა."
+
+#. why a mail server couldn't be used
+#: crates/net/src/sync.rs
+#, fuzzy
+msgid "Couldn't ask the server how full the mailbox is"
+msgstr "სერვერისთვის ვერ მოხერხდა კითხვა, რამდენად სავსეა საფოსტო ყუთი"
 
 #. why a mail server couldn't be used
 #: crates/net/src/sync.rs
@@ -5359,6 +5449,12 @@ msgstr "სერვერზე საქაღალდე ვერ შეი
 #, fuzzy
 msgid "Couldn't make the folder \"{name}\" on the server"
 msgstr "სერვერზე საქაღალდე „{name}“ ვერ შეიქმნა"
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "Couldn't make the folder \"{name}\" on the server. It may be there already, without access for you"
+msgstr "სერვერზე საქაღალდის „{name}“ შექმნა ვერ მოხერხდა. შესაძლოა, ის იქ უკვე არის, მაგრამ წვდომა არ გაქვთ"
 
 #. why a mail server couldn't be used
 #: crates/net/src/push.rs
@@ -5583,6 +5679,12 @@ msgid "Current View"
 msgstr "მიმდინარე ხედი"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Custom"
+msgstr "მორგებული"
+
+#. interface
 #: crates/ui-egui/src/spelling.rs
 #, fuzzy
 msgid "Custom Dictionary…"
@@ -5685,7 +5787,7 @@ msgid "Data on this computer"
 msgstr "მონაცემები ამ კომპიუტერზე"
 
 #. interface, name
-#: crates/engine/src/session.rs crates/ui-egui/src/mail_view/columns.rs crates/ui-egui/src/reminder_dialog.rs crates/ui-egui/src/send_later.rs
+#: crates/engine/src/session.rs crates/ui-egui/src/mail_view/columns.rs crates/ui-egui/src/reminder_dialog.rs crates/ui-egui/src/send_later.rs crates/ui-egui/src/snooze.rs
 #, fuzzy
 msgid "Date"
 msgstr "თარიღი"
@@ -5719,6 +5821,12 @@ msgid "Date and Time"
 msgstr "თარიღი და დრო"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Date format"
+msgstr "თარიღის ფორმატი"
+
+#. interface
 #: crates/ui-egui/src/advanced_search.rs
 #, fuzzy
 msgid "Date received"
@@ -5742,6 +5850,12 @@ msgstr "დღე"
 msgid "Day by day"
 msgstr "დღეების მიხედვით"
 
+#. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "Days"
+msgstr "დღეები"
+
 #. date and time
 #: crates/i18n/src/date.rs
 #, fuzzy
@@ -5754,8 +5868,8 @@ msgstr "დეკ"
 msgid "December"
 msgstr "დეკემბერი"
 
-#. android, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/ui-egui/src/dialogs.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Decline"
 msgstr "უარის თქმა"
@@ -5777,6 +5891,12 @@ msgstr "უარის თქმა და ორგანიზატორი
 #, fuzzy
 msgid "Decline the Others and Tell Their Organizers"
 msgstr "დანარჩენების უარყოფა და მათი ორგანიზატორებისთვის შეტყობინება"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Decline this meeting?"
+msgstr "უარყოფთ ამ შეხვედრას?"
 
 #. interface
 #: crates/ui-egui/src/dialogs.rs
@@ -5853,7 +5973,7 @@ msgid "Delayed until {when}"
 msgstr "დაყოვნებულია, გაიგზავნება {when}"
 
 #. android, command label, interface, name, ribbon, ribbon location
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingToolbar.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/junk.rs crates/engine/src/cmd/mail.rs crates/engine/src/cmd/people.rs crates/engine/src/cmd/tasks.rs crates/ui-egui/src/agent_gate.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/people_view.rs crates/ui-egui/src/reading.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/signatures.rs crates/ui-egui/src/swipe.rs crates/ui-egui/src/tasks_view.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarEditor.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DeleteForGood.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailListModel.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/NoticeButtons.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingToolbar.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/Reply.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/RowActionsSheet.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/junk.rs crates/engine/src/cmd/mail.rs crates/engine/src/cmd/people.rs crates/engine/src/cmd/tasks.rs crates/ui-egui/src/agent_gate.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/people_view.rs crates/ui-egui/src/reading.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/signatures.rs crates/ui-egui/src/swipe.rs crates/ui-egui/src/tasks_view.rs
 #, fuzzy
 msgid "Delete"
 msgstr "წაშლა"
@@ -6633,7 +6753,7 @@ msgid "Downloading the organisation's address book…"
 msgstr "ორგანიზაციის მისამართების წიგნის ჩამოტვირთვა…"
 
 #. interface
-#: crates/ui-egui/src/reading.rs
+#: crates/ui-egui/src/chrome.rs crates/ui-egui/src/reading.rs
 #, fuzzy
 msgid "Downloading the whole message…"
 msgstr "მთელი წერილის ჩამოტვირთვა…"
@@ -7109,10 +7229,16 @@ msgid "Enter Password…"
 msgstr "პაროლის შეყვანა…"
 
 #. interface
-#: crates/ui-egui/src/send_later.rs
+#: crates/ui-egui/src/send_later.rs crates/ui-egui/src/snooze.rs
 #, fuzzy
 msgid "Enter a date and a time."
 msgstr "შეიყვანეთ თარიღი და დრო."
+
+#. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "Enter a time from now."
+msgstr "შეიყვანეთ დრო ამ მომენტიდან."
 
 #. ribbon
 #: crates/ui-egui/src/ribbon.rs
@@ -9131,6 +9257,12 @@ msgid "Horizontal Line"
 msgstr "ჰორიზონტალური ხაზი"
 
 #. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "Hours"
+msgstr "საათები"
+
+#. interface
 #: crates/ui-egui/src/account_setup.rs
 #, fuzzy
 msgid "How do I make an app password?"
@@ -10032,6 +10164,18 @@ msgid "It is deleted on the server of {address} too."
 msgstr "ის ასევე წაიშლება ანგარიშის {address} სერვერზე."
 
 #. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "It is for the entire series."
+msgstr "ის მთელ სერიას ეხება."
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "It is for the series, but not for the days of it that were changed on their own: they are answered separately."
+msgstr "ის სერიას ეხება, მაგრამ არა ცალკე შეცვლილ დღეებს: მათ ცალკე პასუხობენ."
+
+#. interface
 #: crates/ui-egui/src/security.rs
 #, fuzzy
 msgid "It is held in memory for this import only, and never written down."
@@ -10724,6 +10868,12 @@ msgid "Later keeps this account on IMAP for now. You can switch whenever you lik
 msgstr "„მოგვიანებით“ ამ ანგარიშს ჯერჯერობით IMAP-ზე ტოვებს. გადართვა ნებისმიერ დროს შეგიძლიათ: ბრძანებებში მოძებნეთ „Microsoft Graph-ზე გადასვლა“."
 
 #. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "Later today"
+msgstr "მოგვიანებით დღეს"
+
+#. interface
 #: crates/ui-egui/src/reading/react.rs
 #, fuzzy
 msgid "Laugh"
@@ -10897,8 +11047,8 @@ msgstr "არსებული GNOME ფოსტის ანგარიშ�
 msgid "Link with GNOME"
 msgstr "GNOME-თან მიბმა"
 
-#. interface, ribbon
-#: crates/ui-egui/src/forms.rs crates/ui-egui/src/ribbon.rs
+#. android, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/BodyText.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/LinkList.kt crates/ui-egui/src/forms.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Links"
 msgstr "ბმულები"
@@ -11105,6 +11255,12 @@ msgstr "ძებნა… ჯერჯერობით {folders}, {files}, {m
 #, fuzzy
 msgid "Looks like a brand."
 msgstr "ბრენდს ჰგავს."
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Looks like: {example}"
+msgstr "ასე გამოჩნდება: {example}"
 
 #. interface
 #: crates/ui-egui/src/reading/react.rs
@@ -12507,6 +12663,12 @@ msgid "Minimize"
 msgstr "ჩაკეცვა"
 
 #. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "Minutes"
+msgstr "წუთები"
+
+#. interface
 #: crates/ui-egui/src/address_book.rs crates/ui-egui/src/forms.rs crates/ui-egui/src/signatures.rs
 #, fuzzy
 msgid "Mobile"
@@ -13447,7 +13609,7 @@ msgid "Next message"
 msgstr "შემდეგი წერილი"
 
 #. interface
-#: crates/ui-egui/src/forms.rs
+#: crates/ui-egui/src/forms.rs crates/ui-egui/src/snooze.rs
 #, fuzzy
 msgid "Next week"
 msgstr "შემდეგი კვირა"
@@ -14280,6 +14442,12 @@ msgstr "ამ ბრაუზერში არ ინახება: აქ 
 msgid "Not kept in this browser: the page couldn't read its storage, so nothing is written there. Reload the page to try again, and keep your work as a file with Open & Export."
 msgstr "ამ ბრაუზერში არ ინახება: გვერდმა ვერ წაიკითხა თავისი საცავი, ამიტომ იქ არაფერი იწერება. ხელახლა საცდელად გადატვირთეთ გვერდი და შეინახეთ თქვენი სამუშაო ფაილად ბრძანებით „გახსნა და ექსპორტი“."
 
+#. what a command says
+#: crates/engine/src/cmd/contacts_remote.rs
+#, fuzzy
+msgid "Not kept: {entries}."
+msgstr "არ შენარჩუნდა: {entries}."
+
 #. interface
 #: crates/ui-egui/src/check_names.rs
 #, fuzzy
@@ -14575,7 +14743,7 @@ msgid "Nothing was done: what the agent asked about changed after you were asked
 msgstr "არაფერი გაკეთებულა: ის, რასაც აგენტი ეკითხებოდა, შეიცვალა მას შემდეგ, რაც გკითხეს."
 
 #. interface
-#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/dialogs.rs
+#: crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/move_items.rs crates/ui-egui/src/send_later.rs
 #, fuzzy
 msgid "Nothing was done: what you were asked about has changed since. Ask again."
 msgstr "არაფერი გაკეთებულა: ის, რაზეც გკითხეთ, მას შემდეგ შეიცვალა. სცადეთ თავიდან."
@@ -14767,6 +14935,12 @@ msgid "On a calendar server only an appointment's title, time, location, descrip
 msgstr "კალენდრის სერვერზე აქედან ჯერჯერობით მხოლოდ შეხვედრის სათაური, დრო, ადგილი, აღწერა, შეხსენება, კატეგორიები, კონფიდენციალურობა და გამეორება შეიცვლება: დანარჩენი შეცვალეთ სერვერზე."
 
 #. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "On a date and time"
+msgstr "თარიღსა და დროს"
+
+#. interface
 #: crates/ui-egui/src/senders.rs
 #, fuzzy
 msgid "On its own page"
@@ -14881,10 +15055,22 @@ msgid "Once it has worked, your system's credential store keeps it for next time
 msgstr "როგორც კი იმუშავებს, თქვენი სისტემის ავტორიზაციის მონაცემების საცავი მას შემდეგი ჯერისთვის შეინახავს. საფოსტო ყუთში ის არასოდეს იწერება."
 
 #. interface
+#: crates/ui-egui/src/mail_view.rs
+#, fuzzy
+msgid "Once it is full, the server takes no new mail. Delete mail you no longer need, and empty Deleted Items."
+msgstr "როცა გაივსება, სერვერი ახალ ფოსტას აღარ მიიღებს. წაშალეთ ფოსტა, რომელიც აღარ გჭირდებათ, და დაცალეთ „წაშლილები“."
+
+#. interface
 #: crates/ui-egui/src/dav_password_ask.rs crates/ui-egui/src/dav_settings.rs
 #, fuzzy
 msgid "Once the server has taken it, MailCraft keeps it in your system's credential store, as File › Options lets it."
 msgstr "როცა სერვერი მას მიიღებს, MailCraft შეინახავს მას თქვენი სისტემის ავტორიზაციის მონაცემთა საცავში, როგორც ამას ფაილი › პარამეტრები დაუშვებს."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "One day of a series on a calendar server can be answered from here only when that day was changed on its own. Answer the whole series, or that day on the server."
+msgstr "კალენდრის სერვერზე არსებული სერიის ერთ დღეს აქედან მხოლოდ მაშინ შეიძლება უპასუხოთ, თუ ის დღე ცალკე შეიცვალა. უპასუხეთ მთელ სერიას, ან იმ დღეს სერვერზე."
 
 #. what a command says
 #: crates/engine/src/cmd/calendar.rs
@@ -15159,7 +15345,7 @@ msgid "Only you choose how this account signs, in the window"
 msgstr "ამ ანგარიშის ხელმოწერის წესს ფანჯარაში მხოლოდ თქვენ ირჩევთ"
 
 #. android, command label, interface, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt crates/ui-egui/src/attached_files.rs crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/reading.rs crates/ui-egui/src/reading/encrypted.rs crates/ui-egui/src/reading/select.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AttachmentsView.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/LinkChoice.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt crates/ui-egui/src/attached_files.rs crates/ui-egui/src/attachment_open.rs crates/ui-egui/src/calendar_view.rs crates/ui-egui/src/compose.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/lib.rs crates/ui-egui/src/mailbox_encryption.rs crates/ui-egui/src/reading.rs crates/ui-egui/src/reading/encrypted.rs crates/ui-egui/src/reading/select.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs
 #, fuzzy
 msgid "Open"
 msgstr "გახსნა"
@@ -15258,8 +15444,8 @@ msgstr "საფოსტო ყუთის ფაილის გახსნ
 msgid "Open Microsoft's page"
 msgstr "Microsoft-ის გვერდის გახსნა"
 
-#. interface
-#: crates/ui-egui/src/links.rs crates/ui-egui/src/reading/select.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/LinkChoice.kt crates/ui-egui/src/links.rs crates/ui-egui/src/reading/select.rs
 #, fuzzy
 msgid "Open Original Link"
 msgstr "თავდაპირველი ბმულის გახსნა"
@@ -16631,6 +16817,12 @@ msgid "Purple category"
 msgstr "იისფერი კატეგორია"
 
 #. interface
+#: crates/ui-egui/src/account_setup.rs
+#, fuzzy
+msgid "Put on the Cc line of each new message, reply and forward from this account. You can take them out before sending."
+msgstr "ემატება ამ ანგარიშიდან ყოველი ახალი წერილის, პასუხისა და გადაგზავნის ასლის ველს. გაგზავნამდე შეგიძლიათ ამოიღოთ."
+
+#. interface
 #: crates/ui-egui/src/import_pst.rs
 #, fuzzy
 msgid "Put the calendar items"
@@ -17404,8 +17596,8 @@ msgstr "ამ პირობის წაშლა"
 msgid "Remove this exception"
 msgstr "ამ გამონაკლისის წაშლა"
 
-#. interface
-#: crates/ui-egui/src/backstage.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/SettingsScreen.kt crates/ui-egui/src/backstage.rs
 #, fuzzy
 msgid "Remove tracking codes from links I open or copy"
 msgstr "სათვალთვალო კოდების მოცილება ბმულებიდან, რომლებსაც ვხსნი ან ვაკოპირებ"
@@ -17798,8 +17990,8 @@ msgstr "ხელახლა ცდა"
 msgid "Retry Skipped Messages"
 msgstr "გამოტოვებული წერილების ხელახლა ცდა"
 
-#. command label
-#: crates/engine/src/cmd/snooze.rs
+#. command label, interface
+#: crates/engine/src/cmd/snooze.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Return Now"
 msgstr "ახლავე დაბრუნება"
@@ -17815,6 +18007,18 @@ msgstr "გადადებული ფოსტის დაბრუნე�
 #, fuzzy
 msgid "Return path"
 msgstr "უკუმისამართი"
+
+#. interface
+#: crates/ui-egui/src/mail_view/columns.rs
+#, fuzzy
+msgid "Returns"
+msgstr "დაბრუნდება"
+
+#. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "Returns {when}"
+msgstr "დაბრუნდება {when}"
 
 #. ribbon
 #: crates/ui-egui/src/ribbon.rs
@@ -20626,8 +20830,8 @@ msgstr "სმარტბარათის PIN"
 msgid "Smartcard {label}"
 msgstr "სმარტ-ბარათი {label}"
 
-#. android, command label
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReminderScheduler.kt crates/engine/src/cmd/snooze.rs
+#. android, command label, interface, ribbon
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReminderScheduler.kt crates/engine/src/cmd/snooze.rs crates/ui-egui/src/mail_view.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/snooze.rs
 #, fuzzy
 msgid "Snooze"
 msgstr "გადადება"
@@ -20661,6 +20865,12 @@ msgstr "შეხსენებების გადადება"
 #, fuzzy
 msgid "Snoozed"
 msgstr "გადადებულია"
+
+#. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "Snoozed until {when}"
+msgstr "გადადებულია {when}-მდე"
 
 #. interface
 #: crates/ui-egui/src/nav.rs
@@ -20757,6 +20967,12 @@ msgstr "ამ შეხვედრას სხვა ვინმე აწ�
 #, fuzzy
 msgid "Something did not go through, or did not arrive as it was sent. The steps below say what."
 msgstr "რაღაც ვერ გავიდა ან ისე არ მივიდა, როგორც გაიგზავნა. ქვემოთ მოცემული ნაბიჯები გეტყვით, რა."
+
+#. interface
+#: crates/ui-egui/src/shared_in.rs
+#, fuzzy
+msgid "Something was shared, but the message you are writing couldn't be saved first: {why}"
+msgstr "რაღაც გაზიარდა, მაგრამ წერილი, რომელსაც წერთ, ჯერ ვერ შეინახა: {why}"
 
 #. interface
 #: crates/ui-egui/src/dav_settings.rs
@@ -21031,10 +21247,16 @@ msgid "Stop this GIF"
 msgstr "ამ GIF-ის შეჩერება"
 
 #. interface
-#: crates/ui-egui/src/chrome.rs crates/ui-egui/src/sync_panel.rs
+#: crates/ui-egui/src/ews_push_lane.rs
 #, fuzzy
 msgid "Stop this Send/Receive; what has arrived stays"
 msgstr "ამ გაგზავნა/მიღების შეჩერება; რაც უკვე მოვიდა, რჩება"
+
+#. interface
+#: crates/ui-egui/src/ews_push_lane.rs
+#, fuzzy
+msgid "Stop this download"
+msgstr "ამ ჩამოტვირთვის შეწყვეტა"
 
 #. interface
 #: crates/ui-egui/src/ews_setup.rs
@@ -21396,8 +21618,8 @@ msgstr "გაუქმებული შეხვედრის ამოღ�
 msgid "Take this key off the card"
 msgstr "ამ გასაღების ამოღება ბარათიდან"
 
-#. interface
-#: crates/ui-egui/src/backstage.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/SettingsScreen.kt crates/ui-egui/src/backstage.rs
 #, fuzzy
 msgid "Takes the known codes, such as utm_source, fbclid and gclid, off a link. A tracking link that goes through the sender's own server, or a security service's, still tells them of your click."
 msgstr "ბმულს აცილებს ცნობილ კოდებს, როგორებიცაა utm_source, fbclid და gclid. სათვალთვალო ბმული, რომელიც გამგზავნის ან უსაფრთხოების სერვისის სერვერზე გადის, თქვენი დაწკაპუნების შესახებ მათ მაინც ატყობინებს."
@@ -21523,7 +21745,7 @@ msgid "Tenant"
 msgstr "ტენანტი"
 
 #. android, interface, name, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/ribbon.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/CalendarScreen.kt crates/model/src/calendar.rs crates/ui-egui/src/dialogs.rs crates/ui-egui/src/meeting_dialogs/share.rs crates/ui-egui/src/ribbon.rs
 #, fuzzy
 msgid "Tentative"
 msgstr "პირობითად"
@@ -22045,6 +22267,12 @@ msgid "The attached message has no files"
 msgstr "მიმაგრებულ წერილს ფაილები არ აქვს"
 
 #. interface
+#: crates/ui-egui/src/drag_out.rs
+#, fuzzy
+msgid "The attachment couldn't be dragged out: its file couldn't be read or written."
+msgstr "დანართის გარეთ გადათრევა ვერ მოხერხდა: მისი ფაილი ვერ წაიკითხა ან ვერ ჩაიწერა."
+
+#. interface
 #: crates/ui-egui/src/attachment_preview.rs
 #, fuzzy
 msgid "The attachment preview could not be opened."
@@ -22069,7 +22297,7 @@ msgid "The browser keeps no mailbox file to encrypt"
 msgstr "ბრაუზერი არ ინახავს საფოსტო ყუთის ფაილს, რომლის დაშიფვრაც შეიძლებოდა"
 
 #. interface
-#: crates/ui-egui/src/opened_message.rs
+#: crates/ui-egui/src/opened_message.rs crates/ui-egui/src/shared_in.rs
 #, fuzzy
 msgid "The browser opens no files from the system"
 msgstr "ბრაუზერი სისტემიდან ფაილებს არ ხსნის"
@@ -22273,10 +22501,34 @@ msgid "The calendar server doesn't say which version of this appointment it has,
 msgstr "კალენდრის სერვერი არ ამბობს, ამ შეხვედრის რომელი ვერსია აქვს, ამიტომ აქედან შეცვლამ ან წაშლამ შეიძლება სხვისი ცვლილება გააუქმოს: გააკეთეთ ეს სერვერზე."
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server doesn't send your answer to the organizer of this meeting, so it can't be answered from the calendar: answer it on the server."
+msgstr "კალენდრის სერვერი ამ შეხვედრის ორგანიზატორს თქვენს პასუხს არ უგზავნის, ამიტომ კალენდრიდან პასუხის გაცემა შეუძლებელია: უპასუხეთ სერვერზე."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server doesn't show your answer to \"{title}\": the meeting was changed there, or the answer wasn't taken. Look at the meeting and answer it again if you need to."
+msgstr "კალენდრის სერვერი არ აჩვენებს თქვენს პასუხს შეხვედრაზე „{title}“: შეხვედრა იქ შეიცვალა, ან პასუხი არ მიიღეს. ნახეთ შეხვედრა და საჭიროების შემთხვევაში კვლავ უპასუხეთ."
+
+#. what a command says
 #: crates/engine/src/cmd/remote.rs
 #, fuzzy
 msgid "The calendar server has more of this than MailCraft shows (a very long text, or very many categories), and changing it here would lose the rest: change it on the server."
 msgstr "კალენდრის სერვერზე ამაზე მეტია, ვიდრე MailCraft აჩვენებს (ძალიან გრძელი ტექსტი ან ძალიან ბევრი კატეგორია), და აქ შეცვლით დანარჩენი დაიკარგებოდა: შეცვალეთ სერვერზე."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server has this answer already, so nothing was sent."
+msgstr "კალენდრის სერვერს ეს პასუხი უკვე აქვს, ამიტომ არაფერი გაგზავნილა."
+
+#. interface, what a command says
+#: crates/engine/src/cmd/dav_answers.rs crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server has your answer to \"{title}\", but says that it couldn't tell the organizer. Write to the organizer yourself."
+msgstr "კალენდრის სერვერს აქვს თქვენი პასუხი „{title}“-ზე, მაგრამ იტყობინება, რომ ორგანიზატორს ვერ შეატყობინა. თავად მისწერეთ ორგანიზატორს."
 
 #. interface
 #: crates/ui-egui/src/dav_job.rs
@@ -22289,6 +22541,12 @@ msgstr "კალენდრის სერვერმა დატოვა 
 #, fuzzy
 msgid "The calendar server kept its own \"{title}\": it was changed or deleted there, or can't be changed from here. Your version is in the calendar \"{calendar}\" on this computer."
 msgstr "კალენდრის სერვერმა დატოვა საკუთარი \"{title}\": ის იქ შეიცვალა ან წაიშალა, ან აქედან ვერ შეიცვლება. თქვენი ვერსია ამ კომპიუტერის კალენდარშია: \"{calendar}\"."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "The calendar server may not have your answer to \"{title}\": its settings were changed before that was known. Look at the meeting there and answer it if you need to."
+msgstr "კალენდრის სერვერს შეიძლება არ ჰქონდეს თქვენი პასუხი შეხვედრაზე „{title}“: მისი პარამეტრები შეიცვალა, სანამ ეს გაირკვეოდა. ნახეთ შეხვედრა იქ და საჭიროების შემთხვევაში უპასუხეთ."
 
 #. interface
 #: crates/ui-egui/src/dav_password_ask.rs
@@ -22319,6 +22577,18 @@ msgstr "ანგარიშის {account} კალენდრის სე
 #, fuzzy
 msgid "The calendar server of {account} wouldn't sign in. MailCraft will try again later, or when the password changes."
 msgstr "ანგარიშის {account} კალენდრის სერვერმა შესვლა არ დაუშვა. MailCraft მოგვიანებით ან პაროლის შეცვლისას კვლავ სცდის."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server tells the organizer your answer by itself. Nothing was changed or sent. Say that this is meant with \"send\": true."
+msgstr "კალენდრის სერვერი ორგანიზატორს თქვენს პასუხს თავად ატყობინებს. არაფერი შეცვლილა და არაფერი გაგზავნილა. დაადასტურეთ განზრახვა: \"send\": true."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "The calendar server's document of this meeting doesn't say plainly which answer is yours, so it can't be answered from here: answer it on the server."
+msgstr "კალენდრის სერვერზე ამ შეხვედრის დოკუმენტიდან ცხადად არ ჩანს, რომელია თქვენი პასუხი, ამიტომ აქედან პასუხის გაცემა შეუძლებელია: უპასუხეთ სერვერზე."
 
 #. interface
 #: crates/ui-egui/src/calendar_sync.rs
@@ -22659,6 +22929,12 @@ msgid "The download was called off."
 msgstr "ჩამოტვირთვა გაუქმდა."
 
 #. interface
+#: crates/ui-egui/src/graph_fetch.rs
+#, fuzzy
+msgid "The download was stopped, and what was waiting for it was called off."
+msgstr "ჩამოტვირთვა შეჩერდა და რაც მას ელოდა, გაუქმდა."
+
+#. interface
 #: crates/ui-egui/src/attachment_open.rs
 #, fuzzy
 msgid "The draft isn't open any more"
@@ -22797,6 +23073,24 @@ msgstr "საქაღალდე აღარ არსებობს: ა�
 #, fuzzy
 msgid "The folder isn't there."
 msgstr "საქაღალდე არ არსებობს."
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "The format can't have control or direction characters."
+msgstr "ფორმატში არ შეიძლება იყოს მმართველი ან მიმართულების სიმბოლოები."
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "The format is longer than {n} characters."
+msgstr "ფორმატი {n} სიმბოლოზე გრძელია."
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "The format needs the day (d) and the month (M)."
+msgstr "ფორმატს სჭირდება დღე (d) და თვე (M)."
 
 #. interface
 #: crates/ui-egui/src/graph_fetch.rs
@@ -23051,6 +23345,18 @@ msgid "The mailbox is encrypted on this computer. Its key is in the system's cre
 msgstr "საფოსტო ყუთი ამ კომპიუტერზე დაშიფრულია. მისი გასაღები სისტემის ავტორიზაციის მონაცემების საცავშია."
 
 #. interface
+#: crates/ui-egui/src/mail_view.rs
+#, fuzzy
+msgid "The mailbox is full: {used} of {limit}"
+msgstr "საფოსტო ყუთი სავსეა: {used} / {limit}"
+
+#. interface
+#: crates/ui-egui/src/mail_view.rs
+#, fuzzy
+msgid "The mailbox is nearly full: {used} of {limit}"
+msgstr "საფოსტო ყუთი თითქმის სავსეა: {used} / {limit}"
+
+#. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
 #, fuzzy
 msgid "The mailbox is no longer encrypted on this computer."
@@ -23271,6 +23577,12 @@ msgstr "თქვენ მიერ დაწერილ წერილს �
 #, fuzzy
 msgid "The message you were writing was saved to Drafts; a link opened a new one"
 msgstr "წერილი, რომელსაც წერდით, მონახაზებში შეინახა; ბმულმა ახალი გახსნა"
+
+#. interface
+#: crates/ui-egui/src/shared_in.rs
+#, fuzzy
+msgid "The message you were writing was saved to Drafts; what was shared is in a new one"
+msgstr "წერილი, რომელსაც წერდით, მონახაზებში შეინახა; გაზიარებული ახალ წერილშია"
 
 #. interface
 #: crates/ui-egui/src/backstage.rs
@@ -23950,6 +24262,12 @@ msgstr "სერვერი დაკავებულია. სცადე
 #, fuzzy
 msgid "The server lists no other address."
 msgstr "სერვერი სხვა მისამართს არ ასახელებს."
+
+#. why a mail server couldn't be used
+#: crates/net/src/push.rs
+#, fuzzy
+msgid "The server made the folder \"{name}\", but you have no access to it. The messages wait until its owner gives you access."
+msgstr "სერვერმა შექმნა საქაღალდე „{name}“, მაგრამ მასზე წვდომა არ გაქვთ. შეტყობინებები დაელოდება, სანამ მფლობელი წვდომას მოგცემთ."
 
 #. what a command says
 #: crates/engine/src/cmd/ews_mail.rs
@@ -25624,6 +25942,12 @@ msgid "This meeting"
 msgstr "ეს შეხვედრა"
 
 #. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "This meeting hasn't been read whole from the calendar server yet. Let Send/Receive finish, then answer it."
+msgstr "ეს შეხვედრა კალენდრის სერვერიდან ჯერ ბოლომდე არ წაკითხულა. დაელოდეთ „გაგზავნა/მიღების“ დასრულებას და შემდეგ უპასუხეთ."
+
+#. what a command says
 #: crates/engine/src/cmd/calendar.rs
 #, fuzzy
 msgid "This meeting hasn't reached the server of {who} yet."
@@ -26073,6 +26397,12 @@ msgstr "MailCraft-ის ამ ვერსიას მისამართ�
 msgid "This was copied from another mailbox than the one open now"
 msgstr "ეს სხვა საფოსტო ყუთიდან დაკოპირდა და არა იმ ყუთიდან, რომელიც ახლა ღიაა"
 
+#. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "This weekend"
+msgstr "ამ შაბათ-კვირას"
+
 #. what a command says
 #: crates/engine/src/cmd/remote.rs
 #, fuzzy
@@ -26150,7 +26480,7 @@ msgid "Tighter Spacing"
 msgstr "ვიწრო დაშორება"
 
 #. interface
-#: crates/ui-egui/src/forms.rs crates/ui-egui/src/reminder_dialog.rs crates/ui-egui/src/send_later.rs
+#: crates/ui-egui/src/forms.rs crates/ui-egui/src/reminder_dialog.rs crates/ui-egui/src/send_later.rs crates/ui-egui/src/snooze.rs
 #, fuzzy
 msgid "Time"
 msgstr "დრო"
@@ -26394,7 +26724,7 @@ msgid "Token address"
 msgstr "ტოკენის მისამართი"
 
 #. android, interface, name, ribbon
-#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DueDates.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/ui-egui/src/forms.rs crates/ui-egui/src/reminders.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/tasks_view.rs
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/DueDates.kt apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/TaskEditorScreen.kt crates/ui-egui/src/forms.rs crates/ui-egui/src/reminders.rs crates/ui-egui/src/ribbon.rs crates/ui-egui/src/snooze.rs crates/ui-egui/src/tasks_view.rs
 #, fuzzy
 msgid "Tomorrow"
 msgstr "ხვალ"
@@ -26453,8 +26783,8 @@ msgstr "სულ ზომა"
 msgid "Tracking"
 msgstr "თვალის დევნება"
 
-#. interface
-#: crates/ui-egui/src/links.rs
+#. android, interface
+#: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/ReadingScreen.kt crates/ui-egui/src/links.rs
 #, fuzzy
 msgid "Tracking codes removed"
 msgstr "სათვალთვალო კოდები მოცილებულია"
@@ -26584,6 +26914,12 @@ msgstr "ამ ანგარიშებიდან ორს ან მე�
 #, fuzzy
 msgid "Type"
 msgstr "ტიპი"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "Type a format."
+msgstr "აკრიფეთ ფორმატი."
 
 #. interface
 #: crates/ui-egui/src/address_book.rs
@@ -27476,6 +27812,12 @@ msgid "What was remembered may still be in the system's credential store, in ent
 msgstr "დამახსოვრებული მონაცემები შესაძლოა კვლავ სისტემის ავტორიზაციის მონაცემების საცავში იყოს, ჩანაწერებში სახელით MailCraft."
 
 #. interface
+#: crates/ui-egui/src/shared_in.rs
+#, fuzzy
+msgid "What was shared couldn't be opened: {why}"
+msgstr "გაზიარებულის გახსნა ვერ მოხერხდა: {why}"
+
+#. interface
 #: crates/ui-egui/src/graph_fetch.rs
 #, fuzzy
 msgid "What was waiting for the form to be closed was called off: another download took its place."
@@ -27698,8 +28040,8 @@ msgstr "გამორთვისას ვებიდან მიღებ�
 #. interface
 #: crates/ui-egui/src/dav_settings.rs
 #, fuzzy
-msgid "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
-msgstr "მონიშვნის გარეშე აქ მხოლოდ წასაკითხია. სხვა ადამიანებთან შეხვედრების შეცვლა MailCraft-ში ჯერ არ შეიძლება: შეცვალეთ ისინი თქვენი პროვაიდერის კალენდარში."
+msgid "Without a tick, these can only be read here. Meetings with other people can be answered here, but not changed yet: change them in your provider's own calendar."
+msgstr "მონიშვნის გარეშე აქ მათი მხოლოდ წაკითხვაა შესაძლებელი. სხვა ადამიანებთან შეხვედრებზე პასუხი აქ შეგიძლიათ, მაგრამ მათი შეცვლა ჯერ არა: შეცვალეთ თქვენი პროვაიდერის კალენდარში."
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -27983,6 +28325,12 @@ msgstr "თქვენ დახურეთ კითხვა PIN-ის ა�
 msgid "You declined this meeting."
 msgstr "თქვენ ეს შეხვედრა უარყავით."
 
+#. what a command says
+#: crates/engine/src/cmd/dav_sync.rs
+#, fuzzy
+msgid "You deleted {title} and undid that, and the calendar server may have deleted it all the same. A copy is kept in the calendar {calendar} on this computer."
+msgstr "თქვენ წაშალეთ {title} და წაშლა გააუქმეთ, მაგრამ კალენდრის სერვერს ის შეიძლება მაინც წაეშალა. ასლი ინახება ამ კომპიუტერის კალენდარში {calendar}."
+
 #. interface
 #: crates/ui-egui/src/dav_find.rs
 #, fuzzy
@@ -28056,7 +28404,7 @@ msgid "You organize this meeting, so there is nobody to propose another time to.
 msgstr "ამ შეხვედრის ორგანიზატორი თქვენ ხართ, ამიტომ სხვა დრო შესათავაზებელი არავინაა."
 
 #. what a command says
-#: crates/engine/src/cmd/calendar.rs
+#: crates/engine/src/cmd/calendar.rs crates/engine/src/cmd/dav_answers.rs
 #, fuzzy
 msgid "You organize this meeting, so there is nobody to send an answer to."
 msgstr "ამ შეხვედრის ორგანიზატორი თქვენ ხართ, ამიტომ პასუხის გასაგზავნი არავინაა."
@@ -28109,6 +28457,12 @@ msgstr "ოფლაინ მუშაობთ. დასაკავშირ
 msgid "Your Organisation"
 msgstr "თქვენი ორგანიზაცია"
 
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Your address isn't among the people invited to this meeting, so it can't be answered from here."
+msgstr "თქვენი მისამართი ამ შეხვედრაზე მოწვეულებს შორის არ არის, ამიტომ აქედან პასუხის გაცემა შეუძლებელია."
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/MailAccountScreens.kt
 #, fuzzy
@@ -28120,6 +28474,18 @@ msgstr "თქვენი მისამართის დომენი ს
 #, fuzzy
 msgid "Your addresses here: {addresses}"
 msgstr "თქვენი მისამართები აქ: {addresses}"
+
+#. interface
+#: crates/ui-egui/src/dialogs.rs
+#, fuzzy
+msgid "Your answer is saved on the calendar server, and the server tells the organizer."
+msgstr "თქვენი პასუხი კალენდრის სერვერზე ინახება და სერვერი მას ორგანიზატორს ატყობინებს."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your answer to \"{title}\" wasn't sent: the meeting or the calendar server's settings were changed before it could go. Look at the meeting and answer it again if you need to."
+msgstr "თქვენი პასუხი შეხვედრაზე „{title}“ არ გაგზავნილა: შეხვედრა ან კალენდრის სერვერის პარამეტრები მის გაგზავნამდე შეიცვალა. ნახეთ შეხვედრა და საჭიროების შემთხვევაში ხელახლა უპასუხეთ."
 
 #. interface
 #: crates/ui-egui/src/auto_replies.rs
@@ -28186,6 +28552,24 @@ msgstr "თქვენი დომენის DNS ავტომატურ
 #, fuzzy
 msgid "Your domain's DNS points its autodiscover name at {host}, but doesn't name it in the record for Exchange's automatic setup. It may be a web host rather than your organisation's mail server."
 msgstr "თქვენი დომენის DNS autodiscover სახელს სერვერზე {host} მიმართავს, მაგრამ მას Exchange-ის ავტომატური დაყენების ჩანაწერში არ ასახელებს. შესაძლოა, ეს ვებჰოსტია და არა თქვენი ორგანიზაციის საფოსტო სერვერი."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to \"{title}\" may have been sent, so the organizer may have it already. It was moved from the Outbox to Deleted Items. This can't be undone."
+msgstr "თქვენი წინა პასუხი შეხვედრაზე „{title}“ შესაძლოა უკვე გაიგზავნა, ამიტომ ორგანიზატორს ის შეიძლება უკვე ჰქონდეს. ის გასაგზავნებიდან გადავიდა საქაღალდეში „წაშლილები“. ამის გაუქმება შეუძლებელია."
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to \"{title}\" was still in the Outbox. It was moved to Deleted Items and won't be sent. This can't be undone."
+msgstr "თქვენი წინა პასუხი შეხვედრაზე „{title}“ ჯერ კიდევ გასაგზავნებში იყო. ის გადავიდა საქაღალდეში „წაშლილები“ და არ გაიგზავნება. ამის გაუქმება შეუძლებელია."
+
+#. what a command says
+#: crates/engine/src/cmd/dav_answers.rs
+#, fuzzy
+msgid "Your earlier answer to this meeting is being sent by mail right now. Let that finish, then answer again."
+msgstr "თქვენი წინა პასუხი ამ შეხვედრაზე ახლა იგზავნება ფოსტით. დაელოდეთ დასრულებას და შემდეგ ხელახლა უპასუხეთ."
 
 #. interface
 #: crates/ui-egui/src/opening.rs
@@ -28741,6 +29125,12 @@ msgid "a file is being imported into this mailbox: wait for it to finish, then s
 msgstr "ამ საფოსტო ყუთში ფაილი იმპორტირდება: დაელოდეთ დასრულებას, შემდეგ შეინახეთ სხვა ადგილას"
 
 #. what a command says
+#: crates/engine/src/shared.rs
+#, fuzzy
+msgid "a file is larger than {mb} MB"
+msgstr "ფაილი {mb} მბ-ზე დიდია"
+
+#. what a command says
 #: crates/model/src/mailbox.rs
 #, fuzzy
 msgid "a folder can't be put before itself"
@@ -29277,6 +29667,12 @@ msgstr "კონტაქტების ცვლილებები ამ 
 msgid "choose a time within a year"
 msgstr "აირჩიეთ დრო ერთი წლის ფარგლებში"
 
+#. interface
+#: crates/ui-egui/src/snooze.rs
+#, fuzzy
+msgid "choose a time within five years"
+msgstr "აირჩიეთ დრო ხუთი წლის ფარგლებში"
+
 #. what a command says
 #: crates/engine/src/cmd/signing.rs
 #, fuzzy
@@ -29384,6 +29780,12 @@ msgstr "ამ კომპიუტერზე ვერ გაიხსნა
 #, fuzzy
 msgid "couldn't reach {host}: {reason}"
 msgstr "სერვერთან {host} დაკავშირება ვერ მოხერხდა: {reason}"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "d, dd: day · ddd, dddd: the day's name · M, MM: month · MMM, MMMM: the month's name · yy, yyyy: year · h, hh: hour (1–12) · H, HH: hour (0–23) · mm: minutes · tt: AM or PM"
+msgstr "d, dd: დღე · ddd, dddd: დღის სახელი · M, MM: თვე · MMM, MMMM: თვის სახელი · yy, yyyy: წელი · h, hh: საათი (1–12) · H, HH: საათი (0–23) · mm: წუთები · tt: AM ან PM"
 
 #. name
 #: crates/model/src/calendar.rs
@@ -29851,6 +30253,12 @@ msgstr "ეს ისეთი სახის სურათია, რომ�
 msgid "it is a kind of picture that can't be shown here (AVIF or HEIC)"
 msgstr "ეს ისეთი სახის სურათია, რომლის ჩვენებაც აქ შეუძლებელია (AVIF ან HEIC)"
 
+#. what a command says
+#: crates/engine/src/shared.rs
+#, fuzzy
+msgid "it is damaged"
+msgstr "დაზიანებულია"
+
 #. interface
 #: crates/ui-egui/src/reading/images.rs
 #, fuzzy
@@ -29868,6 +30276,12 @@ msgstr "საჩვენებლად ზედმეტად დიდი�
 #, fuzzy
 msgid "it is too long for the platform"
 msgstr "ის პლატფორმისთვის ზედმეტად გრძელია"
+
+#. what a command says
+#: crates/engine/src/shared.rs
+#, fuzzy
+msgid "it isn't something this version of MailCraft can take"
+msgstr "MailCraft-ის ამ ვერსიას მისი მიღება არ შეუძლია"
 
 #. name
 #: crates/engine/src/cmd/rules.rs
@@ -30054,6 +30468,12 @@ msgstr "იმაზე მეტი დროშა, ვიდრე ერთ 
 #, fuzzy
 msgid "more than {max} folders"
 msgstr "{max}-ზე მეტი საქაღალდე"
+
+#. what a command says
+#: crates/engine/src/shared.rs
+#, fuzzy
+msgid "more than {n} files were shared at once"
+msgstr "ერთდროულად {n}-ზე მეტი ფაილი გაზიარდა"
 
 #. interface
 #: crates/ui-egui/src/forms.rs
@@ -31240,8 +31660,8 @@ msgstr "ამ სერიას მოსანიშნი დღე არ �
 msgid "that step changes a message that is open for writing: close it first"
 msgstr "ეს ნაბიჯი ცვლის წერილს, რომელიც დასაწერად გახსნილია: ჯერ დახურეთ"
 
-#. what a command says
-#: crates/engine/src/cmd/send_later.rs
+#. interface, what a command says
+#: crates/engine/src/cmd/send_later.rs crates/ui-egui/src/snooze.rs
 #, fuzzy
 msgid "that time has passed: choose a time in the future"
 msgstr "ეს დრო უკვე გავიდა: აირჩიეთ მომავალი დრო"
@@ -31313,7 +31733,7 @@ msgid "the account has no user name or e-mail address to sign in with"
 msgstr "ანგარიშს შესასვლელად მომხმარებლის სახელი ან ელფოსტის მისამართი არ აქვს"
 
 #. what a command says
-#: crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/calendar_opened.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/unsubscribe.rs
+#: crates/engine/src/cmd/calendar/invitation.rs crates/engine/src/cmd/calendar_opened.rs crates/engine/src/cmd/compose.rs crates/engine/src/cmd/dav_answers.rs crates/engine/src/cmd/react.rs crates/engine/src/cmd/unsubscribe.rs
 #, fuzzy
 msgid "the account is gone"
 msgstr "ანგარიში აღარ არსებობს"
@@ -31641,6 +32061,12 @@ msgstr "ფაილი ცარიელია"
 #, fuzzy
 msgid "the file is larger than a file of Public keys can be (1 MB)"
 msgstr "ფაილი იმაზე დიდია, რისი ზომაც საჯარო გასაღებების ფაილს შეიძლება ჰქონდეს (1 მბ)"
+
+#. what a command says
+#: crates/engine/src/shared.rs
+#, fuzzy
+msgid "the files are larger than {mb} MB together"
+msgstr "ფაილები ერთად {mb} მბ-ზე დიდია"
 
 #. interface
 #: crates/ui-egui/src/mailbox_encryption.rs
@@ -32897,6 +33323,12 @@ msgid "there is no search"
 msgstr "ძიება არ არის"
 
 #. what a command says
+#: crates/engine/src/shared.rs
+#, fuzzy
+msgid "there is nothing in it"
+msgstr "შიგნით არაფერია"
+
+#. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
 msgid "there is nothing to take in"
@@ -33873,6 +34305,12 @@ msgid "{folder}: {done} of {total}"
 msgstr "{folder}: {done} / {total}"
 
 #. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "{free} free of {limit} on the server"
+msgstr "სერვერზე თავისუფალია {free}, სულ {limit}"
+
+#. interface
 #: crates/ui-egui/src/reading/signature.rs
 #, fuzzy
 msgid "{from} to {until}"
@@ -34270,6 +34708,12 @@ msgstr "{name} არ არის Exchange სერვერის ანგ�
 msgid "{name} isn't an address a shared mailbox can be opened at"
 msgstr "{name} არ არის მისამართი, რომლითაც საერთო საფოსტო ყუთის გახსნა შეიძლება"
 
+#. interface
+#: crates/ui-egui/src/shared_in.rs
+#, fuzzy
+msgid "{name} isn't attached: {why}"
+msgstr "{name} არ არის მიმაგრებული: {why}"
+
 #. what a command says
 #: crates/engine/src/cmd/account.rs
 #, fuzzy
@@ -34341,12 +34785,6 @@ msgstr "{name} გიზიარებთ კალენდარს."
 #, fuzzy
 msgid "{name} shared a calendar with you. It is in your calendar list."
 msgstr "{name} გიზიარებთ კალენდარს. ის თქვენი კალენდრების სიაშია."
-
-#. what a command says
-#: crates/engine/src/cmd/folder.rs
-#, fuzzy
-msgid "{name} stays at the top of its account's folders"
-msgstr "{name} ანგარიშის საქაღალდეების თავში რჩება"
 
 #. interface
 #: crates/ui-egui/src/reading/invitation.rs
@@ -34509,6 +34947,14 @@ msgid "{n} address book"
 msgid_plural "{n} address books"
 msgstr[0] "{n} მისამართების წიგნი"
 msgstr[1] "{n} მისამართების წიგნი"
+
+#. interface
+#: crates/ui-egui/src/dav_answers.rs
+#, fuzzy
+msgid "{n} answer to a meeting may not have reached the calendar server yet: look at the meeting there afterwards."
+msgid_plural "{n} answers to meetings may not have reached the calendar server yet: look at the meetings there afterwards."
+msgstr[0] "შეხვედრაზე {n} პასუხი შესაძლოა ჯერ არ მისულა კალენდრის სერვერამდე: შემდეგ იქ შეამოწმეთ შეხვედრა."
+msgstr[1] "შეხვედრებზე {n} პასუხი შესაძლოა ჯერ არ მისულა კალენდრის სერვერამდე: შემდეგ იქ შეამოწმეთ შეხვედრები."
 
 #. interface
 #: crates/ui-egui/src/calendar_view.rs
@@ -35401,6 +35847,14 @@ msgid "{n} of 9"
 msgstr "{n} 9-დან"
 
 #. interface
+#: crates/ui-egui/src/reading/invitation.rs
+#, fuzzy
+msgid "{n} of its {times} times in the next 12 months conflicts with something on your calendar"
+msgid_plural "{n} of its {times} times in the next 12 months conflict with something on your calendar"
+msgstr[0] "მომდევნო 12 თვის {times} შეხვედრიდან {n} ემთხვევა რაღაცას თქვენს კალენდარში"
+msgstr[1] "მომდევნო 12 თვის {times} შეხვედრიდან {n} ემთხვევა რაღაცას თქვენს კალენდარში"
+
+#. interface
 #: crates/ui-egui/src/dialogs.rs
 #, fuzzy
 msgid "{n} of them is a meeting with people invited: moving it makes the account's server send them the invitation by mail."
@@ -35665,6 +36119,14 @@ msgstr[0] "მასში {n} რამ დანარჩენს არ შ�
 msgstr[1] "მასში {n} რამ დანარჩენს არ შეესაბამებოდა და გასწორდა."
 
 #. interface
+#: crates/ui-egui/src/shared_in.rs
+#, fuzzy
+msgid "{n} thing you shared can't be attached"
+msgid_plural "{n} things you shared can't be attached"
+msgstr[0] "{n} გაზიარებული ელემენტის მიმაგრება შეუძლებელია"
+msgstr[1] "{n} გაზიარებული ელემენტის მიმაგრება შეუძლებელია"
+
+#. interface
 #: crates/ui-egui/src/backstage.rs crates/ui-egui/src/folder_properties.rs crates/ui-egui/src/gmail_tabs.rs crates/ui-egui/src/nav.rs
 #, fuzzy
 msgid "{n} unread"
@@ -35844,6 +36306,18 @@ msgstr "{read} / {total} მბ"
 msgid "{reason} Using the account's usual signature instead."
 msgstr "{reason} სანაცვლოდ გამოიყენება ანგარიშის ჩვეულებრივი ხელმოწერა."
 
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes STARTTLS, not TLS: choose STARTTLS"
+msgstr "{reason}. პორტი {port} იყენებს STARTTLS-ს და არა TLS-ს: აირჩიეთ STARTTLS"
+
+#. why a mail server couldn't be used
+#: crates/net/src/port_hint.rs
+#, fuzzy
+msgid "{reason}. Port {port} takes TLS, not STARTTLS: choose TLS"
+msgstr "{reason}. პორტი {port} იყენებს TLS-ს და არა STARTTLS-ს: აირჩიეთ TLS"
+
 #. interface
 #: crates/ui-egui/src/sync_panel.rs
 #, fuzzy
@@ -36022,6 +36496,12 @@ msgstr "{why}: გაგზავნეთ ეს წერილი სხვ�
 msgid "ΔLines"
 msgstr "Δსტრ."
 
+#. interface
+#: crates/ui-egui/src/backstage.rs
+#, fuzzy
+msgid "“{letters}” isn't one of the letters below. Put other text in quotes."
+msgstr "„{letters}“ ქვემოთ მოცემულ ასოებში არ არის. სხვა ტექსტი ბრჭყალებში ჩასვით."
+
 #. what a command says
 #: crates/engine/src/cmd/compose.rs
 #, fuzzy
@@ -36119,6 +36599,18 @@ msgstr "−Bin"
 #, fuzzy
 msgid "−Lines"
 msgstr "−სტრ."
+
+#, fuzzy
+#~ msgid "Your earlier answer to \"{title}\" was still in the Outbox. It was taken out and won't go any more."
+#~ msgstr "თქვენი წინა პასუხი შეხვედრაზე „{title}“ ჯერ კიდევ გასაგზავნებში იყო. ის იქიდან ამოღებულია და აღარ გაიგზავნება."
+
+#, fuzzy
+#~ msgid "Your answer to \"{title}\" wasn't sent: the calendar server's settings were changed before it could go. Answer the meeting again if you need to."
+#~ msgstr "თქვენი პასუხი შეხვედრაზე „{title}“ არ გაგზავნილა: კალენდრის სერვერის პარამეტრები მის გაგზავნამდე შეიცვალა. საჭიროების შემთხვევაში შეხვედრას ხელახლა უპასუხეთ."
+
+#, fuzzy
+#~ msgid "Without a tick, these can only be read here. Meetings with other people can't be changed in MailCraft yet: change them in your provider's own calendar."
+#~ msgstr "მონიშვნის გარეშე აქ მხოლოდ წასაკითხია. სხვა ადამიანებთან შეხვედრების შეცვლა MailCraft-ში ჯერ არ შეიძლება: შეცვალეთ ისინი თქვენი პროვაიდერის კალენდარში."
 
 #, fuzzy
 #~ msgid "A change still waiting to be sent to the previous calendar server is lost: {titles}."
@@ -36221,6 +36713,11 @@ msgstr "−სტრ."
 #~ msgid "Use YYYY-MM-DD"
 #~ msgstr "გამოიყენეთ ფორმატი წწწწ-თთ-დდ"
 
+#, fuzzy
+#~ msgid "{name} stays at the top of its account's folders"
+#~ msgstr "{name} ანგარიშის საქაღალდეების თავში რჩება"
+
+#, fuzzy
 #~ msgid "An encrypted mailbox was kept here, and its encrypted content is still beside it. But its file is gone, or another one that isn't encrypted is in its place. A cloud drive may not have brought it here yet, or someone may have replaced it."
 #~ msgstr "აქ დაშიფრული საფოსტო ყუთი ინახებოდა და მისი დაშიფრული შიგთავსი ჯერ კიდევ გვერდითაა. მაგრამ მისი ფაილი აღარ არის, ან მის ადგილას სხვა, დაუშიფრავი ფაილია. შესაძლოა ღრუბლოვან დისკს ის ჯერ არ მოუტანია, ან ვიღაცამ შეცვალა."
 

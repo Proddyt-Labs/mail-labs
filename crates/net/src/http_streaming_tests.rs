@@ -81,7 +81,7 @@ fn run(
 ) -> (Vec<String>, Result<Reply, NetError>, Vec<u8>) {
     let mut script = Script::new(steps);
     let mut pieces: Vec<String> = Vec::new();
-    let result = exchange_streaming(&mut script, &url(), &ask(), Duration::from_secs(60), &mut tick, &mut |bytes: &[u8]| {
+    let result = exchange_streaming(&mut script, &url(), &ask(), Duration::from_secs(60), &mut tick, &mut |_| {}, &mut |bytes: &[u8]| {
         pieces.push(String::from_utf8_lossy(bytes).into_owned());
         keep_going(pieces.len())
     });
@@ -140,6 +140,7 @@ fn what_has_arrived_of_a_chunk_is_handed_over_before_the_chunk_is_whole() {
             at_wait.push(seen.get());
             true
         },
+        &mut |_| {},
         &mut |bytes: &[u8]| {
             pieces.push(String::from_utf8_lossy(bytes).into_owned());
             seen.set(pieces.len());
@@ -203,7 +204,7 @@ fn a_server_that_takes_the_request_and_says_nothing_is_given_up_on_at_the_reques
     let mut script = Script::quiet();
     let request = Request { patience: Duration::from_millis(30), ..ask() };
     // (`tick` says "go on" for ever: it is the patience of the request that ends the wait.)
-    let result = exchange_streaming(&mut script, &url(), &request, Duration::from_secs(3600), &mut || true, &mut |_| true);
+    let result = exchange_streaming(&mut script, &url(), &request, Duration::from_secs(3600), &mut || true, &mut |_| {}, &mut |_| true);
     assert!(is_too_slow(&result.unwrap_err()));
 }
 
@@ -244,6 +245,30 @@ fn a_connection_the_server_closes_mid_answer_is_closed() {
     assert!(is_closed(&result.unwrap_err()));
 }
 
+/// The refusal is in the head: a body that breaks off, or is more than is read, doesn't hide it.
+#[test]
+fn a_401_whose_body_breaks_off_is_still_a_401() {
+    for body in ["Content-Length: 1\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n5\r\nab", "Content-Length: 99999999999\r\n\r\n"] {
+        let answer = format!("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\n{body}");
+        let (_, streamed, _) = run(vec![say(&answer)], || true, |_| true);
+        let (whole, reusable) = exchange(&mut Script::new(vec![say(&answer)]), &url(), &ask(), true).unwrap();
+        for reply in [streamed.unwrap(), whole] {
+            assert_eq!((reply.status, reply.challenges.len(), reply.body.len()), (401, 1, 0), "{body}");
+        }
+        assert!(!reusable, "nothing more is asked on that connection");
+    }
+    let (_, other, _) = run(vec![say("HTTP/1.1 500 No\r\nContent-Length: 1\r\n\r\n")], || true, |_| true);
+    assert!(other.is_err());
+}
+
+#[test]
+fn the_status_is_told_before_a_body_that_never_comes() {
+    let mut heard = Vec::new();
+    let mut script = Script::new(vec![say("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")]);
+    assert!(exchange_told(&mut script, &url(), &ask(), true, &mut |status| heard.push(status)).is_err());
+    assert_eq!(heard, [200]);
+}
+
 #[test]
 fn a_server_that_drips_bytes_without_a_wait_is_still_stopped_at_once() {
     // A server that never lets a read wait out its time: the caller's stop is looked at after each read.
@@ -256,7 +281,7 @@ fn a_server_that_drips_bytes_without_a_wait_is_still_stopped_at_once() {
         asked == 1
     };
     let mut pieces = Vec::new();
-    let result = exchange_streaming(&mut script, &url(), &ask(), Duration::from_secs(60), &mut tick, &mut |bytes: &[u8]| {
+    let result = exchange_streaming(&mut script, &url(), &ask(), Duration::from_secs(60), &mut tick, &mut |_| {}, &mut |bytes: &[u8]| {
         pieces.push(bytes.to_vec());
         true
     });
@@ -280,7 +305,7 @@ fn a_head_that_finishes_as_its_patience_ends_does_not_end_the_stream() {
         true
     };
     let mut pieces = Vec::new();
-    let result = exchange_streaming(&mut script, &url(), &request, Duration::from_secs(60), &mut tick, &mut |bytes: &[u8]| {
+    let result = exchange_streaming(&mut script, &url(), &request, Duration::from_secs(60), &mut tick, &mut |_| {}, &mut |bytes: &[u8]| {
         pieces.push(bytes.to_vec());
         true
     });

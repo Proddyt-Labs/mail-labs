@@ -1,0 +1,1 @@
+- On Android, scrolling or pulling down the message list no longer swipes a message by mistake: a swipe has to go clearly sideways and a fair part of the way across ([#3741](https://github.com/UCSLabs/mailcraft/pull/3741)).

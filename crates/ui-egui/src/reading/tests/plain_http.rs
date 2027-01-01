@@ -105,3 +105,19 @@ fn it_is_not_offered_where_only_https_ones_failed() {
     assert!(says(&harness, "Try again"));
     assert!(harness.state().hit.rect("downloadPicturesUnencrypted", ids[0]).is_none());
 }
+
+/// A command that names no message asks about the one being read, and the yes is for that one's pictures:
+/// not for another's that is selected while the question is open.
+#[test]
+fn a_yes_to_plain_http_is_for_the_message_it_was_asked_about() {
+    let mail = |n, subject| web_message(n, "news@shop.example", subject, &pictures());
+    let (mut app, ids) = app_with(vec![mail(0, "Old server"), mail(1, "Another")]);
+    let _host = Host::answering(&mut app, |_| Err("its server couldn't be reached over an encrypted connection".into()));
+    let _plain = unencrypted(&mut app);
+    let mut harness = window(app, (1280.0, 900.0));
+    select(&mut harness, ids[0]);
+    let _ = harness.state_mut().run("ui.downloadPicturesUnencrypted", json!({}));
+    select(&mut harness, ids[1]);
+    let Some(crate::dialogs::Dialog::Confirm { command, params, .. }) = &harness.state().dialog else { panic!("no question") };
+    assert_eq!((command.as_str(), params["message"].as_u64()), ("ui.downloadPicturesUnencrypted", Some(ids[0])));
+}

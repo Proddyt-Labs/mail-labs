@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Messages dragged out of the window, handed to Windows' own drag: the `.eml` files that
+//! Messages and attachments dragged out of the window, handed to Windows' own drag: the files that
 //! `MailApp::take_drag_out` wrote are carried by the pointer to wherever they are let go (the
 //! desktop, a folder in Explorer). The OLE drag source is the `drag` crate's: it needs `unsafe`,
 //! which this program forbids. The call returns when the files are dropped or the drag is

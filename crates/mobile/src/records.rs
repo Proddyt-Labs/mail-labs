@@ -257,6 +257,8 @@ pub struct MessageView {
     /// The sender marked it Low importance.
     #[uniffi(default = false)]
     pub low_importance: bool,
+    /// Which of its links keep their tracking codes.
+    pub link_rules: LinkRules,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -422,6 +424,21 @@ pub struct LinkTarget {
     /// The address written as it is shown and launched: for a web address, the host in lower case
     /// with international labels as Punycode, so that the host shown is the host reached.
     pub shown: String,
+    /// The link as it was written, when `shown` has had tracking codes taken off it: what
+    /// Open Original Link and Copy Original Link open and copy.
+    #[uniffi(default = None)]
+    pub original: Option<String>,
+}
+
+/// Which links of a message keep their tracking codes ([`mailcraft_model::link_rules::Rules`]):
+/// the app hands it back to [`crate::links::link_target`] with each of the message's links. The
+/// owner's switch is the app's: with it off the app opens `original`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct LinkRules {
+    /// Addresses never touched: the sender's unsubscribe addresses.
+    pub keep: Vec<String>,
+    /// None is touched: the message is an invitation.
+    pub untouched: bool,
 }
 
 /// The only kinds of link that are followed.

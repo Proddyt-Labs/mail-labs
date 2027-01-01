@@ -34,7 +34,6 @@ internal fun NeighbourPage(
     ui: ReadingUi,
     actions: ReadingActions,
     tools: ReadingTools,
-    draft: Boolean,
     light: Boolean,
 ) {
     row ?: return
@@ -44,7 +43,7 @@ internal fun NeighbourPage(
             NotThere(texts, tools, false)
         } else {
             val shown = ReadingUi(id = row.id, load = LoadState.Ready, opened = opened)
-            MessagePage(texts, row.id, shown, actions, tools, draft, light, maxWidth - Gutter * 2, {}, {}) {}
+            MessagePage(texts, row.id, shown, actions, tools, light, maxWidth - Gutter * 2, {}, {}) {}
         }
     }
 }
@@ -58,23 +57,25 @@ internal fun MessagePage(
     ui: ReadingUi,
     actions: ReadingActions,
     tools: ReadingTools,
-    draft: Boolean,
     light: Boolean,
     bodyWidth: androidx.compose.ui.unit.Dp,
     onLink: (LinkInfo) -> Unit,
     onLinkDetails: (LinkInfo) -> Unit,
+    onCopy: (String) -> Unit = {},
     onMenu: () -> Unit,
 ) {
     val opened = ui.opened ?: return
     val colors = if (light) LightColors else MaterialTheme.colorScheme
-    val env = remember(opened, ui.pictures, texts, colors) {
+    val removeCodes = tools.prefs.removeTrackingCodes
+    val env = remember(opened, ui.pictures, texts, colors, removeCodes) {
         BodyEnv(
             texts = texts,
-            links = opened.links,
+            links = linksFor(opened.links, removeCodes),
             pictures = ui.pictures,
             rule = colors.outlineVariant,
             onLink = onLink,
             onLinkDetails = onLinkDetails,
+            onCopy = onCopy,
         )
     }
     val page = if (light) colors.surfaceContainerLowest else colors.surface
@@ -91,6 +92,11 @@ internal fun MessagePage(
             Modifier.weight(1f),
         )
         HorizontalDivider()
-        ReplyBar(texts, draft) { actions.onCompose(startFor(it, id)) }
+        // (Of the message drawn here: a swipe draws the next one before it is the open one.)
+        val draft = isDraftRow(tools.context?.accounts.orEmpty(), rowOf(opened.view))
+        ReplyBar(
+            texts, draft, barTriages(tools.context != null, draft),
+            onTriage = { tools.putAway(it, rowOf(opened.view)) },
+        ) { actions.onCompose(startFor(it, id)) }
     }
 }

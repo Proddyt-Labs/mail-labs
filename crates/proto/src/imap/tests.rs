@@ -1579,3 +1579,35 @@ fn a_sign_in_that_never_went_out_is_unsent() {
     assert!(matches!(imap.authenticate_xoauth2("ada", ""), Err(ProtoError::Unsent(_))));
     assert!(!s.sent().contains("LOGIN"));
 }
+
+/// #2089: GETQUOTAROOT's storage, in bytes; of several roots the fullest; nothing from a server
+/// that doesn't offer it, limits no storage or writes garbage.
+#[test]
+fn inbox_quota_reads_the_storage_limit() {
+    let kb = |used: u64, limit: u64| Some(StorageQuota { used: used * 1024, limit: limit * 1024 });
+    for (answer, quota) in [
+        ("* QUOTAROOT INBOX \"\"\r\n* QUOTA \"\" (STORAGE 10 512)\r\n", kb(10, 512)),
+        ("* QUOTAROOT INBOX a b\r\n* QUOTA a (STORAGE 90 100)\r\n* QUOTA b (MESSAGE 5 9 storage 10 20)\r\n", kb(90, 100)),
+        ("* QUOTAROOT INBOX a b\r\n* QUOTA a (STORAGE 10 100)\r\n* QUOTA b (STORAGE 19 20)\r\n", kb(19, 20)),
+        ("* QUOTAROOT INBOX\r\n", None),
+        ("* QUOTA \"\" (MESSAGE 5 9)\r\n* QUOTA \"\" ()\r\n* QUOTA \"\" (STORAGE 5 0)\r\n", None),
+        ("* QUOTA \"\" (STORAGE -1 x)\r\n* QUOTA \"\" (STORAGE 5)\r\n* QUOTA\r\n* QUOTA a 7\r\n", None),
+    ] {
+        let mut s = Script::new(format!("{answer}A0001 OK done\r\n"));
+        let mut imap = Imap::resume(&mut s);
+        imap.capabilities = Some(vec!["IMAP4REV1".into(), "QUOTA".into()]);
+        assert_eq!(imap.inbox_quota().unwrap(), quota, "{answer}");
+        assert_eq!(s.sent(), "A0001 GETQUOTAROOT INBOX\r\n");
+    }
+    // A number past what fits is as much as there is, never a panic.
+    let mut s = Script::new(format!("* QUOTA \"\" (STORAGE {0} {0})\r\nA0001 OK done\r\n", u64::MAX));
+    let mut imap = Imap::resume(&mut s);
+    imap.capabilities = Some(vec!["QUOTA".into()]);
+    assert_eq!(imap.inbox_quota().unwrap(), Some(StorageQuota { used: u64::MAX, limit: u64::MAX }));
+
+    let mut s = Script::new("");
+    let mut imap = Imap::resume(&mut s);
+    imap.capabilities = Some(vec!["IMAP4REV1".into()]);
+    assert_eq!(imap.inbox_quota().unwrap(), None);
+    assert_eq!(s.sent(), "");
+}

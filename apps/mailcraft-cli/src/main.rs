@@ -1076,11 +1076,11 @@ fn run(args: &[String]) -> Result<(), Failure> {
             positionals("commands", &rest, &[flag("--json")])?;
             let s = Session::empty();
             if rest.iter().any(|a| a == "--json") {
-                print_json(&s.registry.describe())
+                print_json(&s.registry.describe(s.key_set()))
             } else {
                 write_stdout(|o| {
                     for c in s.registry.all() {
-                        writeln!(o, "{:<28} {:<30} {:<26} {}", c.id, c.label, c.location, c.shortcut)?;
+                        writeln!(o, "{:<28} {:<30} {:<26} {}", c.id, c.label, c.location, s.key_set().of(c))?;
                     }
                     Ok(())
                 })

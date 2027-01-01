@@ -8,6 +8,7 @@ import uniffi.mailcraft_mobile.AddressRecord
 import uniffi.mailcraft_mobile.AlignView
 import uniffi.mailcraft_mobile.BlockKindView
 import uniffi.mailcraft_mobile.BlockView
+import uniffi.mailcraft_mobile.LinkRules
 import uniffi.mailcraft_mobile.MessageView
 import uniffi.mailcraft_mobile.TableView
 
@@ -23,6 +24,7 @@ internal object TablesRtl {
     private fun view(id: ULong, subject: String, blocks: List<BlockView>) = MessageView(
         1uL, id, 1uL, 1uL, dana, listOf(me), emptyList(), subject, 1_730_000_000L, false, false, emptyList(),
         emptyList(), blocks, false, 0u, true,
+            linkRules = LinkRules(emptyList(), false),
     )
 
     private fun th(text: String, at: Pair<Int, Int>) = B.cell(B.block(BlockKindView.Paragraph, B.span(text, bold = true), space = 0u), header = true, at = at)

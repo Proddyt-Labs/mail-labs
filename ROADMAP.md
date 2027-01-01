@@ -193,7 +193,7 @@ the first people MailCraft is for. Each is a shortfall in [`docs/gaps.md`](docs/
 5. Warnings before sending (a recipient who looks like someone the owner writes to but isn't, many
    people outside the organisation who would see each other's addresses) and Report Phishing;
    the warnings about a sender when reading came with #508 (gap 17).
-6. The rest of Snooze, whose first part (the commands `mail.snooze`, `mail.unsnooze` and `mail.returnDue`, no menu or dialog yet) is in 0.13.0 (gap 17).
+6. Snooze: shipped, in the window too (Home › Tags › Snooze and a message's right-click menu); what remains is snoozing the server mail of a JMAP account (gap 17).
 7. Signed and encrypted mail with S/MIME and OpenPGP: signatures are checked where a message is read, mail can be signed and encrypted when it is sent, and encrypted mail is opened; what remains is in gap 16 ([#30](https://github.com/UCSLabs/mailcraft/issues/30)).
 8. New mail the moment it arrives on IMAP accounts (IDLE), not at the next run (gap 2): done for the Inbox of accounts whose server offers IDLE (#276).
 9. Calendars and contacts beyond Microsoft (CalDAV, CardDAV, subscribed calendars) and Google

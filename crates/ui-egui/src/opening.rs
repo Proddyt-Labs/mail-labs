@@ -386,6 +386,9 @@ pub(crate) fn after(app: &mut MailApp, ctx: &egui::Context) {
 fn answer_control(app: &mut MailApp) {
     let Some(rx) = app.control_rx.take() else { return };
     while let Ok(req) = rx.try_recv() {
+        if !req.ticket().take() {
+            continue;
+        }
         let answer = match (req.method.as_str(), &app.opening) {
             ("app.status", Some(o)) => json!({"ok": true, "result": o.status()}),
             _ => json!({"ok": false, "error": STILL_OPENING}),

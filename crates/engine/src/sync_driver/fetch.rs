@@ -41,6 +41,9 @@ pub struct FetchDriver {
     pub tried: Option<Vec<Id>>,
     /// The message last asked for when it was opened (not asked again while it stays open).
     pub opened: Option<Id>,
+    /// The owner stopped the download of the message that is open: it is asked for again when it is
+    /// opened again, or once a Send/Receive lets the downloads go on.
+    pub stopped: bool,
     /// The server's copy of a message asked for for Save Message As, and what came (#1561,
     /// [`super::as_received`]): held until the save writes it.
     pub for_save: Option<super::as_received::ForSave>,
@@ -99,6 +102,7 @@ impl FetchDriver {
         self.stuck.clear();
         (self.idle_until, self.offline) = (0.0, false);
         (self.then, self.held, self.tried, self.opened, self.for_save) = (None, None, None, None, None);
+        self.stopped = false;
     }
 
     /// Whether the background is to wait at `now`: it found nothing to fetch a moment ago.
@@ -194,6 +198,22 @@ pub fn needs_whole(s: &Session, id: &str, params: &Value) -> Option<Id> {
         return Some(message);
     }
     to_fetch(s, id, message)
+}
+
+/// The commands an agent reads a message with (`mail.get`, and saving, opening or showing what is
+/// in it), and the message, when only its headers and preview are here and its server can give the
+/// rest: the window downloads it before such a command of an agent's runs, as it does when the
+/// owner opens it, whatever its age. (Not one that has all of it here and waits for the bytes it came
+/// as alone, Check again: it is read as it is.)
+pub fn agent_read_needs_whole(s: &Session, id: &str, params: &Value) -> Option<Id> {
+    let message = match id {
+        "mail.get" => crate::p::message_strict(params).ok()?.or(s.reading())?,
+        "mail.saveAttachment" | "mail.saveAllAttachments" | "mail.openAttachment" | "mail.viewSource" | "mail.details" | "file.exportMessage" => {
+            needs_whole(s, id, params)?
+        }
+        _ => return None,
+    };
+    to_fetch(s, id, message).filter(|id| s.mailbox.message(*id).is_some_and(mailcraft_model::Message::preview_only))
 }
 
 /// `message`, when command `id` waits for it to be fetched whole first.

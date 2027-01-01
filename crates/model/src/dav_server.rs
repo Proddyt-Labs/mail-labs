@@ -39,6 +39,10 @@ pub struct DavCollectionState {
     pub color: Option<Rgb>,
     /// The owner may not change what is in it (`current-user-privilege-set`, or not known yet).
     pub read_only: bool,
+    /// The server said that it tells a meeting's organizer what the owner answers in this
+    /// calendar (`calendar-auto-schedule`, RFC 6638); false until it has.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub schedules: bool,
     /// The kinds of component it holds (`VEVENT`, `VTODO`), as `supported-calendar-component-set`
     /// said; empty when it didn't say. Of an address book: the vCard versions it takes
     /// (`supported-address-data`).
@@ -66,6 +70,7 @@ impl Default for DavCollectionState {
             contacts: false,
             color: None,
             read_only: true,
+            schedules: false,
             components: Vec::new(),
             sync_token: String::new(),
             ctag: String::new(),
@@ -129,6 +134,9 @@ pub struct DavServer {
     /// (`mailcraft_ical::READER`); 0 for one that didn't say. Not a setting.
     #[serde(skip_serializing_if = "crate::sync::is_zero_u32")]
     pub reader: u32,
+    /// Which addresses the server says are the owner's ([`crate::DavOwn`]). Not a setting.
+    #[serde(skip_serializing_if = "crate::DavOwn::is_none", deserialize_with = "crate::sync::lenient_or_default")]
+    pub own: crate::DavOwn,
     /// What a later version wrote here that this one doesn't know, kept as it was so that saving
     /// here doesn't lose it.
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
@@ -148,6 +156,7 @@ impl std::fmt::Debug for DavServer {
             .field("send_calendars", &self.send_calendars)
             .field("send_contacts", &self.send_contacts)
             .field("collections", &self.collections.len())
+            .field("own", &self.own)
             .field("other", &!self.other.is_empty())
             .finish()
     }
@@ -294,6 +303,9 @@ impl DavServer {
             c.components.retain(|name| name.chars().count() <= Self::MAX_COMPONENT);
             changed |= c.components.len() != components;
         }
+        let own = self.own.addresses.len();
+        self.own.tidy();
+        changed |= self.own.addresses.len() != own;
         if Self::check_fingerprint(&self.trusted).is_err() {
             self.trusted.clear();
         }

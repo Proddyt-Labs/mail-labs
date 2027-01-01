@@ -518,8 +518,7 @@ fn named_group(s: &mut Session, v: &Value) -> Result<String, crate::CmdError> {
         let id = p::id(v, "id").ok_or_else(|| bad("`id` is a message of the list"))?;
         let rows = s.rows();
         let row = rows.iter().find(|r| r.id == id || r.members.contains(&id)).ok_or_else(|| bad("`id` is a message of the list"))?;
-        let of = row.under.unwrap_or(row.id);
-        return crate::list::group_of(s, of).ok_or_else(|| bad("the message is in no group"));
+        return crate::list::group_of_row(s, &rows, row).ok_or_else(|| bad("the message is in no group"));
     }
     if let Some(group) = v.get("group") {
         let group = group.as_str().map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad("`group` is a heading of the list"))?;
@@ -535,7 +534,7 @@ fn named_group(s: &mut Session, v: &Value) -> Result<String, crate::CmdError> {
     let rows = s.rows();
     let at = s.sel.focus_in(&rows).ok_or_else(|| bad("select a message in a group first, or name the `group`"))?;
     let row = rows.get(at).ok_or_else(|| bad("select a message in a group first, or name the `group`"))?;
-    crate::list::group_of(s, row.under.unwrap_or(row.id)).ok_or_else(|| bad("the message selected is in no group"))
+    crate::list::group_of_row(s, &rows, row).ok_or_else(|| bad("the message selected is in no group"))
 }
 
 /// The group headed `heading` in the list in view, as it is kept (#2289): the first group of the

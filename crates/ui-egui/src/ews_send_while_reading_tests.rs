@@ -154,6 +154,7 @@ fn a_message_sent_after_the_run_took_up_what_waited_calls_the_read_off_and_goes_
     let jobs = jobs.lock().unwrap();
     let [_, again] = jobs.as_slice() else { panic!("the run is made again") };
     assert_eq!(again.request.sends.iter().map(|up| up.message).collect::<Vec<_>>(), [reply]);
+    assert!(!again.request.push_only, "and reads on after it");
 }
 
 /// A run that began with nothing waiting is called off by a message sent meanwhile, as before.
@@ -303,4 +304,82 @@ fn a_message_falling_due_while_a_piece_is_taken_in_is_not_counted_as_what_the_pi
     let jobs = jobs.lock().unwrap();
     let [_, again] = jobs.as_slice() else { panic!("the run is made again") };
     assert_eq!(again.request.sends.iter().map(|up| up.message).collect::<Vec<_>>(), [later]);
+}
+
+/// The last piece of the job `at`: the run is over, and says nothing of what it was to take up.
+fn ends(app: &mut MailApp, account: Id, jobs: &Jobs, at: usize) {
+    jobs.lock().unwrap()[at].tx.send(EwsMailResult { partial: false, whole: true, ..piece(account) }).unwrap();
+    app.poll_sync();
+    assert!(!app.syncing() && app.ews_extra.is_empty());
+}
+
+/// What the owner does while a run is under way that ends before the next look at it goes with a
+/// run at the next look (#3543). It used to wait five minutes, as what a server turned down does;
+/// what a run leaves undone still waits that long.
+#[test]
+fn what_is_done_just_before_a_run_ends_goes_at_the_next_look() {
+    for what in ["a message", "a read mark"] {
+        let (mut app, account, message, jobs) = window();
+        assert_eq!(app.execute("ui.sync", json!({"account": account})).unwrap()["started"], true);
+        if what == "a message" {
+            sent_now(&mut app, account);
+        } else {
+            app.execute("mail.markRead", json!({"ids": [message]})).unwrap();
+        }
+        ends(&mut app, account, &jobs, 0);
+        look(&mut app);
+        app.auto_sync();
+        let went = jobs.lock().unwrap().get(1).map(|job| (job.request.sends.len(), job.request.messages.len()));
+        assert_eq!(went, Some(if what == "a message" { (1, 0) } else { (0, 1) }), "{what}");
+        // The server says nothing of it: that isn't asked again at every look.
+        ends(&mut app, account, &jobs, 1);
+        assert_eq!(app.waiting_to_go(account), 1);
+        for _ in 0..3 {
+            look(&mut app);
+            app.auto_sync();
+        }
+        assert_eq!(jobs.lock().unwrap().len(), 2, "{what}: what a run left undone waits");
+        // Another thing done while the next run is under way goes soon, beside what still waits.
+        assert_eq!(app.execute("ui.sync", json!({"account": account})).unwrap()["started"], true);
+        app.execute("mail.flag", json!({"ids": [by_server_id(&app, "M1-2")]})).unwrap();
+        ends(&mut app, account, &jobs, 2);
+        look(&mut app);
+        app.auto_sync();
+        assert_eq!(jobs.lock().unwrap().len(), 4, "{what}: a newer change");
+    }
+}
+
+/// A run the owner stopped isn't followed by another for what was done while it ran.
+#[test]
+fn what_is_done_during_a_run_the_owner_stops_starts_none_after_it() {
+    let (mut app, account, message, jobs) = window();
+    assert_eq!(app.execute("ui.sync", json!({"account": account})).unwrap()["started"], true);
+    app.execute("mail.markRead", json!({"ids": [message]})).unwrap();
+    app.execute("ui.cancelSync", json!({})).unwrap();
+    ends(&mut app, account, &jobs, 0);
+    for _ in 0..3 {
+        look(&mut app);
+        app.auto_sync();
+    }
+    assert_eq!((jobs.lock().unwrap().len(), app.waiting_to_go(account)), (1, 1));
+}
+
+/// A run whose thread ended early is over as any other (#3543 review): what it was to take isn't
+/// tried again at every look, and what was done during it goes at the next.
+#[test]
+fn a_run_that_breaks_off_isnt_followed_by_one_at_every_look() {
+    let (mut app, account, message, jobs) = window();
+    assert_eq!(app.execute("ui.sync", json!({"account": account})).unwrap()["started"], true);
+    app.execute("mail.markRead", json!({"ids": [message]})).unwrap();
+    for follows in [1, 0] {
+        jobs.lock().unwrap().clear();
+        app.poll_sync();
+        assert!(!app.syncing());
+        assert_eq!(app.waiting_to_go(account), 1);
+        for _ in 0..3 {
+            look(&mut app);
+            app.auto_sync();
+        }
+        assert_eq!(jobs.lock().unwrap().len(), follows);
+    }
 }

@@ -102,9 +102,13 @@ pub struct Plan {
     pub linux_only: bool,
     /// The matrix includes macOS (the merge queue alone).
     pub macos: bool,
-    /// Windows and macOS test the workspace in parts, a machine each (`test_parts.rs`). Not on a
-    /// push to main or a run by hand: main saves the build cache, which has to be a whole build's.
+    /// Windows and macOS test the workspace in parts, a machine each (`test_parts.rs`); Linux is
+    /// governed by `linux_in_parts`. Not on a push to main or a run by hand: main saves the build
+    /// cache, which has to be a whole build's.
     pub in_parts: bool,
+    /// Linux tests in parts too: a pull request alone. The merge queue keeps Linux whole, so that
+    /// every change is built with the whole workspace's features before it reaches main.
+    pub linux_in_parts: bool,
     /// Run the Android app's job.
     pub android_app: bool,
     /// Run the check of the phone binding for Android.
@@ -122,12 +126,12 @@ impl Plan {
         terms.join(" | ")
     }
 
-    /// The matrix's jobs, as JSON: a system and the part of the tests it runs. Linux runs them
-    /// all together.
+    /// The matrix's jobs, as JSON: a system and the part of the tests it runs.
     pub fn matrix(&self) -> String {
-        let mut jobs = vec![(LINUX, test_parts::ALL)];
-        for os in [(self.macos, MACOS), (true, WINDOWS)].into_iter().filter(|(on, _)| *on && !self.linux_only).map(|(_, os)| os) {
-            if self.in_parts {
+        let mut jobs = Vec::new();
+        let systems = [(true, self.linux_in_parts, LINUX), (self.macos, self.in_parts, MACOS), (!self.linux_only, self.in_parts, WINDOWS)];
+        for (_, in_parts, os) in systems.into_iter().filter(|(on, _, _)| *on) {
+            if in_parts {
                 jobs.extend(test_parts::NAMED.iter().map(|(part, _)| (os, *part)));
                 jobs.push((os, test_parts::REST));
             } else {
@@ -195,6 +199,7 @@ pub fn plan(event: &str, label: bool, changed: Option<&[String]>, packages: &[Pa
         linux_only: false,
         macos: false,
         in_parts: matches!(event, "merge_group" | "pull_request"),
+        linux_in_parts: event == "pull_request",
         android_app,
         android_rust: true,
     };
@@ -270,6 +275,7 @@ pub fn plan(event: &str, label: bool, changed: Option<&[String]>, packages: &[Pa
             linux_only: false,
             macos: false,
             in_parts: true,
+            linux_in_parts: true,
             android_app: any_app,
             android_rust: any_app,
         };
@@ -283,6 +289,7 @@ pub fn plan(event: &str, label: bool, changed: Option<&[String]>, packages: &[Pa
         linux_only: docs_or_po,
         macos: false,
         in_parts: true,
+        linux_in_parts: true,
         android_app,
         android_rust: android_app || mobile_reached,
     }

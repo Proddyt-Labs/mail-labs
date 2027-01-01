@@ -44,7 +44,3 @@ reason = "The same advisory as RUSTSEC-2025-0144 (ml-dsa 0.0.4 signing timing), 
 [[IgnoredVulns]]
 id = "GHSA-5x2r-hc65-25f9"
 reason = "ml-dsa 0.0.4 accepts some malleable signatures, through rPGP 0.21.1's pqc feature in mailcraft-keylock (#2336). No keylock path verifies an ML-DSA signature: every key and lock signature must be SLH-DSA-SHAKE-256s (algorithm 34), and anything else, ML-DSA's 30 and 31 included, is refused by its packet header before any signature is verified. The recovery verifier is SLH-DSA too. Drop when rPGP moves to ml-dsa 0.1 (kept in step with deny.toml)"
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0724"
-reason = "zbus 5 stops reading from D-Bus after a message with an unknown header field: a program of the same desktop session can cut MailCraft off from screen readers until it restarts. No data is exposed, and mail can't reach it. Fixed in zbus 6.9 only, which accesskit_unix and atspi don't take yet (kept in step with deny.toml)"

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-@file:OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalFoundationApi::class)
 
 package work.mailcraft.android
 
@@ -20,16 +20,11 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
@@ -80,26 +75,14 @@ internal fun SwipeableRow(
     val current by rememberUpdatedState(row)
     val config by rememberUpdatedState(swipe)
     val act by rememberUpdatedState(actions)
-    val state = rememberSwipeToDismissBoxState()
     // The row always springs back; the list changes when the core has done what was asked.
-    LaunchedEffect(state.currentValue) {
-        when (state.currentValue) {
-            SwipeToDismissBoxValue.StartToEnd -> act.onTriage(config.start.triage(current))
-            SwipeToDismissBoxValue.EndToStart -> act.onTriage(config.end.triage(current))
-            SwipeToDismissBoxValue.Settled -> Unit
-        }
-        if (state.currentValue != SwipeToDismissBoxValue.Settled) state.snapTo(SwipeToDismissBoxValue.Settled)
-    }
-    SwipeToDismissBox(
-        state = state,
-        modifier = modifier,
-        backgroundContent = {
-            when (state.dismissDirection) {
-                SwipeToDismissBoxValue.StartToEnd -> SwipeBackdrop(texts, swipe.start, row, Alignment.CenterStart)
-                SwipeToDismissBoxValue.EndToStart -> SwipeBackdrop(texts, swipe.end, row, Alignment.CenterEnd)
-                SwipeToDismissBoxValue.Settled -> Unit
-            }
+    RowSwipeBox(
+        onSwiped = { toEnd -> act.onTriage((if (toEnd) config.start else config.end).triage(current)) },
+        backdrop = { toEnd ->
+            val action = if (toEnd) swipe.start else swipe.end
+            SwipeBackdrop(texts, action, row, if (toEnd) Alignment.CenterStart else Alignment.CenterEnd)
         },
+        modifier = modifier,
     ) {
         MailRowContent(texts, row, swipe, actions, avatar, account)
     }

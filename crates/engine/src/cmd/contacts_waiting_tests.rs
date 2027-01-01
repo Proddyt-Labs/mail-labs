@@ -10,7 +10,7 @@ use mailcraft_model::contact_sync::{
     RemoteContactFolder, ews_places, graph_places,
 };
 use mailcraft_model::remote::{ContactsDownload, RemoteContact};
-use mailcraft_model::{Id, Labeled, Mailbox};
+use mailcraft_model::{Id, Labeled, Mailbox, PostalAddress};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -21,6 +21,39 @@ const EMAIL: &str = "ada@example.org";
 /// The contact of the notes that fill the queue.
 const FILLER: Id = 9_999_999;
 
+/// Which of Bo's lists a test is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum List {
+    Emails,
+    Numbers,
+    Postal,
+}
+
+impl From<bool> for List {
+    fn from(numbers: bool) -> List {
+        if numbers { List::Numbers } else { List::Emails }
+    }
+}
+
+/// Postal addresses, each its street alone.
+fn postal(list: &[Labeled]) -> Vec<PostalAddress> {
+    list.iter().map(|e| PostalAddress { label: e.label.clone(), street: e.value.clone(), ..Default::default() }).collect()
+}
+
+fn streets(list: &[PostalAddress]) -> Vec<Labeled> {
+    list.iter().map(|a| Labeled::new(a.label.clone(), a.street.clone())).collect()
+}
+
+/// The params of an edit that makes `entries` (label and value) the list.
+fn written(which: List, entries: &[(&str, &str)]) -> Value {
+    let (name, value) = match which {
+        List::Emails => ("emails", "value"),
+        List::Numbers => ("phones", "value"),
+        List::Postal => ("addresses", "street"),
+    };
+    json!({name: entries.iter().map(|(l, v)| json!({"label": l, value: v})).collect::<Vec<_>>()})
+}
+
 /// A session with one account, and Bo as that account's server has him.
 struct Rig {
     s: Session,
@@ -30,6 +63,7 @@ struct Rig {
     /// The server's Bo.
     emails: Vec<Labeled>,
     phones: Vec<Labeled>,
+    postal: Vec<Labeled>,
     notes: String,
     key: u32,
     /// Bo changed there since the last read of what changed.
@@ -53,6 +87,7 @@ impl Rig {
             ews,
             emails: emails.iter().map(|e| Labeled::new("", *e)).collect(),
             phones: phones.iter().map(|(label, value)| Labeled::new(*label, *value)).collect(),
+            postal: Vec::new(),
             notes: String::new(),
             key: 1,
             changed: true,
@@ -71,6 +106,7 @@ impl Rig {
             first: "Bo".into(),
             emails: self.emails.clone(),
             phones: self.phones.clone(),
+            addresses: postal(&self.postal),
             notes: self.notes.clone(),
             ..Default::default()
         };
@@ -124,26 +160,47 @@ impl Rig {
         upload.ops.into_iter().find(|op| op.contact == self.bo)
     }
 
-    /// The entries of `list` (numbers, or addresses) the server has a place for.
-    fn placed(&self, numbers: bool, list: &[Labeled]) -> Vec<Labeled> {
-        let (emails, phones) = if numbers { (&[][..], list) } else { (list, &[][..]) };
-        let (ews, graph) = (ews_places(emails, phones, &[], &[]), graph_places(emails, phones, &[], &[]));
-        let has = |at: &usize| match (self.ews, numbers) {
-            (true, true) => ews.has_phone(*at),
-            (true, false) => ews.emails.iter().any(|(e, _)| e == at),
-            (false, true) => graph.has_phone(*at),
-            (false, false) => graph.emails.contains(at),
+    /// The entries of `list` the server has a place for.
+    fn placed(&self, which: impl Into<List>, list: &[Labeled]) -> Vec<Labeled> {
+        let which = which.into();
+        let street = postal(list);
+        let (emails, phones, addresses) = match which {
+            List::Emails => (list, &[][..], &[][..]),
+            List::Numbers => (&[][..], list, &[][..]),
+            List::Postal => (&[][..], &[][..], &street[..]),
+        };
+        let (ews, graph) = (ews_places(emails, phones, addresses, &[]), graph_places(emails, phones, addresses, &[]));
+        let has = |at: &usize| match (self.ews, which) {
+            (true, List::Numbers) => ews.has_phone(*at),
+            (true, List::Emails) => ews.emails.iter().any(|(e, _)| e == at),
+            (true, List::Postal) => ews.has_address(*at),
+            (false, List::Numbers) => graph.has_phone(*at),
+            (false, List::Emails) => graph.emails.contains(at),
+            (false, List::Postal) => graph.has_address(*at),
         };
         (0..list.len()).filter(has).map(|at| list[at].clone()).collect()
     }
 
-    /// The numbers the server has, or the addresses; and those here.
-    fn there(&mut self, numbers: bool) -> &mut Vec<Labeled> {
-        if numbers { &mut self.phones } else { &mut self.emails }
+    /// The server's entries of the list, and those here.
+    fn there(&mut self, which: impl Into<List>) -> &mut Vec<Labeled> {
+        match which.into() {
+            List::Emails => &mut self.emails,
+            List::Numbers => &mut self.phones,
+            List::Postal => &mut self.postal,
+        }
     }
 
-    fn here(&self, numbers: bool) -> Vec<String> {
-        if numbers { self.phones_here() } else { self.emails_here() }
+    fn list_here(&self, which: List) -> Vec<Labeled> {
+        let bo = self.s.mailbox.contact(self.bo).unwrap();
+        match which {
+            List::Emails => bo.emails.clone(),
+            List::Numbers => bo.phones.clone(),
+            List::Postal => streets(&bo.addresses),
+        }
+    }
+
+    fn here(&self, which: List) -> Vec<String> {
+        Rig::values(&self.list_here(which))
     }
 
     /// The server takes `op`, and its answer is lost.
@@ -161,12 +218,16 @@ impl Rig {
         let result = if stale && result == ContactResult::Done { ContactResult::Refused } else { result };
         if result == ContactResult::Done {
             let (emails, phones) = (self.placed(false, &op.values.emails), self.placed(true, &op.values.phones));
+            let postal = self.placed(List::Postal, &streets(&op.values.addresses));
             self.change_there(|rig| {
                 if op.fields.contains(&ContactField::Emails) {
                     rig.emails = emails;
                 }
                 if op.fields.contains(&ContactField::Phones) {
                     rig.phones = phones;
+                }
+                if op.fields.contains(&ContactField::Addresses) {
+                    rig.postal = postal;
                 }
                 if op.fields.contains(&ContactField::Notes) {
                     rig.notes = op.values.notes.clone();
@@ -191,6 +252,32 @@ impl Rig {
         assert_eq!(rig.emails_here(), ["a@example.org", "b@example.org", "c@example.org", "d@example.org"]);
         assert!(rig.op().is_none());
         rig
+    }
+
+    /// The owner makes `entries` (label and value) the list.
+    fn write(&mut self, which: List, entries: &[(&str, &str)]) {
+        assert!(self.edit(written(which, entries)));
+    }
+
+    /// Bo with `entries` in the list, here and there.
+    fn with(ews: bool, which: List, entries: &[(&str, &str)]) -> Rig {
+        let mut rig = Rig::new(ews, &[], &[]);
+        rig.change_there(|rig| *rig.there(which) = entries.iter().map(|(label, value)| Labeled::new(*label, *value)).collect());
+        rig.read(false);
+        rig
+    }
+
+    /// The list as `op` sends it.
+    fn labelled(which: List, op: &ContactOp) -> Vec<Labeled> {
+        match which {
+            List::Emails => op.values.emails.clone(),
+            List::Numbers => op.values.phones.clone(),
+            List::Postal => streets(&op.values.addresses),
+        }
+    }
+
+    fn sent(which: List, op: &ContactOp) -> Vec<String> {
+        Rig::values(&Rig::labelled(which, op))
     }
 
     fn drop_there(&mut self, name: &str) {
@@ -428,9 +515,15 @@ enum Step {
     Remove(usize),
     First(usize),
     Note,
+    /// The owner adds the nth entry once more, under another label.
+    Twin(usize),
+    /// The owner puts the list back as it was here n changes ago.
+    Back(usize),
     /// The server lets the nth address go, or is given one by another device.
     DropThere(usize),
     AddThere,
+    /// Another device turns the list round.
+    TurnThere,
     /// The queue is full, or has room; the folder may only be read, or be changed.
     Full(bool),
     Shut(bool),
@@ -456,6 +549,9 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         1 => (0usize..6).prop_map(Step::Remove),
         1 => (0usize..6).prop_map(Step::First),
         1 => Just(Step::Note),
+        1 => (0usize..6).prop_map(Step::Twin),
+        1 => (0usize..4).prop_map(Step::Back),
+        1 => Just(Step::TurnThere),
         3 => (0usize..3).prop_map(Step::DropThere),
         1 => Just(Step::AddThere),
         2 => any::<bool>().prop_map(Step::Full),
@@ -471,30 +567,38 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(step, 1..40)
 }
 
-/// Plays `steps` on the addresses, or on the `numbers`, and checks after each that:
+/// Plays `steps` on one of the lists, and checks after each that:
 /// - an entry goes from here only when the owner takes it away (or undoes it), the server deleted
-///   it, or the server refused the very edit that added it, and that is said;
+///   it, or the server refused the very edit that added it, and that is said and the entry named;
+/// - while nothing is refused and no answer lost, one the owner took away doesn't come back, and the
+///   order the owner gives the list is the one the server has in the end;
 /// - one the server deleted, and that a read took in with no edit of the owner's to the list
-///   waiting, never goes up again, unless the owner brings it back (an undo);
+///   waiting, never goes up again, unless the owner brings it back (an undo), or had an entry here
+///   twice, under two labels;
 /// - the list is sent only when the owner changed it or an entry waits, and the notes only when the
 ///   owner changed those.
 ///
 /// And that once nothing is in the way the server has the entries it has places for.
-fn play(ews: bool, numbers: bool, steps: &[Step]) {
-    let mut rig = Rig::new(ews, &["s1@example.org", "s2@example.org", "s3@example.org"], &[]);
-    if numbers {
-        rig = Rig::new(ews, &[], &[("home", "s1@example.org"), ("mobile", "s2@example.org"), ("work", "s3@example.org")]);
-    }
-    // (Told apart by their text alone; a number's label, which gives it its place, goes by that.)
+fn play(ews: bool, which: impl Into<List>, steps: &[Step]) {
+    let which = which.into();
+    // (Told apart by their text alone; a number's or a place's label, which gives it its place, goes by
+    // that.)
     let label = |entry: &str| match entry.bytes().filter(u8::is_ascii_digit).map(usize::from).sum::<usize>() % 3 {
-        _ if !numbers => "",
+        _ if which == List::Emails => "",
         1 => "home",
-        2 => "mobile",
+        2 if which == List::Numbers => "mobile",
+        2 => "other",
         _ => "work",
     };
-    let (list, field) = if numbers { ("phones", ContactField::Phones) } else { ("emails", ContactField::Emails) };
-    let sent_of = |op: &ContactOp| if numbers { op.values.phones.clone() } else { op.values.emails.clone() };
-    let send = |entries: &[String]| json!({list: entries.iter().map(|e| json!({"label": label(e), "value": e})).collect::<Vec<_>>()});
+    let first = ["s1@example.org", "s2@example.org", "s3@example.org"].map(|e| (label(e), e));
+    let mut rig = Rig::with(ews, which, &first);
+    let field = match which {
+        List::Emails => ContactField::Emails,
+        List::Numbers => ContactField::Phones,
+        List::Postal => ContactField::Addresses,
+    };
+    let sent_of = |op: &ContactOp| Rig::labelled(which, op);
+    let send = |entries: &[Labeled]| written(which, &entries.iter().map(|e| (e.label.as_str(), e.value.as_str())).collect::<Vec<_>>());
     let mut next = 3u32;
     let mut fresh = |who: &str| {
         next += 1;
@@ -516,16 +620,26 @@ fn play(ews: bool, numbers: bool, steps: &[Step]) {
     // What such a change gave the server: let go there before a read showed it, it can't be told
     // from one that never arrived, and is kept rather than lost.
     let mut unsure: BTreeSet<String> = BTreeSet::new();
+    // A refusal, or a lost answer: what the owner took away may be back then.
+    let mut messy = false;
+    // What the owner took away, and the lists that were here; the order the owner gave the list, while
+    // nothing was changed there since.
+    let (mut removed, mut seen) = (BTreeSet::new(), vec![rig.list_here(which)]);
+    let mut wish: Option<Vec<String>> = None;
+    // Once here under two labels: one may wait here for a place as the server lets the other go. Then,
+    // after a refusal, an entry deleted there can still go up once more (docs/gaps.md).
+    let mut twins: BTreeSet<String> = BTreeSet::new();
     // How many of the owner's edits can be undone.
     let mut undoable = 0usize;
     for (n, step) in steps.iter().enumerate() {
         let at = format!("step {n}, {step:?} of {steps:?}");
-        let before = rig.here(numbers);
-        let (mut taken_away, mut told) = (Vec::new(), false);
+        let (list, before) = (rig.list_here(which), rig.here(which));
+        let (mut taken_away, mut told, mut words) = (Vec::new(), false, String::new());
+        let current = !rig.changed;
         match step {
             Step::Add => {
                 let new = fresh("o");
-                if rig.edit(send(&[before.clone(), vec![new.clone()]].concat())) {
+                if rig.edit(send(&[list, vec![Labeled::new(label(&new), new.clone())]].concat())) {
                     unsent.insert(new.clone());
                     since.2.insert(new);
                     (edited, since.0) = (true, true);
@@ -533,15 +647,17 @@ fn play(ews: bool, numbers: bool, steps: &[Step]) {
                 }
             }
             Step::Remove(at) if *at < before.len() && before.len() > 1 => {
-                let mut list = before.clone();
-                let gone = list.remove(*at);
+                let mut list = list;
+                let gone = list.remove(*at).value;
                 if rig.edit(send(&list)) {
-                    (taken_away, edited, since.0) = (vec![gone], true, true);
+                    // (One that is there under another label as well is only there once less.)
+                    (edited, since.0) = (true, true);
+                    taken_away.extend(Some(gone).filter(|gone| list.iter().all(|e| e.value != *gone)));
                     undoable += 1;
                 }
             }
             Step::First(at) if (1..before.len()).contains(at) => {
-                let mut list = before.clone();
+                let mut list = list;
                 let first = list.remove(*at);
                 list.insert(0, first);
                 if rig.edit(send(&list)) {
@@ -555,13 +671,37 @@ fn play(ews: bool, numbers: bool, steps: &[Step]) {
                     undoable += 1;
                 }
             }
+            Step::Twin(at) if *at < list.len() => {
+                let label = if list[*at].label == "home" { "work" } else { "home" };
+                let twin = Labeled::new(label, list[*at].value.clone());
+                twins.insert(twin.value.clone());
+                if rig.edit(send(&[list, vec![twin]].concat())) {
+                    (edited, since.0) = (true, true);
+                    undoable += 1;
+                }
+            }
+            Step::Back(n) if *n < seen.len() && seen[seen.len() - 1 - n] != list => {
+                let list = seen[seen.len() - 1 - n].clone();
+                if rig.edit(send(&list)) {
+                    let list = Rig::values(&list);
+                    taken_away = before.iter().filter(|e| !list.contains(e)).cloned().collect();
+                    for back in list.iter().filter(|e| !before.contains(e)) {
+                        dead.remove(back);
+                        rewritten.insert(back.clone());
+                        unsent.insert(back.clone());
+                        since.2.insert(back.clone());
+                    }
+                    (edited, since.0) = (true, true);
+                    undoable += 1;
+                }
+            }
             // (An undo or a redo is the owner's change too: what it takes away or brings back is.)
             Step::Undo | Step::Redo => {
                 let undo = matches!(step, Step::Undo);
                 let command = if undo { "edit.undo" } else { "edit.redo" };
                 if !(undo && undoable == 0) && rig.s.run(command, &json!({})).is_ok() {
                     undoable = if undo { undoable - 1 } else { undoable + 1 };
-                    let after = rig.here(numbers);
+                    let after = rig.here(which);
                     taken_away = before.iter().filter(|e| !after.contains(e)).cloned().collect();
                     for back in after.iter().filter(|e| !before.contains(e)) {
                         dead.remove(back);
@@ -569,24 +709,27 @@ fn play(ews: bool, numbers: bool, steps: &[Step]) {
                         unsent.insert(back.clone());
                         since.2.insert(back.clone());
                     }
-                    (edited, since.0) = (edited || after != before, since.0 || after != before);
+                    // (Of two alike but for their label, perhaps only that.)
+                    let changed = rig.list_here(which) != list;
+                    (edited, since.0) = (edited || changed, since.0 || changed);
                     (noted, since.1) = (true, true);
                 }
             }
-            Step::DropThere(at) if *at < rig.there(numbers).len() => {
-                let gone = rig.there(numbers)[*at].value.clone();
+            Step::DropThere(at) if *at < rig.there(which).len() => {
+                let gone = rig.there(which)[*at].value.clone();
                 rig.change_there(|rig| {
-                    rig.there(numbers).remove(*at);
+                    rig.there(which).remove(*at);
                 });
                 let_go.insert(gone);
             }
             Step::AddThere => {
                 let new = fresh("t");
-                let more = [rig.there(numbers).clone(), vec![Labeled::new(label(&new), new)]].concat();
-                if rig.placed(numbers, &more).len() == more.len() {
-                    rig.change_there(|rig| *rig.there(numbers) = more);
+                let more = [rig.there(which).clone(), vec![Labeled::new(label(&new), new)]].concat();
+                if rig.placed(which, &more).len() == more.len() {
+                    rig.change_there(|rig| *rig.there(which) = more);
                 }
             }
+            Step::TurnThere if rig.there(which).len() > 1 => rig.change_there(|rig| rig.there(which).reverse()),
             Step::Full(full) => rig.fill(*full),
             Step::Shut(shut) => rig.writable = !shut,
             Step::Read(whole) => {
@@ -596,10 +739,10 @@ fn play(ews: bool, numbers: bool, steps: &[Step]) {
                 if seen {
                     rewritten.append(&mut unsure);
                 }
-                let there = Rig::values(rig.there(numbers));
+                let there = Rig::values(rig.there(which));
                 let gone = let_go.iter().filter(|e| seen && !there.contains(e));
                 if edited {
-                    let here = rig.here(numbers);
+                    let here = rig.here(which);
                     rewritten.extend(gone.filter(|e| here.contains(e)).cloned());
                 } else {
                     dead.extend(gone.filter(|e| !rewritten.contains(*e)).cloned());
@@ -610,10 +753,10 @@ fn play(ews: bool, numbers: bool, steps: &[Step]) {
                     on_its_way = rig.op();
                     since = Default::default();
                     if let Some(op) = &on_its_way {
-                        let (there, sent) = (Rig::values(rig.there(numbers)), Rig::values(&sent_of(op)));
-                        let places = Rig::values(&rig.placed(numbers, &sent_of(op)));
+                        let (there, sent) = (rig.there(which).clone(), Rig::values(&sent_of(op)));
+                        let places = rig.placed(which, &sent_of(op));
                         if op.fields.contains(&field) {
-                            assert!(sent.iter().all(|e| !dead.contains(e)), "{at}: sent back {sent:?}, deleted there {dead:?}");
+                            assert!(!twins.is_empty() || sent.iter().all(|e| !dead.contains(e)), "{at}: sent back {sent:?}, deleted there {dead:?}");
                             assert!(edited || unheard || places.iter().any(|e| !there.contains(e)), "{at}: {sent:?} sent for nothing");
                         }
                         assert!(noted || !op.fields.contains(&ContactField::Notes), "{at}: a note the owner didn't change");
@@ -624,18 +767,24 @@ fn play(ews: bool, numbers: bool, steps: &[Step]) {
                     if let Step::Send(result) = step {
                         let said = rig.answer(&op, *result);
                         told = !said.is_empty();
+                        words = said.join(" ");
                         // (An undo of what was on its way has no room to be noted in a full queue.
                         // That is said, and the next read has the server's list.)
-                        if said.iter().any(|line| line.starts_with("Too many")) {
-                            let there = Rig::values(rig.there(numbers));
-                            let_go.extend(rig.here(numbers).into_iter().filter(|e| !there.contains(e)));
+                        // (Nor one in a folder that may only be read by then, and that isn't said: docs/gaps.md.)
+                        let noted = rig.s.mailbox.contact_changes.iter().any(|c| c.contact == rig.bo);
+                        let shut = since.0 && !noted && rig.s.mailbox.contact_folders.iter().any(|f| !f.writable);
+                        messy |= shut;
+                        if shut || said.iter().any(|line| line.starts_with("Too many")) {
+                            let there = Rig::values(rig.there(which));
+                            let here = Rig::values(&rig.placed(which, &rig.list_here(which)));
+                            let_go.extend(here.into_iter().filter(|e| !there.contains(e)));
                         }
                     } else {
                         // (What it took from the server is gone there, though the owner may be told it isn't.)
-                        let there = Rig::values(rig.there(numbers));
+                        let there = Rig::values(rig.there(which));
                         rig.lose_the_answer(&op);
                         unheard = true;
-                        let now = Rig::values(rig.there(numbers));
+                        let now = Rig::values(rig.there(which));
                         unsure.extend(now.iter().filter(|e| !there.contains(e)).cloned());
                         let_go.extend(there.into_iter().filter(|e| !now.contains(e)));
                     }
@@ -656,11 +805,28 @@ fn play(ews: bool, numbers: bool, steps: &[Step]) {
             }
             _ => {}
         }
-        let after = rig.here(numbers);
+        let after = rig.here(which);
         for lost in before.iter().filter(|e| !after.contains(e)) {
             let by_server = matches!(step, Step::Read(_)) && let_go.contains(lost);
             let refused = told && (unsent.contains(lost) || let_go.contains(lost));
             assert!(taken_away.contains(lost) || by_server || refused, "{at}: {lost} is lost: {before:?} -> {after:?}");
+            assert!(!refused || let_go.contains(lost) || words.contains(lost) || words.contains('…'), "{at}: {lost} isn't named: {words}");
+        }
+        messy |= told || unheard;
+        removed.extend(taken_away);
+        if matches!(step, Step::Undo | Step::Redo | Step::Back(_)) {
+            removed.retain(|e| !after.contains(e));
+        }
+        let back = after.iter().find(|e| removed.contains(*e));
+        assert!(messy || back.is_none(), "{at}: {back:?} is back: {before:?} -> {after:?}");
+        match step {
+            Step::DropThere(_) | Step::AddThere | Step::TurnThere => wish = None,
+            Step::First(_) | Step::Back(_) | Step::Undo | Step::Redo if after != before => wish = current.then(|| after.clone()),
+            Step::Add | Step::Remove(_) if wish.is_some() => wish = Some(after.clone()),
+            _ => {}
+        }
+        if after != before {
+            seen.push(rig.list_here(which));
         }
     }
     if let Some(op) = on_its_way {
@@ -679,10 +845,17 @@ fn play(ews: bool, numbers: bool, steps: &[Step]) {
         }
     }
     rig.read(true);
-    let bo = rig.s.mailbox.contact(rig.bo).unwrap();
-    let here = if numbers { bo.phones.clone() } else { bo.emails.clone() };
+    let here = rig.list_here(which);
     let sorted = |list: &[Labeled]| Rig::values(list).into_iter().collect::<BTreeSet<_>>();
-    assert_eq!(sorted(&rig.placed(numbers, &here)), sorted(rig.there(numbers)), "in the end, after {steps:?}");
+    assert_eq!(sorted(&rig.placed(which, &here)), sorted(rig.there(which)), "in the end, after {steps:?}");
+    // (Which entry has which key, and so the order, is the labels' matter for the others.)
+    if let Some(wish) = wish.filter(|_| !messy && twins.is_empty() && which == List::Emails) {
+        // (Of those both have: which there are is checked above.)
+        let mut there = Rig::values(rig.there(which));
+        there.retain(|e| wish.contains(e));
+        let wished: Vec<String> = wish.into_iter().filter(|e| there.contains(e)).collect();
+        assert_eq!(there, wished, "the owner's order, after {steps:?}");
+    }
     assert!(rig.op().is_none(), "nothing left to send after {steps:?}");
 }
 
@@ -720,9 +893,169 @@ fn an_address_put_first_as_another_goes_is_kept() {
     }
 }
 
+/// The owner adds a number, and another device's change reaches here while that is on its way: the
+/// server's order, taken over by the read, is no change of the owner's. So the refusal of what was
+/// sent is the end of it, and a number the server deletes later isn't sent back.
+#[test]
+fn a_list_a_read_put_in_order_while_it_was_on_its_way_is_not_the_owners_change() {
+    use Step::{Add, AddThere, DropThere, HandOut, Read, Send};
+    let done = Send(ContactResult::Done);
+    let steps = [AddThere, Read(false), Add, DropThere(0), HandOut, Read(false), done.clone(), DropThere(0), Read(false), done];
+    for (ews, which) in lists() {
+        play(ews, which, &steps);
+    }
+}
+
+/// So too with e-mail addresses another device put in another order, whether the server refused what
+/// was sent or took it (and its answer came after the read); and what the owner did change since
+/// waits on.
+#[test]
+fn addresses_put_in_order_by_reads_while_they_were_on_their_way_are_not_sent_again() {
+    for (ews, taken, changed_since) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let at = format!("ews {ews} taken {taken} changed since {changed_since}");
+        let mut rig = Rig::new(ews, &["a@example.org", "b@example.org"], &[]);
+        let list = |names: &[String]| json!({"emails": names.iter().map(|e| json!({"label": "", "value": e})).collect::<Vec<_>>()});
+        assert!(rig.edit(list(&["a", "b", "c"].map(|n| format!("{n}@example.org")))));
+        let op = rig.op().unwrap();
+        let before = rig.s.mailbox.clone();
+        if taken {
+            rig.answer(&op, ContactResult::Done);
+            rig.s.mailbox = before;
+        }
+        // Two reads, each with another order.
+        for _ in 0..2 {
+            rig.change_there(|rig| rig.emails.reverse());
+            rig.read(false);
+        }
+        rig.change_there(|rig| rig.emails.rotate_left(1));
+        rig.read(false);
+        if changed_since {
+            assert!(rig.edit(list(&[vec!["d@example.org".to_string()], rig.emails_here()].concat()[..3])));
+        }
+        let result = if taken { ContactResult::Done } else { ContactResult::Refused };
+        let outcome = ContactOutcome { op, result, change_key: if taken { "k1".into() } else { String::new() }, ..Default::default() };
+        let uploaded = ContactsUploaded { account: rig.account, email: EMAIL.into(), outcomes: vec![outcome], ..Default::default() };
+        rig.s.run("sync.applyContactChanges", &json!({"result": uploaded})).unwrap();
+        if changed_since {
+            assert!(rig.emails_here().contains(&"d@example.org".to_string()), "{at}");
+            assert!(Rig::values(&rig.op().expect(&at).values.emails).contains(&"d@example.org".to_string()), "{at}");
+            continue;
+        }
+        assert_eq!(rig.emails_here(), Rig::values(&rig.emails), "{at}");
+        assert!(rig.op().is_none(), "{at}: sent again");
+        rig.change_there(|rig| {
+            rig.emails.remove(0);
+        });
+        rig.read(false);
+        assert!(rig.op().is_none(), "{at}: sent back");
+        assert_eq!(rig.emails_here(), Rig::values(&rig.emails), "{at}");
+    }
+}
+
+/// The long case CI found with the one above.
+#[test]
+fn a_number_let_go_during_a_long_run_of_reads_and_refusals_is_not_sent_again() {
+    use Step::{Add, AddThere, DropThere, First, Full, HandOut, LoseTheAnswer, Note, Read, Redo, Restart, Send, Shut, Undo};
+    let (done, refused, denied) = (Send(ContactResult::Done), Send(ContactResult::Refused), Send(ContactResult::Denied));
+    #[rustfmt::skip]
+    let steps = [
+        AddThere, done.clone(), Read(true), Full(false), HandOut, Redo, done.clone(), refused.clone(), Add, Read(true), DropThere(0), DropThere(1),
+        HandOut, Restart, HandOut, Undo, AddThere, HandOut, Read(false), refused, DropThere(0), Read(false), done, Note, denied, LoseTheAnswer, Note,
+        Read(true), First(3), Read(true), First(5), HandOut, Add, Read(false), HandOut, Add, Shut(true),
+    ];
+    for (ews, which) in lists() {
+        play(ews, which, &steps);
+    }
+}
+
+/// Each list, on both kinds of server.
+fn lists() -> impl Iterator<Item = (bool, List)> {
+    [false, true].into_iter().flat_map(|ews| [List::Emails, List::Numbers, List::Postal].map(|which| (ews, which)))
+}
+
+const HOME: (&str, &str) = ("home", "hill@example.org");
+const WORK: (&str, &str) = ("work", "dock@example.org");
+const NEW: (&str, &str) = ("other", "mill@example.org");
+
+/// A read turns the list round before the owner's change of it goes up, and the owner puts it back as
+/// it was first written while that is on its way: an edit as any, which goes up after it.
+#[test]
+fn a_list_put_back_as_first_written_during_the_send_is_an_edit() {
+    for (ews, which) in lists() {
+        for result in [ContactResult::Done, ContactResult::Refused] {
+            let at = format!("{which:?} ews {ews} {result:?}");
+            let mut rig = Rig::with(ews, which, &[HOME, WORK]);
+            rig.write(which, &[HOME, WORK, NEW]);
+            rig.change_there(|rig| rig.there(which).reverse());
+            rig.read(false);
+            let op = rig.op().unwrap();
+            let wanted = [HOME, WORK, NEW].map(|e| e.1);
+            if Rig::sent(which, &op) == wanted {
+                // (An Exchange server keeps these under keys, and has no order of its own.)
+                assert!(ews, "{at}");
+                continue;
+            }
+            rig.write(which, &[HOME, WORK, NEW]);
+            rig.answer(&op, result);
+            assert_eq!(rig.here(which), wanted, "{at}");
+            assert_eq!(Rig::sent(which, &rig.op().expect(&at)), wanted, "{at}");
+        }
+    }
+}
+
+/// What a refusal takes away is named, with its label, and nothing else is: not what both have, nor an
+/// entry the server deleted. Too much of it is cut, and that shows.
+#[test]
+fn what_a_refusal_takes_away_is_named() {
+    for (ews, which) in lists() {
+        // (The same number or street under another label is an entry of its own; an address isn't.)
+        let twin = ("home", WORK.1);
+        for (new, deleted) in [(NEW, false), (NEW, true), (twin, false)] {
+            if new == twin && which == List::Emails {
+                continue;
+            }
+            let at = format!("{which:?} ews {ews} {new:?} deleted {deleted}");
+            let mut rig = Rig::with(ews, which, &[HOME, WORK]);
+            rig.write(which, &[HOME, WORK, new]);
+            let op = rig.op().unwrap();
+            if deleted {
+                rig.change_there(|rig| {
+                    rig.there(which).remove(0);
+                });
+                rig.read(false);
+            }
+            let said = rig.answer(&op, ContactResult::Refused);
+            let label = Rig::labelled(which, &op).pop().unwrap().label;
+            let named = if label.is_empty() { new.1.to_string() } else { format!("{} ({label})", new.1) };
+            assert!(said.len() == 1 && said[0].ends_with(&format!(" Not kept: {named}.")), "{at}: {said:?}");
+            assert_eq!(rig.here(which), if deleted { vec![WORK.1] } else { vec![HOME.1, WORK.1] }, "{at}");
+            assert!(rig.op().is_none(), "{at}");
+        }
+        let mut rig = Rig::with(ews, which, &[HOME, WORK]);
+        let long = format!("{}@example.org", "m".repeat(400));
+        rig.write(which, &[HOME, WORK, ("other", &long)]);
+        let op = rig.op().unwrap();
+        let said = rig.answer(&op, ContactResult::Refused);
+        assert!(said[0].ends_with("mmm…."), "{which:?} ews {ews}: {said:?}");
+    }
+}
+
 proptest! {
     #[test]
-    fn no_waiting_entry_is_lost_and_no_deleted_one_sent_back(ews in any::<bool>(), numbers in any::<bool>(), steps in steps()) {
-        play(ews, numbers, &steps);
+    fn no_waiting_entry_is_lost_and_no_deleted_one_sent_back(
+        ews in any::<bool>(),
+        which in prop_oneof![Just(List::Emails), Just(List::Numbers), Just(List::Postal)],
+        steps in steps(),
+    ) {
+        play(ews, which, &steps);
     }
 }

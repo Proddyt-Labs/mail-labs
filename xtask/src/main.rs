@@ -73,7 +73,7 @@ commands:
                   i18n --check, release-notes, docs-log), then clippy -D warnings, test, wasm, deny
                   (stops at first failure; XTASK_CI_ONLY=a,b runs only those steps, XTASK_CI_SKIP=a,b skips them,
                   XTASK_CI_NO_WAIT=1 runs the tests without waiting for another checkout's,
-                  XTASK_TEST_PART=core|ui|rest tests one part of the packages, as CI does on Windows and macOS)
+                  XTASK_TEST_PART=core|ui|rest tests one part of the packages, as CI does for a pull request)
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
   i18n [--check] [--lenient]
                   gather the interface's English into crates/i18n/po/messages.pot and merge it into
@@ -307,7 +307,7 @@ fn cmd_deny() -> Result<(), String> {
 /// them. nextest doesn't run doc-tests, and the workspace has none: `cargo test --doc` runs only
 /// when one appears (`doctests.rs`), so a new one is never silently skipped.
 ///
-/// `XTASK_TEST_PART` (CI sets it on Windows and macOS) tests one part of the workspace's packages
+/// `XTASK_TEST_PART` (CI sets it where a system tests in parts) tests one part of the workspace's packages
 /// (`test_parts.rs`); empty or `all`, every package.
 ///
 /// One checkout's tests at a time on a machine: two side by side use up its ports (`alone.rs`).

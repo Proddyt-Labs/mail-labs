@@ -850,3 +850,20 @@ fn a_change_to_the_contacts_has_a_marked_run_read_whole() {
     a.auto_sync();
     assert_eq!(asked.lock().unwrap().last(), Some(&(false, true, false)));
 }
+
+/// What is done to an account just before its run beside the first ends goes at the next look
+/// (#3543), not five minutes later.
+#[test]
+fn a_change_made_just_before_a_run_beside_the_first_ends_goes_at_the_next_look() {
+    let (mut a, jobs, pipes, first, second) = two_together();
+    a.session.prefs.sync_minutes = 0;
+    delete_one(&mut a, second);
+    pipes.lock().unwrap()[&second].send(EwsMailResult { partial: false, whole: true, ..piece(second, "bo@example.org") }).unwrap();
+    a.poll_sync();
+    assert!(a.ews_extra.is_empty());
+    for _ in 0..2 {
+        a.ews_push_checked = 0.0;
+        a.auto_sync();
+    }
+    assert_eq!(*jobs.lock().unwrap(), [(first, false), (second, false), (second, true)]);
+}

@@ -831,3 +831,22 @@ fn an_attached_message_shows_its_subject_and_a_double_click_opens_it_in_a_window
     assert_eq!(files, 1, "a window of its own");
     assert!(opened(&o).is_empty(), "nothing handed to another program");
 }
+
+#[test]
+fn a_chip_dragged_is_the_attachment_held_and_opens_or_selects_nothing() {
+    let (mut h, opened) = window_with(&["notes.pdf", "plan.pdf"]);
+    let from = chip(&h, A, 1).center();
+    h.event(egui::Event::PointerMoved(from));
+    h.event(egui::Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.run_steps(2);
+    let to = from + egui::vec2(60.0, 40.0);
+    h.event(egui::Event::PointerMoved(to));
+    h.run_steps(2);
+    let held = egui::DragAndDrop::payload::<crate::drag_out::AttachmentDrag>(&h.ctx).expect("the attachment is held");
+    assert_eq!((held.id, held.index), (A, 1));
+    h.event(egui::Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+    assert!(!egui::DragAndDrop::has_payload_of_type::<crate::drag_out::AttachmentDrag>(&h.ctx), "let go inside the window, it is over");
+    assert!(opened.lock().unwrap().is_empty(), "nothing was opened");
+    assert_eq!(crate::attachment_preview::target(h.state(), 0, A), None, "nothing was selected");
+}

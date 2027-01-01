@@ -31,6 +31,10 @@ use crate::xml::{self, CALDAV, CARDDAV, DAV, Node};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
+#[path = "standin_scheduling.rs"]
+mod scheduling;
+pub use scheduling::Reply;
+
 /// The `DAV` header of a server that does CalDAV and CardDAV.
 pub const DAV_HEADER: &str = "1, 2, 3, calendar-access, addressbook, extended-mkcol";
 
@@ -55,6 +59,10 @@ pub struct Quirks {
     pub bare_401: bool,
     /// A `PUT` answers without an `ETag` (RFC 4791 §5.3.4: the server may change what it stored).
     pub no_put_etag: bool,
+    /// What `calendar-user-address-set` of the principal holds; empty: the server hasn't it.
+    pub user_addresses: Vec<String>,
+    /// Its `calendar-user-type`; empty: not said.
+    pub user_type: String,
     /// It signs in with Digest (RFC 7616) and not with Basic, as Baïkal does (#3373); a nonce is good
     /// for this many requests, and then too old (`stale=true`).
     pub digest: Option<usize>,
@@ -105,6 +113,16 @@ struct State {
     /// The Digest counts taken, each with its nonce and client nonce.
     counts: Vec<[String; 3]>,
     writes: usize,
+    /// It sends answers to meetings by itself ([`StandIn::set_scheduling`]).
+    scheduling: bool,
+    /// The answers it would have sent to organizers.
+    replies: Vec<Reply>,
+    /// The mail addresses it schedules for ([`StandIn::set_addresses`]).
+    addresses: Vec<String>,
+    /// Calendars that are a colleague's ([`StandIn::set_colleagues`]).
+    colleagues: Vec<String>,
+    /// What it writes as `SCHEDULE-STATUS` once an answer went ([`StandIn::set_schedule_status`]).
+    schedule_status: Option<String>,
 }
 
 /// The server. Share it by reference; it locks inside.
@@ -151,6 +169,11 @@ impl StandIn {
             seen: Vec::new(),
             counts: Vec::new(),
             writes: 0,
+            scheduling: false,
+            replies: Vec::new(),
+            addresses: vec![user.to_owned()],
+            colleagues: Vec::new(),
+            schedule_status: None,
         };
         Ok(Self { origin: parsed, trusted, state: Mutex::new(state) })
     }
@@ -393,9 +416,9 @@ impl StandIn {
             return r;
         }
         match request.method() {
-            Method::Options => {
-                HttpResponse::new(200, Vec::new()).with_field("DAV", DAV_HEADER).with_field("Allow", "OPTIONS, GET, PUT, DELETE, PROPFIND, REPORT")
-            }
+            Method::Options => HttpResponse::new(200, Vec::new())
+                .with_field("DAV", &scheduling::classes(&s))
+                .with_field("Allow", "OPTIONS, GET, PUT, DELETE, PROPFIND, REPORT"),
             Method::Propfind => propfind(&mut s, &layout, request, &path),
             Method::Report => report(&mut s, &layout, request, &path),
             Method::Get => match locate(&s, &layout, &path) {
@@ -504,7 +527,16 @@ fn value(res: &Res, s: &State, layout: &Layout, ns: &str, name: &str) -> Option<
         (CALSERVER, "getctag", Res::Coll(c)) if !s.quirks.google => escape(&format!("ctag-{}", c.rev)),
         (DAV, "sync-token", Res::Coll(c)) if !s.quirks.no_sync_collection => token(c.rev),
         (DAV, "current-user-principal", _) => url(layout.principal),
+        (DAV, "owner", Res::Coll(c)) => match scheduling::owner(s, &c.name) {
+            None => url(layout.principal),
+            Some(colleague) => url(&colleague),
+        },
+        (CALDAV, "calendar-user-address-set", Res::Principal) if s.scheduling => scheduling::address_set(s),
         (CALDAV, "calendar-home-set", Res::Principal) => url(layout.cal_home),
+        (CALDAV, "calendar-user-address-set", Res::Principal) if !s.quirks.user_addresses.is_empty() => {
+            s.quirks.user_addresses.iter().map(|a| format!("<d:href>{}</d:href>", escape(a))).collect()
+        }
+        (CALDAV, "calendar-user-type", Res::Principal) if !s.quirks.user_type.is_empty() => escape(&s.quirks.user_type),
         (CARDDAV, "addressbook-home-set", Res::Principal) if !s.quirks.google => url(layout.card_home),
         (CALDAV, "supported-calendar-component-set", Res::Coll(c)) if !c.address_book => {
             if c.tasks_only { "<c:comp name=\"VTODO\"/>" } else { "<c:comp name=\"VEVENT\"/><c:comp name=\"VTODO\"/>" }.into()
@@ -572,6 +604,9 @@ const ALL_PROPS: &[(&str, &str)] = &[
 ];
 
 fn propfind(s: &mut State, layout: &Layout, request: &HttpRequest, path: &str) -> HttpResponse {
+    if let Some(answer) = scheduling::colleague(s, path) {
+        return answer;
+    }
     let depth = match request.field("depth") {
         Some("0") => 0,
         Some("1") => 1,
@@ -890,7 +925,7 @@ fn put(s: &mut State, layout: &Layout, request: &HttpRequest, path: &str) -> Htt
     if s.colls.get(index).is_some_and(|x| x.read_only) {
         return error_body(403, "d:need-privileges");
     }
-    let data = String::from_utf8_lossy(request.body()).into_owned();
+    let mut data = String::from_utf8_lossy(request.body()).into_owned();
     let (begin, ctype) = if book { ("BEGIN:VCARD", "text/vcard") } else { ("BEGIN:VCALENDAR", "text/calendar") };
     if !request.field("content-type").is_some_and(|t| t.starts_with(ctype)) || !data.trim_start().starts_with(begin) {
         return error_body(403, if book { "card:valid-address-data" } else { "c:valid-calendar-data" });
@@ -917,6 +952,9 @@ fn put(s: &mut State, layout: &Layout, request: &HttpRequest, path: &str) -> Htt
     if !exists && none_match.as_deref() != Some("*") {
         s.violations.push("PUT that creates without If-None-Match: *".into());
         return HttpResponse::new(428, Vec::new());
+    }
+    if let Some(refused) = scheduling::put(s, index, &name, &mut data) {
+        return refused;
     }
     let etag = format!("\"{}\"", s.next_etag);
     s.next_etag += 1;

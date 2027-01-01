@@ -191,6 +191,13 @@ pub struct Namespaces {
     pub incomplete: bool,
 }
 
+/// The storage a quota root allows (RFC 9208), in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageQuota {
+    pub used: u64,
+    pub limit: u64,
+}
+
 /// Most namespaces of each kind kept from one NAMESPACE answer.
 pub const MAX_NAMESPACES: usize = 16;
 
@@ -469,6 +476,21 @@ fn namespaces_from(values: Vec<Value>) -> Option<Namespaces> {
     };
     let (personal, other_users, shared) = (group(), group(), group());
     Some(Namespaces { personal, other_users, shared, incomplete })
+}
+
+/// The storage limit of `QUOTA root (resource used limit ...)` (RFC 9208), which counts it in units
+/// of 1024 bytes; `None` for a root that limits no storage. A limit of 0 is how some servers say
+/// there is none.
+fn storage_from(values: &[Value]) -> Option<StorageQuota> {
+    let [word, _root, Value::List(resources), ..] = values else { return None };
+    if !word.atom()?.eq_ignore_ascii_case("QUOTA") {
+        return None;
+    }
+    resources.as_chunks::<3>().0.iter().find_map(|[name, used, limit]| {
+        let bytes = |n: &Value| Some(n.atom()?.parse::<u64>().ok()?.saturating_mul(1024));
+        let quota = StorageQuota { used: bytes(used)?, limit: bytes(limit)? };
+        (name.atom()?.eq_ignore_ascii_case("STORAGE") && quota.limit > 0).then_some(quota)
+    })
 }
 
 /// One `(prefix delimiter ...)` of a NAMESPACE answer.
@@ -1146,6 +1168,23 @@ impl<S: Read + Write> Imap<S> {
             }
         })?;
         Ok(found.unwrap_or_default())
+    }
+
+    /// GETQUOTAROOT (RFC 9208) for the Inbox: the storage used and allowed, of several roots the
+    /// one that is fullest. `None` when the server offers no `QUOTA` or limits no storage.
+    pub fn inbox_quota(&mut self) -> Result<Option<StorageQuota>, ProtoError> {
+        if !self.offers("QUOTA") {
+            return Ok(None);
+        }
+        let mut found: Option<StorageQuota> = None;
+        self.run(Command::new("GETQUOTAROOT").arg("INBOX"), &mut |values| {
+            let Some(quota) = storage_from(&values) else { return };
+            let fuller = |than: StorageQuota| u128::from(quota.used) * u128::from(than.limit) > u128::from(than.used) * u128::from(quota.limit);
+            if found.is_none_or(fuller) {
+                found = Some(quota);
+            }
+        })?;
+        Ok(found)
     }
 
     /// EXAMINE (read-only) or SELECT.

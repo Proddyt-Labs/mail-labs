@@ -417,6 +417,10 @@ Writes any bytes into a message: crafted MIME, HTML, headers, attachments, pictu
   never reacted to, and the question an agent's ask puts says so, and that other addresses at its
   domain are the organisation's unless the domain is a public mail provider's
   (`crates/engine/src/agent.rs`). Mail from a send-as address is checked as anyone else's.
+- **Who gets a copy (#1996).** An account's Always Cc addresses, at most 20 and each checked, are
+  put on the Cc line when a message is started, where the owner sees them and can take them out;
+  none is added at Send. Those a mailbox file brings are checked again. An agent changes them only
+  on the owner's yes (class accounts), shown every address.
 - **Whose a sender address is (#1313).** Each sender address is an alias (another address of the
   owner's own mailbox) or a send-as address (a distribution list, a group, another person's
   mailbox), as the owner names it; older lists read as aliases, and a kind a file names that
@@ -840,8 +844,8 @@ An `.eml`, `.mbox`, `.ics`, `.vcf` or `.mailcraft` file from somewhere else.
   one line of at most 1 MB, at most 256 things of at most 32 KB each, and each kept only when it
   is a `mailto:` link (which the compose command reads as RFC 6068 says, taking only the
   recipients, the subject and the body, without line breaks in a header) or the whole path of a
-  message, calendar, contact, mbox or `.mailcraft` file that is there and can be read, at most 32
-  message files at a time; anything else is dropped, and only how many is logged. The desktop's
+  message, calendar, contact, mbox, `.mailcraft` or `.mailcraftshare` file that is there and can be
+  read, at most 32 message files at a time; anything else is dropped, and only how many is logged. The desktop's
   activation token the later start was given (`XDG_ACTIVATION_TOKEN`, else `DESKTOP_STARTUP_ID`;
   Linux and the BSDs, #1059) goes with it as one more field, kept only as opaque text of at most 4 KB
   without control characters or spaces, never logged, so that the window may come forward under
@@ -861,8 +865,15 @@ An `.eml`, `.mbox`, `.ics`, `.vcf` or `.mailcraft` file from somewhere else.
   every import too) and which, like the meeting-answer note, is never written into a saved file,
   an mbox, a server's copy or what is sent (`crates/mime/src/write.rs`). A calendar or
   contact file is imported only when the owner answers the window's question (an agent names no
-  file to import). Another user can't reach the window: the key file
-  is not theirs to read. A start that finds the lock held but nobody answering says MailCraft is
+  file to import). What another program shared (`*.mailcraftshare`, #3374) starts a new message with
+  the text and the files that are in it, and does nothing else: it names no path, so nothing on the
+  computer is attached that isn't in the file itself; a recipient, a sender or anything else it says
+  is not looked at; nothing is sent, opened or fetched, and the message being written is saved to
+  Drafts first. It is one file, read through one handle and taken whole or refused, with the sizes it
+  gives checked before anything of that size is read: at most 200 files, 64 MB each and 256 MB
+  together, 100,000 characters of text, 20 web addresses, each `http` or `https`; names lose their
+  folders and the text its control characters (`mailcraft_engine::shared`). No web address opens
+  one. Another user can't reach the window: the key file is not theirs to read. A start that finds the lock held but nobody answering says MailCraft is
   already open and does not open the mailbox twice; a crashed run's lock is gone, and its stale
   `.instance` is replaced. The sample mailbox and a run without preferences that names no
   `--mailbox` take no lock and don't listen at the start (`apps/mailcraft/src/single_instance.rs`). A

@@ -20,13 +20,14 @@ use super::encrypting::SEALED_DRAFT;
 use super::followup::FollowUpPlan;
 use super::zimbra_mail::SENDING_NOT_BUILT;
 use super::{bad, base64_decode, done, fail, needs_compose, needs_message, source};
+use crate::composing::BegunBy;
 use crate::session::SubjectStep;
 use crate::{BodyFormat, CmdError, CmdResult, CommandSpec, Compose, ComposeMode, InsertedSignature, Quote, Session, p};
 
 /// Largest single attachment and most attachments on one message.
 /// The most bytes one attachment may have, and the most the messages forwarded whole together.
 pub const MAX_ATTACHMENT: usize = 64 << 20;
-const MAX_ATTACHMENTS: usize = 200;
+pub(crate) const MAX_ATTACHMENTS: usize = 200;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -145,7 +146,8 @@ pub const LEAVING: [&str; 1] = ["compose.close"];
 pub const REPLACING: [&str; 2] = ["file.new", "file.open"];
 
 /// The commands that open another message beside the one being written (#286). Run by the
-/// owner, the one put aside is saved to Drafts first when it has changes ([`saves_first`]).
+/// owner, the one put aside is saved to Drafts first when it has something that isn't there
+/// ([`saves_first`]).
 pub const STARTING: [&str; 15] = [
     "mail.new",
     "mail.reply",
@@ -181,10 +183,19 @@ pub fn closed_by<'a>(s: &'a Session, id: &str, params: &Value) -> Vec<&'a Compos
     }
 }
 
-/// Whether what is written in `c` isn't all in Drafts: changed since it was saved, or, for an
-/// agent, its draft is gone (#494).
-fn unsaved_for(s: &Session, c: &Compose) -> bool {
-    c.dirty || (s.agent.is_some() && draft_gone(s, c))
+/// Whether what is written in `c` isn't all in Drafts: changed since it was saved, begun with its
+/// text and never saved (#3298), or, for an agent, its draft is gone (#494). One an agent began and
+/// an agent closes (`id`), untouched, is theirs to let go, as `send_message` does when the owner
+/// says no; one the owner's script began is not.
+fn unsaved_for(s: &Session, id: &str, c: &Compose) -> bool {
+    let let_go = s.agent.is_some() && LEAVING.contains(&id) && c.begun == Some(BegunBy::Agent);
+    c.dirty || (c.begun.is_some() && !let_go) || (s.agent.is_some() && draft_gone(s, c))
+}
+
+/// Whether something written in `c` is in no draft: changed since it was saved, begun with its text
+/// and never saved (#3298), or its draft is gone (#494). Whatever closes it unasked saves it first.
+pub fn to_save(s: &Session, c: &Compose) -> bool {
+    c.dirty || c.begun.is_some() || draft_gone(s, c)
 }
 
 /// The messages being written that running `id` saves to Drafts first (#442), by their ids: those
@@ -198,14 +209,14 @@ pub fn saves_first(s: &Session, id: &str, params: &Value) -> Vec<u64> {
     // is written is never only in memory (#286). An agent's opens behind it and touches nothing.
     if STARTING.contains(&id) {
         return match &s.compose {
-            Some(c) if s.agent.is_none() && c.dirty => vec![c.id],
+            Some(c) if s.agent.is_none() && (c.dirty || c.begun.is_some()) => vec![c.id],
             _ => Vec::new(),
         };
     }
     if p::bool(params, "discard") == Some(true) {
         return Vec::new();
     }
-    closed_by(s, id, params).into_iter().filter(|c| unsaved_for(s, c)).map(|c| c.id).collect()
+    closed_by(s, id, params).into_iter().filter(|c| unsaved_for(s, id, c)).map(|c| c.id).collect()
 }
 
 /// Whether the draft the message being written was last saved as is no longer there (#494): an
@@ -215,10 +226,10 @@ pub fn draft_gone(s: &Session, c: &Compose) -> bool {
     c.draft.is_some_and(|d| s.mailbox.message(d).is_none())
 }
 
-/// Whether the owner is asked before `c` is closed: changed since it was saved, its draft gone
-/// (#494), or in Drafts only by the background saves, which Don't Save takes out again (#286).
+/// Whether the owner is asked before `c` is closed: not all in Drafts ([`to_save`]), or there only
+/// by the background saves, which Don't Save takes out again (#286).
 pub fn unsaved(s: &Session, c: &Compose) -> bool {
-    c.dirty || c.autosaved || draft_gone(s, c)
+    to_save(s, c) || c.autosaved
 }
 
 fn compose_mut(s: &mut Session) -> Result<&mut Compose, CmdError> {
@@ -344,7 +355,8 @@ fn put_signature_back(c: &mut Compose, sig: &Signature) -> Result<(), CmdError> 
         .as_deref()
         .filter(|lines| !lines.is_empty())
         .and_then(|lines| paragraphs.windows(lines.len()).rposition(|w| w.iter().zip(lines).all(|(p, line)| p.text() == *line)));
-    let heading = whole.or_else(|| c.original_in_text.as_deref().and_then(by_from_line));
+    // (While the message carries its original, as when Edit Original was undone, none is in the text.)
+    let heading = whole.or_else(|| c.original_in_text.as_deref().and_then(by_from_line)).filter(|_| c.quote.is_none());
     // A blank line above the signature, and one between it and the original: the blank line the
     // original starts with is cut in two (put back when the owner took it away).
     enum Place {
@@ -449,6 +461,21 @@ pub(crate) fn reply_all_skips(s: &Session, account: Id, from: &Address, a: &Addr
     if is_owners(s, &from.email) { is_owners(s, &a.email) } else { answers_as(s, account, &a.email) }
 }
 
+/// Whether `a`, on `m` answered from `account`, is the owner's by the word of the calendar server
+/// ([`mailcraft_model::Mailbox::is_told_own`]), so that a reply to all leaves it out as it does an alias:
+/// of the sign-in that answers, or of any account for mail the owner sent. Not the address of the list `m` came through.
+pub(crate) fn told_own(s: &Session, account: Id, m: &Message, a: &Address) -> bool {
+    let sign_in = s.mailbox.account(account).map(|a| a.shared_of.unwrap_or(a.id));
+    let any = sign_in.is_none() || is_owners(s, &m.from.email);
+    s.mailbox.account_rows().iter().any(|x| (any || Some(x.id) == sign_in) && s.mailbox.is_told_own(x.id, &a.email))
+        && !m.header_values("List-Post").flat_map(super::react::list_post_addresses).any(|list| list.eq_ignore_ascii_case(a.email.trim()))
+}
+
+/// Whether `m` lies where only what this account sent does: its Sent Items or Outbox.
+fn on_sent_side(s: &Session, m: &Message) -> bool {
+    s.mailbox.folder(m.folder).is_some_and(|f| matches!(f.kind, FolderKind::Sent | FolderKind::Outbox))
+}
+
 /// An address for an error message: short, and without control characters.
 fn shown_address(text: &str) -> String {
     text.trim().chars().filter(|ch| !ch.is_control()).take(80).collect()
@@ -471,6 +498,50 @@ fn sender_of(s: &Session, account: Id, from: Option<&str>) -> Result<String, Cmd
     } else {
         failed!("{address} isn't one of this account's sender addresses (add it in Account Settings)", address = shown_address(from))
     })
+}
+
+/// The Always Cc addresses of `account` (#1996), those of a mailbox file checked again.
+pub(crate) fn always_cc_of(s: &Session, account: Id) -> Vec<Address> {
+    let list = s.mailbox.account(composing_account(s, account)).map(|a| a.always_cc.as_slice()).unwrap_or_default();
+    list.iter().filter(|a| a.is_valid()).take(super::account::MAX_ALWAYS_CC).cloned().collect()
+}
+
+/// Put the addresses of `always` that `c` isn't going to yet on its Cc line, after what is there.
+fn add_always_cc(c: &mut Compose, always: &[Address]) {
+    let there: Vec<Address> = [&c.to, &c.cc, &c.bcc].into_iter().flat_map(|line| Address::parse_list(line)).collect();
+    let room = mailcraft_mime::MAX_RECIPIENTS.saturating_sub(there.len());
+    c.always_cc = always.iter().filter(|a| !there.iter().any(|x| x.same_mailbox(a))).take(room).cloned().collect();
+    if !c.always_cc.is_empty() {
+        let before = c.cc.trim().trim_end_matches([',', ';']);
+        let added = format_list(&c.always_cc);
+        c.cc = if before.is_empty() { added } else { format!("{before}; {added}") };
+    }
+}
+
+/// Sent from another account, `c` has that one's Always Cc (`always`) in place of the other's.
+pub(crate) fn swap_always_cc(c: &mut Compose, always: &[Address]) {
+    take_always_cc(c);
+    add_always_cc(c, always);
+}
+
+/// Whether all `c` goes to is what its account's Always Cc put there: nobody the owner chose.
+fn only_always_cc(c: &Compose) -> bool {
+    let line = Address::parse_list;
+    !c.always_cc.is_empty()
+        && line(&c.to).is_empty()
+        && line(&c.bcc).is_empty()
+        && line(&c.cc).iter().all(|a| c.always_cc.iter().any(|x| x.same_mailbox(a)))
+}
+
+/// Take the addresses the account's Always Cc put on the Cc line off it again.
+fn take_always_cc(c: &mut Compose) {
+    let added = std::mem::take(&mut c.always_cc);
+    let mut cc = Address::parse_list(&c.cc);
+    let before = cc.len();
+    cc.retain(|a| !added.iter().any(|x| x.same_mailbox(a)));
+    if cc.len() < before {
+        c.cc = format_list(&cc);
+    }
 }
 
 fn is_response(mode: ComposeMode) -> bool {
@@ -508,6 +579,7 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
         let end = c.body.text().len();
         start_with(&mut c, sig, end)?;
     }
+    add_always_cc(&mut c, &always_cc_of(s, account));
     let compose = s.open_compose(c)?;
     s.view.module = crate::Module::Mail;
     Ok(json!({"composing": true, "compose": compose}))
@@ -918,9 +990,8 @@ fn to_itself(s: &Session, m: &Message) -> bool {
 /// one that is never wrong about whom the mail came from. Mail to others too is still taken for the
 /// owner's own wherever it is (#797): its recipients are the ones to answer.
 fn wrote_to_oneself(s: &Session, m: &Message) -> bool {
-    let sent_side = s.mailbox.folder(m.folder).is_some_and(|f| matches!(f.kind, FolderKind::Sent | FolderKind::Outbox));
     let own = |a: &Address| s.mailbox.account(m.account).is_some_and(|acc| acc.is_own(&a.email));
-    !sent_side && sent_from(s, m.account, &m.from.email) && to_itself(s, m) && m.to.iter().chain(&m.cc).chain(&m.bcc).all(own)
+    !on_sent_side(s, m) && sent_from(s, m.account, &m.from.email) && to_itself(s, m) && m.to.iter().chain(&m.cc).chain(&m.bcc).all(own)
 }
 
 /// The To line of a reply to `m`, sent from `from` (an address of the account `m` is answered
@@ -934,6 +1005,8 @@ fn wrote_to_oneself(s: &Session, m: &Message) -> bool {
 ///   the reply is from (each of them one of the owner's own addresses, as the first step took the
 ///   rest): a form writing to its own mailbox with another of the owner's accounts in Reply-To
 ///   (#2769). A Sent copy from a send-as address is no form's: this step passes it over;
+///   (Mail in Sent Items from an address that is the owner's by the server's word, [`told_own`], was
+///   sent from this account's side too: with another program, as nothing goes out from one here.)
 /// - when it was sent from this account's side to others, or is such a Sent copy, its To
 ///   addresses, less the address the reply is from (#1727); not mail the owner wrote to his own
 ///   mailbox outside Sent Items ([`wrote_to_oneself`], #2888): that goes to its sender;
@@ -953,7 +1026,7 @@ fn reply_line(s: &Session, m: &Message, from: &str, sent_as: bool) -> Vec<Addres
     if !to.is_empty() {
         return to;
     }
-    let sent = sent_from(s, m.account, &m.from.email);
+    let sent = sent_from(s, m.account, &m.from.email) || (on_sent_side(s, m) && s.mailbox.is_told_own(m.account, &m.from.email));
     let to_oneself = wrote_to_oneself(s, m);
     if sent && to_itself(s, m) {
         for a in m.reply_to.iter().filter(|a| !is_from(a)) {
@@ -1017,10 +1090,20 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
             let mut to = reply_line(s, &m, &from, sent_as.is_some());
             let mut cc = Vec::new();
             if mode == ComposeMode::ReplyAll {
+                // (That line may be the To of mail the owner sent, or a Reply-To: the owner's other
+                // addresses go from it too, and who wrote is answered when that leaves nobody.)
+                let mut others: Vec<Address> = to.iter().filter(|a| a.same_mailbox(&m.from) || !told_own(s, m.account, &m, a)).cloned().collect();
+                if others.is_empty() && !m.reply_to.is_empty() && !is_owners(s, &m.from.email) {
+                    others.push(m.from.clone());
+                }
+                if !others.is_empty() {
+                    to = others;
+                }
                 // The owner's own Sent copy as a send-as address is mail the owner sent: every
                 // owner address is left out, as for one sent from the owner's own.
                 let skip = |a: &Address| {
-                    if sent_as.is_some() { is_owners(s, &a.email) || is_from(a) } else { reply_all_skips(s, m.account, &m.from, a) }
+                    let owners = if sent_as.is_some() { is_owners(s, &a.email) || is_from(a) } else { reply_all_skips(s, m.account, &m.from, a) };
+                    owners || told_own(s, m.account, &m, a)
                 };
                 for a in m.to.iter().filter(|a| !skip(a)) {
                     add(&mut to, &[], a);
@@ -1077,6 +1160,7 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
     if mode == ComposeMode::Forward && quote.is_none() {
         attachments = m.attachments.clone();
     }
+    let account = m.account;
     let mut c = Compose {
         mode,
         signature_file_warning: signature_file_warning(s),
@@ -1102,6 +1186,7 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
     if let Some(sig) = &sig {
         start_with(&mut c, sig, 1)?;
     }
+    add_always_cc(&mut c, &always_cc_of(s, account));
     let compose = s.open_compose(c)?;
     Ok(json!({"composing": true, "mode": mode, "compose": compose}))
 }
@@ -1248,6 +1333,7 @@ fn forward_attached(s: &mut Session, ids: &[Id], focus: Id) -> CmdResult {
     if let Some(sig) = &sig {
         start_with(&mut c, sig, 1)?;
     }
+    add_always_cc(&mut c, &always_cc_of(s, account));
     let compose = s.open_compose(c)?;
     Ok(json!({"composing": true, "mode": ComposeMode::Forward, "compose": compose}))
 }
@@ -1506,7 +1592,9 @@ fn edit_draft(s: &mut Session, v: &Value) -> CmdResult {
         return Err(fail("this draft isn't downloaded yet: open it once you're online, then edit it"));
     }
     let earlier_draft = m.server_draft.as_ref().is_some_and(|sd| sd.earlier);
-    let compose = s.open_compose(Compose { mode: ComposeMode::Draft, draft: Some(m.id), earlier_draft, ..reopened(s, &m)? })?;
+    // (Its server's copy may have another Cc line by now.)
+    let always_cc = m.always_cc.iter().filter(|a| m.cc.iter().any(|x| x.same_mailbox(a))).cloned().collect();
+    let compose = s.open_compose(Compose { mode: ComposeMode::Draft, draft: Some(m.id), earlier_draft, always_cc, ..reopened(s, &m)? })?;
     Ok(json!({"composing": true, "draft": m.id, "compose": compose}))
 }
 
@@ -2123,6 +2211,7 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     // be and can't be yet) stays to be signed; with no key in the new account, Send refuses it.
     let signs = |s: &Session, c: &Compose| !matches!(crate::cmd::signing::will_sign(s, c), Ok(None));
     let was_signed = moved && s.compose.as_ref().is_some_and(|c| c.sign.is_none() && signs(s, c));
+    let always = moved.then(|| always_cc_of(s, new_account));
     let c = compose_mut(s)?;
     let before = c.clone();
     if let Some(sig) = swap {
@@ -2135,10 +2224,21 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
         }
         c.signature_file_warning = warning.unwrap_or_default();
     }
+    // Sent from another account, it has that one's Always Cc in place of the other's (#1996):
+    // the other's go before the lines written with the change, which stay as they are written.
+    if always.is_some() {
+        take_always_cc(c);
+    }
     for (key, field) in [("to", &mut c.to), ("cc", &mut c.cc), ("bcc", &mut c.bcc), ("replyTo", &mut c.reply_to)] {
         if let Some(text) = p::str(v, key) {
             *field = text.replace(['\r', '\n'], " ");
         }
+    }
+    // An address of Always Cc the owner took out is theirs when they write it again. (Looked for
+    // in the text: while something is typed right before it, it is no address of its own.)
+    if p::str(v, "cc").is_some() && !c.always_cc.is_empty() {
+        let line = c.cc.to_lowercase();
+        c.always_cc.retain(|a| line.contains(&a.email.to_lowercase()));
     }
     // Typed by hand, the Subject is undone by the field, not `compose.undo`. A change that no
     // longer matches a spelling replacement drops that step.
@@ -2162,6 +2262,9 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(a) = account {
         c.account = a;
+    }
+    if let Some(always) = always {
+        add_always_cc(c, &always);
     }
     if let Some(from) = from {
         c.from = from;
@@ -2684,7 +2787,16 @@ fn build_as(s: &Session, c: &Compose, sending: bool, message_id: Option<&str>) -
         }
         Ok(list)
     };
-    let (to, cc, bcc) = (parse(&c.to, "To")?, parse(&c.cc, "Cc")?, parse(&c.bcc, "Bcc")?);
+    let (to, mut cc, bcc) = (parse(&c.to, "To")?, parse(&c.cc, "Cc")?, parse(&c.bcc, "Bcc")?);
+    let added = |a: &Address| c.always_cc.iter().any(|x| x.same_mailbox(a));
+    if sending && !c.always_cc.is_empty() {
+        // Always Cc alone is nobody the owner chose: a forgotten To is still said (#1996).
+        if only_always_cc(c) {
+            return Err(fail("add at least one recipient"));
+        }
+        // Written on To or Bcc since, such an address gets the message once, from there.
+        cc.retain(|a| !added(a) || !to.iter().chain(&bcc).any(|x| x.same_mailbox(a)));
+    }
     // Where replies go: an address that isn't one never goes, a draft's included.
     let reply_to: Vec<Address> = parse(&c.reply_to, "Reply-To")?.into_iter().filter(Address::is_valid).take(MAX_REPLY_TO).collect();
     if sending && to.is_empty() && cc.is_empty() && bcc.is_empty() {
@@ -2715,6 +2827,7 @@ fn build_as(s: &Session, c: &Compose, sending: bool, message_id: Option<&str>) -
         .filter(|_| (sending || body.html.is_none()) && (body.html.is_some() || c.signature.as_ref().is_some_and(|i| i.parts.is_empty())))
         .zip(at)
         .map(|(html, at)| Box::new(KeptSignature { html: html.to_string(), at }));
+    let always_cc = cc.iter().filter(|a| added(a)).cloned().collect();
     Ok(Message {
         signature,
         account: account.id,
@@ -2723,6 +2836,7 @@ fn build_as(s: &Session, c: &Compose, sending: bool, message_id: Option<&str>) -
         from,
         to,
         cc,
+        always_cc,
         bcc,
         reply_to,
         subject: c.subject.trim().to_string(),
@@ -2991,6 +3105,10 @@ fn answers_of(s: &Session, c: &Compose) -> Option<Answers> {
 fn send(s: &mut Session, params: &Value) -> CmdResult {
     use crate::send_warnings::{CONFIRMED, Lines, MOVE_TO_BCC, describe, said};
     let before = s.compose.clone().ok_or_else(|| fail("no message is being written"))?;
+    // (Before Move to Bcc, after which those of Always Cc would stand on Bcc as if chosen, #1996.)
+    if only_always_cc(&before) {
+        return Err(fail("add at least one recipient"));
+    }
     // Move to Bcc (#509): the people outside the organisation go from To and Cc to Bcc first.
     let lines = Lines::of(s).unwrap_or_default();
     let lines = if said(params, MOVE_TO_BCC) { s.outsiders_to_bcc(&lines) } else { lines };
@@ -3314,6 +3432,7 @@ fn save_draft(s: &mut Session, _: &Value) -> CmdResult {
     c.autosaved = autosaved;
     // (Whoever saved it, what the owner wrote in it stays theirs until it is closed, #494.)
     c.dirty = false;
+    c.begun = None;
     match earlier_copy {
         // A copy saved before Encrypt was on, in the clear, is still on the server (#30 part 7).
         Some(false) => Ok(json!({"draft": id, "clearCopyLeft": true})),

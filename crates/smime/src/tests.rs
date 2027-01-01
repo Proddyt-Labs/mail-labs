@@ -522,6 +522,29 @@ fn name_constraints_on_directory_names_are_kept() {
 }
 
 #[test]
+fn an_authority_may_list_many_names_up_to_a_limit() {
+    use crate::cert::MAX_SUBTREES;
+    let root = root("Example Root");
+    let limited = |names: usize| {
+        authority("Corp CA", &root, |p| {
+            let permitted = (0..names).map(|n| rcgen::GeneralSubtree::Rfc822Name(format!("n{n}.example")));
+            p.name_constraints = Some(rcgen::NameConstraints { permitted_subtrees: permitted.collect(), excluded_subtrees: vec![] })
+        })
+    };
+    for (names, host, expected) in [
+        (66, 65, (Verdict::Verified, None)),
+        (66, 66, (Verdict::NotVerified, Some(Why::Constrained))),
+        (MAX_SUBTREES, MAX_SUBTREES - 1, (Verdict::Verified, None)),
+        // More than are read: nobody is taken to be within them.
+        (MAX_SUBTREES + 1, 0, (Verdict::NotVerified, Some(Why::Constrained))),
+    ] {
+        let ca = limited(names);
+        let from = format!("ada@n{host}.example");
+        assert_eq!(path_verdict(&signer_by("Ada", &from, &ca), &[&ca], &root, &from), expected, "{names} names, {from}");
+    }
+}
+
+#[test]
 fn an_excluded_directory_name_written_another_way_is_still_excluded() {
     let root = root("Example Root");
     let mut rogue = rcgen::DistinguishedName::new();

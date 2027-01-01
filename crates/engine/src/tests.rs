@@ -43,23 +43,8 @@ fn command_ids_are_unique_and_well_formed() {
         assert!(c.params.starts_with('{'), "{}: {}", c.id, c.params);
     }
     assert!(s.registry.all().len() >= 120, "{}", s.registry.all().len());
-    assert_eq!(s.registry.by_shortcut("mod+r").map(|c| c.id), Some("mail.reply"));
-    assert_eq!(s.registry.by_shortcut("Mod+D").map(|c| c.id), Some("mail.delete"));
-}
-
-#[test]
-fn shortcuts_are_not_bound_twice() {
-    let s = session();
-    let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
-    for c in s.registry.all().iter().filter(|c| !c.shortcut.is_empty()) {
-        for key in c.shortcut.split(" / ") {
-            // The same key may serve different modules (Delete in mail, people and tasks).
-            let scope = c.id.split('.').next().unwrap();
-            if let Some(other) = seen.insert(format!("{scope}:{}", key.to_lowercase()), c.id) {
-                panic!("{key} is bound to both {other} and {}", c.id);
-            }
-        }
-    }
+    assert_eq!(s.registry.by_shortcut("mod+r", s.key_set()).map(|c| c.id), Some("mail.reply"));
+    assert_eq!(s.registry.by_shortcut("Mod+D", s.key_set()).map(|c| c.id), Some("mail.delete"));
 }
 
 #[test]

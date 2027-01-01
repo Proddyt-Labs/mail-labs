@@ -45,8 +45,8 @@ fn an_outgoing_relay_needs_no_sign_in_when_the_owner_says_so() {
 fn a_new_account_on_a_relay_is_added_with_it_and_one_signing_in_on_a_providers_page_never_is() {
     let mut w = AccountSetup::blank(Page::Password);
     w.email = "noor@lumen.example".into();
-    w.incoming = ServerFields { host: "imap.lumen.example".into(), port: String::new(), security: Security::Tls };
-    w.outgoing = ServerFields { host: "relay.lumen.example".into(), port: "25".into(), security: Security::StartTls };
+    w.incoming = ServerFields { host: "imap.lumen.example".into(), port: String::new(), security: Security::Tls, ..Default::default() };
+    w.outgoing = ServerFields { host: "relay.lumen.example".into(), port: "25".into(), security: Security::StartTls, ..Default::default() };
     w.outgoing_without_sign_in = true;
     let (_, params) = w.add_command("").unwrap();
     assert_eq!(params["outgoingWithoutSignIn"], true);

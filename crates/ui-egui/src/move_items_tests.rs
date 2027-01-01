@@ -427,3 +427,18 @@ fn ok_waits_for_the_search_to_look_everywhere() {
     while d.tree().scan() {}
     assert_eq!(d.command().map(|(c, p)| (c, p["folder"].as_u64())), Some(("mail.move", Some(last))));
 }
+
+/// Its OK moves what was selected when it opened: with another message selected by then, nothing.
+#[test]
+fn another_message_selected_meanwhile_is_not_moved() {
+    let mut harness = window();
+    let (id, from, archive) = selected(&mut harness);
+    press(&mut harness, egui::Key::V);
+    let app = harness.state_mut();
+    let other = app.session.rows().iter().map(|r| r.id).find(|other| *other != id).unwrap();
+    app.execute("mail.select", json!({"id": other})).unwrap();
+    choose(&mut harness, archive);
+    assert_eq!(dialog(&harness), Some("moveItems"), "it says why");
+    let folder = |harness: &Window, id: Id| harness.state().session.mailbox.message(id).unwrap().folder;
+    assert_eq!((folder(&harness, id), folder(&harness, other)), (from, from));
+}

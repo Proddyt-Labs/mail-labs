@@ -60,6 +60,10 @@ struct WatchNo {
     may: bool,
 }
 
+/// The servers and the passwords (by how many were typed) a job signs in with: the incoming one's and
+/// the outgoing one's.
+pub type SignedInAs = [(String, u32); 2];
+
 /// What the driver remembers of sign-ins, in memory only.
 #[derive(Debug, Default)]
 pub struct SignInDriver {
@@ -70,7 +74,7 @@ pub struct SignInDriver {
     /// yet, and whether a run that went with it is over without a word (no connection, say).
     untried: HashMap<Id, bool>,
     /// What each of an account's jobs under way signs in with ([`Session::sign_in_with`]).
-    with: HashMap<(Id, SignInFor), [(String, u32); 2]>,
+    with: HashMap<(Id, SignInFor), SignedInAs>,
 }
 
 impl SignInDriver {
@@ -143,7 +147,17 @@ impl Session {
 
     /// A job of `account` begins for `by` with the servers and passwords the account has now.
     pub fn sign_in_begins(&mut self, account: Id, by: SignInFor) {
-        let with = [self.sign_in_with(account, false), self.sign_in_with(account, true)];
+        self.signed_in_as(account, by, self.signs_in_as(account));
+    }
+
+    /// What a job of `account` that begins now signs in with: for a host that has several for one
+    /// purpose under way, and notes each one's own as its answer comes ([`Session::signed_in_as`]).
+    pub fn signs_in_as(&self, account: Id) -> SignedInAs {
+        [self.sign_in_with(account, false), self.sign_in_with(account, true)]
+    }
+
+    /// The job of `account` for `by` whose answer is heard next signed in `with` this.
+    pub fn signed_in_as(&mut self, account: Id, by: SignInFor, with: SignedInAs) {
         self.driver.sign_ins.with.insert((account, by), with);
     }
 
