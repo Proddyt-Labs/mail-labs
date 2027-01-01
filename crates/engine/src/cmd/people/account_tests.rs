@@ -473,6 +473,28 @@ fn whether_any_account_keeps_contacts_is_what_their_list_says() {
     assert!(!has_contact_accounts(&mailbox) && contact_accounts(&mailbox).is_empty(), "an online archive");
 }
 
+#[test]
+fn an_online_archive_is_refused_by_both_people_lists() {
+    let mut s = Session::empty();
+    let owner = s.mailbox.add_account(Account {
+        email: "ada@example.org".into(),
+        kind: AccountKind::Microsoft,
+        oauth: Some(OAuth { provider: OAuthProvider::Microsoft, ..Default::default() }),
+        ..Default::default()
+    });
+    let archive = s.mailbox.add_account(Account {
+        email: "ada-archive@example.org".into(),
+        kind: AccountKind::Microsoft,
+        oauth: Some(OAuth { provider: OAuthProvider::Microsoft, ..Default::default() }),
+        archive_of: Some(owner),
+        ..Default::default()
+    });
+    for command in ["people.list", "people.folders"] {
+        let error = s.run(command, &json!({"account": archive})).unwrap_err();
+        assert!(error.to_string().contains("contacts aren't read from its server"), "{command}: {error}");
+    }
+}
+
 /// Whether On this computer can stay chosen is asked of every contact the list counts, so it
 /// doesn't go over the accounts again for each account, with many of them in a mailbox file (up to
 /// 1,000; the window adds 50): here the one that keeps contacts comes last, after ones on an IMAP

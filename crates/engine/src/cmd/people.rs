@@ -89,9 +89,10 @@ fn needs_changeable_contact(s: &Session) -> Option<&'static str> {
 }
 
 /// Whether the account's contacts are read from its server, as its row says
-/// ([`mailcraft_model::AccountRow::can_sync_contacts`]).
+/// ([`mailcraft_model::AccountRow::can_sync_contacts`]). An online archive is refused: its
+/// owner's directory is the one read.
 pub fn keeps_contacts(mailbox: &Mailbox, account: Id) -> bool {
-    mailbox.account_row(account).is_some_and(|a| a.can_sync_contacts())
+    mailbox.account_row(account).is_some_and(|a| !a.account().is_archive() && a.can_sync_contacts())
 }
 
 /// The Exchange server accounts whose organisation's address list can be searched (#1262), down
