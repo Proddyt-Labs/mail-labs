@@ -265,3 +265,11 @@ fn a_server_is_given_a_word_with_combining_accents_whole() {
     }
     assert!(Query::parse("\u{301}").for_server().terms.is_empty());
 }
+
+/// So does a whole address with such an accent.
+#[test]
+fn a_server_is_given_an_address_with_combining_accents_whole() {
+    let address = "u\u{308}nal@bu\u{308}cher.example";
+    let split = Query::parse(&format!("from:{address}")).for_server();
+    assert_eq!(split.terms, [ServerTerm::Words { field: Some(ServerField::From), words: vec![address.into()] }]);
+}
