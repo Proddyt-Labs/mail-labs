@@ -2244,3 +2244,14 @@ fn retained_elements_end_across_a_later_native_row() {
     }
     assert!(failures.is_empty(), "retained elements affected trailing text: {failures:?}");
 }
+
+/// The text of an `<xmp>` is shown as it is written, as a browser shows it, and what comes after
+/// it is read as before (#3542).
+#[test]
+fn an_xmps_text_is_shown_as_it_is_written() {
+    let text = |html: &str| crate::blocks_to_text(&parse(html));
+    assert_eq!(text("<xmp>a &amp; b &lt;i&gt;</xmp>"), "a &amp; b &lt;i&gt;");
+    assert_eq!(text("<xmp></xmp><p>a &amp; b</p>"), "a & b");
+    assert_eq!(text("<xmp>&amp;</xmp><p>a &amp; b</p>").split_whitespace().collect::<Vec<_>>(), ["&amp;", "a", "&", "b"]);
+    assert_eq!(text("<pre>a &amp; b</pre>"), "a & b");
+}

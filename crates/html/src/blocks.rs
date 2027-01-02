@@ -1339,6 +1339,13 @@ struct Builder {
     /// for each, how many nodes were open when it was (so that it ends with what holds it), and
     /// whether it is a `<math>`.
     foreign: Vec<(usize, bool)>,
+    /// The text being read is raw text (inside `<xmp>`): shown as it is written, `&lt;` too (#3542).
+    raw: bool,
+}
+
+/// Text as it is shown: its character references read, unless it is raw text (`as_written`).
+fn decoded(as_written: bool, text: &str) -> String {
+    if as_written { text.to_string() } else { unescape(text) }
 }
 
 impl Builder {
@@ -1407,6 +1414,7 @@ impl Builder {
             marker_at: None,
             marker_due: None,
             foreign: Vec::new(),
+            raw: false,
         }
     }
 
@@ -1418,8 +1426,12 @@ impl Builder {
         let capture = self.capture;
         let put = self.put;
         // (Blank text, a no-break space, linked to nothing hides nothing: a spacer cell's.)
-        let blank = self.seen.is_some() && matches!(&token, Token::Text(raw) if unescape(raw).chars().all(is_blank)) && self.style().link.is_none();
+        let blank =
+            self.seen.is_some() && matches!(&token, Token::Text(raw) if decoded(self.raw, raw).chars().all(is_blank)) && self.style().link.is_none();
+        // (An `<xmp>`'s text is the token after its start tag.)
+        let raw_next = matches!(&token, Token::Open(tag) if tag.name == "xmp");
         self.token_read(token);
+        self.raw = raw_next;
         let Some(seen) = self.seen.as_mut() else { return };
         let at = seen.shown.len();
         let shown = if text { shown } else { self.hidden == 0 && self.template == 0 };
@@ -1574,7 +1586,7 @@ impl Builder {
         if buf.len() >= MAX_HIDDEN_TEXT {
             return;
         }
-        let text = unescape(truncate(raw, MAX_HIDDEN_TEXT));
+        let text = decoded(self.raw, truncate(raw, MAX_HIDDEN_TEXT));
         let text: String = text
             .chars()
             .filter(|c| c.is_whitespace() || !c.is_control())
@@ -1601,14 +1613,15 @@ impl Builder {
         if self.hidden > 0 {
             if self.capture > 0 && self.marker.len() < MAX_MARKER {
                 let room = MAX_MARKER - self.marker.len();
-                self.marker.extend(unescape(truncate(raw, 256)).chars().take(room));
+                let text = decoded(self.raw, truncate(raw, 256));
+                self.marker.extend(text.chars().take(room));
             }
             self.note_unseen(raw);
             return;
         }
         if self.style().tiny {
             // (White space alone draws no line in a browser; a no-break space does.)
-            if self.style().tiny_some && unescape(raw).chars().any(|c| !c.is_ascii_whitespace()) {
+            if self.style().tiny_some && decoded(self.raw, raw).chars().any(|c| !c.is_ascii_whitespace()) {
                 // (The cell it is in is a divider of a pixel, when it holds nothing else.)
                 let cell = self.nodes.iter_mut().rev().take_while(|n| !matches!(n.kind, Kind::Table(_))).find_map(|n| match &mut n.kind {
                     Kind::Cell(cell) => Some(cell),
@@ -1621,7 +1634,7 @@ impl Builder {
             self.note_unseen(raw);
             return;
         }
-        let text = unescape(raw);
+        let text = decoded(self.raw, raw);
         if self.frame().after_box.is_some() && text.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C' | '\u{a0}')) {
             // White space between two boxes is the gap between them.
             self.frame().box_space = true;
