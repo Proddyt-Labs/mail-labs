@@ -308,9 +308,9 @@ impl Out {
     }
 
     /// Whether what is read is a list item's bullet drawn with a symbol font (`\fcharset2`), whose
-    /// characters mean nothing as text (Wingdings has a square for `§`). A space is one in any font.
+    /// characters mean nothing as text (Wingdings has a square for `§`). A space or a tab is one in any font.
     fn bullet(&self, cur: &Group, c: u16) -> bool {
-        cur.marker && c != 0x20 && cur.font.or(self.deff).and_then(|f| self.fonts.get(&f)) == Some(&2)
+        cur.marker && c > 0x20 && cur.font.or(self.deff).and_then(|f| self.fonts.get(&f)) == Some(&2)
     }
 
     fn full(&self) -> bool {
@@ -409,7 +409,7 @@ impl Out {
 /// code page of the font they are set in (its `\fcharset`, else the document's `\ansicpg`,
 /// Windows-1252 when it names none), `\uN` with its `\ucN` fallback skipped, the number or bullet
 /// of a list's item (a group that begins with `\listtext` or `\pntext`; in a symbol font,
-/// `\fcharset2`, each character of it but a space is `•`), and none of the
+/// `\fcharset2`, each character of it but a space or a tab is `•`), and none of the
 /// font table, colours, styles, pictures, objects, headers or footers, nor any `{\*…}`
 /// destination (for encapsulated HTML, [MS-OXRTFEX], that leaves the text the document shows
 /// and not the `\htmltag` HTML, and the text as it is for `\fromtext`). Control characters
