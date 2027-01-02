@@ -200,7 +200,8 @@ to its server, and sends mail through it. The command line has no way to reach a
   changed since, and whole again when the server can't say. A contact you make, change or delete in
   one of them goes up with the next run: only the fields you changed are written, each worked out
   from the card as the server has it then, so what the card holds and MailCraft doesn't show (instant
-  messaging addresses, a title in a name, an entry's preference) stays. The order you give its numbers
+  messaging addresses, a title in a name, an entry's preference) stays. A phone number the card has
+  as a `tel:` address shows as the number (#3704). The order you give its numbers
   and addresses is kept on the card too, as each entry's preference where the card doesn't read in that
   order by itself (#3041); an order another device gave it stays unless you changed it here too. A change
   made on both sides

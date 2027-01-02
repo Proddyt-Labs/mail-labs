@@ -346,6 +346,20 @@ pub fn full_name(first: &str, middle: &str, last: &str) -> String {
     [first.trim(), middle.trim(), last.trim()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
+/// A phone number without the `tel:` of one kept as an address (`tel:+1-201-555-0123`), as a JMAP
+/// server may give it (RFC 9553 section 2.3.3): what is shown of it, and what is called.
+pub fn without_tel(number: &str) -> &str {
+    let blank = |c: char| c.is_whitespace() || c.is_control();
+    let mut number = number.trim_matches(blank);
+    while let (Some(scheme), Some(rest)) = (number.get(..4), number.get(4..)) {
+        if !scheme.eq_ignore_ascii_case("tel:") {
+            break;
+        }
+        number = rest.trim_start_matches(blank);
+    }
+    number
+}
+
 fn is_no_folder(id: &Id) -> bool {
     *id == 0
 }

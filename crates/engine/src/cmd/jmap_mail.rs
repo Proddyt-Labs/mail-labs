@@ -42,12 +42,12 @@
 
 use std::collections::HashSet;
 
-use mailcraft_model::contact_sync::ContactChangeKind;
+use mailcraft_model::contact_sync::{ContactChange, ContactChangeKind, ContactField, ContactFolder};
 use mailcraft_model::sync::{
     GraphFetchResult, JmapCalendarsRequest, JmapContactPlace, JmapContactsRequest, JmapFetchRequest, JmapMailRequest, JmapMailResult, JmapOutcome,
     JmapScope, MAX_JMAP_WINDOW, SyncPhase,
 };
-use mailcraft_model::{AccountKind, FolderKind, Id, JmapServer, Mailbox};
+use mailcraft_model::{AccountKind, Contact, FolderKind, Id, JmapServer, Mailbox, without_tel};
 use serde_json::{Value, json};
 
 use super::graph_down::{self, Down};
@@ -172,6 +172,38 @@ fn calendars_request(s: &Session, account: Id) -> Option<JmapCalendarsRequest> {
     let now = s.now();
     let due = s.jmap_calendars_read.get(&account).is_none_or(|read| now.saturating_sub(*read) >= CALENDARS_EVERY || *read > now);
     due.then(|| JmapCalendarsRequest { from: now.saturating_sub(WIDE_BEHIND), to: now.saturating_add(WIDE_AHEAD), zone: s.zone().id() })
+}
+
+/// Takes the `tel:` off the phone numbers of a JMAP server's contacts that were read with it, before
+/// #3704: their server doesn't send them again, as nothing in them changed there. It is nobody's
+/// change, so nothing is noted for the server; of a contact with a change that waits, the server's
+/// copy it was made on is put right too. How many contacts were.
+pub(super) fn put_numbers_right(s: &mut Session) -> usize {
+    let has_tel = |c: &Contact| c.phones.iter().any(|p| without_tel(&p.value).len() < p.value.len());
+    let bare = |c: &mut Contact| c.phones.iter_mut().for_each(|p| p.value = without_tel(&p.value).to_string());
+    let mb = &mut s.mailbox;
+    let of_jmap = |f: &&ContactFolder| mb.account(f.account).is_some_and(|a| a.kind == AccountKind::Jmap);
+    let folders: HashSet<Id> = mb.contact_folders.iter().filter(of_jmap).map(|f| f.id).collect();
+    let mut right: HashSet<Id> = mb.contacts.values().filter(|c| folders.contains(&c.folder) && has_tel(c)).map(|c| c.id).collect();
+    for id in &right {
+        let _ = mb.contact_mut(*id).map(bare);
+    }
+    for note in mb.contact_changes.iter_mut().filter(|n| folders.contains(&n.folder)) {
+        if let Some(base) = note.base.as_deref_mut().filter(|b| has_tel(b)) {
+            bare(base);
+            right.insert(note.contact);
+        }
+    }
+    // (Whoever took a `tel:` off by hand has nothing left to send.)
+    let mut notes = std::mem::take(&mut mb.contact_changes);
+    notes.retain_mut(|n| {
+        let of_it = |n: &&ContactChange| n.kind == ContactChangeKind::Change && right.contains(&n.contact);
+        let (Some(base), Some(here)) = (Some(&*n).filter(of_it).and_then(|n| n.base.as_deref()), mb.contact(n.contact)) else { return true };
+        n.fields = ContactField::changed(base, here);
+        !n.fields.is_empty()
+    });
+    mb.contact_changes = notes;
+    right.len()
 }
 
 /// The contacts part of a JMAP run of `account` (#1068, #1076): the changes due to go up, and for
@@ -609,3 +641,7 @@ mod calendars_tests;
 #[cfg(test)]
 #[path = "jmap_flag_tests.rs"]
 mod flag_tests;
+
+#[cfg(test)]
+#[path = "jmap_tel_tests.rs"]
+mod tel_tests;
