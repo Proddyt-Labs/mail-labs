@@ -662,10 +662,12 @@ fn shown_name(name: &str) -> String {
     mailcraft_names::shown(name, MAX_SUGGESTED_NAME)
 }
 
-/// Whether a server's search takes `word` as it is: letters, digits and `@._-'+`, which keep an
+/// Whether a server's search takes `word` as it is: letters with their accents, digits and `@._-'+`, which keep an
 /// address whole ([`raw_words`]), and no longer than a word that goes to a server.
 fn server_takes(word: &str) -> bool {
-    !word.is_empty() && word.chars().count() <= MAX_SERVER_WORD && word.chars().all(|c| c.is_alphanumeric() || SERVER_WORD.contains(c))
+    !word.is_empty()
+        && word.chars().count() <= MAX_SERVER_WORD
+        && word.chars().all(|c| c.is_alphanumeric() || SERVER_WORD.contains(c) || words::is_mark(c))
 }
 
 /// What a word for a server's search may have besides letters and digits (`+` only inside an
@@ -678,13 +680,17 @@ const MAX_SERVER_WORD: usize = 64;
 /// Most terms that go to a server; the rest are checked here.
 const MAX_SERVER_TERMS: usize = 16;
 
-/// The words of `text` as a server's search is to be given them: runs of letters, digits and
-/// `@._-'` (so that an address stays whole), each trimmed of what isn't a letter or a digit at
-/// its ends, in the case and with the accents they were typed in. A `+` parts words, except in a
-/// whole address (`ada+news@example.org`, #301), which is one word.
+/// The words of `text` as a server's search is to be given them: runs of letters, digits,
+/// combining marks and `@._-'` (so that an address stays whole), each trimmed of what isn't a letter
+/// or a digit at its start, nor a mark at its end, in the case and with the accents they were typed in. A `+` parts words, except in a
+/// whole address (`ada+news@example.org`, #301), which is one word. An accent written as a
+/// character of its own ([`words::is_mark`]) is part of its word (#3540).
 fn raw_words(text: &str) -> Vec<String> {
-    let trim = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
-    text.split(|c: char| !(c.is_alphanumeric() || SERVER_WORD.contains(c)))
+    let trim = |w: &str| {
+        let w = w.trim_start_matches(|c: char| !c.is_alphanumeric());
+        w.trim_end_matches(|c: char| !(c.is_alphanumeric() || words::is_mark(c))).to_string()
+    };
+    text.split(|c: char| !(c.is_alphanumeric() || SERVER_WORD.contains(c) || words::is_mark(c)))
         .map(trim)
         .flat_map(|run| match is_address(&run) {
             true => vec![run],
