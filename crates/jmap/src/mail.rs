@@ -69,7 +69,8 @@
 //! answer and a message that was not taken are not reported at all, so the engine brings them again. Only
 //! a step that could not be asked (the call for the changes failed as a whole, the identities could not be
 //! had, the request that sends a message got no answer) is a line in `errors`, and a run that is not
-//! `whole`.
+//! `whole`. When the identities are all that could not be had, the run is still
+//! [`JmapMailResult::mail_whole`]: what the server no longer has goes all the same.
 //!
 //! **When something goes wrong.** The server refusing the credentials or the access (401, 403) ends the run
 //! with `auth_refused`; one that is busy (429, 503) ends it with `busy_for`, as many seconds as it asked, or
@@ -271,6 +272,7 @@ pub async fn sync_mail<H: HttpExchange>(
         errors: out.lines(),
         busy_for: out.busy_for,
         whole: out.clean(),
+        mail_whole: out.mail_clean(),
         stopped: out.stopped,
         auth_refused: out.auth_refused,
         calendars_read,
@@ -355,9 +357,14 @@ impl Outcome {
     /// Nothing went wrong, and the run was not stopped: every mailbox it meant to read was read, and what
     /// it had to bring to the server could be asked.
     fn clean(&self) -> bool {
+        self.mail_clean() && self.identities.is_none()
+    }
+
+    /// Nothing went wrong but, perhaps, the reading of the identities: what the server no longer has can
+    /// go here, which doesn't need them.
+    fn mail_clean(&self) -> bool {
         self.changes.is_none()
             && self.sends.is_none()
-            && self.identities.is_none()
             && self.listing.is_none()
             && self.halted.is_none()
             && self.windows.0 == 0
@@ -381,7 +388,7 @@ impl Outcome {
             lines.push(format!("Couldn't send what waits in the Outbox: {why}"));
         }
         if let Some(why) = &self.identities {
-            lines.push(format!("Couldn't read the addresses the server sends from: {why}"));
+            lines.push(format!("{}{why}", JmapMailResult::IDENTITIES_UNREAD));
         }
         if let Some(why) = &self.listing {
             lines.push(format!("Couldn't list the mailboxes on the server: {why}"));

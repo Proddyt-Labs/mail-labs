@@ -330,6 +330,11 @@ pub struct JmapMailResult {
     /// those mailboxes (deleted, or moved to a mailbox this run did not read), and the engine removes it now.
     #[serde(skip_serializing_if = "is_false")]
     pub whole: bool,
+    /// As [`JmapMailResult::whole`], but the server's identities may have failed to be read, with a
+    /// line in `errors`: what the server no longer has is removed here all the same, since that
+    /// doesn't need them (a server may refuse them every time, #2377).
+    #[serde(skip_serializing_if = "is_false")]
+    pub mail_whole: bool,
     /// The owner stopped the run (Cancel) after the piece in hand: the next one goes on from there.
     #[serde(skip_serializing_if = "is_false")]
     pub stopped: bool,
@@ -368,6 +373,10 @@ pub struct JmapMailResult {
 }
 
 impl JmapMailResult {
+    /// How the line in `errors` begins that says the identities could not be read: the one trouble a
+    /// run with [`JmapMailResult::mail_whole`] may tell of, and what the engine knows it by.
+    pub const IDENTITIES_UNREAD: &'static str = "Couldn't read the addresses the server sends from: ";
+
     /// Take in the next piece of the same run, for a caller that takes a run in at once: the pages
     /// and the rest in the order they came, and what the last piece says of the end.
     pub fn absorb(&mut self, piece: JmapMailResult) {
@@ -391,7 +400,7 @@ impl JmapMailResult {
         self.threads.extend(piece.threads);
         self.errors.extend(piece.errors);
         self.busy_for = piece.busy_for.or(self.busy_for);
-        (self.partial, self.whole, self.stopped) = (piece.partial, piece.whole, piece.stopped);
+        (self.partial, self.whole, self.mail_whole, self.stopped) = (piece.partial, piece.whole, piece.mail_whole, piece.stopped);
         if piece.progress.is_some() {
             self.progress = piece.progress;
         }
@@ -461,6 +470,7 @@ impl std::fmt::Debug for JmapMailResult {
             .field("busy_for", &self.busy_for)
             .field("partial", &self.partial)
             .field("whole", &self.whole)
+            .field("mail_whole", &self.mail_whole)
             .field("stopped", &self.stopped)
             .field("progress", &self.progress.is_some())
             .field("auth_refused", &self.auth_refused)

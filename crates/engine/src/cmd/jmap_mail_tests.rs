@@ -301,6 +301,43 @@ fn nothing_is_removed_for_a_window_read_in_part_or_a_run_that_went_wrong() {
     assert!(here(&s, account, "E1").is_none() && here(&s, account, "E3").is_some());
 }
 
+/// #2377: a server that refuses the identities every time never has a run that is whole, and what
+/// was deleted there stayed here.
+#[test]
+fn what_the_server_no_longer_has_goes_though_its_identities_could_not_be_read() {
+    let (mut s, account) = session();
+    let line = || format!("{}the server failed", JmapMailResult::IDENTITIES_UNREAD);
+    let ended = |errors: Vec<String>| JmapMailResult { errors, mail_whole: true, partial: false, ..piece(account) };
+    let without_e1 = || JmapMailResult { pages: vec![window("M1", vec![marks("E2", false, false)], true)], ..piece(account) };
+    run(&mut s, account, vec![window("M1", vec![email("E1", "One", 1_000), email("E2", "Two", 2_000)], true)], true);
+    // A piece that says so and tells of more trouble than that is not taken at its word.
+    let troubles = [
+        ended(vec![line(), "Couldn't read the mail in 1 mailbox: the server failed".into()]),
+        // One line, and not the identities'; and one that is not even shown.
+        ended(vec!["Couldn't read the mail in 1 mailbox: the server failed".into()]),
+        ended(vec![format!("Couldn't list the mailboxes: {}", line())]),
+        ended(vec![String::new()]),
+        JmapMailResult { whole: true, ..ended(vec![String::new()]) },
+        ended(vec![line(), String::new()]),
+        JmapMailResult { stopped: true, ..ended(vec![line()]) },
+        JmapMailResult { auth_refused: true, ..ended(vec![line()]) },
+        JmapMailResult { busy_for: Some(30), ..ended(vec![line()]) },
+        JmapMailResult { partial: true, ..ended(vec![line()]) },
+    ];
+    for (n, trouble) in troubles.into_iter().enumerate() {
+        apply_jmap_mail(&mut s, without_e1()).unwrap();
+        apply_jmap_mail(&mut s, trouble).unwrap();
+        assert!(here(&s, account, "E1").is_some(), "trouble {n}");
+    }
+    s.run("sync.jmapRequest", &json!({})).unwrap();
+    // The identities alone: what is gone there goes here, and the line is still told.
+    apply_jmap_mail(&mut s, without_e1()).unwrap();
+    let answer = apply_jmap_mail(&mut s, ended(vec![line()])).unwrap();
+    assert_eq!(answer["removedMessages"].as_u64(), Some(1));
+    assert_eq!(answer["errors"], json!([line()]));
+    assert!(here(&s, account, "E1").is_none() && here(&s, account, "E2").is_some());
+}
+
 #[test]
 fn a_run_removes_only_what_its_own_complete_windows_left_out() {
     let (mut s, account) = session();
