@@ -483,8 +483,11 @@ pub fn tool_definitions() -> Value {
         tool(
             "list_contacts",
             "List contacts",
-            "People of every account, unless `account` names one, optionally filtered by name, company or address.",
-            obj(json!({"query": s("Filter"), "account": {"description": "all, here (this computer) or an account's id"}}), &[]),
+            "People of every account, unless `account` names one, optionally filtered by name, company or address, or by one of that account's contacts folders (`folder`, an id `people.folders` lists).",
+            obj(
+                json!({"query": s("Filter"), "account": {"description": "all, here (this computer) or an account's id"}, "folder": {"description": "a contacts folder's id, of the account named"}}),
+                &[]
+            ),
             true
         ),
         tool(
@@ -578,6 +581,13 @@ pub fn exec(b: &mut dyn Backend, pol: &Policy, id: &str, params: Value) -> Resul
     // message, attached message and all (benandez on #3078).
     let asked_index = if id == "mail.get" { params.get("index").map(|_| mailcraft_engine::p::u64(&params, "index")) } else { None };
     let r = b.call("engine.execute", json!({"command": id, "params": params}))?;
+    // A program from before one contacts folder could be listed alone, reached through
+    // `--connect`, answers with the whole account's contacts and no `folder`: that is not the list
+    // asked for, whichever tool asked (#1275). (A null folder too: this engine refuses it, so an
+    // answer to one is such a program's.)
+    if id == "people.list" && params.get("folder").is_some() && r.get("folder").is_none_or(Value::is_null) {
+        return Err("the MailCraft this server is connected to can't list one contacts folder alone: update it".to_string());
+    }
     if let Some(asked) = asked_index {
         let named = r.get("index");
         let same = match asked {
@@ -816,6 +826,11 @@ pub fn call_tool(b: &mut dyn Backend, pol: &Policy, name: &str, a: &Value) -> To
                 params["account"] = json!("all");
             }
             params["query"] = json!(st("query").unwrap_or(""));
+            // A folder named goes through as it is, null and all, for the engine to refuse (`pick`
+            // leaves nulls out, which would turn it into the whole account's list).
+            if let Some(f) = a.get("folder") {
+                params["folder"] = f.clone();
+            }
             wrap(exec(b, "people.list", params))
         }
         "list_tasks" => {

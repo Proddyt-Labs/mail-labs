@@ -11292,6 +11292,11 @@ msgid "List Contacts"
 msgstr "Luettele yhteystiedot"
 
 #. command label
+#: crates/engine/src/cmd/people.rs
+msgid "List Contacts Folders"
+msgstr ""
+
+#. command label
 #: crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "List Dictionary"
