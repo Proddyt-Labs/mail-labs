@@ -77,7 +77,8 @@ const MAX_VALUE: usize = 1024;
 /// `<small>`) is measured against.
 pub(crate) const BASE_FONT_PX: f32 = 13.0;
 
-/// The largest font size a message can ask for in the reading pane, in CSS pixels.
+/// The largest font size a message can ask for in the reading pane, and a draft written here in
+/// the composer, in CSS pixels.
 pub const MAX_FONT_PX: u8 = 48;
 
 /// A margin up to this many pixels is no paragraph gap: lines that close are still one block of lines.

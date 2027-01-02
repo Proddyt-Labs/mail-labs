@@ -57,7 +57,7 @@ const STAND_IN: char = '\u{FFFC}';
 /// of its id, and [`STAND_IN`] again.
 const MIN_MARK: usize = 2 * STAND_IN.len_utf8() + 1;
 
-/// The original limit for text imported into the composer.
+/// The limit for text imported into the composer from elsewhere (not a draft written here).
 const MAX_PASTE_FONT_PX: u8 = 32;
 
 /// Most text a cell of a data table holds, in bytes; a table with more in a cell is laying things out.
@@ -114,8 +114,8 @@ pub struct Read {
 pub const MAX_HIDDEN_TEXT: usize = 16 * 1024;
 
 /// [`parse`], without decoding the pictures written into the message: for when only the text
-/// and the look are wanted (plain text, an HTML draft or a paste in the composer). It uses
-/// the composer's smaller font limit.
+/// and the look are wanted (plain text or a paste in the composer). It uses the smaller font limit
+/// of a paste; a draft written here keeps its larger sizes ([`parse_text_own`]).
 pub fn parse_text(html: &str) -> Vec<Block> {
     build(html, false, &Env::default(), false).blocks
 }
@@ -320,7 +320,7 @@ pub(crate) fn seen_by_composer(html: &str) -> Seen {
 
 /// [`parse_text`] for HTML the owner wrote (a draft of this program's): a link's address is
 /// judged by `accept` (which gives the address to keep, or `None` for no link) instead of the
-/// reading rule ([`is_safe_url`]). Never for received mail.
+/// reading rule ([`is_safe_url`]), and sizes up to [`crate::MAX_FONT_PX`] stay. Never for received mail.
 pub fn parse_text_own(html: &str, accept: fn(&str) -> Option<String>) -> Vec<Block> {
     build_with(html, false, &Env::default(), false, Some(accept), ComposeTables::Off, Record::No).blocks
 }
@@ -336,7 +336,8 @@ pub fn parse_text_with_tables(html: &str, own_link: Option<fn(&str) -> Option<St
 }
 
 /// [`parse_text_with_tables`], each `<img>` tag of `in_place` read as its text, in its place, as
-/// [`parse_text_in_place`] reads it (in both reads).
+/// [`parse_text_in_place`] reads it (in both reads). `own_link` is given only for a draft written
+/// here: it also keeps that draft's marked tables and its sizes up to [`crate::MAX_FONT_PX`].
 pub fn parse_text_with_tables_in_place(html: &str, own_link: Option<fn(&str) -> Option<String>>, in_place: &[InPlace]) -> Vec<Block> {
     let tables = if own_link.is_some() { ComposeTables::Marked } else { ComposeTables::All };
     let read = |tables| build_in_place(html, false, &Env::default(), false, own_link, tables, Record::Looks, in_place);
@@ -1257,7 +1258,8 @@ struct Builder {
     hidden: usize,
     /// The text of what is hidden, when it is wanted: only the owner's search and agents read it.
     unseen: Option<String>,
-    /// How a link's address is judged, when the HTML is the owner's own ([`parse_text_own`]).
+    /// How a link's address is judged, when the HTML is the owner's own ([`parse_text_own`]); such
+    /// HTML also keeps its large sizes ([`Self::max_font_px`]). Never set for received mail.
     own_link: Option<fn(&str) -> Option<String>>,
     compose_tables: ComposeTables,
     /// A space is due before the next hidden word.
@@ -2324,9 +2326,10 @@ impl Builder {
         self.fresh = true;
     }
 
-    /// Keep the composer's original cap when no pictures are being decoded.
+    /// Keep the composer's original cap when no pictures are being decoded, but for the owner's own
+    /// HTML: a draft keeps every size the composer offers (#3532).
     fn max_font_px(&self) -> u8 {
-        if self.decode || self.count_only { crate::MAX_FONT_PX } else { MAX_PASTE_FONT_PX }
+        if self.decode || self.count_only || self.own_link.is_some() { crate::MAX_FONT_PX } else { MAX_PASTE_FONT_PX }
     }
 
     /// Close the node at `index` and what is open inside it. Formatting elements opened inside
