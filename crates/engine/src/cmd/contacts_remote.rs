@@ -1347,13 +1347,11 @@ pub fn apply_contact_outcomes(s: &mut Session, uploaded: &ContactsUploaded) -> R
                 if made && let Ok(c) = mailbox.contact_mut(id) {
                     c.unlisted = now;
                 }
-                if note_contact(mailbox, id, server).is_err() {
-                    applied.say("Too many contact changes are waiting to be sent to the server. Let Send/Receive get them through first.".into());
-                }
+                note_answered(mailbox, &mut applied, id, kind, server);
                 applied.done += 1;
             }
             ContactResult::Gone if kind == ContactChangeKind::Delete => {
-                let _ = note_contact(mailbox, id, None);
+                note_answered(mailbox, &mut applied, id, kind, None);
                 applied.done += 1;
             }
             ContactResult::Gone if kind == ContactChangeKind::Change && at.is_some() => {
@@ -1383,6 +1381,33 @@ pub fn apply_contact_outcomes(s: &mut Session, uploaded: &ContactsUploaded) -> R
         s.mailbox_changed();
     }
     Ok(applied)
+}
+
+/// Note contact `id` again after the server took a change or a deletion of it, or no longer had what
+/// was to be deleted (`server`: its copy now), and say so when there is no room for the note.
+///
+/// Undone here while it was on its way, the change has no note any more. In a folder that may only be
+/// read by now a new one would not be made, and the next read would take away what the undo brought
+/// back (#3564): so it is held there, as any change that had a note is.
+fn note_answered(mailbox: &mut Mailbox, applied: &mut ContactsApplied, id: Id, sent: ContactChangeKind, server: Option<Contact>) {
+    let before = mailbox.contact(id).cloned();
+    let noted = mailbox.contact_changes.iter().any(|c| c.contact == id);
+    let hold = sent != ContactChangeKind::Create && !noted && before.as_ref().is_some_and(|c| read_only(mailbox, c));
+    if hold {
+        // (Worked out by `note_contact`, which takes it off again when there is nothing to tell.)
+        mailbox.contact_changes.push(ContactChange { contact: id, ..Default::default() });
+    }
+    let mut full = note_contact(mailbox, id, server).is_err();
+    if hold && mailbox.contact_changes.len() > MAX_CONTACT_CHANGES {
+        mailbox.contact_changes.pop();
+        if let (Some(before), Ok(c)) = (before, mailbox.contact_mut(id)) {
+            *c = before;
+        }
+        full = true;
+    }
+    if full {
+        applied.say("Too many contact changes are waiting to be sent to the server. Let Send/Receive get them through first.".into());
+    }
 }
 
 /// The server took `sent`'s addresses (#3036): each entry it keyed says the text it was sent with
