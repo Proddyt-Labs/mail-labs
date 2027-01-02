@@ -11294,8 +11294,9 @@ msgstr "Kişileri Listele"
 
 #. command label
 #: crates/engine/src/cmd/people.rs
+#, fuzzy
 msgid "List Contacts Folders"
-msgstr ""
+msgstr "Kişi Klasörlerini Listele"
 
 #. command label
 #: crates/ui-egui/src/lib.rs

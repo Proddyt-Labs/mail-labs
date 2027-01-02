@@ -11289,8 +11289,9 @@ msgstr "Listar Contatos"
 
 #. command label
 #: crates/engine/src/cmd/people.rs
+#, fuzzy
 msgid "List Contacts Folders"
-msgstr ""
+msgstr "Listar Pastas de Contatos"
 
 #. command label
 #: crates/ui-egui/src/lib.rs

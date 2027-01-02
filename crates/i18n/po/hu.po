@@ -11272,8 +11272,9 @@ msgstr "Listakapcsolatok"
 
 #. command label
 #: crates/engine/src/cmd/people.rs
+#, fuzzy
 msgid "List Contacts Folders"
-msgstr ""
+msgstr "Névjegymappák listázása"
 
 #. command label
 #: crates/ui-egui/src/lib.rs

@@ -513,6 +513,14 @@ fn a_piece_cut_earlier_in_a_run_keeps_the_runs_end_from_removing() {
         assert_eq!(answer["removedMessages"].as_u64(), Some(0));
         assert!(here(&s, account, "E1").is_some());
     }
+    // Nor does one remove anything that ends with its mail read and its identities not (#2377).
+    for page in [moved_to(), window("M1", vec![], true)] {
+        apply_jmap_mail(&mut s, JmapMailResult { pages: vec![page], ..piece(account) }).unwrap();
+    }
+    let errors = vec![format!("{}the server failed", JmapMailResult::IDENTITIES_UNREAD)];
+    let answer = apply_jmap_mail(&mut s, JmapMailResult { errors, mail_whole: true, partial: false, ..piece(account) }).unwrap();
+    assert_eq!(answer["removedMessages"].as_u64(), Some(0));
+    assert!(here(&s, account, "E1").is_some());
     // A run that was cut and never came to its end is no part of the next one, which removes again
     // what its whole windows left out.
     apply_jmap_mail(&mut s, JmapMailResult { pages: vec![moved_to()], ..piece(account) }).unwrap();

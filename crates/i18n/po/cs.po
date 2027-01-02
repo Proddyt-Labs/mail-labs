@@ -11313,8 +11313,9 @@ msgstr "Vypsat kontakty"
 
 #. command label
 #: crates/engine/src/cmd/people.rs
+#, fuzzy
 msgid "List Contacts Folders"
-msgstr ""
+msgstr "Vypsat složky kontaktů"
 
 #. command label
 #: crates/ui-egui/src/lib.rs

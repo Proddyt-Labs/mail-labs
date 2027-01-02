@@ -11264,8 +11264,9 @@ msgstr "列出联系人"
 
 #. command label
 #: crates/engine/src/cmd/people.rs
+#, fuzzy
 msgid "List Contacts Folders"
-msgstr ""
+msgstr "列出联系人文件夹"
 
 #. command label
 #: crates/ui-egui/src/lib.rs
