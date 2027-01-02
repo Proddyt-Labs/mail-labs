@@ -39,6 +39,45 @@ fn options() -> WriteOptions {
     WriteOptions { method: "REQUEST".into(), now: 1_760_000_000 }
 }
 
+/// #3534: a day of a DURATION is one of the calendar where the event is written, wherever it is
+/// read; hours are hours.
+#[test]
+fn a_length_in_days_ends_at_the_same_time_of_day() {
+    let new_york = zone("America/New_York");
+    // The clocks go back on 1 November 2026 and forward on 14 March 2027.
+    for (start, duration, end) in [
+        ("20261031T090000", "P1D", at(2026, 11, 1, 9, 0)),
+        ("20261031T090000", "PT24H", at(2026, 11, 1, 8, 0)),
+        ("20261031T090000", "P1DT2H", at(2026, 11, 1, 11, 0)),
+        ("20261028T090000", "P1W", at(2026, 11, 4, 9, 0)),
+        ("20270313T090000", "P1D", at(2027, 3, 14, 9, 0)),
+        ("20261012T090000", "P1D", at(2026, 10, 13, 9, 0)),
+        // A start the clocks skip is at 3:30, and so is the end.
+        ("20270314T023000", "P1D", at(2027, 3, 15, 3, 30)),
+    ] {
+        let written = format!("DTSTART;TZID=America/New_York:{start}\r\nDURATION:{duration}");
+        assert_eq!(event_in(&written, new_york).end, end, "{start} {duration}");
+        // Read elsewhere it is the same instant.
+        let tokyo = zone("Asia/Tokyo");
+        assert_eq!(tokyo.instant(event_in(&written, tokyo).end), new_york.instant(end), "{start} {duration}");
+    }
+    // A series that begins on the day the clocks change has the same length every week.
+    let weekly = event_in("DTSTART;TZID=America/New_York:20261031T090000\r\nDURATION:P1D\r\nRRULE:FREQ=WEEKLY", new_york);
+    let ends: Vec<DateTime> =
+        weekly.occurrences_in(d(2026, 11, 5), d(2026, 11, 18), &|instant| new_york.offset_at(instant)).iter().map(|o| o.end).collect();
+    assert_eq!(ends, [at(2026, 11, 8, 9, 0), at(2026, 11, 15, 9, 0)]);
+    // A changed instance is no series, also when it carries a rule.
+    let changed =
+        "RECURRENCE-ID;TZID=America/New_York:20261031T090000\r\nDTSTART;TZID=America/New_York:20261031T090000\r\nDURATION:P1D\r\nRRULE:FREQ=WEEKLY";
+    assert_eq!(event_in(changed, new_york).end, at(2026, 11, 1, 9, 0));
+    // Nor is an event whose rule can't be kept: it is here once.
+    let odd = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;TZID=America/New_York:20261031T090000\r\nDURATION:P1D\r\nRRULE:FREQ=HOURLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let odd = read_in(odd, new_york);
+    assert!(odd.events[0].recurrence.is_none() && odd.events[0].end == at(2026, 11, 1, 9, 0), "{:?}", odd.events[0].end);
+    // A UTC day is 24 hours.
+    assert_eq!(event_in("DTSTART:20261031T130000Z\r\nDURATION:P1D", new_york).end, at(2026, 11, 1, 8, 0));
+}
+
 #[test]
 fn an_invitation_from_another_zone_lands_at_the_right_time_here() {
     let chicago = zone("America/Chicago");
