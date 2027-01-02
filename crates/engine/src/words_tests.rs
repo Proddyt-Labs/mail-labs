@@ -1836,3 +1836,127 @@ fn a_posting_that_fails_leaves_the_message_out_and_its_slot_used() {
     assert_eq!(found(&index, "aardvark", words::ALL), [1]);
     assert_eq!(found(&index, "noodles", words::ALL), [2]);
 }
+
+/// Whether `a` and `b` answer alike, and hold the same messages in the same slots.
+fn assert_same_answers(a: &Index, b: &Index, step: &str) {
+    for query in ["", "a", "budget", "meet", "invoice", "harbour", "estimate", "avery", "b"] {
+        for fields in [words::ALL, words::SUBJECT, words::BODY, words::FROM] {
+            assert_eq!(found(a, query, fields), found(b, query, fields), "{step}: {query:?} in {fields}");
+        }
+    }
+    for id in 1..=4 {
+        assert_eq!(a.slot_of(id), b.slot_of(id), "{step}: message {id}");
+    }
+}
+
+/// #3102: an index in memory only records nothing for a file it hasn't got, and answers as one
+/// that has a file.
+#[test]
+fn an_index_without_a_file_records_nothing_and_answers_the_same() {
+    let tmp = Temp::new("memory-only");
+    let (mut memory, mut kept) = (filled(None), filled(Some(tmp.file())));
+    let same = |memory: &Index, kept: &mut Index, step: &str| {
+        assert!(memory.pending.is_empty(), "{step}: nothing recorded");
+        assert!(!kept.pending.is_empty(), "{step}: recorded for the file");
+        assert_same_answers(memory, kept, step);
+        kept.flush();
+        assert_same_answers(memory, &Index::open(&tmp.file()).unwrap(), step);
+    };
+    same(&memory, &mut kept, "inserted");
+
+    let replaced = message(2, "Re: Invoice", "Bram", "Paid.");
+    for index in [&mut memory, &mut kept] {
+        assert!(index.try_insert(Doc::of(&replaced, &replaced.body.text), None));
+    }
+    same(&memory, &mut kept, "replaced");
+
+    for index in [&mut memory, &mut kept] {
+        index.remove(1);
+    }
+    same(&memory, &mut kept, "removed");
+
+    // Its first posting goes in, the next one fails.
+    let failing = message(3, "Harbour", "Kit", "aardvark");
+    for index in [&mut memory, &mut kept] {
+        index.fail_posting_after = Some(1);
+        assert!(!index.try_insert(Doc::of(&failing, &failing.body.text), None));
+        index.fail_posting_after = None;
+    }
+    same(&memory, &mut kept, "a posting failed");
+
+    let next = message(4, "Budget", "Ada", "Harbour dues");
+    for index in [&mut memory, &mut kept] {
+        assert!(index.try_insert(Doc::of(&next, &next.body.text), None));
+    }
+    same(&memory, &mut kept, "inserted after that");
+}
+
+/// #3102: an index whose file couldn't be written records nothing either; written whole once it
+/// can be, its file holds all that changed meanwhile, and goes on from there.
+#[test]
+fn an_index_whose_file_failed_is_whole_again_once_compacted() {
+    let tmp = Temp::new("broken");
+    let dir = tmp.0.join("not there yet");
+    let file = dir.join("mailbox.mailcraft.words");
+    let mut index = filled(Some(file.clone()));
+    index.flush();
+    assert!(index.broken);
+
+    let replaced = message(2, "Re: Invoice", "Bram", "Paid.");
+    assert!(index.try_insert(Doc::of(&replaced, &replaced.body.text), None));
+    index.remove(1);
+    let failing = message(3, "Harbour", "Kit", "aardvark");
+    index.fail_posting_after = Some(1);
+    assert!(!index.try_insert(Doc::of(&failing, &failing.body.text), None));
+    index.fail_posting_after = None;
+    assert!(index.pending.is_empty());
+
+    std::fs::create_dir(&dir).unwrap();
+    index.compact();
+    assert!(!index.broken);
+    let again = Index::open(&file).unwrap();
+    assert_eq!(found(&again, "", words::ALL), [2]);
+    assert_eq!(found(&again, "invoice", words::SUBJECT), [2]);
+    assert_same_answers(&index, &again, "compacted");
+
+    let next = message(4, "Budget", "Ada", "Harbour dues");
+    assert!(index.try_insert(Doc::of(&next, &next.body.text), None));
+    index.remove(2);
+    index.flush();
+    let again = Index::open(&file).unwrap();
+    assert_eq!(found(&again, "harbour", words::BODY), [4]);
+    assert_same_answers(&index, &again, "gone on");
+}
+
+/// How long putting 100,000 made-up messages into an index in memory only takes (#3102), in
+/// batches as the background does. Build it on this commit and on the one before, then run the
+/// test program cargo names under `/usr/bin/time -l` (macOS) or `-v` (GNU) for its peak memory:
+///
+/// ```text
+/// cargo test --release -p mailcraft-engine --lib words_memory_bench -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn words_memory_bench() {
+    let mut index = Index::new(None);
+    let mut took = std::time::Duration::ZERO;
+    let ids: Vec<u64> = (1..=100_000).collect();
+    for batch in ids.chunks(BATCH) {
+        let docs: Vec<Doc> = batch
+            .iter()
+            .map(|&id| {
+                let text: String = (0..150).map(|j| format!("w{} ", (id * 31 + j * j * 7) % 50_000)).collect();
+                let m = message(id, "Report", "Ada", &text);
+                Doc::of(&m, &m.body.text)
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        for doc in docs {
+            index.insert(doc, None);
+        }
+        index.flush();
+        took += start.elapsed();
+    }
+    assert_eq!(index.len(), ids.len());
+    println!("{} messages, {} words: indexed in {:.0} ms", index.len(), index.word_count(), took.as_secs_f64() * 1000.0);
+}
