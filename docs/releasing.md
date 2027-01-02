@@ -39,6 +39,11 @@ WordCraft does.
    puts the published text into `packaging/release-notes.md` and removes the fragments it holds
    (step 6).
 
+   Google Play has its own short notes, `packaging/play-notes.txt`: the version on the first line,
+   then the text for Android, at most 500 characters. Write them in the pull request that bumps the
+   version (step 2); a test fails until their first line is the new version. The release run puts
+   them on the draft in Play Console.
+
    The documents' tables are joined the same way: a pull request adds its row of a document's
    **Revision history** (or of `ROADMAP.md`'s **Progress log**) as a file of its own,
    `docs/log.d/<document without .md>/revisions/<name>.md` (`progress/` for the progress log;
@@ -481,7 +486,8 @@ The same release run builds the Android app (`.github/workflows/android.yml`, ca
    (Android Publisher API v3) with the runner's `curl`, HTTPS only: an access token for the
    service account (a JWT signed RS256 with its key, scope `androidpublisher`, from
    `oauth2.googleapis.com/token`), `edits.insert`, `edits.bundles.upload`, `edits.tracks.update`
-   (`internal`, status `draft`, the version code Play read from the bundle) and `edits.commit`.
+   (`internal`, status `draft`, the version code Play read from the bundle, the notes in
+   `packaging/play-notes.txt`, which are built into the uploader) and `edits.commit`.
    The service account's JSON is read from the environment only, and it, its key and the access
    token are never on a command line, in a file or in a log: curl reads each request from its
    standard input, and an error names the step and the HTTP status alone. The release is promoted

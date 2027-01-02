@@ -117,7 +117,7 @@ fn the_five_steps_go_to_googles_addresses_in_order() {
     let at = Endpoints { token: TOKEN_URL.into(), api: "https://androidpublisher.googleapis.com".into() };
     let account = Account::parse(&account_json()).unwrap();
     let file = aab("steps");
-    assert_eq!(upload(&http, &at, &account, &file, 1_800_000_000).unwrap(), 1203);
+    assert_eq!(upload(&http, &at, &account, &file, "New\n\"this\"", 1_800_000_000).unwrap(), 1203);
     let seen = http.seen.borrow();
     let steps: Vec<&str> = seen.iter().map(|(s, _)| s.as_str()).collect();
     assert_eq!(steps, ["token", "edits.insert", "edits.bundles.upload", "edits.tracks.update", "edits.commit"]);
@@ -132,13 +132,30 @@ fn the_five_steps_go_to_googles_addresses_in_order() {
     assert!(seen[2].1.contains("header = \"Content-Type: application/octet-stream\"\n"));
     assert!(seen[2].1.contains(&format!("upload-file = \"{}\"\n", file.display().to_string().replace('\\', "\\\\"))));
     assert!(seen[3].1.starts_with(&format!("url = \"{edits}/edit-17/tracks/internal\"\nrequest = \"PUT\"\n")));
-    assert!(seen[3].1.contains(r#"data-binary = "{\"releases\":[{\"status\":\"draft\",\"versionCodes\":[\"1203\"]}],\"track\":\"internal\"}""#));
+    assert!(seen[3].1.contains(r#"data-binary = "{\"releases\":[{\"releaseNotes\":[{\"language\":\"en-GB\",\"text\":\"New\\n\\\"this\\\"\"}],\"status\":\"draft\",\"versionCodes\":[\"1203\"]}],\"track\":\"internal\"}""#));
     assert!(seen[4].1.starts_with(&format!("url = \"{edits}/edit-17:commit\"\nrequest = \"POST\"\n")));
     assert!(seen[4].1.ends_with("data-binary = \"\"\n"));
     for (_, config) in &seen[1..] {
         assert!(config.contains(&format!("header = \"Authorization: Bearer {TOKEN}\"\n")));
     }
     let _ = std::fs::remove_file(file);
+}
+
+/// The release pull request bumps the version, and this holds it up until the notes are written.
+#[test]
+fn the_notes_are_this_versions_and_google_play_takes_them() {
+    notes_for(NOTES, env!("CARGO_PKG_VERSION")).unwrap();
+}
+
+#[test]
+fn notes_of_another_version_or_length_are_refused() {
+    assert_eq!(notes_for("1.2.0\r\n• One\r\n• Two\r\n", "1.2.0-rc.1").unwrap(), "• One\n• Two");
+    assert!(notes_for("1.1.0\n• One\n", "1.2.0").unwrap_err().contains("is for 1.1.0, not 1.2.0"));
+    for empty in ["", "1.2.0", "1.2.0\n \n"] {
+        assert!(notes_for(empty, "1.2.0").is_err(), "{empty:?}");
+    }
+    assert!(notes_for(&format!("1.2.0\n{}", "é".repeat(500)), "1.2.0").is_ok());
+    assert!(notes_for(&format!("1.2.0\n{}", "é".repeat(501)), "1.2.0").unwrap_err().contains("501 characters"));
 }
 
 #[test]
@@ -148,7 +165,7 @@ fn a_failed_step_says_its_name_and_status_and_nothing_else() {
     let http = fake(answers);
     let at = Endpoints { token: TOKEN_URL.into(), api: "https://androidpublisher.googleapis.com".into() };
     let file = aab("failed");
-    let e = upload(&http, &at, &Account::parse(&account_json()).unwrap(), &file, 0).unwrap_err();
+    let e = upload(&http, &at, &Account::parse(&account_json()).unwrap(), &file, "New\n\"this\"", 0).unwrap_err();
     assert_eq!(e, "edits.bundles.upload: HTTP 403");
     assert_eq!(http.seen.borrow().len(), 3, "nothing after a failed step");
     let _ = std::fs::remove_file(file);
@@ -161,13 +178,13 @@ fn a_token_or_an_edit_id_that_could_break_out_is_refused() {
     let account = Account::parse(&account_json()).unwrap();
     let mut answers = OK.to_vec();
     answers[0] = (200, "{\"access_token\":\"a\\\"\\nurl = \\\"http://elsewhere\"}");
-    assert_eq!(upload(&fake(answers), &at, &account, &file, 0).unwrap_err(), "token: no usable access_token in the answer");
+    assert_eq!(upload(&fake(answers), &at, &account, &file, "New\n\"this\"", 0).unwrap_err(), "token: no usable access_token in the answer");
     let mut answers = OK.to_vec();
     answers[1] = (200, r#"{"id":"../../x"}"#);
-    assert_eq!(upload(&fake(answers), &at, &account, &file, 0).unwrap_err(), "edits.insert: no usable edit id");
+    assert_eq!(upload(&fake(answers), &at, &account, &file, "New\n\"this\"", 0).unwrap_err(), "edits.insert: no usable edit id");
     let mut answers = OK.to_vec();
     answers[2] = (200, r#"{"versionCode":-4}"#);
-    assert_eq!(upload(&fake(answers), &at, &account, &file, 0).unwrap_err(), "edits.bundles.upload: no versionCode");
+    assert_eq!(upload(&fake(answers), &at, &account, &file, "New\n\"this\"", 0).unwrap_err(), "edits.bundles.upload: no versionCode");
     let _ = std::fs::remove_file(file);
 }
 
