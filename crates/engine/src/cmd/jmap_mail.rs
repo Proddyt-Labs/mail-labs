@@ -45,7 +45,7 @@ use std::collections::HashSet;
 use mailcraft_model::contact_sync::ContactChangeKind;
 use mailcraft_model::sync::{
     GraphFetchResult, JmapCalendarsRequest, JmapContactPlace, JmapContactsRequest, JmapFetchRequest, JmapMailRequest, JmapMailResult, JmapOutcome,
-    JmapScope, MAX_JMAP_WINDOW, SendOutcome, SyncPhase,
+    JmapScope, MAX_JMAP_WINDOW, SyncPhase,
 };
 use mailcraft_model::{AccountKind, FolderKind, Id, JmapServer, Mailbox};
 use serde_json::{Value, json};
@@ -55,7 +55,7 @@ use super::graph_mail::{self, Taken};
 use super::jmap_down;
 use super::jmap_up::{self, Became, MAX_JMAP_CHANGES, Told};
 use super::sync_progress::{self, Piece};
-use super::{bad, fail};
+use super::{bad, fail, went_up};
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -353,12 +353,7 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     let mut notices = Vec::new();
     let mut sent = 0;
     for done in &result.sent {
-        let sent_at = s.now();
-        if super::graph_send::send_done_at(&mut s.mailbox, account, done, s.interface_language, &mut refused, &mut notices, Some(sent_at)) {
-            sent += usize::from(matches!(done.outcome, SendOutcome::Sent));
-            taken.updated += 1;
-            s.graph_index = Default::default();
-        }
+        went_up::one_sent(s, account, done, &mut taken, &mut sent, &mut refused, &mut notices);
     }
     // The addresses the server sends from for the account (#2377): its From list.
     // With the state it was read at, for the next run's `Identity/changes`, held to the same rule

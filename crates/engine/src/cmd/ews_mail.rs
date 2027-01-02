@@ -34,7 +34,7 @@
 use mailcraft_model::sync::{
     ArchiveSeen, ChangeOutcome, EwsFetchRequest, EwsFolderState, EwsMailRequest, EwsMailResult, EwsResolveRequest, EwsScope, FolderChange,
     FolderChangeDone, GraphFetchResult, MAX_DRAFTS, MAX_EWS_STATE_BYTES, MAX_EWS_STATES, MAX_FOLDER_CHANGES, MAX_MESSAGE_CHANGES, MAX_RESOLVE_TEXT,
-    MAX_RESOLVE_TEXTS, MessageOutcome, SendOutcome, SyncPhase, one_line,
+    MAX_RESOLVE_TEXTS, MessageOutcome, SyncPhase, one_line,
 };
 use mailcraft_model::{Account, AccountKind, EwsServer, FolderKind, Id, Mailbox};
 use serde_json::{Value, json};
@@ -43,7 +43,7 @@ use super::graph_down::{self, Down};
 use super::graph_mail::{self, Taken};
 use super::graph_up::{self, Refusals};
 use super::sync_progress::{self, Piece};
-use super::{bad, ews_down, fail};
+use super::{bad, ews_down, fail, went_up};
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
 /// What a piece is refused with when the account would keep more sync state than is taken in.
@@ -611,11 +611,27 @@ fn take_in(s: &mut Session, result: EwsMailResult) -> CmdResult {
         // passes (#3296) is told while the changes go up, and the read after it may go well.
         s.graph_said.entry(account).or_default().extend(result.errors.iter().cloned());
     }
-    let folders = graph_mail::changes_done(&mut s.mailbox, account, &result.changes, s.interface_language, &mut taken);
-    // (Said at the run's end too, as what else was refused is: the status line would say "Up to
-    // date" over a folder that came back, #3303.)
-    s.graph_said.entry(account).or_default().extend(folders.iter().cloned());
-    errors.extend(folders);
+    let up = went_up::WentUp {
+        changes: &result.changes,
+        messages: &result.messages,
+        placed: &result.placed,
+        drafts: &result.drafts,
+        cleared: &result.cleared,
+        sent: &result.sent,
+        // (Said at the run's end too, as what else was refused is: the status line would say "Up to
+        // date" over a folder that came back, #3303.)
+        folders_at_end: true,
+    };
+    let sent = went_up::take_in(s, account, &up, &mut taken, &mut errors);
+    // The draft of a message told of as sent in this same answer, and taken away since: its
+    // deletion, taken in above, is what the send has just queued.
+    let taken_away = |done: &&mailcraft_model::sync::MessageChangeDone| {
+        matches!(done.outcome, MessageOutcome::Done { .. } | MessageOutcome::Gone)
+            && matches!(&done.change, mailcraft_model::sync::MessageChange::Delete { id } if result.sent.iter().any(|sent| sent.draft_left == *id))
+    };
+    for done in result.messages.iter().filter(taken_away) {
+        graph_up::message_done(&mut s.mailbox, account, done, &mut Refusals::default());
+    }
     // A folder deleted here that the server refused to delete comes back only in a read of the
     // folder list afresh (#779): its state goes, and the run's folder piece, when the run gets
     // that far, sets it again. A run that stops first (a 429, called off, a read that failed)
@@ -635,53 +651,6 @@ fn take_in(s: &mut Session, result: EwsMailResult) -> CmdResult {
         to_save |= !server.hierarchy.is_empty();
         server.hierarchy.clear();
     }
-    let mut refusals = Refusals::default();
-    for done in &result.messages {
-        if graph_up::message_done(&mut s.mailbox, account, done, &mut refusals) {
-            match done.outcome {
-                MessageOutcome::Done { .. } => taken.pushed += 1,
-                _ => taken.updated += 1,
-            }
-            // (A moved message has an id of its own in its new folder.)
-            s.graph_index = Default::default();
-        }
-    }
-    let mut refused = refusals.lines();
-    for done in &result.drafts {
-        if super::graph_drafts::draft_done(&mut s.mailbox, account, done, s.interface_language, &mut refused) {
-            taken.updated += 1;
-            s.graph_index = Default::default();
-        }
-    }
-    // The clear copies looked for of messages sent or kept Encrypted (#30 part 7, CodeRabbit on #1116).
-    for looked in &result.cleared {
-        let now = s.now();
-        if super::graph_drafts::clear_copies_done(&mut s.mailbox, account, looked, now, s.interface_language, &mut refused) {
-            taken.updated += 1;
-        }
-    }
-    let mut sent = 0;
-    for done in &result.sent {
-        let sent_at = s.now();
-        let mut notices = Vec::new();
-        if super::graph_send::send_done_at(&mut s.mailbox, account, done, s.interface_language, &mut refused, &mut notices, Some(sent_at)) {
-            refused.extend(notices);
-            sent += usize::from(matches!(done.outcome, SendOutcome::Sent));
-            taken.updated += 1;
-            s.graph_index = Default::default();
-        }
-    }
-    // The draft of a message told of as sent in this same answer, and taken away since: its
-    // deletion, taken in above, is what the send has just queued.
-    let taken_away = |done: &&mailcraft_model::sync::MessageChangeDone| {
-        matches!(done.outcome, MessageOutcome::Done { .. } | MessageOutcome::Gone)
-            && matches!(&done.change, mailcraft_model::sync::MessageChange::Delete { id } if result.sent.iter().any(|sent| sent.draft_left == *id))
-    };
-    for done in result.messages.iter().filter(taken_away) {
-        graph_up::message_done(&mut s.mailbox, account, done, &mut Refusals::default());
-    }
-    errors.extend(refused.iter().cloned());
-    s.graph_said.entry(account).or_default().extend(refused);
     // Not Digitally signed or Encrypted as it was to be: held, its requirement kept, and told among
     // the run's problems, as for IMAP and Graph (#2424).
     let mut unsigned = Vec::new();

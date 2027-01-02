@@ -358,6 +358,7 @@ mod upcoming_reminders_tests;
 pub mod view;
 #[cfg(test)]
 mod view_holder_jobs_tests;
+mod went_up;
 #[cfg(test)]
 mod wipe_tests;
 pub mod writing_tools;
