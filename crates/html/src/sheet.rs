@@ -349,7 +349,11 @@ impl TreeBuilder {
         if is_void(name) || matches!(name, "html" | "body") {
             return;
         }
-        let crossing: &[&str] = if matches!(name, "td" | "th" | "tr" | "table" | "tbody" | "thead" | "tfoot") { &[] } else { &["td", "th", "table"] };
+        let crossing: &[&str] = match name {
+            "table" => &[],
+            "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => &["table"],
+            _ => &["td", "th", "table"],
+        };
         self.close_nearest(&[name], crossing);
     }
 }
