@@ -8,6 +8,9 @@
 //! (simple media upload), `edits.tracks.update` (internal, draft, the uploaded version code) and
 //! `edits.commit`. The requests are made by the system's `curl`, HTTPS only.
 //!
+//! The draft carries its release notes, `packaging/play-notes.txt`, built into this program, so that the
+//! job that holds the key takes them by the uploader's digest. A test fails while they are another version's.
+//!
 //! The service account's JSON comes from `PLAY_SERVICE_ACCOUNT_JSON` and nowhere else. It, its
 //! private key and the access token are never written to disk, put on a command line, printed or
 //! put into an error: curl reads each request (URL, headers, body) from its standard input as a
@@ -24,6 +27,12 @@ use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 pub const ACCOUNT_VARIABLE: &str = "PLAY_SERVICE_ACCOUNT_JSON";
 pub const PACKAGE: &str = "work.mailcraft.android";
 pub const TRACK: &str = "internal";
+/// The release's notes on Google Play: the version they are for, then the text.
+pub const NOTES: &str = include_str!("../../packaging/play-notes.txt");
+/// The language of the notes: one the app's listing has.
+pub const NOTES_LANGUAGE: &str = "en-GB";
+/// The most characters Google Play takes for one language's notes.
+const MAX_NOTES: usize = 500;
 pub const SCOPE: &str = "https://www.googleapis.com/auth/androidpublisher";
 /// The token endpoint, which is also the JWT's audience.
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -67,13 +76,31 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     let [aab] = args else {
         return Err("usage: cargo xtask play-upload <file.aab> (the account in PLAY_SERVICE_ACCOUNT_JSON)".into());
     };
+    let notes = notes_for(NOTES, env!("CARGO_PKG_VERSION"))?;
     let json = std::env::var(ACCOUNT_VARIABLE).map_err(|_| format!("{ACCOUNT_VARIABLE} isn't set"))?;
     let account = Account::parse(&json)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "the clock is before 1970")?.as_secs();
     let google = Endpoints { token: TOKEN_URL.into(), api: API.into() };
-    let code = upload(&Curl { proto: "=https" }, &google, &account, Path::new(aab), now)?;
+    let code = upload(&Curl { proto: "=https" }, &google, &account, Path::new(aab), &notes, now)?;
     println!("Google Play: {aab} (version code {code}) is a draft release on the {TRACK} track of {PACKAGE}");
     Ok(())
+}
+
+/// The text of `file` ([`NOTES`]), when it is for `version` (a test build takes those of the version it is for)
+/// and Google Play would take it.
+pub fn notes_for(file: &str, version: &str) -> Result<String, String> {
+    const FILE: &str = "packaging/play-notes.txt";
+    let (of, text) = file.split_once('\n').ok_or_else(|| format!("{FILE}: no version and text"))?;
+    let (of, version) = (of.trim(), version.split('-').next().unwrap_or(version));
+    if of != version {
+        return Err(format!("{FILE} is for {of}, not {version}: write this release's notes and put {version} on its first line"));
+    }
+    let text = text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n").trim().to_string();
+    match text.chars().count() {
+        0 => Err(format!("{FILE}: no text")),
+        n if n > MAX_NOTES => Err(format!("{FILE}: {n} characters, and Google Play takes {MAX_NOTES}")),
+        _ => Ok(text),
+    }
 }
 
 impl Account {
@@ -114,7 +141,7 @@ impl Account {
 }
 
 /// The five steps; the version code Google read from the bundle.
-pub fn upload(http: &dyn Http, at: &Endpoints, account: &Account, aab: &Path, now: u64) -> Result<u64, String> {
+pub fn upload(http: &dyn Http, at: &Endpoints, account: &Account, aab: &Path, notes: &str, now: u64) -> Result<u64, String> {
     if !aab.is_file() {
         return Err(format!("{} isn't a file", aab.display()));
     }
@@ -131,7 +158,9 @@ pub fn upload(http: &dyn Http, at: &Endpoints, account: &Account, aab: &Path, no
     let headers = vec![auth.clone(), "Content-Type: application/octet-stream".to_string()];
     let bundle = call(http, "edits.bundles.upload", "POST", bundle_url, headers, Body::File(aab.to_path_buf()))?;
     let code = bundle.get("versionCode").and_then(serde_json::Value::as_u64).filter(|c| *c > 0).ok_or("edits.bundles.upload: no versionCode")?;
-    let release = serde_json::json!({ "track": TRACK, "releases": [{ "versionCodes": [code.to_string()], "status": "draft" }] });
+    let notes = serde_json::json!([{ "language": NOTES_LANGUAGE, "text": notes }]);
+    let release =
+        serde_json::json!({ "track": TRACK, "releases": [{ "versionCodes": [code.to_string()], "status": "draft", "releaseNotes": notes }] });
     call(http, "edits.tracks.update", "PUT", format!("{edits}/{id}/tracks/{TRACK}"), json(), Body::Text(release.to_string()))?;
     call(http, "edits.commit", "POST", format!("{edits}/{id}:commit"), json(), Body::Text(String::new()))?;
     Ok(code)
