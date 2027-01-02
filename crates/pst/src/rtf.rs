@@ -510,7 +510,7 @@ fn read(rtf: &[u8], max: usize, html: bool) -> Result<(String, bool)> {
                     b'\\' | b'{' | b'}' => {
                         first = false;
                         if !cur.hidden() && !take(&mut skip_chars) {
-                            out.char(char::from(n));
+                            out.char(if out.bullet(&cur, n.into()) { '\u{2022}' } else { char::from(n) });
                         }
                     }
                     // A backslash before a line end is a paragraph end.
