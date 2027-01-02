@@ -34,6 +34,7 @@ fn subjects(result: &GraphSearchResult) -> Vec<&str> {
 #[test]
 fn what_goes_to_the_server_is_what_its_search_understands() {
     assert_eq!(search_value("budget").as_deref(), Some(r#""budget""#));
+    assert_eq!(search_value("cafe\u{301}").as_deref(), Some("\"cafe\u{301}\""));
     assert_eq!(
         search_value(r#"budget from:ada@example.org subject:"q4 plan" has:attachment is:important"#).as_deref(),
         Some(r#""budget AND from:ada@example.org AND subject:\"q4 plan\" AND hasAttachments:true AND importance:high""#)

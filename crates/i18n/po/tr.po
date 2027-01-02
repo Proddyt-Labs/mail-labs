@@ -11293,6 +11293,12 @@ msgid "List Contacts"
 msgstr "Kişileri Listele"
 
 #. command label
+#: crates/engine/src/cmd/people.rs
+#, fuzzy
+msgid "List Contacts Folders"
+msgstr "Kişi Klasörlerini Listele"
+
+#. command label
 #: crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "List Dictionary"

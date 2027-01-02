@@ -1075,3 +1075,15 @@ fn an_indented_line_keeps_its_indent() {
     // One at the margin, or between the items of a list, has none.
     assert_eq!(levels(&from_html("<p>a</p><hr><ol><li>One</li><hr><li>Two</li></ol>")), [0, 0]);
 }
+
+/// Every size the composer offers is there again when a draft is opened; text pasted from
+/// elsewhere keeps its smaller limit (#3532).
+#[test]
+fn a_draft_keeps_its_large_text() {
+    for size in [8, 24, 26, 28, MAX_SIZE] {
+        let html = format!("<p><span style=\"font-size:{size}pt\">Hello</span></p>");
+        let sized = |text: &RichText| text.paragraphs()[0].runs[0].style.size;
+        assert_eq!(sized(&from_html_with_pictures(&html, &mut |_| None)), Some(size));
+        assert_eq!(sized(&from_html(&html)), Some(size.min(24)));
+    }
+}

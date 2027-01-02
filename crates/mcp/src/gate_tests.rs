@@ -377,6 +377,32 @@ impl Backend for Bridge {
     }
 }
 
+/// An app from before one contacts folder could be listed alone answers with the account's whole
+/// list and no `folder` (#1275): that isn't handed to the agent as the folder's.
+#[test]
+fn a_whole_accounts_list_isnt_passed_off_as_one_folders() {
+    let mut b = Bridge { seen: Vec::new() };
+    let pol = Policy::default();
+    let refused = err(&mut b, &pol, "list_contacts", json!({"account": 1, "folder": 5}));
+    assert!(refused.as_deref().is_some_and(|e| e.contains("one contacts folder")), "{refused:?}");
+    let null = err(&mut b, &pol, "list_contacts", json!({"account": 1, "folder": null}));
+    assert!(null.as_deref().is_some_and(|e| e.contains("one contacts folder")), "{null:?}");
+    assert_eq!(err(&mut b, &pol, "list_contacts", json!({"account": 1})), None, "without a folder the account's list is the answer");
+    // Whichever tool asks: the command itself, and in a batch.
+    let list = json!({"command": "people.list", "params": {"account": 1, "folder": 5}});
+    let by_hand = err(&mut b, &pol, "execute", list.clone());
+    assert!(by_hand.as_deref().is_some_and(|e| e.contains("one contacts folder")), "{by_hand:?}");
+    let batched = call_tool(&mut b, &pol, "batch", &json!({"commands": [list]}));
+    assert!(
+        batched.is_error && batched.content[0]["text"].as_str().is_some_and(|t| t.contains("\"ok\":false") && t.contains("one contacts folder")),
+        "{batched:?}"
+    );
+    let null = err(&mut b, &pol, "execute", json!({"command": "people.list", "params": {"account": 1, "folder": null}}));
+    assert!(null.as_deref().is_some_and(|e| e.contains("one contacts folder")), "{null:?}");
+    let unasked = json!({"command": "people.list", "params": {"account": 1}});
+    assert_eq!(err(&mut b, &pol, "execute", unasked), None);
+}
+
 /// CodeRabbit on #3078: a window from before `inner` answers the attached message whole. Its
 /// answer names no file inside, so nothing is handed over or written, and a null `inner` never
 /// reaches it.

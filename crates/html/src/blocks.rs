@@ -57,7 +57,7 @@ const STAND_IN: char = '\u{FFFC}';
 /// of its id, and [`STAND_IN`] again.
 const MIN_MARK: usize = 2 * STAND_IN.len_utf8() + 1;
 
-/// The original limit for text imported into the composer.
+/// The limit for text imported into the composer from elsewhere (not a draft written here).
 const MAX_PASTE_FONT_PX: u8 = 32;
 
 /// Most text a cell of a data table holds, in bytes; a table with more in a cell is laying things out.
@@ -70,8 +70,8 @@ const DATA_NOTE_TEXT: usize = DATA_CELL_TEXT * 10;
 /// Hostile HTML mail as display blocks.
 ///
 /// Scripts, styles, the head, comments and unknown markup are dropped (the text inside unknown
-/// elements is kept). Character references are decoded and white space collapses as in a browser,
-/// except in `<pre>`. A `<br>` is a `\n` in the span text. What a message hides (`display:none`
+/// elements is kept). Character references are decoded, except in `<xmp>`, and white space collapses
+/// as in a browser, except in `<pre>`. A `<br>` is a `\n` in the span text. What a message hides (`display:none`
 /// and the other tricks `style.rs` lists, the `hidden` attribute, one-pixel pictures) is not in
 /// the result; text at a font size too small to read is not either, though what is inside it at
 /// a size of its own is. Links and pictures are kept only when [`is_safe_url`] accepts their
@@ -114,8 +114,8 @@ pub struct Read {
 pub const MAX_HIDDEN_TEXT: usize = 16 * 1024;
 
 /// [`parse`], without decoding the pictures written into the message: for when only the text
-/// and the look are wanted (plain text, an HTML draft or a paste in the composer). It uses
-/// the composer's smaller font limit.
+/// and the look are wanted (plain text or a paste in the composer). It uses the smaller font limit
+/// of a paste; a draft written here keeps its larger sizes ([`parse_text_own`]).
 pub fn parse_text(html: &str) -> Vec<Block> {
     build(html, false, &Env::default(), false).blocks
 }
@@ -320,7 +320,7 @@ pub(crate) fn seen_by_composer(html: &str) -> Seen {
 
 /// [`parse_text`] for HTML the owner wrote (a draft of this program's): a link's address is
 /// judged by `accept` (which gives the address to keep, or `None` for no link) instead of the
-/// reading rule ([`is_safe_url`]). Never for received mail.
+/// reading rule ([`is_safe_url`]), and sizes up to [`crate::MAX_FONT_PX`] stay. Never for received mail.
 pub fn parse_text_own(html: &str, accept: fn(&str) -> Option<String>) -> Vec<Block> {
     build_with(html, false, &Env::default(), false, Some(accept), ComposeTables::Off, Record::No).blocks
 }
@@ -336,7 +336,8 @@ pub fn parse_text_with_tables(html: &str, own_link: Option<fn(&str) -> Option<St
 }
 
 /// [`parse_text_with_tables`], each `<img>` tag of `in_place` read as its text, in its place, as
-/// [`parse_text_in_place`] reads it (in both reads).
+/// [`parse_text_in_place`] reads it (in both reads). `own_link` is given only for a draft written
+/// here: it also keeps that draft's marked tables and its sizes up to [`crate::MAX_FONT_PX`].
 pub fn parse_text_with_tables_in_place(html: &str, own_link: Option<fn(&str) -> Option<String>>, in_place: &[InPlace]) -> Vec<Block> {
     let tables = if own_link.is_some() { ComposeTables::Marked } else { ComposeTables::All };
     let read = |tables| build_in_place(html, false, &Env::default(), false, own_link, tables, Record::Looks, in_place);
@@ -842,6 +843,8 @@ struct Delta {
     /// of the size its text really has (builders set nothing on every cell and the sizes that
     /// count by class), and its text is shown.
     hooked: bool,
+    /// The element is not there at all (`display: none`), nor is anything in it.
+    gone: bool,
 }
 
 impl Delta {
@@ -861,6 +864,7 @@ impl Delta {
             dir: css.direction,
             white_space: css.white_space,
             line_height: css.line_height,
+            gone: css.display_none,
             ..Delta::default()
         }
     }
@@ -1257,7 +1261,8 @@ struct Builder {
     hidden: usize,
     /// The text of what is hidden, when it is wanted: only the owner's search and agents read it.
     unseen: Option<String>,
-    /// How a link's address is judged, when the HTML is the owner's own ([`parse_text_own`]).
+    /// How a link's address is judged, when the HTML is the owner's own ([`parse_text_own`]); such
+    /// HTML also keeps its large sizes ([`Self::max_font_px`]). Never set for received mail.
     own_link: Option<fn(&str) -> Option<String>>,
     compose_tables: ComposeTables,
     /// A space is due before the next hidden word.
@@ -1339,6 +1344,13 @@ struct Builder {
     /// for each, how many nodes were open when it was (so that it ends with what holds it), and
     /// whether it is a `<math>`.
     foreign: Vec<(usize, bool)>,
+    /// The text being read is raw text (inside `<xmp>`): shown as it is written, `&lt;` too (#3542).
+    raw: bool,
+}
+
+/// Text as it is shown: its character references read, unless it is raw text (`as_written`).
+fn decoded(as_written: bool, text: &str) -> String {
+    if as_written { text.to_string() } else { unescape(text) }
 }
 
 impl Builder {
@@ -1407,6 +1419,7 @@ impl Builder {
             marker_at: None,
             marker_due: None,
             foreign: Vec::new(),
+            raw: false,
         }
     }
 
@@ -1418,8 +1431,12 @@ impl Builder {
         let capture = self.capture;
         let put = self.put;
         // (Blank text, a no-break space, linked to nothing hides nothing: a spacer cell's.)
-        let blank = self.seen.is_some() && matches!(&token, Token::Text(raw) if unescape(raw).chars().all(is_blank)) && self.style().link.is_none();
+        let blank =
+            self.seen.is_some() && matches!(&token, Token::Text(raw) if decoded(self.raw, raw).chars().all(is_blank)) && self.style().link.is_none();
+        // (An `<xmp>`'s text is the token after its start tag.)
+        let raw_next = matches!(&token, Token::Open(tag) if tag.name == "xmp");
         self.token_read(token);
+        self.raw = raw_next;
         let Some(seen) = self.seen.as_mut() else { return };
         let at = seen.shown.len();
         let shown = if text { shown } else { self.hidden == 0 && self.template == 0 };
@@ -1574,7 +1591,7 @@ impl Builder {
         if buf.len() >= MAX_HIDDEN_TEXT {
             return;
         }
-        let text = unescape(truncate(raw, MAX_HIDDEN_TEXT));
+        let text = decoded(self.raw, truncate(raw, MAX_HIDDEN_TEXT));
         let text: String = text
             .chars()
             .filter(|c| c.is_whitespace() || !c.is_control())
@@ -1601,14 +1618,15 @@ impl Builder {
         if self.hidden > 0 {
             if self.capture > 0 && self.marker.len() < MAX_MARKER {
                 let room = MAX_MARKER - self.marker.len();
-                self.marker.extend(unescape(truncate(raw, 256)).chars().take(room));
+                let text = decoded(self.raw, truncate(raw, 256));
+                self.marker.extend(text.chars().take(room));
             }
             self.note_unseen(raw);
             return;
         }
         if self.style().tiny {
             // (White space alone draws no line in a browser; a no-break space does.)
-            if self.style().tiny_some && unescape(raw).chars().any(|c| !c.is_ascii_whitespace()) {
+            if self.style().tiny_some && decoded(self.raw, raw).chars().any(|c| !c.is_ascii_whitespace()) {
                 // (The cell it is in is a divider of a pixel, when it holds nothing else.)
                 let cell = self.nodes.iter_mut().rev().take_while(|n| !matches!(n.kind, Kind::Table(_))).find_map(|n| match &mut n.kind {
                     Kind::Cell(cell) => Some(cell),
@@ -1621,7 +1639,7 @@ impl Builder {
             self.note_unseen(raw);
             return;
         }
-        let text = unescape(raw);
+        let text = decoded(self.raw, raw);
         if self.frame().after_box.is_some() && text.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C' | '\u{a0}')) {
             // White space between two boxes is the gap between them.
             self.frame().box_space = true;
@@ -2311,9 +2329,10 @@ impl Builder {
         self.fresh = true;
     }
 
-    /// Keep the composer's original cap when no pictures are being decoded.
+    /// Keep the composer's original cap when no pictures are being decoded, but for the owner's own
+    /// HTML: a draft keeps every size the composer offers (#3532).
     fn max_font_px(&self) -> u8 {
-        if self.decode || self.count_only { crate::MAX_FONT_PX } else { MAX_PASTE_FONT_PX }
+        if self.decode || self.count_only || self.own_link.is_some() { crate::MAX_FONT_PX } else { MAX_PASTE_FONT_PX }
     }
 
     /// Close the node at `index` and what is open inside it. Formatting elements opened inside
@@ -3178,7 +3197,7 @@ impl Builder {
         delta.or_attr_align(attr("align").as_deref());
         // (A row of a table section that is not there is gone with it; nothing past its table counts.)
         let section_gone = self.table_at(table).is_some_and(|t| t.section_gone);
-        let gone = css.display_none || tag.has("hidden") || section_gone;
+        let gone = css.display_none || section_gone;
         let hidden = css.hidden || tag.has("hidden") || section_gone;
         let unseen = self.hidden > 0 || hidden;
         let background =
@@ -3283,7 +3302,7 @@ impl Builder {
             valign: css.valign.or_else(|| attr("valign").and_then(|v| style::valign(&v))).or_else(|| self.row_at(row).and_then(|r| r.valign)),
             bg_picture,
             bar: colour.and(bar_px(css.height.or_else(|| attr("height").and_then(|h| style::attr_px(&h))))),
-            gone: css.display_none || tag.has("hidden"),
+            gone: css.display_none,
             held: self.hidden > 0 || css.hidden,
             faint: false,
             unshown_at: self.unshown,
@@ -3358,12 +3377,13 @@ impl Builder {
         self.table_part(data);
     }
 
-    fn end_cell_tag(&mut self) {
+    /// End a cell. One begun as the other kind stays open, as in a browser (`<td>A</th>`).
+    fn end_cell_tag(&mut self, name: &str) {
         if self.overflow > 0 {
             self.overflow -= 1;
             return;
         }
-        let Some(cell) = self.find(|n| matches!(n.kind, Kind::Cell(_)), |n| matches!(n.kind, Kind::Table(_))) else { return };
+        let Some(cell) = self.find(|n| matches!(n.kind, Kind::Cell(_)) && n.name == name, |n| matches!(n.kind, Kind::Table(_))) else { return };
         // A cell that takes what is left of a capped row or table stays open.
         let stays = self.nodes.iter().take(cell).rev().find_map(|n| match &n.kind {
             Kind::Row(row) => Some(row.full),
@@ -3460,7 +3480,7 @@ impl Builder {
                         if row {
                             self.end_row_tag();
                         } else {
-                            self.end_cell_tag();
+                            self.end_cell_tag("");
                         }
                     }
                     Kind::CssTableOverflow => self.close_at(index, true),
@@ -3479,14 +3499,18 @@ impl Builder {
     }
 
     /// A native end tag belongs to the native table outside an anonymous CSS grid unless
-    /// the grid itself contains the matching native row or cell.
+    /// the grid itself contains the matching native row or cell. One that ends no cell there
+    /// ends no grid either.
     fn close_css_grids_before_native_end(&mut self, name: &str) {
+        let native_table = |n: &Node| matches!(&n.kind, Kind::Table(table) if !table.css_implied);
+        if matches!(name, "td" | "th") && self.find(|n| n.name == name, native_table).is_none() {
+            return;
+        }
         while let Some(index) = self.table_index()
             && self.table_at(index).is_some_and(|table| table.css_implied)
         {
             let matching = |node: &Node| match name {
-                "td" | "th" => matches!(node.name, "td" | "th"),
-                "tr" => node.name == "tr",
+                "td" | "th" | "tr" => node.name == name,
                 _ => false,
             };
             if self.nodes.iter().skip(index + 1).any(matching) {
@@ -3525,6 +3549,7 @@ impl Builder {
         delta.white_space = own.white_space.or(delta.white_space);
         delta.background = css.background.or(delta.background);
         delta.hooked = hooked(tag);
+        delta.gone = own.gone;
         // (What is in a box takes the box's own `text-align`, a button's words in its middle.)
         let own_align = own.align;
         let marker = css.mso_list == Some(MsoList::Ignore);
@@ -3876,8 +3901,12 @@ impl Builder {
     }
 
     fn open_structure(&mut self, name: &'static str, kind: Kind, tag: &Tag<'_>) -> bool {
-        let css = css_of(tag);
-        let mut delta = Delta { hooked: hooked(tag), ..Delta::of(&css) };
+        self.open_structure_of(name, kind, tag, &css_of(tag))
+    }
+
+    /// [`Builder::open_structure`], with the element's style read already.
+    fn open_structure_of(&mut self, name: &'static str, kind: Kind, tag: &Tag<'_>, css: &Css) -> bool {
+        let mut delta = Delta { hooked: hooked(tag), ..Delta::of(css) };
         // (A heading's or a list's `align` aligns as a style does, into a table too.)
         if delta.align.is_none() {
             delta.or_attr_side(tag.attr("align").as_deref());
@@ -3908,8 +3937,13 @@ impl Builder {
         let value = tag.attr("value").and_then(|v| v.trim().parse::<u32>().ok());
         let barrier = |k: &Kind| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_));
         let list = self.find_end(|n| matches!(n.kind, Kind::List { .. }), barrier);
+        let css = css_of(tag);
+        // An item that isn't there, or is in something that isn't, takes no number, as in a browser
+        // (one that only keeps its room does).
+        let gone = css.display_none || self.nodes.iter().skip(list.unwrap_or(0)).any(|n| n.delta.gone);
         let mut marker = Marker::Bullet;
-        if let Some(index) = list
+        if !gone
+            && let Some(index) = list
             && let Some(Node { kind: Kind::List { next: Some(next), numbering, .. }, .. }) = self.nodes.get_mut(index)
         {
             let number = value.unwrap_or(*next);
@@ -3917,7 +3951,7 @@ impl Builder {
             marker = numbered(*numbering, number);
         }
         self.items = self.items.saturating_add(1);
-        if self.open_structure("li", Kind::Item(depth, self.items), tag) {
+        if self.open_structure_of("li", Kind::Item(depth, self.items), tag, &css) {
             self.item = Some(BlockKind::ListItem { marker, depth });
             self.marker_due = None;
         }
@@ -4062,10 +4096,7 @@ impl Builder {
             "tr" => self.open_row(tag, "tr"),
             "td" => self.open_cell(tag, "td", false),
             "th" => self.open_cell(tag, "th", true),
-            "thead" | "tfoot" | "tbody" => {
-                let css = css_of(tag);
-                self.table_row_group(tag.name != "tbody", css.display_none || tag.has("hidden"));
-            }
+            "thead" | "tfoot" | "tbody" => self.table_row_group(tag.name != "tbody", css_of(tag).display_none),
             "caption" => self.table_part(true),
             "html" => {
                 // (The whole message reads the way `<html dir>` says, under what its body says.)
@@ -4105,7 +4136,7 @@ impl Builder {
             "pre" => self.end_structure(|k| matches!(k, Kind::Pre), false),
             "table" => self.end_table_tag(),
             "tr" => self.end_row_tag(),
-            "td" | "th" => self.end_cell_tag(),
+            "td" | "th" => self.end_cell_tag(name),
             // The message's own style lasts to its end, whatever follows `</body>`.
             "thead" | "tbody" | "tfoot" => self.table_row_group(false, false),
             "caption" | "html" | "head" | "body" | "option" | "optgroup" => self.flush(),
@@ -4226,6 +4257,8 @@ pub(crate) fn css_of(tag: &Tag<'_>) -> Css {
         css.hidden = false;
         css.max_width = None;
     }
+    // (`hidden` is `display: none`.)
+    css.display_none |= tag.has("hidden");
     // (`dir` is a style a browser gives the element, which the message's own beats.)
     css.direction = css.direction.or_else(|| tag.attr("dir").as_deref().and_then(Dir::attr));
     css

@@ -701,3 +701,9 @@ fn what_column_builders_write_keeps_its_boxes() {
     }
     assert!(find_box(&parse(&deep)), "the button is a box sixteen tables deep");
 }
+
+/// The list says of an `<xmp>` what the message shows: its text as it is written (#3542).
+#[test]
+fn the_preview_of_raw_text_is_as_it_is_written() {
+    assert_eq!(crate::preview("<xmp>a &amp; b &lt;i&gt;</xmp>c &amp; d", 200), "a &amp; b &lt;i&gt; c & d");
+}

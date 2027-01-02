@@ -677,6 +677,23 @@ fn ordered_lists_count_the_way_they_are_told() {
     assert_eq!(dump("<ol start=4294967295><li>a<li>b</ol>"), ["ol0#4294967295|a", "ol0#4294967295|b"]);
 }
 
+/// #3541: an item that isn't there takes no number; one that only can't be seen keeps its own.
+#[test]
+fn an_item_that_is_not_there_takes_no_number() {
+    for gone in ["hidden", "style='display:none'", "hidden value=7"] {
+        assert_eq!(dump(&format!("<ol><li>a</li><li {gone}>b</li><li>c</li></ol>")), ["ol0#1|a", "ol0#2|c"], "{gone}");
+    }
+    assert_eq!(dump("<style>.x{display:none}</style><ol><li class=x>a<li>b</ol>"), ["ol0#1|b"]);
+    assert_eq!(dump("<ol><li>a</li><li style='visibility:hidden'>b</li><li>c</li></ol>"), ["ol0#1|a", "ol0#3|c"]);
+    // Nor does one in something that isn't there.
+    for wrapper in ["div hidden", "div style='display:none'", "span hidden", "blockquote hidden"] {
+        let end = wrapper.split(' ').next().unwrap();
+        let html = format!("<ol><li>a</li><{wrapper}><li>b</li></{end}><li>c</li></ol>");
+        assert_eq!(dump(&html), ["ol0#1|a", "ol0#2|c"], "{wrapper}");
+    }
+    assert_eq!(dump("<ol><li>a</li><div style='visibility:hidden'><li>b</li></div><li>c</li></ol>"), ["ol0#1|a", "ol0#3|c"]);
+}
+
 #[test]
 fn nested_lists() {
     let html = "<ul><li>a<ul><li>a1</li><li>a2<ol><li>deep</li></ol></li></ul></li><li>b</li></ul>";
@@ -1095,6 +1112,28 @@ fn stray_table_parts() {
         ["p|stray", "p|text", "data[(p|a)(p|b)][(p|c)(p|d)]"]
     );
     assert_eq!(dump("<table><tr><td>a</td></tr></table></td></tr>b"), ["p|a", "p|b"]);
+    // The end tag of the other kind of cell ends none, as in a browser.
+    for (stray, meant) in [
+        ("<table><tr><td>a</th>b</td><th>c</td>d</th></tr></table>", "<table><tr><td>ab</td><th>cd</th></tr></table>"),
+        ("<table><tr><td>a</th><td>b</th></tr></table>c", "<table><tr><td>a</td><td>b</td></tr></table>c"),
+        ("<td>a</th>b</td><td>c</td>", "<td>ab</td><td>c</td>"),
+        // Nor does it end a box in the line, a styled cell, or a cell outside the table it is in.
+        (
+            "<table><tr><td><a style=\"display:inline-block;background:#00f;padding:4px\">Go</a></th> now</td></tr></table>",
+            "<table><tr><td><a style=\"display:inline-block;background:#00f;padding:4px\">Go</a> now</td></tr></table>",
+        ),
+        (
+            "<table><tr><td><div><div style=\"display:table-cell\">x</th>y</div></div>z</td></tr></table>",
+            "<table><tr><td><div><div style=\"display:table-cell\">xy</div></div>z</td></tr></table>",
+        ),
+        ("<div><div style=\"display:table-cell\">x</td>y</div></div>", "<div><div style=\"display:table-cell\">xy</div></div>"),
+        (
+            "<style>th p{font-weight:bold}</style><table><tr><th><table><tr><td>a</th><p>b</p></td></tr></table></th></tr></table>",
+            "<style>th p{font-weight:bold}</style><table><tr><th><table><tr><td>a<p>b</p></td></tr></table></th></tr></table>",
+        ),
+    ] {
+        assert_eq!(crate::parse(stray), crate::parse(meant), "{stray}");
+    }
 }
 
 #[test]
@@ -2243,4 +2282,15 @@ fn retained_elements_end_across_a_later_native_row() {
         }
     }
     assert!(failures.is_empty(), "retained elements affected trailing text: {failures:?}");
+}
+
+/// The text of an `<xmp>` is shown as it is written, as a browser shows it, and what comes after
+/// it is read as before (#3542).
+#[test]
+fn an_xmps_text_is_shown_as_it_is_written() {
+    let text = |html: &str| crate::blocks_to_text(&parse(html));
+    assert_eq!(text("<xmp>a &amp; b &lt;i&gt;</xmp>"), "a &amp; b &lt;i&gt;");
+    assert_eq!(text("<xmp></xmp><p>a &amp; b</p>"), "a & b");
+    assert_eq!(text("<xmp>&amp;</xmp><p>a &amp; b</p>").split_whitespace().collect::<Vec<_>>(), ["&amp;", "a", "&", "b"]);
+    assert_eq!(text("<pre>a &amp; b</pre>"), "a & b");
 }

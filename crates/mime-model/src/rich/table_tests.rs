@@ -384,3 +384,16 @@ fn a_picture_in_a_cell_is_given_back_for_the_text() {
     assert_eq!(runs.iter().filter(|run| run.picture == Some(3)).count(), 2);
     assert!(draft.to_plain().contains('a'));
 }
+
+/// A draft's marked table keeps its large text, and is still a table (#3532).
+#[test]
+fn a_drafts_table_keeps_its_large_text() {
+    for size in [28, 36] {
+        let cell = |pt: u8| format!("<table><tr><td><span style=\"font-size:{pt}pt\">Large</span></td><td>small</td></tr></table>");
+        let saved = to_html(&from_html_for_compose(&cell(11))).replace("11pt", &format!("{size}pt"));
+        assert!(saved.contains(&format!("{size}pt")), "{saved}");
+        let reopened = from_html_with_pictures(&saved, &mut |_| None);
+        assert_eq!(to_html(&reopened), saved, "{size}");
+        assert!(saved.contains("<table"), "{saved}");
+    }
+}

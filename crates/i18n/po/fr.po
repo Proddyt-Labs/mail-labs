@@ -10834,6 +10834,12 @@ msgid "List Contacts"
 msgstr "Lister les contacts"
 
 #. command label
+#: crates/engine/src/cmd/people.rs
+#, fuzzy
+msgid "List Contacts Folders"
+msgstr "Lister les dossiers de contacts"
+
+#. command label
 #: crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "List Dictionary"

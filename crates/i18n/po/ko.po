@@ -11268,6 +11268,12 @@ msgid "List Contacts"
 msgstr "연락처 나열"
 
 #. command label
+#: crates/engine/src/cmd/people.rs
+#, fuzzy
+msgid "List Contacts Folders"
+msgstr "연락처 폴더 나열"
+
+#. command label
 #: crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "List Dictionary"

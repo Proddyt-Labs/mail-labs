@@ -55,7 +55,7 @@ pub fn texts_with<'a>(m: &'a Message, body: &'a str, hidden: &'a str, mut f: imp
 }
 
 /// Whether `c` is a combining mark (an accent written after its letter): dropped from a word.
-pub(crate) fn is_mark(c: char) -> bool {
+pub fn is_mark(c: char) -> bool {
     matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
 }
 

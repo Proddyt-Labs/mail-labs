@@ -82,13 +82,19 @@ impl When {
 
 /// A duration in seconds from `PT15M`, `-PT1H30M`, `P1D`, `P1DT12H`, `P2W`; `None` for junk.
 pub(crate) fn parse_duration(s: &str) -> Option<i64> {
+    parse_length(s).map(|(days, time)| days.saturating_add(time))
+}
+
+/// As [`parse_duration`], its weeks and days apart from its hours, minutes and seconds (each in
+/// seconds): a day is one of the calendar, not 24 hours (RFC 5545 §3.3.6).
+pub(crate) fn parse_length(s: &str) -> Option<(i64, i64)> {
     let s = s.trim();
     let (negative, body) = match s.strip_prefix('-') {
         Some(body) => (true, body),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
     let body = body.strip_prefix(['P', 'p'])?;
-    let (mut total, mut number, mut in_time, mut any) = (0i64, None::<i64>, false, false);
+    let (mut days, mut time, mut number, mut in_time, mut any) = (0i64, 0i64, None::<i64>, false, false);
     for c in body.chars() {
         match c.to_ascii_uppercase() {
             '0'..='9' => {
@@ -105,15 +111,16 @@ pub(crate) fn parse_duration(s: &str) -> Option<i64> {
                     ('S', true) => 1,
                     _ => return None,
                 };
-                total = total.checked_add(number.take()?.checked_mul(seconds)?)?;
+                let part = if in_time { &mut time } else { &mut days };
+                *part = part.checked_add(number.take()?.checked_mul(seconds)?)?;
                 any = true;
             }
         }
     }
-    if number.is_some() || !any || total > MAX_DURATION {
+    if number.is_some() || !any || days.checked_add(time)? > MAX_DURATION {
         return None;
     }
-    Some(if negative { -total } else { total })
+    Some(if negative { (-days, -time) } else { (days, time) })
 }
 
 /// A date that exists: hostile fields (month 13, year 0) are brought back into the calendar.

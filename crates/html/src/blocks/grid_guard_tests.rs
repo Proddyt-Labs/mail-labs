@@ -70,7 +70,7 @@ fn what_else_the_pane_doesnt_show_falls_back_too() {
             "4242",
         ),
         ("<table><ol start=123><tr><td></tbody><li>word", "Number(123)"),
-        ("<table><td>t</tbody><figure style=\"border:1px solid #A10017\"></th>u", "Rgb(161, 0, 23)"),
+        ("<table><td>t</tbody><figure style=\"border:1px solid #A10017\"></td>u", "Rgb(161, 0, 23)"),
     ];
     for (html, word) in inputs {
         for (read, pane, name) in reads(html) {

@@ -18,7 +18,9 @@
 //!   `$flagged`, `$answered` and `$forwarded` (RFC 8621 §4.1.1).
 //! - **A cut removes nothing.** A piece that had to be cut holds no complete listing of a mailbox
 //!   any more, and neither it nor a piece that tells of trouble is the end of a run that went well:
-//!   nothing is removed for what it lacks.
+//!   nothing is removed for what it lacks. Only the identities that could not be read are no such
+//!   trouble ([`JmapMailResult::mail_whole`]). Nor does the run a cut piece is part of remove
+//!   anything at its end: what left another mailbox may be in what was cut.
 //!
 //! What a run removes, it removes at its end, and only of the mailboxes whose whole window it took
 //! in ([`sweep`]): a mark of a message gone that an earlier run left (one that went wrong after
@@ -258,8 +260,10 @@ fn bounded_listing(listing: &mut FolderListing) {
 
 /// A piece of a JMAP run held to its sizes, as the module documentation says; what became of
 /// changes and of mail sent too ([`super::jmap_up::bounded`]). A piece is the end of a run that
-/// went well (`whole`) only if it is the last, came whole, and tells of no trouble.
-pub(crate) fn bounded(mut result: JmapMailResult) -> JmapMailResult {
+/// went well (`whole`) only if it is the last, came whole, and tells of no trouble; one whose mail
+/// went well (`mail_whole`) may tell of one, the identities that could not be read. With it, whether
+/// its windows had to be cut.
+pub(crate) fn bounded(mut result: JmapMailResult) -> (JmapMailResult, bool) {
     super::jmap_up::bounded(&mut result);
     if let Some(listing) = result.listing.as_mut() {
         bounded_listing(listing);
@@ -281,15 +285,20 @@ pub(crate) fn bounded(mut result: JmapMailResult) -> JmapMailResult {
     if cut {
         result.pages.iter_mut().for_each(|page| page.afresh = false);
     }
+    // (As the host told them: a line left out below, an empty one say, is trouble all the same.)
+    let told = !result.errors.is_empty();
+    let but_identities = result.errors.len() > 1 || result.errors.iter().any(|said| !said.starts_with(JmapMailResult::IDENTITIES_UNREAD));
     result.errors = lines(&result.errors);
     result.busy_for = result.busy_for.map(|seconds| seconds.min(MAX_BUSY));
     super::thread_ids::bounded(&mut result.threads, is_id);
     if let Some(progress) = result.progress.as_mut().filter(|progress| !is_id(&progress.folder)) {
         progress.folder.clear();
     }
-    let trouble = !result.errors.is_empty() || result.stopped || result.auth_refused || result.busy_for.is_some();
+    let trouble = told || result.stopped || result.auth_refused || result.busy_for.is_some();
     result.whole &= !cut && !trouble && !result.partial;
-    result
+    let mail_trouble = but_identities || result.stopped || result.auth_refused || result.busy_for.is_some();
+    result.mail_whole &= !cut && !mail_trouble && !result.partial;
+    (result, cut)
 }
 
 /// What a batch of messages fetched whole brought, held to its sizes: a hundred messages, each
@@ -380,10 +389,11 @@ pub(super) fn draft_here(m: &Message) -> bool {
     m.draft && !m.unfetched
 }
 
-/// The end of a run that went well: what the complete windows of the mailboxes `read` left out is
-/// gone from the server (deleted, or moved to a mailbox the run didn't read), and goes here too. A
-/// message put in the Outbox here stays there, the owner's, as for Graph, and so does a draft that
-/// is here whole ([`draft_here`]): both become this computer's own.
+/// The end of a run that went well, or whose only trouble was that the server's identities could
+/// not be read: what the complete windows of the mailboxes `read` left out is gone from the server
+/// (deleted, or moved to a mailbox the run didn't read), and goes here too. A message put in the
+/// Outbox here stays there, the owner's, as for Graph, and so does a draft that is here whole
+/// ([`draft_here`]): both become this computer's own.
 pub(crate) fn sweep(mb: &mut Mailbox, account: Id, read: &HashSet<String>, down: &mut Down) {
     if read.is_empty() {
         return;

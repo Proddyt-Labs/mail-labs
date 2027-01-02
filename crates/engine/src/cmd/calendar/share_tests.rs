@@ -262,6 +262,29 @@ fn search_calendar_reads_the_search_box_language() {
     assert!(s.run("calendar.search", &json!({})).is_err());
 }
 
+/// #3535: an event is found under its own day from either side of a clock change.
+#[test]
+fn search_calendar_finds_an_event_on_its_day_across_a_clock_change() {
+    let mut s = session();
+    let calendar = s.mailbox.calendars[0].id;
+    (s.clock.offset, s.clock.zone) = (None, mailcraft_time::Zone::named("Europe/London"));
+    let day = |m: u8, day: u8, h: u8, min: u8| DateTime::new(Date::new(2026, m, day).unwrap(), h, min, 0).unwrap();
+    for (now, title, start, all_day, on, off) in [
+        (day(7, 1, 12, 0), "Holiday", day(12, 25, 0, 0), true, "2026-12-25", "2026-12-24"),
+        (day(12, 1, 12, 0), "Late train", day(7, 10, 23, 30), false, "2026-07-10", "2026-07-11"),
+    ] {
+        s.clock.now = Some(now.to_timestamp(0));
+        let end = if all_day { start.add_days(1) } else { start.add_minutes(15) };
+        let id = s.mailbox.add_event(Event { calendar, title: title.into(), start, end, all_day, ..Default::default() }).unwrap();
+        let mut found = |on: &str| -> Vec<Id> {
+            let a = run(&mut s, "calendar.search", json!({"query": format!("subject:\"{title}\" on:{on}")}));
+            a["events"].as_array().unwrap().iter().map(|e| e["id"].as_u64().unwrap()).collect()
+        };
+        assert_eq!(found(on), [id], "{title}");
+        assert!(found(off).is_empty(), "{title}");
+    }
+}
+
 #[test]
 fn starting_a_message_saves_the_one_being_written_and_opens_beside_it() {
     let mut s = session();

@@ -10971,6 +10971,12 @@ msgid "List Contacts"
 msgstr "Contactpersonen opsommen"
 
 #. command label
+#: crates/engine/src/cmd/people.rs
+#, fuzzy
+msgid "List Contacts Folders"
+msgstr "Contactpersonenmappen opsommen"
+
+#. command label
 #: crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "List Dictionary"

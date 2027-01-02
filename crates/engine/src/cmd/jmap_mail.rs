@@ -21,13 +21,15 @@
 //! **What comes back is hostile** (a host may hand over anything): every list and string of a
 //! result is held to a size before it is taken in, ids are held to the JMAP alphabet (RFC 8620
 //! §1.2), and what only a Graph delta says is passed over (see [`super::jmap_down`]). A result cut
-//! that way removes nothing, as a run that went wrong removes nothing.
+//! that way removes nothing, as a run that went wrong removes nothing, unless all that went wrong is
+//! that the server's identities could not be read ([`JmapMailResult::mail_whole`]).
 //!
 //! **Taking in** goes the way of a Graph run, by server id, with the same pieces: the listing
 //! makes and updates the folders ([`super::graph_mail`]); each window is a page of a folder's
 //! messages ([`super::graph_down::take_page`]), and a window that holds all of its mailbox is
 //! a complete listing of it ([`mailcraft_model::sync::MessagePage::afresh`]); at the end of a run
-//! that went well, what the complete windows of that run left out is gone ([`jmap_down::sweep`]).
+//! that went well, or whose only trouble was those identities, what the complete windows of that run
+//! left out is gone ([`jmap_down::sweep`]).
 //! A mark the server changed comes down, but for one changed here since the server last said
 //! (three ways, as for Graph; a flag by its `$flagged` bit alone, since the server keeps no due
 //! date and no "complete": [`super::graph_down`]). A folder whose mailbox the server no longer lists goes with its
@@ -42,12 +44,12 @@
 
 use std::collections::HashSet;
 
-use mailcraft_model::contact_sync::ContactChangeKind;
+use mailcraft_model::contact_sync::{ContactChange, ContactChangeKind, ContactField, ContactFolder};
 use mailcraft_model::sync::{
     GraphFetchResult, JmapCalendarsRequest, JmapContactPlace, JmapContactsRequest, JmapFetchRequest, JmapMailRequest, JmapMailResult, JmapOutcome,
-    JmapScope, MAX_JMAP_WINDOW, SendOutcome, SyncPhase,
+    JmapScope, MAX_JMAP_WINDOW, SyncPhase,
 };
-use mailcraft_model::{AccountKind, FolderKind, Id, JmapServer, Mailbox};
+use mailcraft_model::{AccountKind, Contact, FolderKind, Id, JmapServer, Mailbox, without_tel};
 use serde_json::{Value, json};
 
 use super::graph_down::{self, Down};
@@ -55,7 +57,7 @@ use super::graph_mail::{self, Taken};
 use super::jmap_down;
 use super::jmap_up::{self, Became, MAX_JMAP_CHANGES, Told};
 use super::sync_progress::{self, Piece};
-use super::{bad, fail};
+use super::{bad, fail, went_up};
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -174,6 +176,38 @@ fn calendars_request(s: &Session, account: Id) -> Option<JmapCalendarsRequest> {
     due.then(|| JmapCalendarsRequest { from: now.saturating_sub(WIDE_BEHIND), to: now.saturating_add(WIDE_AHEAD), zone: s.zone().id() })
 }
 
+/// Takes the `tel:` off the phone numbers of a JMAP server's contacts that were read with it, before
+/// #3704: their server doesn't send them again, as nothing in them changed there. It is nobody's
+/// change, so nothing is noted for the server; of a contact with a change that waits, the server's
+/// copy it was made on is put right too. How many contacts were.
+pub(super) fn put_numbers_right(s: &mut Session) -> usize {
+    let has_tel = |c: &Contact| c.phones.iter().any(|p| without_tel(&p.value).len() < p.value.len());
+    let bare = |c: &mut Contact| c.phones.iter_mut().for_each(|p| p.value = without_tel(&p.value).to_string());
+    let mb = &mut s.mailbox;
+    let of_jmap = |f: &&ContactFolder| mb.account(f.account).is_some_and(|a| a.kind == AccountKind::Jmap);
+    let folders: HashSet<Id> = mb.contact_folders.iter().filter(of_jmap).map(|f| f.id).collect();
+    let mut right: HashSet<Id> = mb.contacts.values().filter(|c| folders.contains(&c.folder) && has_tel(c)).map(|c| c.id).collect();
+    for id in &right {
+        let _ = mb.contact_mut(*id).map(bare);
+    }
+    for note in mb.contact_changes.iter_mut().filter(|n| folders.contains(&n.folder)) {
+        if let Some(base) = note.base.as_deref_mut().filter(|b| has_tel(b)) {
+            bare(base);
+            right.insert(note.contact);
+        }
+    }
+    // (Whoever took a `tel:` off by hand has nothing left to send.)
+    let mut notes = std::mem::take(&mut mb.contact_changes);
+    notes.retain_mut(|n| {
+        let of_it = |n: &&ContactChange| n.kind == ContactChangeKind::Change && right.contains(&n.contact);
+        let (Some(base), Some(here)) = (Some(&*n).filter(of_it).and_then(|n| n.base.as_deref()), mb.contact(n.contact)) else { return true };
+        n.fields = ContactField::changed(base, here);
+        !n.fields.is_empty()
+    });
+    mb.contact_changes = notes;
+    right.len()
+}
+
 /// The contacts part of a JMAP run of `account` (#1068, #1076): the changes due to go up, and for
 /// each owner of the account's contacts folders where they were read up to. JMAP keeps one state
 /// for all of an account's cards, so an owner's folders are read from it only when every one of
@@ -211,6 +245,7 @@ fn request(s: &mut Session, v: &Value) -> CmdResult {
     // what such a run was refused (it would be said at this run's end as if it were its own).
     // Only this account's lines: an Exchange push beside this run keeps its own.
     s.jmap_read.remove(&account);
+    s.jmap_cut.remove(&account);
     s.jmap_said.remove(&account);
     s.jmap_noted.remove(&account);
     request.background = p::bool(v, "background").unwrap_or(false);
@@ -287,10 +322,11 @@ fn receiving(mb: &Mailbox, account: Id, email: &str, session: &str) -> Result<St
 
 /// Take in a piece of what a JMAP run brought back (pieces come in the order the run made them,
 /// each whole in itself): what became of the changes and of the mail sent, the listing, then the
-/// windows, and at the end of a run that went well, the messages that complete windows left out
-/// are removed. Not an undo step: the server is the source of truth, but for what was changed here
-/// since it last said. The undo history stays: undoing a change that reached the server is another
-/// change, which the next run sends ([`crate::undo`]).
+/// windows, and at the end of a run that went well, or whose only trouble was that the server's
+/// identities could not be read, the messages that complete windows left out are removed. Not an
+/// undo step: the server is the source of truth, but for what was changed here since it last said.
+/// The undo history stays: undoing a change that reached the server is another change, which the
+/// next run sends ([`crate::undo`]).
 ///
 /// A change the server made is settled; one it refused is put back to how the server has it and
 /// said once, here in `errors` and in the status at the run's end ([`jmap_up::change_done`]). A
@@ -298,7 +334,8 @@ fn receiving(mb: &Mailbox, account: Id, email: &str, session: &str) -> Result<St
 /// happened ([`super::graph_send::send_done`]).
 ///
 /// The piece is held to sizes first ([`jmap_down::bounded`]); a piece that had to be cut, a run
-/// that went wrong, was stopped, or follows a listing that was cut short, removes nothing.
+/// that went wrong in more than reading the server's identities, was stopped, or follows a listing
+/// that was cut short, removes nothing.
 ///
 /// Answers what it changed, with the keys a Graph run's answer has (`pushed` changes the server
 /// made, `sent` messages; `added`, `updated` and `removed` folders; `new`, `changed`, `gone` and
@@ -315,7 +352,7 @@ pub fn apply_jmap_mail(s: &mut Session, result: JmapMailResult) -> CmdResult {
 fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     let account = result.account;
     let name = receiving(&s.mailbox, account, &result.email, &result.session)?;
-    let result = jmap_down::bounded(result);
+    let (result, cut) = jmap_down::bounded(result);
     // What its server says it stores (#1520), before any of its mail is taken in.
     if let Some(encrypted) = result.encrypted_bodies
         && let Some(a) = s.mailbox.account_mut(account).ok().filter(|a| a.encrypted_bodies != encrypted)
@@ -352,12 +389,7 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
     let mut notices = Vec::new();
     let mut sent = 0;
     for done in &result.sent {
-        let sent_at = s.now();
-        if super::graph_send::send_done_at(&mut s.mailbox, account, done, s.interface_language, &mut refused, &mut notices, Some(sent_at)) {
-            sent += usize::from(matches!(done.outcome, SendOutcome::Sent));
-            taken.updated += 1;
-            s.graph_index = Default::default();
-        }
+        went_up::one_sent(s, account, done, &mut taken, &mut sent, &mut refused, &mut notices);
     }
     // The addresses the server sends from for the account (#2377): its From list.
     // With the state it was read at, for the next run's `Identity/changes`, held to the same rule
@@ -413,15 +445,24 @@ fn apply_jmap_news(s: &mut Session, result: JmapMailResult) -> CmdResult {
         read.insert(page.folder.clone(), first && page.afresh);
         jmap_down::take_window(&mut s.mailbox, &mut index, account, page, first, &mut down);
     }
+    // A piece cut anywhere in the run: what left a mailbox may be in what was cut, so the run's end
+    // removes nothing.
+    if cut {
+        s.jmap_cut.insert(account);
+    }
+    if !result.partial && s.jmap_cut.remove(&account) {
+        s.jmap_read.remove(&account);
+    }
     s.graph_index = index;
     down.end_piece(s, account, result.partial);
-    // The run's end: what its complete windows left out goes, when it went well (and not after a
+    // The run's end: what its complete windows left out goes, when it went well, or only the
+    // server's identities could not be read, which this doesn't need (#2377) (and not after a
     // listing cut short: what left a mailbox may be in one it missed). Either way the next run
     // begins afresh.
     if !result.partial {
         let read: HashSet<String> =
             s.jmap_read.remove(&account).unwrap_or_default().into_iter().filter_map(|(mailbox, whole)| whole.then_some(mailbox)).collect();
-        if result.whole && !s.graph_listed_short.contains(&account) {
+        if (result.whole || result.mail_whole) && !s.graph_listed_short.contains(&account) {
             jmap_down::sweep(&mut s.mailbox, account, &read, &mut down);
         }
     }
@@ -605,3 +646,7 @@ mod calendars_tests;
 #[cfg(test)]
 #[path = "jmap_flag_tests.rs"]
 mod flag_tests;
+
+#[cfg(test)]
+#[path = "jmap_tel_tests.rs"]
+mod tel_tests;

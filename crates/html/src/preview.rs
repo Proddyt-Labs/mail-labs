@@ -30,7 +30,7 @@ const INLINE: [&str; 33] = [
 /// when there was more).
 ///
 /// Text is read in the order it is written, the opening line a sender hid for message lists (the
-/// preheader) included, with character references decoded and white space collapsed. Left out:
+/// preheader) included, with character references decoded (except in `<xmp>`) and white space collapsed. Left out:
 /// markup, comments, style sheets and scripts; characters that show nothing (zero-width spaces
 /// and joiners, soft hyphens, the combining grapheme joiner, byte-order marks, direction marks)
 /// and the no-break spaces between them; rows of dashes; web addresses, unless there is nothing
@@ -41,9 +41,13 @@ pub fn preview(html: &str, max_chars: usize) -> String {
     let max = max_chars.min(MAX_PREVIEW_CHARS);
     let (mut said, mut quoted, mut pictures) = (Line::new(max), Line::new(max), Line::new(max));
     let mut quote_depth = 0usize;
+    // (What an `<xmp>` holds is shown as it is written, as in the message: #3542.)
+    let mut as_written = false;
     for token in Tokenizer::new(html) {
+        let raw_next = matches!(&token, Token::Open(tag) if tag.name == "xmp");
         let line = if quote_depth > 0 { &mut quoted } else { &mut said };
         match token {
+            Token::Text(raw) if as_written => line.push_str(raw),
             Token::Text(raw) => line.push_html(raw),
             Token::Open(tag) => {
                 match tag.name.as_str() {
@@ -69,6 +73,7 @@ pub fn preview(html: &str, max_chars: usize) -> String {
                 }
             }
         }
+        as_written = raw_next;
         if said.full() {
             break;
         }

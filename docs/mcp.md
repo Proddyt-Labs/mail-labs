@@ -391,7 +391,7 @@ app's Send/Receive) delivers it. (An Outlook.com account's goes with a sign-in o
 | `read_message` | one message in full, with `authentication` (SPF, DKIM, DMARC as its server says); an attached message (`message/rfc822` or `message/global`) is marked `attachedMessage` and not opened; `read_message` with that attachment's `index` lists only the files inside it (#3026), each with its `inner` number, and refuses one it couldn't read (larger than 64 MB, or its bytes aren't there) rather than list it as empty, and one with more parts than MailCraft reads (#3139) rather than list it in part. A window too old to list them is refused, never taken for the list; the files' names are the sender's text, framed as untrusted |
 | `save_attachment` | one attachment's bytes, as base64 `data` (or written inside `--files` when `path` names a new file there); with `inner`, a file inside the message attached at `index` (#3026), one level down, and the answer names that `inner` (a window too old to give the file inside is refused, never taken for it). Given `path`, the bridge asks the window for the bytes first and writes them only once the answer names that `inner`, so an older window's whole attached message never lands there. A script that talks to the window itself, without this server, has to make the same checks: [control-protocol.md](control-protocol.md), The files inside an attached message. An agent that may be given an older server checks that `tools/list` shows `inner` for save_attachment and `index` for read_message before it uses them: an older server leaves out what it doesn't know, and gives the attached message, or the message, whole |
 | `send_message` | write and send a new message (`confirmed`, `moveToBcc`: past a send warning, headless only); when the window doesn't answer the send, or the owner doesn't answer the question about it in time, the message is saved to Drafts; when the owner says no, it is closed and not kept |
-| `list_events` / `list_contacts` / `list_tasks` | the calendar between two days (`calendars` names which calendars, shown or not; an event's `uid` is text from an invitation, framed as untrusted); people and to-dos of every account, whichever one the window shows, unless `account` names one (`all`, `here` or an account's id: for people, one whose contacts are read from its server; for to-dos, one with To Do; another is refused); `list_tasks` with `"flagged": true` is the To-Do List, the flagged messages among the to-dos (a `flagged` other than true or false is refused; `todo.list`: a message is `{"kind": "message", …}`, its subject message text, data) |
+| `list_events` / `list_contacts` / `list_tasks` | the calendar between two days (`calendars` names which calendars, shown or not; an event's `uid` is text from an invitation, framed as untrusted); people and to-dos of every account, whichever one the window shows, unless `account` names one (`all`, `here` or an account's id: for people, one whose contacts are read from its server; for to-dos, one with To Do; another is refused); for people, `folder` lists one contacts folder of the account named (an id `people.folders` lists, through `execute`; a null one is refused, and an app connected through `--connect` that can't list one folder alone is an error, never the whole account's list, here as in `people.list` through `execute` and `batch`); `list_tasks` with `"flagged": true` is the To-Do List, the flagged messages among the to-dos (a `flagged` other than true or false is refused; `todo.list`: a message is `{"kind": "message", …}`, its subject message text, data) |
 | `parity` | feature coverage |
 | `status` | whether the mailbox is open; while the window still opens it at launch, every other tool is answered "the mailbox is still opening" |
 | `screenshot`, `click`, `key`, `ui_inspect` | the window (with `--connect` only) |
@@ -411,6 +411,20 @@ Use `compose.set` with `body` only when you want to replace the entire editable 
 
 - `mailcraft://mailbox`: accounts and counts (JSON)
 - `mailcraft://commands`: every command (JSON)
+
+## Community tools
+
+Programs by other people that work with MailCraft over this MCP server or the
+[control channel](control-protocol.md). They are not part of MailCraft and not reviewed by the
+project: read what a tool does with your mail before you connect it. What an agent may do without
+being asked about is under [Agents get only what the owner allows](#agents-get-only-what-the-owner-allows).
+
+| Tool | What it does | Runs on | Connects by | Licence |
+|---|---|---|---|---|
+| [MailCraft Spam AI](https://github.com/luff-biz/mailcraft-spam-ai) | Checks new mail in the Inbox with a language model (Ollama on the same computer by default, or an OpenAI-compatible endpoint the owner enters) and moves spam to Junk E-mail; deletes and sends nothing. To skip people the owner knows, it also looks them up in Sent Items and the contacts. The model gets a checked message's sender, subject, text (hidden text included), sender warnings and SPF, DKIM and DMARC results; they leave the computer only when the endpoint is on another one | GNOME Shell 48 to 51 | Control channel, as an agent allowed nothing in advance | GPL-3.0-or-later |
+
+To add one, open a pull request with a row for it: what it does, what it reads or changes, and
+where mail text goes if it leaves the computer.
 
 ## Revision history
 

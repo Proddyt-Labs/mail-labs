@@ -117,6 +117,12 @@ fn well_formed(pieces: &[JmapMailResult]) {
         }
     }
     assert!(!(last.whole && (last.stopped || last.auth_refused || last.busy_for.is_some() || !last.errors.is_empty())), "{last:?}");
+    assert!(last.mail_whole || !last.whole, "{last:?}");
+    // A run whose mail alone went well tells of the identities, and of nothing else.
+    if last.mail_whole && !last.whole {
+        assert!(!last.stopped && !last.auth_refused && last.busy_for.is_none(), "{last:?}");
+        assert!(matches!(last.errors.as_slice(), [line] if line.starts_with(JmapMailResult::IDENTITIES_UNREAD)), "{:?}", last.errors);
+    }
 }
 
 /// Whether `text` is an id a server may hand out.

@@ -11271,6 +11271,12 @@ msgid "List Contacts"
 msgstr "Elenca contatti"
 
 #. command label
+#: crates/engine/src/cmd/people.rs
+#, fuzzy
+msgid "List Contacts Folders"
+msgstr "Elenca cartelle dei contatti"
+
+#. command label
 #: crates/ui-egui/src/lib.rs
 #, fuzzy
 msgid "List Dictionary"

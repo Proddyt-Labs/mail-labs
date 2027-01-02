@@ -95,6 +95,7 @@ fn result() -> JmapMailResult {
         busy_for: Some(30),
         partial: true,
         whole: true,
+        mail_whole: true,
         stopped: true,
         progress: Some(GraphProgress { folder: "M1".into(), read: 2, total: 4, number: 1, folders: 3 }),
         auth_refused: true,
@@ -235,11 +236,20 @@ fn the_pieces_of_a_run_come_together() {
             ..Default::default()
         },
         // (Nothing says the address here: it stays.)
-        JmapMailResult { account: 3, pages: vec![page("M2", &["E3"])], errors: vec!["Two".into()], whole: true, stopped: true, ..Default::default() },
+        JmapMailResult {
+            account: 3,
+            pages: vec![page("M2", &["E3"])],
+            errors: vec!["Two".into()],
+            whole: true,
+            mail_whole: true,
+            stopped: true,
+            ..Default::default()
+        },
     ];
     let mut whole = JmapMailResult::default();
     pieces.into_iter().for_each(|piece| whole.absorb(piece));
     assert_eq!((whole.account, whole.email.as_str(), whole.session.as_str()), (3, ME, SESSION));
+    assert!(whole.mail_whole);
     assert_eq!((whole.partial, whole.whole, whole.stopped, whole.auth_refused, whole.busy_for), (false, true, true, true, Some(30)));
     assert_eq!(whole.pages.iter().map(|p| (p.folder.as_str(), p.messages.len())).collect::<Vec<_>>(), [("M1", 2), ("M2", 1)]);
     assert_eq!((whole.changes.len(), whole.errors.join(", ").as_str(), whole.listing.map(|l| l.folders.len())), (1, "One, Two", Some(1)));
@@ -276,7 +286,7 @@ fn debug_output_has_counts_only() {
     );
     assert_eq!(
         format!("{result:?}"),
-        "JmapMailResult { account: 3, changes: 4, sent: 1, identities: Some(1), listed: Some(1), pages: 1, messages: 1, errors: 1, busy_for: Some(30), partial: true, whole: true, stopped: true, progress: true, auth_refused: true, contacts_sent: Some(0), contact_books: 1, calendars: Some(0), calendar_events: 1 }"
+        "JmapMailResult { account: 3, changes: 4, sent: 1, identities: Some(1), listed: Some(1), pages: 1, messages: 1, errors: 1, busy_for: Some(30), partial: true, whole: true, mail_whole: true, stopped: true, progress: true, auth_refused: true, contacts_sent: Some(0), contact_books: 1, calendars: Some(0), calendar_events: 1 }"
     );
 }
 

@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use mailcraft_model::contact_sync::{
-    ContactChange, ContactField, ContactOp, ContactOutcome, ContactResult, ContactsUpload, ContactsUploaded, MAX_CONTACT_CHANGES,
+    ContactChange, ContactChangeKind, ContactField, ContactOp, ContactOutcome, ContactResult, ContactsUpload, ContactsUploaded, MAX_CONTACT_CHANGES,
     RemoteContactFolder, ews_places, graph_places,
 };
 use mailcraft_model::remote::{ContactsDownload, RemoteContact};
@@ -770,11 +770,7 @@ fn play(ews: bool, which: impl Into<List>, steps: &[Step]) {
                         words = said.join(" ");
                         // (An undo of what was on its way has no room to be noted in a full queue.
                         // That is said, and the next read has the server's list.)
-                        // (Nor one in a folder that may only be read by then, and that isn't said: docs/gaps.md.)
-                        let noted = rig.s.mailbox.contact_changes.iter().any(|c| c.contact == rig.bo);
-                        let shut = since.0 && !noted && rig.s.mailbox.contact_folders.iter().any(|f| !f.writable);
-                        messy |= shut;
-                        if shut || said.iter().any(|line| line.starts_with("Too many")) {
+                        if said.iter().any(|line| line.starts_with("Too many")) {
                             let there = Rig::values(rig.there(which));
                             let here = Rig::values(&rig.placed(which, &rig.list_here(which)));
                             let_go.extend(here.into_iter().filter(|e| !there.contains(e)));
@@ -880,6 +876,47 @@ fn a_refusal_in_a_folder_only_read_by_now_keeps_what_was_changed_since() {
     let steps = [Add, Add, Shut(true), HandOut, First(3), DropThere(0), Read(false), Send(ContactResult::Done), AddThere, Read(false), Read(true)];
     for ews in [false, true] {
         play(ews, false, &steps);
+    }
+}
+
+/// The owner undoes a removal while it is on its way, and the folder may only be read by now: what the
+/// undo brought back stays, and goes up once the folder may be changed again (#3564).
+#[test]
+fn an_undone_removal_in_a_folder_only_read_by_now_is_not_lost() {
+    use Step::{Full, HandOut, Read, Remove, Send, Shut, Undo};
+    let steps = [Remove(0), HandOut, Shut(true), Read(false), Undo, Send(ContactResult::Done), Read(false)];
+    for (ews, numbers) in [(false, false), (false, true), (true, false), (true, true)] {
+        play(ews, numbers, &steps);
+        // With no room for its note it can't be held, and that is said.
+        let full = [Remove(0), HandOut, Shut(true), Read(false), Undo, Full(true), Send(ContactResult::Done), Read(false)];
+        play(ews, numbers, &full);
+    }
+}
+
+/// So too the whole contact, whose deletion the server took, or had from elsewhere already.
+#[test]
+fn an_undone_deletion_in_a_folder_only_read_by_now_is_not_lost() {
+    for (ews, result) in [false, true].into_iter().flat_map(|ews| [(ews, ContactResult::Done), (ews, ContactResult::Gone)]) {
+        let mut rig = Rig::new(ews, &["a@example.org"], &[]);
+        rig.s.run("people.delete", &json!({"id": rig.bo})).unwrap();
+        let op = rig.op().unwrap();
+        rig.writable = false;
+        rig.read(false);
+        rig.s.run("edit.undo", &json!({})).unwrap();
+        rig.answer(&op, result);
+        let folder = Some(RemoteContactFolder { name: "Contacts".into(), writable: false, ..Default::default() });
+        let none = ContactsDownload { account: rig.account, email: EMAIL.into(), complete: true, read_at: NOW, folder, ..Default::default() };
+        rig.s.run("sync.applyContacts", &json!({"download": none})).unwrap();
+        assert_eq!(rig.emails_here(), ["a@example.org"], "ews {ews} {result:?}");
+        assert!(rig.op().is_none(), "held while the folder may only be read");
+        // Once it may be changed again, the contact goes up as a new one.
+        rig.writable = true;
+        let folder = Some(RemoteContactFolder { name: "Contacts".into(), writable: true, ..Default::default() });
+        let none = ContactsDownload { account: rig.account, email: EMAIL.into(), complete: true, read_at: NOW, folder, ..Default::default() };
+        rig.s.run("sync.applyContacts", &json!({"download": none})).unwrap();
+        let op = rig.op().unwrap();
+        assert!(op.remote.is_empty() && op.kind == ContactChangeKind::Create, "ews {ews} {result:?}: {op:?}");
+        assert_eq!(op.values.emails.iter().map(|e| e.value.as_str()).collect::<Vec<_>>(), ["a@example.org"]);
     }
 }
 
