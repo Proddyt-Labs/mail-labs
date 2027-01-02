@@ -25,7 +25,11 @@ pub(crate) struct Temp(pub(crate) PathBuf);
 
 impl Temp {
     pub(crate) fn new(name: &str) -> Temp {
-        let dir = std::env::temp_dir().join(format!("mailcraft-pstmem-{}-{name}", std::process::id()));
+        // (A name of its own each time: under one used before, a save looks through all of the temporary folder
+        // for the folder that had it, and refuses while another test removes one there.)
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mailcraft-pstmem-{}-{n}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Temp(dir)
