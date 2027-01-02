@@ -412,6 +412,20 @@ Use `compose.set` with `body` only when you want to replace the entire editable 
 - `mailcraft://mailbox`: accounts and counts (JSON)
 - `mailcraft://commands`: every command (JSON)
 
+## Community tools
+
+Programs by other people that work with MailCraft over this MCP server or the
+[control channel](control-protocol.md). They are not part of MailCraft and not reviewed by the
+project: read what a tool does with your mail before you connect it. What an agent may do without
+being asked about is under [Agents get only what the owner allows](#agents-get-only-what-the-owner-allows).
+
+| Tool | What it does | Runs on | Connects by | Licence |
+|---|---|---|---|---|
+| [MailCraft Spam AI](https://github.com/luff-biz/mailcraft-spam-ai) | Checks new mail in the Inbox with a language model (Ollama on the same computer by default, or an OpenAI-compatible endpoint the owner enters) and moves spam to Junk E-mail; deletes and sends nothing. To skip people the owner knows, it also looks them up in Sent Items and the contacts. The model gets a checked message's sender, subject, text (hidden text included), sender warnings and SPF, DKIM and DMARC results; they leave the computer only when the endpoint is on another one | GNOME Shell 48 to 51 | Control channel, as an agent allowed nothing in advance | GPL-3.0-or-later |
+
+To add one, open a pull request with a row for it: what it does, what it reads or changes, and
+where mail text goes if it leaves the computer.
+
 ## Revision history
 
 | Date | Change | Summary |
