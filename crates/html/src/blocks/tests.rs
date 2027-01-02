@@ -677,6 +677,23 @@ fn ordered_lists_count_the_way_they_are_told() {
     assert_eq!(dump("<ol start=4294967295><li>a<li>b</ol>"), ["ol0#4294967295|a", "ol0#4294967295|b"]);
 }
 
+/// #3541: an item that isn't there takes no number; one that only can't be seen keeps its own.
+#[test]
+fn an_item_that_is_not_there_takes_no_number() {
+    for gone in ["hidden", "style='display:none'", "hidden value=7"] {
+        assert_eq!(dump(&format!("<ol><li>a</li><li {gone}>b</li><li>c</li></ol>")), ["ol0#1|a", "ol0#2|c"], "{gone}");
+    }
+    assert_eq!(dump("<style>.x{display:none}</style><ol><li class=x>a<li>b</ol>"), ["ol0#1|b"]);
+    assert_eq!(dump("<ol><li>a</li><li style='visibility:hidden'>b</li><li>c</li></ol>"), ["ol0#1|a", "ol0#3|c"]);
+    // Nor does one in something that isn't there.
+    for wrapper in ["div hidden", "div style='display:none'", "span hidden", "blockquote hidden"] {
+        let end = wrapper.split(' ').next().unwrap();
+        let html = format!("<ol><li>a</li><{wrapper}><li>b</li></{end}><li>c</li></ol>");
+        assert_eq!(dump(&html), ["ol0#1|a", "ol0#2|c"], "{wrapper}");
+    }
+    assert_eq!(dump("<ol><li>a</li><div style='visibility:hidden'><li>b</li></div><li>c</li></ol>"), ["ol0#1|a", "ol0#3|c"]);
+}
+
 #[test]
 fn nested_lists() {
     let html = "<ul><li>a<ul><li>a1</li><li>a2<ol><li>deep</li></ol></li></ul></li><li>b</li></ul>";
