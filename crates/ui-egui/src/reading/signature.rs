@@ -6,7 +6,7 @@
 //! dates, and that revocation wasn't checked); and the seal on the message's row in the list.
 //!
 //! What the check finds is the engine's ([`mailcraft_engine::Session::digital_signature`]):
-//! this only shows it. The signer's name and addresses come from the certificate in the message:
+//! this only shows it, or that a large message is still being checked ([`crate::signature_checks`]). The signer's name and addresses come from the certificate in the message:
 //! data, shown cut short, never as ours.
 
 use egui::{Color32, Sense, Ui, vec2};
@@ -17,7 +17,8 @@ use serde_json::json;
 
 use super::Place;
 use super::remote::notice;
-use super::warnings::short;
+use super::warnings::{short, short_address, whole};
+use crate::signature_checks::{FOR_A_ROW, FOR_THE_PANE, Signature};
 use crate::theme::{Tokens, regular, semibold};
 use crate::{MailApp, icons};
 
@@ -68,13 +69,36 @@ fn why_said(why: Why) -> &'static str {
         Why::SignatureExpired => tl!("The Digital signature has expired."),
         Why::Unreadable => tl!("The Digital signature can't be read."),
         Why::NoOriginal => tl!("The message was downloaded before MailCraft kept the bytes it came as. Check Again downloads them."),
+        Why::PartRemoved => tl!("A file was removed from this message here, so its Digital signature can't be checked any more."),
+        Why::NotAsItCame => {
+            tl!("What's kept of this message here isn't the same as when it came or was sent, so its Digital signature says nothing of it.")
+        }
         Why::TooMuch => tl!("There's more in this Digital signature than MailCraft checks for one message."),
     }
 }
 
+/// Who signed, as Details says it: the name as names are shown (#454) beside the first four
+/// addresses that show something, each whole (#2842: the line wraps), the addresses alone when
+/// the name shows nothing.
+pub(super) fn signed_by(s: &mailcraft_model::digital_signature::Signer) -> String {
+    let addresses: Vec<String> = s.addresses.iter().map(|a| whole(a)).filter(|a| !a.is_empty()).take(4).collect();
+    let name = short(&s.name);
+    match (name.is_empty(), addresses.is_empty()) {
+        (false, false) => format!("{name} <{}>", addresses.join(", ")),
+        (true, false) => addresses.join(", "),
+        _ => name,
+    }
+}
+
+/// Who signed, as the bar's one line says it: the first address that shows something, its end
+/// kept (#2842), else the name, as names are shown (#454).
+pub(super) fn signer_said(s: &mailcraft_model::digital_signature::Signer) -> String {
+    s.addresses.iter().map(|a| short_address(a)).find(|a| !a.is_empty()).unwrap_or_else(|| short(&s.name))
+}
+
 /// The bar's lead and its hue for `d`.
 fn lead(d: &DigitalSignature, t: &Tokens) -> (String, Color32) {
-    let signer = d.signer.as_ref().map(|s| short(s.addresses.first().map_or(s.name.as_str(), String::as_str))).unwrap_or_default();
+    let signer = d.signer.as_ref().map(signer_said).unwrap_or_default();
     let fill = |template: &str| crate::i18n::fmt(template, &[("signer", &signer)]);
     match d.verdict {
         Verdict::Verified => (fill(tl!("Digitally signed by {signer}, and verified.")), t.green),
@@ -98,7 +122,11 @@ pub(super) fn bar(app: &mut MailApp, ui: &mut Ui, m: &Message, place: Place, t: 
     if m.id == 0 {
         return;
     }
-    let Some(d) = app.session.digital_signature(m.id) else { return };
+    let d = match app.signature_of(ui.ctx(), m.id, FOR_THE_PANE) {
+        Signature::Checked(Some(d)) => d,
+        Signature::Checked(None) => return,
+        Signature::Checking => return checking(app, ui, m, place, t),
+    };
     let (lead, hue) = lead(&d, t);
     let open = ui.data(|data| data.get_temp::<bool>(open_key(m.id))).unwrap_or(false);
     let mut toggle = false;
@@ -162,6 +190,33 @@ pub(super) fn bar(app: &mut MailApp, ui: &mut Ui, m: &Message, place: Place, t: 
     }
 }
 
+/// The bar while `m` is being checked: a seal without a mark, and a busy indicator; no word of who
+/// signed it, or that anyone did as they say. (An Encrypted message has none: what is signed in it
+/// is known once it is opened.)
+fn checking(app: &mut MailApp, ui: &mut Ui, m: &Message, place: Place, t: &Tokens) {
+    if app.session.encryption_of(m.id).is_some() {
+        return;
+    }
+    let shown = notice(t.text_dim, t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+        ui.horizontal(|ui| {
+            let mut mark = |name: &'static str| {
+                let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name));
+                resp.on_hover_text(name);
+                r
+            };
+            let (seal, busy) = (mark(tl!("Digital Signature")), mark(tl!("Checking…")));
+            icons::paint(ui.painter(), seal, "sealChecking", t.icon, t.accent);
+            crate::software::spinner_at(ui, busy.shrink(2.0), Some(t.text_dim));
+        });
+    });
+    if place == Place::Pane {
+        app.hit.add("digitalSignature", m.id, shown.response.rect);
+    }
+}
+
 /// The From address and the signer's fingerprint, when `d` is an OpenPGP Digital signature whose
 /// key isn't Verified and is kept for that address: what Verify… opens the dialog for.
 fn verifiable(app: &MailApp, d: &DigitalSignature, m: &Message) -> Option<(String, String)> {
@@ -199,13 +254,7 @@ fn details(app: &mut MailApp, ui: &mut Ui, d: &DigitalSignature, m: &Message, t:
         });
     };
     if let Some(s) = &d.signer {
-        let addresses: Vec<String> = s.addresses.iter().take(4).map(|a| short(a)).collect();
-        let who = match (s.name.is_empty(), addresses.is_empty()) {
-            (false, false) => format!("{} <{}>", short(&s.name), addresses.join(", ")),
-            (true, false) => addresses.join(", "),
-            _ => short(&s.name),
-        };
-        line(ui, tl!("Signed by:"), &who);
+        line(ui, tl!("Signed by:"), &signed_by(s));
         if !s.issuer.is_empty() {
             line(ui, tl!("Issued by:"), &short(&s.issuer));
         }
@@ -247,12 +296,17 @@ fn details(app: &mut MailApp, ui: &mut Ui, d: &DigitalSignature, m: &Message, t:
 
 /// The seal on `m`'s row in the list, when its Digital signature was checked: worked out for a
 /// row on screen whose message keeps the bytes it came as, one row a frame (a check may take a
-/// while: the list never waits for many), the rest in the frames after.
-pub(crate) fn row_seal(app: &mut MailApp, m: &Message) -> Option<&'static str> {
+/// while: the list never waits for many), the rest in the frames after. A large one is checked on
+/// a thread, one at a time, and has no seal until then.
+pub(crate) fn row_seal(app: &mut MailApp, ctx: &egui::Context, m: &Message) -> Option<&'static str> {
     if let Some(d) = app.session.digital_signature_known(m.id) {
         return Some(seal(d.verdict));
     }
     if !m.has_original() || app.session.digital_signature_checked(m.id) {
+        return None;
+    }
+    if app.session.digital_signature_waits(m.id) {
+        let _ = app.signature_of(ctx, m.id, FOR_A_ROW);
         return None;
     }
     if app.row_checks_left == 0 {

@@ -78,7 +78,7 @@ fn has_shared(s: &Session) -> Option<&'static str> {
 
 /// The account a command means to open a shared mailbox under: the one it names, else the first
 /// Microsoft account that is no shared mailbox itself.
-fn owner(s: &Session, v: &Value) -> Result<Id, CmdError> {
+pub(crate) fn owner(s: &Session, v: &Value) -> Result<Id, CmdError> {
     match p::id(v, "account") {
         Some(id) => s.mailbox.account(id).map(|a| a.id).ok_or_else(|| failed!("no account with id {id}", id)),
         None => s
@@ -135,9 +135,10 @@ fn remove(s: &mut Session, v: &Value) -> CmdResult {
     };
     let account = s.mailbox.account(id).ok_or_else(|| failed!("no account with id {id}", id))?;
     if !account.is_shared() {
-        return Err(failed!("{name} isn't a shared mailbox: remove it with account.remove", name = account.name));
+        return Err(failed!("{name} isn't a shared mailbox: remove it with account.remove", name = account.shown_name(120)));
     }
-    let left = super::account::remove_with_content(s, id)?;
+    // (A shared mailbox has no calendar server of its own: nothing is to be told.)
+    let (left, _) = super::account::remove_with_content(s, id)?;
     if s.mailbox.folder(s.view.folder).is_none() {
         s.view.folder = s.mailbox.default_account().and_then(|a| s.mailbox.folder_of_kind(a.id, FolderKind::Inbox)).unwrap_or(0);
     }

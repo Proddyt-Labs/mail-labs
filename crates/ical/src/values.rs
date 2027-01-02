@@ -82,13 +82,19 @@ impl When {
 
 /// A duration in seconds from `PT15M`, `-PT1H30M`, `P1D`, `P1DT12H`, `P2W`; `None` for junk.
 pub(crate) fn parse_duration(s: &str) -> Option<i64> {
+    parse_length(s).map(|(days, time)| days.saturating_add(time))
+}
+
+/// As [`parse_duration`], its weeks and days apart from its hours, minutes and seconds (each in
+/// seconds): a day is one of the calendar, not 24 hours (RFC 5545 §3.3.6).
+pub(crate) fn parse_length(s: &str) -> Option<(i64, i64)> {
     let s = s.trim();
     let (negative, body) = match s.strip_prefix('-') {
         Some(body) => (true, body),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
     let body = body.strip_prefix(['P', 'p'])?;
-    let (mut total, mut number, mut in_time, mut any) = (0i64, None::<i64>, false, false);
+    let (mut days, mut time, mut number, mut in_time, mut any) = (0i64, 0i64, None::<i64>, false, false);
     for c in body.chars() {
         match c.to_ascii_uppercase() {
             '0'..='9' => {
@@ -105,15 +111,16 @@ pub(crate) fn parse_duration(s: &str) -> Option<i64> {
                     ('S', true) => 1,
                     _ => return None,
                 };
-                total = total.checked_add(number.take()?.checked_mul(seconds)?)?;
+                let part = if in_time { &mut time } else { &mut days };
+                *part = part.checked_add(number.take()?.checked_mul(seconds)?)?;
                 any = true;
             }
         }
     }
-    if number.is_some() || !any || total > MAX_DURATION {
+    if number.is_some() || !any || days.checked_add(time)? > MAX_DURATION {
         return None;
     }
-    Some(if negative { -total } else { total })
+    Some(if negative { (-days, -time) } else { (days, time) })
 }
 
 /// A date that exists: hostile fields (month 13, year 0) are brought back into the calendar.
@@ -166,8 +173,10 @@ pub(crate) fn escape_text(s: &str) -> String {
 }
 
 /// Undo [`escape_text`]: `\n` and `\N` are line breaks, `\\`, `\;`, `\,` (and the `\:` and `\"`
-/// some writers add) their second character; any other backslash is kept. Control characters
-/// except tab are dropped.
+/// some writers add) their second character; any other backslash is kept. An `\r` right before a `\n`
+/// is how some servers write a Windows line break: one break, the two together (#3439); one by itself
+/// stays, as a path (`C:\reports`) written without escapes has it. Control characters except tab are
+/// dropped.
 pub(crate) fn unescape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -175,6 +184,8 @@ pub(crate) fn unescape_text(s: &str) -> String {
         match c {
             '\\' => match chars.next() {
                 Some('n' | 'N') => out.push('\n'),
+                // (The break after it is the line's.)
+                Some('r') if matches!(chars.as_str().get(..2), Some("\\n" | "\\N")) => {}
                 Some(x @ ('\\' | ';' | ',' | ':' | '"')) => out.push(x),
                 Some(x) => {
                     out.push('\\');
@@ -332,6 +343,16 @@ mod tests {
         assert_eq!(unescape_text("a\u{0}b\u{1b}c\td"), "abc\td");
     }
 
+    /// A line break as some servers write a Windows one: `\r\n`, in characters.
+    #[test]
+    fn a_line_break_written_as_a_return_and_a_break_is_one() {
+        assert_eq!(unescape_text("Bring slides\\r\\nRoom 2\\r\\N\\r\\nTea\\r\\n"), "Bring slides\nRoom 2\n\nTea\n");
+        // A backslash that is one stays, and so does an `r` after one that no break follows.
+        assert_eq!(unescape_text("C:\\\\r\\nnext"), "C:\\r\nnext");
+        assert_eq!(unescape_text("C:\\reports D:\\r"), "C:\\reports D:\\r");
+        assert_eq!(unescape_text("a\\rb\\r\\\\n"), "a\\rb\\r\\n");
+    }
+
     #[test]
     fn lists_split_on_unescaped_commas() {
         assert_eq!(split_list("Work,Travel\\, abroad,,Home\\\\,x", 10), ["Work", "Travel\\, abroad", "", "Home\\\\", "x"]);
@@ -345,6 +366,13 @@ mod tests {
         #[test]
         fn clean_text_survives_escaping(s in "(\\PC|[\n\t;,\\\\:\"]){0,80}") {
             proptest::prop_assert_eq!(unescape_text(&escape_text(&s)), s);
+        }
+
+        /// However its line breaks are written, a text is the same.
+        #[test]
+        fn a_windows_line_break_reads_as_any_other(s in "(\\PC|[\n;,\\\\rnN]){0,60}") {
+            let written: Vec<String> = s.split('\n').map(escape_text).collect();
+            proptest::prop_assert_eq!(unescape_text(&written.join("\\r\\n")), s);
         }
 
         #[test]

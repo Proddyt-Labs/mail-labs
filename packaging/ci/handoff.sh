@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Hand files from one release job to another by digest (docs/releasing.md).
 #
 #   packaging/ci/handoff.sh seal <dir> <name>

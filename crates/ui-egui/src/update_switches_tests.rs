@@ -22,16 +22,8 @@ fn window() -> Harness<'static, MailApp> {
         })),
         ..Default::default()
     };
-    let mut app = MailApp::new(Session::at(mailcraft_model::Mailbox::with_local_account("", ""), 1_791_993_600, 0), services);
-    app.autosave = false;
-    let mut window = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let session = Session::at(mailcraft_model::Mailbox::with_local_account("", ""), 1_791_993_600, 0);
+    let mut window = crate::testing::TestWindow::new(1200.0, 800.0).open(session, services, |_| {});
     window.run_steps(3);
     window
 }

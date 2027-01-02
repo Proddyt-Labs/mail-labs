@@ -24,14 +24,7 @@ fn window() -> (Harness<'static, MailApp>, Vec<Id>) {
     let _ = app.execute("ui.dismissReminder", json!({"all": true}));
     app.run("folder.select", json!({"kind": "inbox"})).unwrap();
     app.run("mail.first", json!({})).unwrap();
-    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1280.0, HEIGHT)).build_ui_state(
-        |ui, app: &mut MailApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = crate::testing::TestWindow::new(1280.0, HEIGHT).show(app);
     h.run_steps(4);
     let ids: Vec<Id> = h.state_mut().session.rows().iter().map(|r| r.id).collect();
     assert!(ids.len() >= 8, "the sample's Inbox has rows enough: {}", ids.len());

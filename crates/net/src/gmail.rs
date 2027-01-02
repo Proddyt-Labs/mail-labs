@@ -12,9 +12,10 @@
 //!
 //! A Google token goes to Gmail's API host, `gmail.googleapis.com`, for this call alone, over TLS
 //! and nowhere else ([`may_go_to`]): the IMAP and SMTP check ([`crate::google_destination`]) is
-//! not widened for it. Redirects are not followed. What comes back is read only for its status,
-//! at most [`MAX_ANSWER`] of it, and never shown: an error says what was being done and the
-//! status, and never holds the token, the id or a word of Gmail's answer.
+//! not widened for it. Redirects are not followed. What comes back is read at most [`MAX_ANSWER`]
+//! for its status and structured error reason (never the message text), mapped to fixed words:
+//! an error says what was being done and the matched cause, and never holds the token, the id or
+//! a word of Gmail's text.
 //!
 //! Nothing here decides to move anything: a host calls it only for a move the owner made, and
 //! only while moves between Gmail's categories are switched on (`mailcraft-engine`).
@@ -55,8 +56,8 @@ fn api_base() -> String {
 /// its own thread: `standin::route`.)
 pub fn switched_on() -> bool {
     #[cfg(any(test, feature = "stand-in"))]
-    if standin::switched_on() {
-        return true;
+    if let Some(on) = standin::switched_on() {
+        return on;
     }
     mailcraft_model::gmail::GMAIL_CATEGORY_MOVES
 }
@@ -70,7 +71,8 @@ pub fn switched_on() -> bool {
 ///
 /// What can go wrong, for the host to act on:
 /// - `ProtoError::Auth` ([`NetError::is_refused_sign_in`]): Gmail didn't take the token (401).
-/// - [`NetError::Forbidden`]: the token is good and doesn't let this happen (403).
+/// - [`NetError::Forbidden`]: the token is good and doesn't let this happen (403 that isn't a
+///   rate limit: the API isn't enabled, a permission is missing): lasting, not to be retried at once.
 /// - [`NetError::Busy`]: not now (429, 5xx). Ask again later; nothing here waits.
 /// - `ProtoError::Rejected`: Gmail refused these moves (any other status).
 /// - [`NetError::Config`]: nothing was sent (switched off, an id missing, too many ids, no
@@ -86,7 +88,7 @@ pub const MAX_BATCH: usize = 1000;
 /// [`batch_modify`] against the API at `base`.
 fn batch_modify_at(base: &str, token: &str, ids: &[u64], category: GmailCategory) -> Result<(), NetError> {
     if !switched_on() {
-        return Err(NetError::Config("moving mail between Gmail's categories comes once Google has reviewed MailCraft".into()));
+        return Err(NetError::Config("moving mail between Gmail's categories is switched off in this build".into()));
     }
     if ids.is_empty() {
         return Ok(());
@@ -116,10 +118,60 @@ fn batch_modify_at(base: &str, token: &str, ids: &[u64], category: GmailCategory
     match status {
         200..=299 => Ok(()),
         401 => Err(NetError::Proto(ProtoError::Auth("Gmail didn't take the sign-in".into()))),
-        403 => Err(NetError::Forbidden("this account may not move mail between Gmail's categories".into())),
+        // A 403 is also how Gmail says "too fast" (rateLimitExceeded, userRateLimitExceeded, quota,
+        // RATE_LIMIT_EXCEEDED): that one is not now; any other (API not enabled, missing scope or
+        // account refusal) is lasting, told apart from the structured reason without showing text.
+        403 => Err(classify_403(&reply.body)),
         429 | 500..=599 => Err(NetError::Busy { text: "Gmail is busy; try again later".into(), retry_after: None }),
         _ => Err(NetError::Proto(ProtoError::Rejected(format!("Gmail answered with status {status}").into()))),
     }
+}
+
+/// Structured machine-readable reasons in Google's error payload (`error.errors[].reason` and
+/// `error.details[].reason`). Free-text fields (`message`, `details[].metadata`, etc.) are never
+/// read.
+fn structured_reasons(error: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let errors = error.get("errors").and_then(|e| e.as_array()).into_iter().flatten();
+    let details = error.get("details").and_then(|e| e.as_array()).into_iter().flatten();
+    errors.chain(details).filter_map(|item| item.get("reason")).filter_map(|r| r.as_str())
+}
+
+/// Classify a 403 answer from Google's structured error reason/status into fixed words without
+/// exposing Gmail's text.
+fn classify_403(body: &[u8]) -> NetError {
+    if is_rate_limit(body) {
+        return NetError::Busy { text: "Gmail is busy; try again later".into(), retry_after: None };
+    }
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(error) = value.get("error")
+    {
+        if structured_reasons(error).any(|r| r.eq_ignore_ascii_case("accessNotConfigured") || r.eq_ignore_ascii_case("SERVICE_DISABLED")) {
+            return NetError::Forbidden("Gmail's API isn't switched on for MailCraft's sign-in".into());
+        }
+        if structured_reasons(error)
+            .any(|r| r.eq_ignore_ascii_case("insufficientPermissions") || r.eq_ignore_ascii_case("ACCESS_TOKEN_SCOPE_INSUFFICIENT"))
+        {
+            return NetError::Forbidden("this Google sign-in lacks permission for Gmail; sign in again".into());
+        }
+    }
+    NetError::Forbidden("this account may not move mail between Gmail's categories".into())
+}
+
+/// Whether a 403's answer is about how fast Gmail is asked, and not about what is allowed: its
+/// `error.errors[].reason`, `error.details[].reason` or `error.status` says so. The free text
+/// (`message`) is not read: a lasting refusal that mentions a quota project must stay lasting.
+fn is_rate_limit(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else { return false };
+    let Some(error) = value.get("error") else { return false };
+    let speed = |reason: &str| {
+        let reason = reason.to_ascii_lowercase();
+        reason.contains("ratelimit")
+            || reason.contains("rate_limit")
+            || reason.contains("quota")
+            || reason.contains("limitexceeded")
+            || reason == "resource_exhausted"
+    };
+    structured_reasons(error).chain(error.get("status").and_then(|r| r.as_str())).any(speed)
 }
 
 /// Whether a Google token may go to `url`: Gmail's API host, over TLS, on its usual port, and no

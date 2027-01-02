@@ -88,6 +88,7 @@ mod messages;
 mod people;
 mod search;
 mod send;
+mod signin;
 mod todo;
 
 pub use changes::Fault;
@@ -95,6 +96,7 @@ pub use drafts::Attached;
 pub use messages::{Mail, Message};
 pub use people::{Access, Person};
 pub use send::Sent;
+pub use signin::REFRESH;
 pub use todo::{Category, TodoList, TodoTask};
 
 use std::cell::RefCell;
@@ -124,6 +126,7 @@ const MAX_OCCURRENCES: usize = 2_000;
 thread_local! {
     static ROUTE: RefCell<Option<String>> = const { RefCell::new(None) };
     static LOOPBACK_TOKENS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SMTP_ROUTE: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a test on this thread let a Microsoft sign-in go to a fake mail server on this
@@ -149,10 +152,39 @@ impl Drop for LoopbackTokens {
     }
 }
 
-/// Where this thread's calls to Graph go instead, when a test has said so ([`route`]).
+/// Where this process's calls to Graph and to the sign-in's token endpoint go, once the phone's
+/// end-to-end build has said so ([`route_this_process`]).
+static EVERYWHERE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Where this thread's calls to Graph go instead, when a test has said so ([`route`]), or else
+/// where the whole process's go ([`route_this_process`]).
 pub(crate) fn routed() -> Option<String> {
-    ROUTE.with(|route| route.borrow().clone())
+    ROUTE.with(|route| route.borrow().clone()).or_else(routed_everywhere)
 }
+
+/// Where the whole process's calls go instead, when [`route_this_process`] said.
+pub(crate) fn routed_everywhere() -> Option<String> {
+    EVERYWHERE.get().cloned()
+}
+
+/// Have every call of this process to Graph, and every sign-in's token endpoint, go to `base` (a
+/// stand-in on this device's loopback address, `http://127.0.0.1:{port}`), for as long as the
+/// process lives; the sign-in page is named at an address that can't be reached
+/// ([`STAND_IN_PAGE`]), for the test to play. For the phone's end-to-end run alone, whose build
+/// is the only one that both has the stand-in and calls this; a test of this workspace never
+/// does, as it would hold for every test after it. The first base given stays; an address that
+/// isn't plain HTTP to loopback is refused (`false`).
+pub fn route_this_process(base: &str) -> bool {
+    let loopback = base
+        .strip_prefix("http://")
+        .and_then(|rest| rest.rsplit_once(':'))
+        .is_some_and(|(host, port)| crate::transport::is_loopback(host) && port.parse::<u16>().is_ok_and(|port| port != 0));
+    loopback && (EVERYWHERE.set(base.to_string()).is_ok() || EVERYWHERE.get().is_some_and(|kept| kept == base))
+}
+
+/// The sign-in page a process routed to a stand-in is sent to: under a name that is never found
+/// (RFC 6761 `.invalid`), so a page that escaped the test that plays it reaches nobody.
+pub const STAND_IN_PAGE: &str = "https://stand-in.invalid";
 
 /// A stand-in is being spoken to in Graph's place on this thread, for as long as this lives.
 pub struct Routed(Option<String>);
@@ -167,6 +199,29 @@ impl Drop for Routed {
     fn drop(&mut self) {
         let before = self.0.take();
         ROUTE.with(|route| *route.borrow_mut() = before);
+    }
+}
+
+/// Where this thread's mail for Microsoft's SMTP server goes instead, when a test has said so
+/// ([`route_smtp`]).
+pub(crate) fn routed_smtp() -> Option<u16> {
+    SMTP_ROUTE.with(std::cell::Cell::get)
+}
+
+/// This thread's mail for Microsoft's SMTP server goes to a test's own for as long as this lives.
+pub struct RoutedSmtp(Option<u16>);
+
+/// Have what this thread sends through Microsoft's SMTP server for personal accounts go to a fake
+/// one on this machine's `port` until the guard is dropped. (Its token goes there only under
+/// [`allow_loopback_tokens`] as well.)
+pub fn route_smtp(port: u16) -> RoutedSmtp {
+    RoutedSmtp(SMTP_ROUTE.with(|route| route.replace(Some(port))))
+}
+
+impl Drop for RoutedSmtp {
+    fn drop(&mut self) {
+        let before = self.0;
+        SMTP_ROUTE.with(|route| route.set(before));
     }
 }
 
@@ -413,6 +468,8 @@ pub struct State {
     /// status and the name of the error. (A method may be followed by a path, `POST /v1.0/me/mailFolders`,
     /// for the requests of that method to that address only.)
     pub fail_next: Vec<(String, u16, String)>,
+    /// The `Date` header its answers carry (an IMF-fixdate: the server's clock), when set.
+    pub date: Option<String>,
     /// It lets a change say whether another time may be proposed (`allowNewTimeProposals`),
     /// which the reference lists for a new event and not for an update. Otherwise a change that
     /// says it is answered 400. (The service may do either: a client has to live with both.)
@@ -428,6 +485,9 @@ pub struct State {
     /// `proposal:Title:start/end` (with a response that proposes another time) and
     /// `forward:Title:people:note`.
     pub mail: Vec<String>,
+    /// What was done with the events' reminders (#2860), by the id it was done at:
+    /// `dismiss:{id}`, `snooze:{id}:{when}` (the instant it comes up again, as `2026-10-15T16:00:00Z`).
+    pub reminders: Vec<String>,
     /// The owner's address, which is who organizes what is made here.
     pub owner: String,
     /// The folders of mail: the top of the mailbox, the special folders under it, and whatever
@@ -459,6 +519,10 @@ pub struct State {
     pub broken_lists: Vec<String>,
     /// A server that won't take a `$batch` at all (400): a client asks one request at a time.
     pub refuse_batches: bool,
+    /// What is changed on the server right after it next answers a list of what carries a
+    /// category (#851): each message or event named gets these categories, as when the owner
+    /// changes them elsewhere while a client works through the list.
+    pub meanwhile: Vec<(String, Vec<String>)>,
     /// Every request of a batch for a message's `conversationId` alone is answered with this
     /// status (403 for a mailbox that may not be read so, 429 for a busy one; #795).
     pub conversations_answer: Option<u16>,
@@ -475,6 +539,12 @@ pub struct State {
     pub others: Vec<OtherMailbox>,
     /// The people whose calendars were shared with the owner (#70), at `/users/{address}/calendar…`.
     pub people: Vec<Person>,
+    /// The token may not read groups (#2353: no `Group.Read.All`): everything at `/groups` is
+    /// 403 `ErrorAccessDenied`.
+    pub groups_refused: bool,
+    /// The token may read groups but not change them (#2353: no `Group.ReadWrite.All`):
+    /// anything but a reading at `/groups/{id}/…` is 403 `ErrorAccessDenied`.
+    pub groups_read_only: bool,
     /// Calendars of the owner's list that somebody else shares, with the owner the list names for
     /// each (its id, the address, the name): an invitation accepted in Outlook ([`State::add_shared_by`]).
     /// Any other calendar that is shared names `else@example.org`.
@@ -489,6 +559,12 @@ pub struct State {
     /// the reference has every message made so (#70). Otherwise flags written with it that say
     /// it isn't unsent make it received mail, as Exchange does.
     pub drafts_only: bool,
+    /// A draft that is sent is filed in Sent Items under a new id, not the one it had ([`send`]).
+    pub new_id_on_send: bool,
+    /// While `Some`, what was sent as a draft and isn't filed in Sent Items yet: it has left
+    /// Drafts, and [`State::file_late`] files it (#1175).
+    /// Each with the mailbox it was sent from (`users/{address}`, or nothing for the owner's).
+    pub sent_late: Option<Vec<(String, Message)>>,
     /// What it sent, in order ([`send`]).
     pub sent: Vec<Sent>,
     /// What every search of messages is answered with instead (a status and Graph's code), when
@@ -1105,6 +1181,12 @@ impl State {
             ["mailFolders", folder, rest @ ..] => self.mail_folders(asked, method, Some(folder), rest),
             ["messages", id, "$value"] if method == "GET" => self.message_value(id),
             ["messages"] if method == "GET" && asked.param("$search").is_some() => self.search_messages(asked, None),
+            ["messages"]
+                if method == "GET"
+                    && asked.param("$filter").is_some_and(|f| f.starts_with("receivedDateTime ") || f.starts_with("internetMessageId ")) =>
+            {
+                self.listed_messages(asked, None)
+            }
             // Its drafts made, changed and sent, and its mail sent, there alone: the copy in its
             // own Sent Items (#70, slice 4). (A large attachment's upload is the owner's only.)
             ["messages"] if method == "POST" => self.create_message(asked),
@@ -1120,7 +1202,8 @@ impl State {
             // Its messages read, changed, moved, copied and deleted, within it alone: a folder
             // of another mailbox is no destination here (#70, slice 3).
             ["messages", id] => self.message_at(asked, method, id, None),
-            ["messages", id, action @ ("move" | "copy")] => self.message_at(asked, method, id, Some(action)),
+            // (And taken away for good, as on `/me`: whatever else is answered as there, #2222.)
+            ["messages", id, action] => self.message_at(asked, method, id, Some(action)),
             [first, ..] => Err(refuse(400, "BadRequest", format!("Resource not found for the segment '{first}'."))),
             [] => Err(refuse(405, "MethodNotAllowed", "The method is not allowed on this resource.")),
         };
@@ -2059,18 +2142,30 @@ impl State {
         {
             return self.upload_piece(asked, token);
         }
+        // The sign-in's token endpoint, for a client pointed here as a whole (`route_this_process`).
+        if signin::is_token_endpoint(&asked.path) {
+            return Ok(self.token(asked));
+        }
         if asked.header("authorization") != format!("Bearer {}", self.token) {
             return Err(refuse(401, "InvalidAuthenticationToken", "Access token validation failure."));
         }
-        let aimed = format!("{} /{}", asked.method, asked.path.join("/"));
-        if let Some(at) = self.fail_next.iter().position(|(method, _, _)| *method == asked.method || *method == aimed) {
+        if let Some(at) =
+            self.fail_next.iter().position(|(method, _, _)| *method == asked.method || drafts::aims_at(method, &asked.method, &asked.path))
+        {
             let (_, status, code) = self.fail_next.remove(at);
+            // (A 200 told to say so answers with an object that holds nothing it should.)
+            // (One told an object says that object.)
+            if status == 200 {
+                return Ok((200, Some(serde_json::from_str(&code).unwrap_or_else(|_| serde_json::json!({ "said": code })))));
+            }
             let code: &'static str = match code.as_str() {
                 "TooManyRequests" => "TooManyRequests",
                 "ErrorItemNotFound" => "ErrorItemNotFound",
                 "ErrorAccessDenied" => "ErrorAccessDenied",
                 "ErrorInvalidRequest" => "ErrorInvalidRequest",
                 "ErrorInvalidUser" => "ErrorInvalidUser",
+                "ErrorGroupIsUsedInNonGroupURI" => "ErrorGroupIsUsedInNonGroupURI",
+                "ErrorInvalidIdMalformed" => "ErrorInvalidIdMalformed",
                 "ErrorQuotaExceeded" => "ErrorQuotaExceeded",
                 "ErrorSendAsDenied" => "ErrorSendAsDenied",
                 "ErrorMoveDistinguishedFolder" => "ErrorMoveDistinguishedFolder",
@@ -2101,10 +2196,16 @@ impl State {
             (_, ["beta", "me", "mailFolders", rest @ ..]) => self.user_configuration(asked, method, rest),
             (_, ["v1.0", "me", "mailFolders"]) => self.mail_folders(asked, method, None, &[]),
             (_, ["v1.0", "me", "mailFolders", folder, rest @ ..]) => self.mail_folders(asked, method, Some(folder), rest),
+            ("POST", ["v1.0", "me", "checkMemberGroups"]) => self.check_member_groups(asked),
             (_, ["v1.0", "me", rest @ ..]) => self.me(asked, method, rest),
             (_, ["v1.0", "users", user, rest @ ..]) => {
                 let user = user.to_string();
                 self.of_user(asked, method, &user, rest)
+            }
+            (_, ["v1.0", "groups", rest @ ..]) => {
+                let rest: Vec<String> = rest.iter().map(|piece| piece.to_string()).collect();
+                let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+                self.of_groups(asked, method, &rest)
             }
             (_, [first, ..]) => Err(refuse(400, "BadRequest", format!("Resource not found for the segment '{first}'."))),
             _ => Err(refuse(400, "BadRequest", "Resource not found.")),
@@ -2158,6 +2259,14 @@ impl State {
             }
             ["messages"] if method == "POST" => self.create_message(asked),
             ["messages"] if method == "GET" && asked.param("$search").is_some() => self.search_messages(asked, None),
+            ["messages"]
+                if method == "GET"
+                    && asked.param("$filter").is_some_and(|f| f.starts_with("receivedDateTime ") || f.starts_with("internetMessageId ")) =>
+            {
+                self.listed_messages(asked, None)
+            }
+            // What carries a category, in the whole mailbox (#851): the owner's own alone.
+            ["messages"] if method == "GET" && asked.param("$filter").is_some() => self.messages_with_category(asked),
             ["sendMail"] if method == "POST" => self.send_mail(asked),
             ["messages", id, "send"] if method == "POST" => self.send_draft(asked, id),
             ["messages", id, "$value"] if method == "GET" => self.message_value(id),
@@ -2172,6 +2281,8 @@ impl State {
             ["todo", tail @ ..] => self.todo_at(asked, method, tail),
             ["outlook", "masterCategories", tail @ ..] => self.categories_at(asked, method, tail),
             ["contacts"] if method == "GET" => self.page(asked, Vec::new()),
+            // No contacts and no folders of them under the main one (#1917).
+            ["contactFolders"] if method == "GET" => self.page(asked, Vec::new()),
             ["mailboxSettings", "workingHours"] if method == "GET" => Ok((
                 200,
                 Some(json!({
@@ -2179,7 +2290,7 @@ impl State {
                     "startTime": "08:00:00.0000000", "endTime": "17:00:00.0000000", "timeZone": {"name": "UTC"},
                 })),
             )),
-            ["calendarView"] | ["calendars"] | ["calendarGroups"] | ["contacts"] => Err(no_way()),
+            ["calendarView"] | ["calendars"] | ["calendarGroups"] | ["contacts"] | ["contactFolders"] => Err(no_way()),
             [first, ..] => Err(refuse(400, "BadRequest", format!("Resource not found for the segment '{first}'."))),
             [] => Err(no_way()),
         }
@@ -2274,6 +2385,27 @@ impl State {
                 let made = self.json_of(&event, &look);
                 self.events.push(event);
                 Ok((201, Some(made)))
+            }
+            // The calendar's single events and series themselves ("List events"), those that
+            // carry a category when one is asked for (#851).
+            ("GET", []) => {
+                let home = calendar.map(str::to_string).unwrap_or_else(|| self.main_calendar());
+                let name = match asked.param("$filter") {
+                    None => None,
+                    Some(text) => Some(
+                        changes::category_filter(text)
+                            .ok_or_else(|| bad("The only filter this stand-in answers here is categories/any(c:c eq '…')."))?,
+                    ),
+                };
+                let listed = |event: &&Stored| {
+                    event.calendar == home && event.series.is_empty() && name.as_ref().is_none_or(|name| event.categories.contains(name))
+                };
+                let list = self.events.iter().filter(listed).map(|event| self.json_of(event, &look)).collect();
+                let page = self.page(asked, list);
+                if name.is_some() {
+                    self.changed_meanwhile();
+                }
+                page
             }
             ("GET", [id]) => match self.find(calendar, id) {
                 Ok(at) => Ok((200, self.events.get(at).map(|event| self.json_of(event, &look)))),
@@ -2473,10 +2605,55 @@ impl State {
                 self.mail.push(format!("forward:{}:{}:{comment}", subject.unwrap_or_default(), to.len()));
                 Ok((202, None))
             }
-            (_, [] | [_] | [_, "instances" | "cancel" | "accept" | "tentativelyAccept" | "decline" | "forward"]) => {
-                Err(refuse(405, "MethodNotAllowed", "The method is not allowed on this resource."))
+            // A reminder dismissed or put off (#2860), at the event or at one occurrence of a series
+            // by the id Graph gives it. `dismissReminder` takes no body; `snoozeReminder` takes the
+            // time the reminder comes up again, a dateTimeTimeZone.
+            ("POST", [id, action @ ("dismissReminder" | "snoozeReminder")]) => {
+                let body = asked.json();
+                let said = body.as_object().cloned().unwrap_or_default();
+                let allowed: &[&str] = if *action == "snoozeReminder" { &["newReminderTime"] } else { &[] };
+                if let Some(other) = said.keys().find(|key| !allowed.contains(&key.as_str())) {
+                    return Err(bad(format!("The parameter '{other}' is not one of this action's.")));
+                }
+                let until = if *action == "snoozeReminder" {
+                    let Some(time) = said.get("newReminderTime") else { return Err(bad("The parameter 'newReminderTime' is required.")) };
+                    let both: Map<String, Value> = [("start".to_string(), time.clone()), ("end".to_string(), time.clone())].into_iter().collect();
+                    Some(State::times_of(&both, None)?.0)
+                } else {
+                    None
+                };
+                let home = match self.find(calendar, id) {
+                    Ok(at) => self.events.get(at).map(|event| event.calendar.clone()),
+                    Err(why) => match self.occurrence_named(id) {
+                        Some((series, _)) => self.events.get(series).map(|series| series.calendar.clone()),
+                        None => return Err(why),
+                    },
+                };
+                self.writable(&home.unwrap_or_default())?;
+                self.reminders.push(match until {
+                    Some(until) => format!("snooze:{id}:{}", instant_text(until)),
+                    None => format!("dismiss:{id}"),
+                });
+                Ok((200, None))
             }
+            (
+                _,
+                []
+                | [_]
+                | [_, "instances" | "cancel" | "accept" | "tentativelyAccept" | "decline" | "forward" | "dismissReminder" | "snoozeReminder"],
+            ) => Err(refuse(405, "MethodNotAllowed", "The method is not allowed on this resource.")),
             (_, [_, other, ..]) => Err(refuse(400, "BadRequest", format!("Resource not found for the segment '{other}'."))),
+        }
+    }
+
+    /// [`State::meanwhile`], done.
+    fn changed_meanwhile(&mut self) {
+        for (id, categories) in std::mem::take(&mut self.meanwhile) {
+            if let Some(message) = self.mailbox.messages.get_mut(&id) {
+                message.categories = categories;
+            } else if let Some(event) = self.events.iter_mut().find(|event| event.id == id) {
+                event.categories = categories;
+            }
         }
     }
 
@@ -2622,13 +2799,34 @@ pub struct StandIn {
 
 impl Drop for StandIn {
     /// Let go of the port: say stop, wake the thread blocked in `accept` with a connection of
-    /// our own, and wait for it, so that the port is free again when this returns.
+    /// our own, and wait for it, so that the port is free again when this returns. A thread that
+    /// couldn't be woken is left, never waited on: it ends at the next connection it takes.
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], self.port)), std::time::Duration::from_secs(2));
-        if let Some(thread) = self.thread.take() {
+        if wake(self.port)
+            && let Some(thread) = self.thread.take()
+        {
             let _ = thread.join();
         }
+    }
+}
+
+/// Connect to `port` of 127.0.0.1, to wake a thread blocked in `accept` there. When every local
+/// port is taken (many test runs at once leave thousands closing), the connection can't be made
+/// at first: try again as ports come free, for two seconds at most.
+fn wake(port: u16) -> bool {
+    let to = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut pause = std::time::Duration::from_millis(10);
+    loop {
+        if TcpStream::connect_timeout(&to, std::time::Duration::from_secs(2)).is_ok() {
+            return true;
+        }
+        if std::time::Instant::now() + pause > until {
+            return false;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(std::time::Duration::from_millis(500));
     }
 }
 
@@ -2709,6 +2907,7 @@ impl StandIn {
                 let wait = state.retry_after.unwrap_or(1);
                 let location = state.location.take().map(|to| format!("Location: {to}\r\n")).unwrap_or_default();
                 let raw = state.raw.take();
+                let date = state.date.as_ref().map(|d| format!("Date: {d}\r\n")).unwrap_or_default();
                 drop(state);
                 let reason = match status {
                     200 => "OK",
@@ -2728,16 +2927,16 @@ impl StandIn {
                 let retry = if status == 429 || status == 503 { format!("Retry-After: {wait}\r\n") } else { String::new() };
                 let answer = match (raw, body) {
                     (Some((kind, raw)), _) => {
-                        format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw}", raw.len())
+                        format!("HTTP/1.1 {status} {reason}\r\n{date}Content-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{raw}", raw.len())
                     }
                     (None, Some(body)) => {
                         let body = body.to_string();
                         format!(
-                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; odata.metadata=minimal\r\n{retry}{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status} {reason}\r\n{date}Content-Type: application/json; odata.metadata=minimal\r\n{retry}{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         )
                     }
-                    (None, None) => format!("HTTP/1.1 {status} {reason}\r\n{retry}{location}Content-Length: 0\r\nConnection: close\r\n\r\n"),
+                    (None, None) => format!("HTTP/1.1 {status} {reason}\r\n{date}{retry}{location}Content-Length: 0\r\nConnection: close\r\n\r\n"),
                 };
                 let _ = stream.write_all(answer.as_bytes());
             }

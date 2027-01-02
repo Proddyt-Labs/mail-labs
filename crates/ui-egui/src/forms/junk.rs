@@ -54,8 +54,8 @@ fn about(page: JunkList) -> &'static str {
 
 fn title(page: JunkList) -> &'static str {
     match page {
-        JunkList::Safe => "Safe Senders",
-        JunkList::Blocked => "Blocked Senders",
+        JunkList::Safe => tl_later!("Safe Senders"),
+        JunkList::Blocked => tl_later!("Blocked Senders"),
     }
 }
 
@@ -65,9 +65,7 @@ impl JunkForm {
     pub fn new(s: &Session, params: &Value) -> JunkForm {
         let page = params.get("list").and_then(Value::as_str).and_then(JunkList::parse).unwrap_or(JunkList::Safe);
         let own = |id: Id| s.mailbox.account(id).filter(|a| a.shared_of.is_none()).map(|a| a.id);
-        let account = params
-            .get("account")
-            .and_then(Value::as_u64)
+        let account = mailcraft_engine::p::u64(params, "account")
             .and_then(own)
             .or_else(|| s.sel.messages.last().and_then(|m| s.mailbox.message(*m)).and_then(|m| own(s.mailbox.junk_owner(m.account))))
             .or_else(|| s.mailbox.default_account().map(|a| a.id))

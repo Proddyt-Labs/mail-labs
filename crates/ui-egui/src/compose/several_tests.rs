@@ -56,16 +56,31 @@ fn the_keyboard_asked_for_one_message_is_not_taken_by_another() {
 }
 
 #[test]
-fn the_bcc_line_is_shown_for_the_message_it_was_asked_for() {
-    let (mut h, first, second) = two();
-    assert!(!h.state().bcc_shown());
-    h.state_mut().compose_bcc.insert(second);
-    assert!(h.state().bcc_shown());
-    assert!(h.state_mut().session.show_compose(first));
-    assert!(!h.state().bcc_shown(), "not the other's");
-    // Closed, what was kept of it goes.
-    h.state_mut().run("compose.close", json!({"compose": second, "discard": true})).unwrap();
-    assert!(!h.state().compose_bcc.contains(&second));
+fn the_bcc_switch_is_off_until_turned_on_and_is_kept_between_runs() {
+    let (mut h, _, _) = two();
+    assert!(!h.state().ui.show_bcc);
+    // One switch for every message being written, and for the ones started later.
+    assert_eq!(h.state_mut().execute("ui.showBcc", json!({"value": true})).unwrap(), json!({"value": true}));
+    h.state_mut().execute("mail.new", json!({"to": "maya@lumen.example", "subject": "Third"})).unwrap();
+    assert!(h.state().ui.show_bcc, "a new message");
+    let saved = serde_json::to_value(h.state().prefs()).unwrap();
+    assert_eq!(saved["showBcc"], true);
+    assert_eq!(h.state_mut().execute("ui.showBcc", json!({})).unwrap(), json!({"value": false}));
+    assert!(!h.state().ui.show_bcc);
+}
+
+#[test]
+fn the_cc_switch_is_off_until_turned_on_and_is_kept_between_runs() {
+    let (mut h, _, _) = two();
+    assert!(!h.state().ui.show_cc);
+    assert_eq!(h.state_mut().execute("ui.showCc", json!({})).unwrap(), json!({"value": true}));
+    assert!(h.state().ui.show_cc);
+    let saved = serde_json::to_value(h.state().prefs()).unwrap();
+    assert_eq!(saved["showCc"], true);
+    let read: crate::UiState = serde_json::from_value(saved).unwrap();
+    assert!(read.show_cc && !read.show_bcc);
+    assert_eq!(h.state_mut().execute("ui.showCc", json!({"value": false})).unwrap(), json!({"value": false}));
+    assert!(h.state_mut().execute("ui.showCc", json!({"value": "on"})).is_err());
 }
 
 #[test]

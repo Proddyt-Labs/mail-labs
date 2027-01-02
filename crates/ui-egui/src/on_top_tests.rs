@@ -29,6 +29,8 @@ fn writing(h: &Window) -> bool {
 
 /// An agent asks to send the message, which waits for the owner's yes.
 fn agent_asks(h: &mut Window) -> std::sync::mpsc::Receiver<Value> {
+    // (That a no isn't asked about again at once: `agent_held_tests.rs`.)
+    h.state_mut().said_no.clear();
     let (req, rx) = crate::control::ControlRequest::new("engine.execute", json!({"command": "compose.send"}));
     let _ = crate::control::handle(h.state_mut(), &egui::Context::default(), &req.from_agent(vec![]));
     h.run_steps(3);

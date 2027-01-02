@@ -8,7 +8,8 @@ use ed25519_dalek::Signer;
 use sha1::Digest as _;
 
 use crate::fixtures::{LATER, SIGNED_PART, base64, pgp_mime};
-use crate::{KeyRing, Outcome, PublicKey, verify};
+use crate::message::verify;
+use crate::{KeyRing, Outcome, PublicKey};
 
 /// When the key and the signatures were made (2024-01-01).
 const MADE: u32 = 1_704_067_200;

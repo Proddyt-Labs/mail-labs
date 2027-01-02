@@ -42,12 +42,12 @@
 pub mod certificate;
 pub mod encoding;
 #[cfg(target_os = "macos")]
-#[expect(dead_code, reason = "called from the signing and decrypting parts of #30; no test can reach the keychain")]
 pub mod macos_keychain;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod pkcs11;
 #[cfg(target_os = "windows")]
-#[expect(dead_code, reason = "called from the signing and decrypting parts of #30; no test can reach the store")]
+// (`ImportProtection::ConsentWithPassword` is built by no caller yet: that is what is still dead here.)
+#[expect(dead_code, reason = "ImportProtection::ConsentWithPassword is not asked for by any caller yet")]
 pub mod windows_store;
 
 #[cfg(test)]
@@ -185,6 +185,9 @@ pub enum KeyHolderError {
     PinExpired,
     /// The owner closed the system's prompt.
     Cancelled,
+    /// Nobody answered the system's prompt in the time there is for it.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "only the wait for Windows' prompt has a limit of ours"))]
+    NotAnswered,
     /// The system said no, in its own words.
     System(String),
 }
@@ -203,6 +206,7 @@ impl std::fmt::Display for KeyHolderError {
             Self::PinLocked => f.write_str("the PIN is locked"),
             Self::PinExpired => f.write_str("the PIN has expired and must be changed"),
             Self::Cancelled => f.write_str("cancelled"),
+            Self::NotAnswered => f.write_str("not answered in time"),
             Self::System(why) => write!(f, "the system said: {why}"),
         }
     }

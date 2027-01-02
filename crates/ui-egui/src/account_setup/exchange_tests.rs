@@ -38,6 +38,7 @@ struct Asked {
     url: String,
     trusted: String,
     certificate_only: bool,
+    cloud_archive: bool,
     cancel: Arc<AtomicBool>,
     answers: Receiver<bool>,
 }
@@ -58,10 +59,11 @@ impl Host {
             host.jobs.lock().unwrap().push(Asked {
                 email: job.email,
                 username: job.username,
-                password: job.password,
+                password: job.password.to_string(),
                 url: job.url,
                 trusted: job.trusted,
                 certificate_only: job.certificate_only,
+                cloud_archive: job.cloud_archive,
                 cancel: job.cancel,
                 answers: job.answers,
             });
@@ -111,7 +113,8 @@ impl SecretStore for Store {
 fn app() -> MailApp {
     let session = Session::at(mailcraft_model::Mailbox::with_local_account("", ""), NOW, 0);
     let mut app = MailApp::new(session, Services::default());
-    (app.autosave, app.auto_sync) = (false, false);
+    app.autosave = false;
+    app.session.driver.set_auto_sync(false);
     app
 }
 
@@ -180,7 +183,7 @@ fn to_the_form(app: MailApp) -> Harness<'static, MailApp> {
 }
 
 fn works(url: &str, with: &str) -> EwsSetupEnd {
-    EwsSetupEnd::Works { url: url.into(), signed_in_with: with.into() }
+    EwsSetupEnd::Works { url: url.into(), signed_in_with: with.into(), cloud_archive: false }
 }
 
 fn certificate(changed: bool) -> EwsCertificate {
@@ -192,6 +195,7 @@ fn certificate(changed: bool) -> EwsCertificate {
         not_before: 1_700_000_000,
         not_after: 1_900_000_000,
         changed,
+        cloud_archive: false,
     }
 }
 
@@ -426,7 +430,8 @@ fn a_certificate_the_system_does_not_trust_is_shown_and_trusted_only_by_the_owne
     host.install(&mut a);
     let mut h = to_the_form(a);
     click(&mut h, "Connect");
-    host.end(EwsSetupEnd::Certificate(certificate(false)));
+    // (The search that found the server found the archive in Exchange Online too, #1818.)
+    host.end(EwsSetupEnd::Certificate(EwsCertificate { cloud_archive: true, ..certificate(false) }));
     h.run_steps(5);
     assert_eq!(page(&h), Some(Page::ExchangeCertificate));
     for shown in ["Trust this server's certificate?", "mail.example.org, An Invented Organisation", "An Invented CA", "2023", "2030", "ab:ab:ab:ab"] {
@@ -446,6 +451,7 @@ fn a_certificate_the_system_does_not_trust_is_shown_and_trusted_only_by_the_owne
     assert_eq!((page(&h), host.jobs()), (Some(Page::ExchangeChecking), 2));
     host.last(|job| {
         assert_eq!((job.url.as_str(), job.trusted.as_str(), job.password.as_str()), (URL, "ab".repeat(32).as_str(), TYPED));
+        assert!(job.cloud_archive, "what the search found of the online archive holds");
     });
     host.end(works(URL, "basic"));
     h.run_steps(5);
@@ -588,7 +594,7 @@ fn the_password_is_remembered_with_the_system_when_the_owner_lets_it_be_and_read
     let held: Arc<Mutex<Vec<mpsc::Sender<mailcraft_model::sync::EwsMailResult>>>> = Default::default();
     let keep = held.clone();
     a.services.ews = Some(Box::new(move |job| {
-        seen.lock().unwrap().push(job.secret.clone());
+        seen.lock().unwrap().push(job.secret.to_string());
         let (tx, rx) = mpsc::channel();
         keep.lock().unwrap().push(tx);
         rx
@@ -631,7 +637,7 @@ fn the_password_is_remembered_with_the_system_when_the_owner_lets_it_be_and_read
     host.end(works(URL, "basic"));
     h.run_steps(5);
     assert!(store.0.lock().unwrap().is_empty());
-    assert_eq!(h.state().passwords.get(&account(&h).id).map(String::as_str), Some(TYPED), "kept in memory for the session");
+    assert_eq!(h.state().passwords.get(&account(&h).id).map(|s| s.as_str()), Some(TYPED), "kept in memory for the session");
 }
 
 #[test]

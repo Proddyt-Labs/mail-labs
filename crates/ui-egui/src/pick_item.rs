@@ -125,7 +125,7 @@ pub fn rows(app: &MailApp, kind: PickKind, query: &str) -> Vec<(Id, String, Stri
                 .map(|m| {
                     let subject = if m.subject.trim().is_empty() { tl!("(no subject)").to_string() } else { m.subject.clone() };
                     let folder = mb.folder(m.folder).map(|f| f.name.clone()).unwrap_or_default();
-                    (m.id, subject, format!("{} · {}", m.from.display(), folder))
+                    (m.id, subject, format!("{} · {}", m.from.shown_name(mailcraft_engine::columns::SHOWN_NAME), folder))
                 })
                 .collect()
         }
@@ -133,7 +133,7 @@ pub fn rows(app: &MailApp, kind: PickKind, query: &str) -> Vec<(Id, String, Stri
             .into_iter()
             .take(MAX_ROWS)
             .filter_map(|id| mb.contact(id))
-            .map(|c| (c.id, c.name(), c.address().map(|a| a.email).unwrap_or_default()))
+            .map(|c| (c.id, crate::people_view::shown_name(c), c.address().map(|a| a.email).unwrap_or_default()))
             .collect(),
     }
 }

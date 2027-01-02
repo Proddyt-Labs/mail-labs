@@ -7,6 +7,10 @@
 //!
 //! The script is JSON lines: control-channel requests (`{"method": …, "params": …}`, see
 //! `docs/control-protocol.md`), `{"shot": "/abs/out.png"}` to save the window as PNG,
+//! `{"wheel": {"x": x, "y": y, "dx": dx, "dy": dy}}` to send a trackpad movement at a point,
+//! `{"pointer": {"label": "Move", "nth": 0, "dx": 0, "dy": 30, "down": true}}` to move the pointer
+//! to the centre of the `nth` thing with that label (or to `x`, `y`), plus `dx`, `dy`, and press
+//! (`"down": true`) or let go (`false`) the button there: `{"down": true}` then moves of it make a drag,
 //! `{"open": "/abs/file.ics"}` (or a `mailto:` link) as a later start would hand it over (#505),
 //! `{"trust": "/abs/ca.der"}` to trust a certification authority as the system's are (#30),
 //! `{"steps": n}` to run extra frames (a request with `"agent": {"allow": [...]}` comes as the MCP
@@ -14,9 +18,9 @@
 //! window is 1440×900 pt at 2× (override with `{"width": w, "height": h}` and `{"scale": s}` on
 //! any line; `{"scale": 1}` is a screen at 100 %, where the fonts' hinting shows) and opens the
 //! sample mailbox, as of a fixed Wednesday afternoon so shots compare, unless the first line is
-//! `{"empty": true}`. `{"overlayScrollBars": true}` (or `false`) on any line has the message
-//! list's scroll bar float over the rows as on a Mac (or keep its lane as elsewhere), whatever
-//! the computer the shot is taken on. The computer is in UTC unless a line says where it is (`{"zone":
+//! `{"empty": true}`. `{"overlayScrollBars": true}` (or `false`) on any line selects the Mac overlay style
+//! (or the usual style elsewhere) for the Mail, People and Tasks lists, whatever the computer
+//! the shot is taken on. The computer is in UTC unless a line says where it is (`{"zone":
 //! "America/Chicago"}`: the calendar is then shown in that zone, and `view.timeZone` can show it
 //! in another). The system has no language or regional format unless a line names one
 //! (`{"locale": "en-GB"}`: an interface language left on Automatic follows it, and dates are
@@ -34,7 +38,9 @@
 //! address at a company's own domain is one whose mail Microsoft 365 takes. Nobody is signed
 //! in, no browser is opened and nothing leaves this machine. (Except a domain under
 //! `hoster.example`: its mail exchangers are nobody's this program knows, and its DNS names an
-//! Exchange server's Autodiscover, so Add Account finds an Exchange server for it.) The same host answers a check for a
+//! Exchange server's Autodiscover, so Add Account finds an Exchange server for it. One under
+//! `imap.hoster.example` names its own IMAP and SMTP servers as well, and one under
+//! `onlyimap.hoster.example` those and no Autodiscover.) The same host answers a check for a
 //! new version (`{"host": {"update": …}}`): `"0.9.0"` (that is the newest release), `"0.9.0
 //! security"` (and it fixes a security problem), `"same"` (the running version), or `"fails"`.
 //! The stand-in host is a copy that updates itself, whose downloads are checked at once (nothing
@@ -42,16 +48,34 @@
 //! turn that off for the computer from the start, and `{"host": {"updates": "didntStart 0.4.2"}}`
 //! has the running version be one newly installed that didn't start twice running, with 0.4.2
 //! kept to go back to.
+//! `{"host": {"davFind": true}}` has Find in File › Info › Calendars and Contacts search a stand-in
+//! (#209): it asks once about `dav.example.net`, and on a yes finds two calendars and an address
+//! book there (nothing is sent). `{"click": "label"}` clicks the last thing with that label (the
+//! one in front), and `{"typePassword": "text"}` types into the password field in front.
+//! `{"host": {"dav": "waits"}}` gives the first account a stand-in calendar server with a calendar and
+//! two events, which leaves what is changed waiting; `"refuses"`, one that takes no change, and
+//! `"question"`, after one of these, puts the question an account set up before gets (nothing is sent anywhere).
 //! `{"host": {"ownKeys": true}}` lists two made-up keys of the owner's in File › Options › Security (#30).
+//! `{"host": {"printers": true}}` has two made-up printers for File › Print (#32), the first the
+//! default, as a host lists them; a job sent to one is taken and goes nowhere.
+//! `{"host": {"pictures": true}}` lets pictures on the web be downloaded, each a drawn stand-in
+//! (nothing is fetched), so that the pictures bar offers what it does in the app.
 //! `{"host": {"tasksWork": true}}` has every Microsoft account's To Do work, so that the window
 //! asks whether the tasks that exist only here are to be sent to it (#248).
-//! `{"host": {"autoReplies": "on"}}` gives every Microsoft account automatic replies that go out
+//! `{"host": {"syncQuestion": "question"}}` puts the question of keeping a Microsoft account in step with
+//! Outlook (#1129) over the window (`"settings"`: its Account Settings). `{"host": {"categoriesQuestion": "question"}}`
+//! puts the one of keeping an IMAP account's categories on its server (#3355), or its Account Settings. `{"host": {"autoReplies": "on"}}` gives every Microsoft account automatic replies that go out
 //! now, as a server has them; `"readOnly"`, the same read with a sign-in that may not change them.
+//! `{"host": {"categories": "allowed"}}` gives every Microsoft account the list of categories its
+//! server has (four made-up ones, the first time) and lets it be changed there (#661);
+//! `"readOnly"`, the same and none may be changed, the owner having been asked.
 //! And a Graph job (`{"host": {"graph": …}}`): `"consent"` (Microsoft wants the owner's
 //! permission first), `"refused"` (it refused the sign-in) or `"sendConsent"` (a shared
 //! mailbox's mail waits for permission to send from shared mailboxes, #70), `"opened"` (the
 //! calendars opened by address are listed, each named from its address, with read rights, #70),
-//! `"openedRefused"` (the server wouldn't give them) or `"openedConsent"` (the sign-in doesn't
+//! `"openedRefused"` (the server wouldn't give them), `"openedGroup"` (each address is a Microsoft
+//! 365 group's whose calendar waits for the organisation's permission to read groups, #2353) or
+//! `"openedConsent"` (the sign-in doesn't
 //! cover reading other people's calendars), `"listedTwice operations@example.org Example Operations"`
 //! (the account's list has the calendar of the shared mailbox at that address too, by that name,
 //! unless the owner hid it); anything else answers with nothing.
@@ -110,7 +134,9 @@ use std::sync::{Arc, Mutex};
 
 use mailcraft_engine::Session;
 use mailcraft_engine::io::{BackgroundSave, SaveProgress, SaveReport, SaveStage};
+use mailcraft_model::provider::{FoundServer, Via};
 use mailcraft_model::sync::{SyncResult, Tokens};
+use mailcraft_model::{Security, Server};
 use mailcraft_ui_egui::approval::{NEEDS_APPROVAL, NO_BROWSER, SIGN_IN_DECLINED, SIGN_IN_TIMED_OUT};
 use mailcraft_ui_egui::ews_setup::{EwsCertificate, EwsCertificateFault, EwsConsentReason, EwsSetupEnd, EwsSetupEvent, EwsSetupFailure};
 use mailcraft_ui_egui::{AdminConsentAnswer, ControlRequest, GraphResult, MailApp, Services};
@@ -122,6 +148,9 @@ const NOW: i64 = 1_791_993_600;
 
 /// The end of a domain whose mail a hoster's Exchange server takes (see the header).
 const HOSTER: &str = ".hoster.example";
+/// Such a domain that names its own IMAP servers as well, and one that names nothing else.
+const IMAP_TOO: &str = ".imap.hoster.example";
+const ONLY_IMAP: &str = ".onlyimap.hoster.example";
 
 /// A stand-in for the host's part in signing in with Microsoft: it answers what the script
 /// last told it to, and holds on to what is still waited for. Every id in it is invented.
@@ -146,7 +175,7 @@ struct Host {
     /// A folder the import looks into at once instead of waiting (`treeDir`).
     tree_dir: String,
     /// Copies of the mailbox being "written": never finished (see the header).
-    copies: Vec<Sender<Result<(), String>>>,
+    copies: Vec<Sender<Result<(), mailcraft_i18n::Text>>>,
     /// The pieces of the Send/Receive runs to come, one list for each, and whether the script
     /// spoke of Send/Receive at all (then passwords are at hand).
     sync_runs: VecDeque<Vec<serde_json::Value>>,
@@ -238,6 +267,39 @@ impl mailcraft_ui_egui::SecretStore for StandInSecrets {
 /// Removing MailCraft's data: nothing is kept by this window, so nothing is removed.
 struct StandInWipe;
 
+/// Two keys of the owner's that can sign (#30), and a smartcard that wants its PIN when the
+/// script says `{"host": {"signing": "pin"}}`.
+struct StandInSigning(std::sync::atomic::AtomicBool);
+
+impl mailcraft_ui_egui::digital_signatures::SigningHost for StandInSigning {
+    fn keys(&self) -> std::sync::mpsc::Receiver<Result<Vec<mailcraft_ui_egui::digital_signatures::SigningChoice>, String>> {
+        use mailcraft_model::digital_signature::SignatureFormat;
+        use mailcraft_ui_egui::digital_signatures::SigningChoice;
+        use mailcraft_ui_egui::own_keys::KeyPlace;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let choice = |format, fp: &str, label: &str, place: KeyPlace| {
+            mailcraft_model::signing::SigningKey::new(format, fp, label).map(|key| SigningChoice {
+                key,
+                addresses: vec![label.to_string()],
+                place,
+                expires: 1_830_000_000,
+            })
+        };
+        let keys = [
+            choice(SignatureFormat::Smime, &"3F".repeat(32), "you@lumen.example", KeyPlace::WindowsStore),
+            choice(SignatureFormat::OpenPgp, &"9C".repeat(20), "you@lumen.example", KeyPlace::GnupgCard),
+        ];
+        let _ = tx.send(Ok(keys.into_iter().flatten().collect()));
+        rx
+    }
+    // Said once, as a host says a refusal once since the owner was last asked.
+    fn pin_wanted(&self) -> Option<String> {
+        self.0.swap(false, std::sync::atomic::Ordering::Relaxed).then(|| "Lumen PIV".to_string())
+    }
+    fn give_pin(&self, _: String) {}
+    fn no_pin(&self) {}
+}
+
 impl mailcraft_ui_egui::data_removal::DataWipe for StandInWipe {
     fn erase(&self, _: Option<&std::path::Path>) -> mailcraft_ui_egui::data_removal::WipeReport {
         Default::default()
@@ -256,6 +318,7 @@ impl Host {
                 name: "Noor Haddad".into(),
                 email: if self.signed_in_as.is_empty() { email.to_string() } else { self.signed_in_as.clone() },
                 tenant: "3a1c5e7b-9d2f-4a6c-8e0b-1d3f5a7c9e2b".into(),
+                ..Default::default()
             }),
             "approval" => Err(NEEDS_APPROVAL.into()),
             "declined" => Err(SIGN_IN_DECLINED.into()),
@@ -291,6 +354,7 @@ impl Host {
                 not_before: 1_767_225_600,
                 not_after: 1_893_456_000,
                 changed,
+                cloud_archive: false,
             })
         };
         let mut words = self.ews.split_whitespace();
@@ -302,7 +366,7 @@ impl Host {
                     reason: EwsConsentReason::Redirect,
                 });
             }
-            "works" => EwsSetupEvent::Finished(EwsSetupEnd::Works { url: URL.into(), signed_in_with: "basic".into() }),
+            "works" => EwsSetupEvent::Finished(EwsSetupEnd::Works { url: URL.into(), signed_in_with: "basic".into(), cloud_archive: false }),
             "online" => EwsSetupEvent::Finished(EwsSetupEnd::ExchangeOnline),
             "certificate" => EwsSetupEvent::Finished(certificate(false)),
             "changed" => EwsSetupEvent::Finished(certificate(true)),
@@ -444,10 +508,22 @@ fn stand_in(host: &Arc<Mutex<Host>>) -> Services {
         microsoft_client_id: "11111111-2222-3333-4444-555555555555".into(),
         discover: Some(Box::new(|domain: String| {
             let mx = if domain.ends_with(HOSTER) { format!("mxpool{HOSTER}") } else { "example-org.mail.protection.outlook.com".to_string() };
-            answered(Ok(mailcraft_model::provider::Discovered::from_exchangers(vec![mx])))
+            let mut found = mailcraft_model::provider::Discovered::from_exchangers(vec![mx]);
+            if domain.ends_with(IMAP_TOO) || domain.ends_with(ONLY_IMAP) {
+                let server = |name: &str, port| {
+                    let server = Server { host: format!("{name}.{domain}"), port, security: Security::Tls };
+                    Some(FoundServer { server, via: Via::Srv })
+                };
+                (found.incoming, found.outgoing) = (server("imap", 993), server("smtp", 465));
+            }
+            answered(Ok(found))
         })),
         lookup_autodiscover: Some(Box::new(|domain: String| {
-            answered(Ok(if domain.ends_with(HOSTER) { vec![format!("autodiscover.de2{HOSTER}")] } else { Vec::new() }))
+            answered(Ok(if domain.ends_with(HOSTER) && !domain.ends_with(ONLY_IMAP) {
+                vec![format!("autodiscover.de2{HOSTER}")]
+            } else {
+                Vec::new()
+            }))
         })),
         ews_setup: Some(Box::new(move |_job| {
             let (tx, rx) = channel();
@@ -495,8 +571,10 @@ fn stand_in(host: &Arc<Mutex<Host>>) -> Services {
             let how = graphing.lock().map(|host| host.graph.clone()).unwrap_or_default();
             let (consent_needed, sign_in_refused, send_consent_needed) = (how == "consent", how == "refused", how == "sendConsent");
             // Calendars opened by address (#70): "opened" lists each with a name made of its address
-            // (read rights), "openedRefused" says the server wouldn't give any, "openedConsent" says
-            // the sign-in doesn't cover reading other people's calendars.
+            // (read rights), "openedRefused" says the server wouldn't give any, "openedGroup" that
+            // each address is a Microsoft 365 group's whose calendar waits for the permission to
+            // read groups (#2353), "openedConsent" says the sign-in doesn't cover reading other
+            // people's calendars.
             let main = mailcraft_model::remote::RemoteCalendar { id: "c-main".into(), name: "Calendar".into(), main: true, ..Default::default() };
             let mut calendars = vec![main];
             let mut refused = Vec::new();
@@ -516,11 +594,12 @@ fn stand_in(host: &Arc<Mutex<Host>>) -> Services {
                         owner: Some(owner),
                         ..Default::default()
                     });
-                } else if how == "openedRefused" {
-                    refused.push(mailcraft_model::remote::OpenedRefusal {
-                        address: one.address.clone(),
-                        why: mailcraft_model::remote::OpenedWhy::NoRights,
-                    });
+                } else if let Some(why) = match how.as_str() {
+                    "openedRefused" => Some(mailcraft_model::remote::OpenedWhy::NoRights),
+                    "openedGroup" => Some(mailcraft_model::remote::OpenedWhy::GroupPermission),
+                    _ => None,
+                } {
+                    refused.push(mailcraft_model::remote::OpenedRefusal { address: one.address.clone(), why });
                 }
             }
             // "listedTwice address Name": the account's list has, besides its own calendar, the
@@ -605,7 +684,9 @@ fn stand_in(host: &Arc<Mutex<Host>>) -> Services {
             let dir = tree.lock().map(|host| host.tree_dir.clone()).unwrap_or_default();
             if !dir.is_empty() {
                 // Answered at once from a folder on this computer (`treeDir`).
-                return answered(mailcraft_engine::import_tree::load_path(&dir, None, job.count_only, &job.progress).map_err(|e| e.to_string()));
+                return answered(
+                    mailcraft_engine::import_tree::load_path(&dir, None, job.count_only, &job.room, &job.progress).map_err(|e| e.to_string()),
+                );
             }
             let (tx, rx) = channel();
             if let Ok(mut host) = tree.lock() {
@@ -613,7 +694,7 @@ fn stand_in(host: &Arc<Mutex<Host>>) -> Services {
             }
             rx
         })),
-        write_copy: Some(Box::new(move |_, _| {
+        write_copy: Some(Box::new(move |_, _, _| {
             let (tx, rx) = channel();
             if let Ok(mut host) = copying.lock() {
                 host.copies.push(tx);
@@ -629,7 +710,7 @@ fn stand_in(host: &Arc<Mutex<Host>>) -> Services {
             };
             answered(match mailcraft_model::update::Version::parse(&version) {
                 Some(version) => Ok(mailcraft_model::update::Release {
-                    page: format!("https://github.com/UCS-Care-Group/mailcraft/releases/tag/v{version}"),
+                    page: format!("https://github.com/UCSLabs/mailcraft/releases/tag/v{version}"),
                     version,
                     security,
                     assets: Vec::new(),
@@ -644,6 +725,11 @@ fn stand_in(host: &Arc<Mutex<Host>>) -> Services {
         // Every sender has a picture: a disc on a ground of two colours from their address,
         // drawn here (nothing is downloaded).
         sender_images: Some(Box::new(|address: String, _| answered(Ok(stand_in_picture(&address))))),
+        // (A job never runs: the stand-in has no sign-in. File › Info and the Categories window
+        // say what `{"host": {"categories": …}}` set.)
+        graph_categories: Some(Box::new(|job: mailcraft_ui_egui::category_sync::CategoriesJob| {
+            answered(mailcraft_ui_egui::category_sync::CategoriesResult { account: job.account.id, ..Default::default() })
+        })),
         ..Default::default()
     }
 }
@@ -682,6 +768,10 @@ fn main() {
     // A word index beside a mailbox opened from a file (`file.open`), as the window keeps one
     // (R6.2); the sample is kept in no file and has none.
     session.index_words = true;
+    // Zimbra accounts, being tested, when a line of the script says so (`{"zimbra": true}`).
+    session.zimbra = lines.iter().any(|l| l.get("zimbra").and_then(serde_json::Value::as_bool) == Some(true));
+    // (Calendar servers, as the app has them, #209.)
+    session.switch_dav(std::env::var("MAILCRAFT_DAV").ok().as_deref());
     // A stand-in for the host's part in signing in, when a line of the script speaks to one.
     let host: Arc<Mutex<Host>> = Default::default();
     let stood_in = lines.iter().any(|l| l.get("host").is_some());
@@ -690,7 +780,11 @@ fn main() {
     services.alert = Some(Box::new(StandInAlerts(host.clone())));
     // Remove MailCraft's data (#177): offered, and removes nothing here.
     services.data_wipe = Some(Box::new(StandInWipe));
+    // The owner's keys for Digital signatures (#30), none of them real.
+    let pin = lines.iter().any(|l| l.pointer("/host/signing").and_then(|v| v.as_str()) == Some("pin"));
+    services.signing = Some(Arc::new(StandInSigning(std::sync::atomic::AtomicBool::new(pin))));
     // Open MailCraft's data folder (#460): offered, and opens nothing here.
+    services.spelling = Some(Box::new(mailcraft_ui_egui::spelling::BundledChecker));
     services.data_folder = Some(mailcraft_ui_egui::data_removal::DataFolder {
         path: std::path::PathBuf::from("/home/you/.config/mailcraft"),
         open: Box::new(|_| Ok(())),
@@ -702,6 +796,20 @@ fn main() {
         lines.iter().find_map(|l| l.pointer("/host/updates").and_then(|v| v.as_str())?.strip_prefix("didntStart ").map(str::to_string))
     {
         services.update_start.didnt_start = Some((env!("CARGO_PKG_VERSION").to_string(), kept));
+    }
+    // Printers (#32), when a line says (`{"host": {"printers": true}}`): made up, and what is
+    // printed on them goes nowhere.
+    if lines.iter().any(|l| l.pointer("/host/printers").is_some()) {
+        use mailcraft_ui_egui::printing::{Host, Printer};
+        services.print = Some(Host {
+            printers: std::sync::Arc::new(|| {
+                vec![
+                    Printer { name: "Home_Inkjet".into(), label: "Home Inkjet".into(), default: true },
+                    Printer { name: "Office_Laser".into(), label: "Laser on the second floor".into(), default: false },
+                ]
+            }),
+            submit: std::sync::Arc::new(|_job| Ok(())),
+        });
     }
     // The owner's own keys (#30), when a line says (`{"host": {"ownKeys": true}}`): a smartcard's
     // certificate and a GnuPG key, made up, and GnuPG trusting nothing.
@@ -759,7 +867,7 @@ fn main() {
     // Every frame may be a shot: a password shown with its eye is drawn as dots (#438).
     app.headless_shots = true;
     // (With a host that answers, nothing is to happen by itself: what a shot shows, its script asked for.)
-    app.auto_sync = !stood_in;
+    app.session.driver.set_auto_sync(!stood_in);
     if let Some(overlay) = lines.iter().find_map(|l| l.get("overlayScrollBars").and_then(|v| v.as_bool())) {
         app.overlay_scroll_bars = overlay;
     }
@@ -833,9 +941,55 @@ fn main() {
                 // In front or not, for desktop alerts about new mail.
                 harness.input_mut().focused = !host.unfocused;
             }
+            // Find searches a stand-in for calendar and contacts servers (#209): one question,
+            // then what a yes finds.
+            if let Some(how) = said.get("dav").and_then(|v| v.as_str()) {
+                if how == "question" {
+                    harness.state_mut().stand_in_dav_answer(None);
+                } else {
+                    dav_server(harness.state_mut(), how == "refuses");
+                }
+            }
+            if said.get("davFind").is_some() {
+                harness.state_mut().services.dav_find = Some(Box::new(|job: mailcraft_ui_egui::dav_find::DavFindJob| {
+                    use mailcraft_ui_egui::dav_find::DavFindEvent;
+                    let (tx, rx) = channel();
+                    let _ = tx.send(DavFindEvent::Question { host: "dav.example.net".into(), why: mailcraft_model::DavFindQuestion::Elsewhere });
+                    std::thread::spawn(move || {
+                        let end = match job.answers.recv() {
+                            Ok(true) => Ok(mailcraft_model::DavFound {
+                                calendar_homes: vec!["https://dav.example.net/calendars/ada/".into()],
+                                contact_homes: vec!["https://dav.example.net/addressbooks/ada/".into()],
+                                calendars: 2,
+                                address_books: 1,
+                                passed_over: 1,
+                            }),
+                            _ => Err(mailcraft_model::DavFindFailure::Declined),
+                        };
+                        let _ = tx.send(DavFindEvent::Finished(end));
+                    });
+                    rx
+                }));
+            }
+            // Pictures on the web can be downloaded: each is a drawn stand-in (nothing is fetched).
+            if said.get("pictures").is_some() {
+                harness.state_mut().services.pictures = Some(Box::new(|address: String, _keep: bool| {
+                    let (tx, rx) = channel();
+                    let _ = tx.send(Ok(stand_in_picture(&address)));
+                    rx
+                }));
+            }
             // Every Microsoft account's To Do works (the question about the local tasks follows).
             if said.get("tasksWork").is_some() {
                 harness.state_mut().stand_in_tasks_work();
+            }
+            // The one question of keeping a Microsoft account in step with Outlook, put now.
+            if let Some(what) = said.get("syncQuestion").and_then(|v| v.as_str()) {
+                harness.state_mut().stand_in_sync_question(what == "settings");
+            }
+            // Whether an IMAP account's categories go to its server, asked now.
+            if let Some(what) = said.get("categoriesQuestion").and_then(|v| v.as_str()) {
+                harness.state_mut().stand_in_categories_question(what == "settings");
             }
             // Every Microsoft account's automatic replies as a server has them: on (`"on"`), or
             // on and only readable with the sign-in it has (`"readOnly"`).
@@ -852,6 +1006,33 @@ fn main() {
                 for account in mailcraft_engine::cmd::auto_replies::reply_accounts(&app.session.mailbox) {
                     let _ = app.stand_in_auto_replies(account, &setting, how != "readOnly");
                 }
+            }
+            // Every Microsoft account's list as its server gave it (four made-up categories), then
+            // whether it may be changed there.
+            if let Some(how) = said.get("categories").and_then(|v| v.as_str()) {
+                let app = harness.state_mut();
+                let own: Vec<(u64, String)> = app
+                    .session
+                    .mailbox
+                    .accounts
+                    .iter()
+                    .filter(|a| a.kind == mailcraft_model::AccountKind::Microsoft && !a.is_shared())
+                    .map(|a| (a.id, a.email.clone()))
+                    .collect();
+                for (account, email) in own {
+                    if app.session.mailbox.synced_categories.contains_key(&account) {
+                        continue;
+                    }
+                    let colors = mailcraft_model::outlook_colors::OUTLOOK_COLORS;
+                    let made = [("Client work", 7), ("Travel", 4), ("Personal", 8), ("Urgent", 0)];
+                    let categories = made
+                        .iter()
+                        .map(|(name, i)| mailcraft_model::Category { name: (*name).into(), color: colors.get(*i).copied().unwrap_or(colors[0]) })
+                        .collect();
+                    let download = mailcraft_model::remote::CategoriesDownload { account, email, categories, complete: true };
+                    let _ = mailcraft_engine::cmd::remote::apply_categories(&mut app.session, &download);
+                }
+                app.stand_in_categories(how == "allowed");
             }
             // A search on the server is asked with a token of this session (invented).
             if said.get("serverSearch").is_some() {
@@ -886,7 +1067,55 @@ fn main() {
             harness.state_mut().open_from_system(what);
             step_n(&mut harness, 2);
         }
-        if let Some(p) = l.get("shot").and_then(|v| v.as_str()) {
+        // A click on what has this label, the last one (in front): `{"click": "Find"}`.
+        if let Some(label) = l.get("click").and_then(|v| v.as_str()) {
+            use egui_kittest::kittest::Queryable;
+            harness.query_all_by_label(label).last().expect("something with that label").click();
+            step_n(&mut harness, 2);
+        }
+        // Text typed into the password field in front: `{"typePassword": "…"}`.
+        if let Some(text) = l.get("typePassword").and_then(|v| v.as_str()) {
+            use egui_kittest::kittest::Queryable;
+            harness.query_all_by_role(egui::accesskit::Role::PasswordInput).last().expect("a password field").focus();
+            step_n(&mut harness, 1);
+            harness.event(egui::Event::Text(text.to_owned()));
+            step_n(&mut harness, 2);
+        }
+        if let Some(pointer) = l.get("pointer") {
+            use egui_kittest::kittest::Queryable;
+            let n = |key: &str| pointer.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let base = match pointer.get("label").and_then(|v| v.as_str()) {
+                Some(label) => {
+                    let nth = pointer.get("nth").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    harness.query_all_by_label(label).nth(nth).expect("something with that label").rect().center()
+                }
+                None => egui::pos2(n("x"), n("y")),
+            };
+            let at = base + egui::vec2(n("dx"), n("dy"));
+            harness.event(egui::Event::PointerMoved(at));
+            if let Some(pressed) = pointer.get("down").and_then(|v| v.as_bool()) {
+                harness.step();
+                harness.event(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            step_n(&mut harness, 2);
+        } else if let Some(wheel) = l.get("wheel") {
+            let n = |key: &str| wheel.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            harness.event(egui::Event::PointerMoved(egui::pos2(n("x"), n("y"))));
+            step_n(&mut harness, 1);
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(n("dx"), n("dy")),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Trackpad,
+                modifiers: egui::Modifiers::NONE,
+            });
+            step_n(&mut harness, 1);
+        } else if let Some(p) = l.get("shot").and_then(|v| v.as_str()) {
             step_n(&mut harness, 4);
             match harness.render() {
                 Ok(img) => {
@@ -936,4 +1165,76 @@ fn step_n(harness: &mut egui_kittest::Harness<'_, MailApp>, n: usize) {
     for _ in 0..n {
         step(harness);
     }
+}
+
+/// A stand-in calendar server for the first account ("dav"): one calendar with two events today.
+fn dav_server(app: &mut MailApp, refuses: bool) {
+    use mailcraft_model::{
+        DavCalendar, DavChange, DavCreated, DavDeleted, DavDownload, DavGone, DavListing, DavPut, DavPutOver, DavRead, DavReadState, DavUpdated,
+    };
+    const HOME: &str = "https://dav.example.org/calendars/";
+    if app.session.path.is_none() {
+        // (The server's documents are kept beside a mailbox's file.)
+        let dir = std::env::temp_dir().join(format!("ui-shot-dav-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        app.session.path = Some(dir.join("shot.mailcraft"));
+        app.autosave = false;
+    }
+    let Some(id) = app.session.mailbox.accounts.first().map(|a| a.id) else { return };
+    // (The sample's own account is on this computer only, and has no such server.)
+    if let Ok(a) = app.session.mailbox.account_mut(id)
+        && !a.may_have_dav()
+    {
+        a.kind = mailcraft_model::AccountKind::Imap;
+    }
+    if app.session.mailbox.account(id).is_some_and(|a| a.dav.is_none()) {
+        let _ = app.run("account.davSet", serde_json::json!({"id": id, "calendarHomes": [HOME]}));
+        app.stand_in_dav_answer(Some(true));
+    }
+    let today = app.session.local_now().date.iso().replace('-', "");
+    app.services.dav = Some(Box::new(move |job: mailcraft_ui_egui::DavJob| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ask = job.ask;
+        let work = format!("{HOME}work/");
+        let event = |name: &str, title: &str, from: u32| DavChange {
+            href: format!("{work}{name}.ics"),
+            etag: "\"1\"".into(),
+            raw: Some(format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{name}\r\nDTSTART:{today}T{from:02}0000Z\r\nDTEND:{today}T{:02}0000Z\r\nSUMMARY:{title}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                from + 1
+            )),
+            gone: false,
+        };
+        let first = !ask.contacts && ask.collections.is_empty();
+        let (made, put, gone) =
+            if refuses { (DavPut::Refused, DavPutOver::Refused, DavGone::Refused) } else { (DavPut::NotNow, DavPutOver::NotNow, DavGone::NotNow) };
+        let read = |changes| DavRead {
+            href: work.clone(),
+            state: DavReadState::Read,
+            complete: true,
+            sync_token: "t".into(),
+            changes,
+            ..Default::default()
+        };
+        let _ = tx.send(mailcraft_ui_egui::DavDone {
+            download: DavDownload {
+                account: ask.account,
+                email: ask.email,
+                server: ask.server,
+                generation: ask.generation,
+                contacts: ask.contacts,
+                listing: first.then(|| DavListing {
+                    calendars: vec![DavCalendar { href: work.clone(), name: "Family".into(), ..Default::default() }],
+                    complete: true,
+                    capped: false,
+                }),
+                collections: if first { vec![read(vec![event("dentist", "Dentist", 16), event("piano", "Piano lesson", 18)])] } else { Vec::new() },
+                created: ask.creates.iter().map(|c| DavCreated { event: c.event, outcome: made, ..Default::default() }).collect(),
+                updated: ask.updates.iter().map(|u| DavUpdated { href: u.href.clone(), outcome: put }).collect(),
+                deleted: ask.deletes.iter().map(|d| DavDeleted { href: d.href.clone(), outcome: gone }).collect(),
+                ..Default::default()
+            },
+        });
+        rx
+    }));
 }

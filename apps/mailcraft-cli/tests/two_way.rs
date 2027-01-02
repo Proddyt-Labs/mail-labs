@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use fake::{Fake, FakeImap, FakeMailbox, FakeMessage, FakeSmtp, ImapWorld, SmtpWorld};
 use mailcraft_engine::Session;
 use mailcraft_engine::cmd::account::{SyncTotals, apply_sync, apply_sync_part, sync_request, unpushed};
+use mailcraft_model::sync::{SENT_SIGNED_COPY_MARKER, SyncRequest};
 use mailcraft_model::{Account, FlagStatus, FolderKind, Id, Mailbox};
 use serde_json::{Value, json};
 
@@ -287,13 +288,14 @@ fn check(can_move: bool, uidplus: bool) {
     }
     assert_eq!(r.server("Archive").iter().filter(|(_, flags)| !flags.contains("\\Deleted")).count(), 2);
 
-    // Sent mail: one copy on the server, one here.
+    // Sent mail: one copy on the server, one here. A server that says where it put the copy
+    // (UIDPLUS) gives it its UID at once; another's copy is matched when it comes down (#2657).
     r.run("mail.new", json!({"to": "bob@example.org", "subject": "Hello", "body": "Hi Bob", "account": r.account}));
     r.run("compose.send", json!({}));
     let applied = r.sync();
     assert_eq!(
         (applied["sent"].as_u64(), applied["new"].as_u64(), applied["matched"].as_u64(), applied["summary"].as_str()),
-        (Some(1), Some(0), Some(1), Some("1 message sent"))
+        (Some(1), Some(0), Some(u64::from(!uidplus)), Some("1 message sent"))
     );
     for _ in 0..2 {
         r.sync();
@@ -302,7 +304,7 @@ fn check(can_move: bool, uidplus: bool) {
     assert_eq!((r.smtp.world().delivered.len(), r.server("Sent Items")), (1, vec![(1, "\\Seen".to_string())]));
     assert!(r.s.mailbox.messages_in(sent).all(|m| m.uid == 1));
     // An undo while the run is under way: the server is asked to put the message back (when it
-    // said where it put it), and nothing is lost either way.
+    // said where it put it, or could only copy it), and nothing is lost either way.
     let filed = r.titled("Filed");
     r.run("mail.move", json!({"id": filed, "folder": inbox}));
     let mut request = sync_request(&r.s, r.account).unwrap();
@@ -317,7 +319,7 @@ fn check(can_move: bool, uidplus: bool) {
     let here = r.s.mailbox.message(filed).map(|m| m.folder);
     let inbox_has = r.server("INBOX").iter().filter(|(_, flags)| !flags.contains("\\Deleted")).count();
     let archive_has = r.server("Archive").iter().filter(|(_, flags)| !flags.contains("\\Deleted")).count();
-    if uidplus {
+    if uidplus || !can_move {
         // Back in Archive, here and there.
         assert_eq!((here, r.s.mailbox.count(archive), r.s.mailbox.count(inbox), inbox_has, archive_has, r.waiting()), (Some(archive), 2, 0, 0, 2, 0));
     } else {
@@ -481,13 +483,109 @@ fn a_run_called_off_at_any_point_is_finished_by_the_next() {
             nothing_lost_nothing_twice(&mut r, &what);
             assert_eq!(r.smtp.world().delivered.len(), 1, "{what}");
         }
-        // Called off in the middle of the Inbox: it says so, and what came is there to see.
+        // Called off in the middle of the Inbox: it says so, and what came is there to see. The
+        // newest message comes on its own first (#2438), so the run is called off after the piece
+        // that follows it. That is when the mail comes whole, in groups: the busy Inbox is older
+        // than a new account's mail to keep offline, whose messages come one by one (#653).
+        let all = |r: &mut Rig| {
+            let account = r.account;
+            r.run("account.edit", json!({"id": account, "keepOffline": "all"}));
+        };
         let mut r = busy(can_move, uidplus);
-        let stop_at = lines.iter().position(|line| line.starts_with("Inbox: ")).unwrap() + 1;
+        all(&mut r);
+        let (_, lines) = r.sync_in_pieces(usize::MAX, usize::MAX);
+        let mut r = busy(can_move, uidplus);
+        all(&mut r);
+        let stop_at = lines.iter().enumerate().filter(|(_, line)| line.starts_with("Inbox: ")).nth(1).unwrap().0 + 1;
         let (totals, _) = r.sync_in_pieces(usize::MAX, stop_at);
         assert!(totals.stopped && totals.new > 0 && totals.new < 60, "{totals:?}");
         assert!(r.s.sync_status.starts_with(&format!("Stopped ({} new messages, 1 sent) — ", totals.new)), "{}", r.s.sync_status);
     }
+}
+
+/// A server that can only copy a message, which the owner archives: a run in which `then` is done
+/// here once the server has copied it, and before the run hears of it. The run's problems.
+fn archived(r: &mut Rig, then: impl FnOnce(&mut Rig)) -> Vec<String> {
+    let mut request = sync_request(&r.s, r.account).unwrap();
+    request.password = PASSWORD.into();
+    let (mut totals, mut then, mut errors) = (SyncTotals::default(), Some(then), Vec::new());
+    mailcraft_net::sync_with(&request, &AtomicBool::new(false), &mut |piece| {
+        errors.extend(piece.errors.clone());
+        if let Some(then) = then.take_if(|_| !piece.moved.is_empty()) {
+            then(r);
+        }
+        apply_sync_part(&mut r.s, &mut totals, piece).unwrap();
+        assert!(r.s.mailbox.clone().repair().is_empty(), "{:?}", r.s.mailbox.clone().repair());
+    });
+    errors
+}
+
+fn copying_server(uidplus: bool) -> Rig {
+    let mut r = Rig::new(false, uidplus);
+    r.sync();
+    let one = r.titled("One");
+    r.run("mail.archive", json!({"id": one}));
+    r
+}
+
+/// How many messages called "One" there are here in a folder of `kind`.
+fn ones(r: &Rig, kind: FolderKind) -> usize {
+    r.s.mailbox.messages_in(r.folder(kind)).filter(|m| m.subject == "One").count()
+}
+
+fn copies(r: &Rig) -> usize {
+    r.imap.world().log.iter().filter(|line| line.contains(" UID COPY ")).count()
+}
+
+/// Undone after the server copied it, the connection lost before the original was deleted: one
+/// message is left, in the folder the owner put it back to.
+#[test]
+fn a_move_undone_between_the_copy_and_the_originals_deletion_leaves_one_message() {
+    for uidplus in [true, false] {
+        let mut r = copying_server(uidplus);
+        r.imap.world().hang_up_on = Some("\\Deleted".into());
+        let errors = archived(&mut r, |r| {
+            r.run("edit.undo", json!({}));
+        });
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        r.imap.world().hang_up_on = None;
+        r.settled();
+        assert_eq!((ones(&r, FolderKind::Inbox), ones(&r, FolderKind::Archive)), (1, 0), "UIDPLUS {uidplus}");
+    }
+}
+
+/// A server that never lets the original go: said once, the original is shown where it still is,
+/// nothing waits, and the message is copied once, however many runs follow.
+#[test]
+fn an_original_the_server_never_deletes_is_said_once_and_shown() {
+    for (uidplus, lost_first) in [(true, false), (false, false), (true, true)] {
+        let mut r = copying_server(uidplus);
+        if lost_first {
+            r.imap.world().hang_up_on = Some("\\Deleted".into());
+            assert_eq!(archived(&mut r, |_| ()).len(), 1);
+            assert_eq!(r.s.mailbox.pending.len(), 1, "a lost connection is no refusal");
+            r.imap.world().hang_up_on = None;
+        }
+        r.imap.world().refuse = vec!["\\Deleted".into()];
+        let errors = archived(&mut r, |_| ());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(r.s.mailbox.pending.is_empty(), "{:?}", r.s.mailbox.pending);
+        r.settled();
+        assert_eq!((ones(&r, FolderKind::Inbox), ones(&r, FolderKind::Archive), copies(&r)), (1, 1, 1), "UIDPLUS {uidplus}");
+    }
+}
+
+/// The connection lost before the original was deleted: the next run deletes it, copies nothing
+/// again, and the move can still be undone.
+#[test]
+fn an_original_a_lost_connection_left_is_deleted_by_the_next_run() {
+    let mut r = copying_server(true);
+    r.imap.world().hang_up_on = Some("\\Deleted".into());
+    assert_eq!(archived(&mut r, |_| ()).len(), 1);
+    r.imap.world().hang_up_on = None;
+    r.settled();
+    assert_eq!((ones(&r, FolderKind::Inbox), ones(&r, FolderKind::Archive), copies(&r)), (0, 1, 1));
+    assert!(r.s.can_undo());
 }
 
 // ---- Gmail ----
@@ -599,6 +697,15 @@ fn kept_here(r: &mut Rig) -> Id {
     r.s.mailbox.folder_of_kind(local, FolderKind::Inbox).unwrap()
 }
 
+/// Mail that leaves the Inbox here without a word to the server: moved to a folder of this
+/// computer, with the change that would tell the server dropped. Only how far the folder was
+/// read says then that it left.
+fn left_without_a_word(r: &mut Rig, ids: &[Id], to: Id) {
+    let uids: Vec<u32> = ids.iter().filter_map(|id| r.s.mailbox.message(*id).map(|m| m.uid)).collect();
+    r.run("mail.move", json!({"ids": ids, "folder": to}));
+    r.s.mailbox.pending.retain(|p| !(p.source().0 == "INBOX" && uids.contains(&p.source().1)));
+}
+
 #[test]
 fn mail_moved_to_another_account_does_not_come_down_again() {
     // Without a limit, and with one that leaves the oldest out.
@@ -662,6 +769,303 @@ fn older_mail_called_off_halfway_comes_down_with_the_next_run() {
     }
 }
 
+/// Mail that comes all at once to a folder read whole before, more of it than the limit takes
+/// (back after some weeks away, say): once the limit is raised, the older of it comes down, as it
+/// does in a folder read with the limit from the start.
+#[test]
+fn a_raised_limit_brings_down_the_older_of_mail_that_came_all_at_once() {
+    let mut r = Rig::new(true, true);
+    r.run("file.options", json!({"syncLimit": 5}));
+    r.sync();
+    let inbox = r.folder(FolderKind::Inbox);
+    assert_eq!(r.s.mailbox.count(inbox), 4);
+    // Six more at once: the limit takes the newest five of the ten.
+    deliver(&r, 5..=10);
+    assert_eq!(r.sync()["new"].as_u64(), Some(5));
+    r.titled("Bulk 6");
+    assert_eq!(r.s.mailbox.count(inbox), 9);
+    // Raised, the limit lets in the one it left out, once.
+    r.run("file.options", json!({"syncLimit": 0}));
+    assert_eq!(r.sync()["new"].as_u64(), Some(1), "Bulk 5 should come down");
+    r.titled("Bulk 5");
+    assert_eq!(r.s.mailbox.count(inbox), 10);
+    assert_eq!(r.sync()["new"].as_u64(), Some(0));
+}
+
+/// What left the folder here without a word to the server doesn't come down again when the limit
+/// grows, in a folder with mail the limit left out of what came all at once (#2384): mail from
+/// before that, mail of the newest the limit took, nor mail of what it left out that came down
+/// once the limit was raised a little.
+#[test]
+fn what_left_the_folder_here_stays_out_beside_mail_that_came_all_at_once() {
+    let mut r = Rig::new(true, true);
+    r.run("file.options", json!({"syncLimit": 5}));
+    r.sync();
+    let (inbox, local) = (r.folder(FolderKind::Inbox), kept_here(&mut r));
+    // Sixteen more at once: the limit takes Bulk 16 to 20 and leaves out 5 to 15.
+    deliver(&r, 5..=20);
+    assert_eq!(r.sync()["new"].as_u64(), Some(5));
+    let (two, seventeen) = (r.titled("Two"), r.titled("Bulk 17"));
+    left_without_a_word(&mut r, &[two, seventeen], local);
+    // Raised to 12: Bulk 9 to 15 come down, and Bulk 12 leaves the folder here too.
+    r.run("file.options", json!({"syncLimit": 12}));
+    assert_eq!(r.sync()["new"].as_u64(), Some(7));
+    let twelve = r.titled("Bulk 12");
+    left_without_a_word(&mut r, &[twelve], local);
+    // Raised to all: Bulk 5 to 8, and nothing that left.
+    r.run("file.options", json!({"syncLimit": 0}));
+    assert_eq!(r.sync()["new"].as_u64(), Some(4));
+    assert_eq!(r.sync()["new"].as_u64(), Some(0));
+    assert_eq!((r.server("INBOX").len(), r.s.mailbox.count(inbox)), (20, 17));
+    for id in [two, seventeen, twelve] {
+        assert_eq!(r.s.mailbox.message(id).map(|m| m.folder), Some(local));
+    }
+}
+
+/// Runs called off at any point while mail that came all at once comes down, and while what the
+/// limit left out of it comes down once the limit is raised (#2384): the next runs bring the
+/// rest, nothing comes twice, and what came before the call and then left the folder here stays
+/// out.
+#[test]
+fn mail_that_came_all_at_once_called_off_halfway_comes_down_with_the_next_runs() {
+    // An Inbox of four read whole, then 240 at once, of which the limit takes the newest 120.
+    fn arrived() -> Rig {
+        let mut r = Rig::new(true, true);
+        r.run("file.options", json!({"syncLimit": 120}));
+        r.sync();
+        deliver(&r, 5..=244);
+        r
+    }
+    fn raised() -> Rig {
+        let mut r = arrived();
+        r.sync();
+        assert_eq!(r.s.mailbox.count(r.folder(FolderKind::Inbox)), 124);
+        r.run("file.options", json!({"syncLimit": 0}));
+        r
+    }
+    for (start, limited) in [(arrived as fn() -> Rig, true), (raised, false)] {
+        let (_, lines) = start().sync_in_pieces(usize::MAX, usize::MAX);
+        assert!(lines.iter().filter(|line| line.starts_with("Inbox: ")).count() >= 2, "{lines:?}");
+        // Called off once piece `at` has come, or nobody there for the pieces after it.
+        for (take, stop_at) in (1..=lines.len()).flat_map(|at| [(usize::MAX, at), (at, usize::MAX)]) {
+            let mut r = start();
+            r.sync_in_pieces(take, stop_at);
+            if limited {
+                r.sync();
+                r.run("file.options", json!({"syncLimit": 0}));
+            }
+            r.settled();
+        }
+    }
+    let (_, lines) = raised().sync_in_pieces(usize::MAX, usize::MAX);
+    let mut moved = 0;
+    for (take, stop_at) in (1..=lines.len()).flat_map(|at| [(usize::MAX, at), (at, usize::MAX)]) {
+        let mut r = raised();
+        r.sync_in_pieces(take, stop_at);
+        let inbox = r.folder(FolderKind::Inbox);
+        // One of what the limit had left out, if any came before the call.
+        let left_out = |subject: &str| subject.strip_prefix("Bulk ").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n <= 124);
+        let Some(came) = r.s.mailbox.messages_in(inbox).find(|m| left_out(&m.subject)).map(|m| m.id) else { continue };
+        let local = kept_here(&mut r);
+        left_without_a_word(&mut r, &[came], local);
+        for _ in 0..3 {
+            r.sync();
+        }
+        assert_eq!(r.s.mailbox.message(came).map(|m| m.folder), Some(local), "take {take}, stop at {stop_at}");
+        assert_eq!(r.s.mailbox.count(inbox), 243, "take {take}, stop at {stop_at}");
+        moved += 1;
+    }
+    assert!(moved > 1, "{lines:?}");
+}
+
+#[test]
+fn a_resends_sent_copy_waits_for_the_next_run_if_imap_disconnects_before_append() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let sent_folder = r.folder(FolderKind::Sent);
+    let incoming = r.titled("One");
+    r.run("mail.reply", json!({"id": incoming}));
+    let reply = r.run("compose.send", json!({}))["id"].as_u64().unwrap();
+    assert_eq!(r.sync()["sent"], 1);
+    assert_ne!(r.s.mailbox.message(reply).unwrap().uid, 0);
+
+    r.run("mail.resend", json!({"id": reply}));
+    r.run(
+        "compose.set",
+        json!({"to": "cy@example.org", "bcc": "private@example.org", "subject": "Resent plans", "body": "Here are the updated plans."}),
+    );
+    r.run("compose.attach", json!({"name": "plans.txt", "data": "UGxhbnM="}));
+    let resent = r.run("compose.send", json!({}))["id"].as_u64().unwrap();
+    let mut request = sync_request(&r.s, r.account).unwrap();
+    assert!(!request.account.skip_sent_append);
+    request.password = PASSWORD.into();
+    r.imap.world().hang_up_on = Some(" LIST ".into());
+    let mut totals = SyncTotals::default();
+    mailcraft_net::sync_with(&request, &AtomicBool::new(false), &mut |piece| {
+        let accepted = piece.sent.contains(&resent);
+        apply_sync_part(&mut r.s, &mut totals, piece).unwrap();
+        if accepted {
+            assert!(r.s.mailbox.message(resent).unwrap().synced.is_some(), "the Sent copy is expected after SMTP accepts the message");
+        }
+    });
+    assert_eq!(totals.sent, 1);
+    assert_eq!(r.smtp.world().delivered.len(), 2);
+    assert_eq!(r.server("Sent Items").len(), 1, "only the original reply was filed");
+    let m = r.s.mailbox.message(resent).unwrap();
+    assert_eq!((m.folder, m.uid), (sent_folder, 0));
+    assert!(r.waiting() > 0, "the copy waits to go up");
+
+    // The queued upload survives reopening the mailbox.
+    let stored = serde_json::to_vec(&r.s.mailbox).unwrap();
+    r.s = Session::at(serde_json::from_slice(&stored).unwrap(), 1_800_000_000, 0);
+    let mut again = sync_request(&r.s, r.account).unwrap();
+    assert!(again.outbox.is_empty(), "SMTP already accepted the resend");
+    assert_eq!(again.places.iter().map(|place| place.message.id).collect::<Vec<_>>(), [resent], "the unsent IMAP copy still needs filing");
+
+    // A second disconnect, this time after APPEND took the message, cannot duplicate the copy.
+    r.imap.world().hang_up_on = None;
+    r.imap.world().hang_up_after = Some("APPEND".into());
+    again.password = PASSWORD.into();
+    let result = mailcraft_net::sync(&again);
+    assert!(!result.errors.is_empty());
+    apply_sync(&mut r.s, result).unwrap();
+    assert_eq!(r.server("Sent Items").len(), 2);
+
+    assert_eq!(r.sync()["sent"], 0);
+    assert_eq!(r.smtp.world().delivered.len(), 2);
+    assert_eq!(r.server("Sent Items").len(), 2);
+    assert_ne!(r.s.mailbox.message(resent).unwrap().uid, 0);
+    assert_eq!(r.waiting(), 0);
+    let body = r.imap.world().mailbox("Sent Items").messages.last().unwrap().body.clone();
+    assert!(String::from_utf8_lossy(&body).contains("Bcc: private@example.org"));
+}
+
+// A signed MIME body with an attachment, as kept by the desktop worker, including the
+// signature part. The test server checks the bytes it gets, not the certificate.
+const SIGNED_PLANS: &[u8] = b"MIME-Version: 1.0\r\n\
+    Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=\"signed\"\r\n\r\n\
+    --signed\r\nContent-Type: multipart/mixed; boundary=\"mixed\"\r\n\r\n\
+    --mixed\r\nContent-Type: text/plain\r\n\r\nThe signed text.\r\n\
+    --mixed\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"plans.txt\"\r\n\r\nPlans\r\n\
+    --mixed--\r\n\
+    --signed\r\nContent-Type: application/pkcs7-signature\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\n\
+    --signed--\r\n";
+
+const SIGNED_WITHOUT_ATTACHMENT: &[u8] = b"MIME-Version: 1.0\r\n\
+    Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=\"signed\"\r\n\r\n\
+    --signed\r\nContent-Type: text/plain\r\n\r\nThe signed text.\r\n\
+    --signed\r\nContent-Type: application/pkcs7-signature\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\n\
+    --signed--\r\n";
+
+fn signed_plans(r: &mut Rig, remove_before_signing: bool) -> (Id, SyncRequest) {
+    r.sync();
+    r.run("mail.new", json!({"to": "bob@example.org", "subject": "Signed plans", "body": "The signed text.", "account": r.account}));
+    r.run("compose.attach", json!({"name": "plans.txt", "data": "UGxhbnM="}));
+    let id = r.run("compose.send", json!({}))["id"].as_u64().unwrap();
+    assert!(r.s.mailbox.message(id).unwrap().original.is_none());
+    if remove_before_signing {
+        r.run("mail.removeAttachment", json!({"id": id, "index": 0}));
+        assert!(r.s.mailbox.message(id).unwrap().parts_removed);
+    }
+    let mut request = sync_request(&r.s, r.account).unwrap();
+    request.password = PASSWORD.into();
+    request.outbox[0].sign_with = Some(mailcraft_model::signing::SigningKey {
+        format: mailcraft_model::digital_signature::SignatureFormat::Smime,
+        fingerprint: "A".repeat(64),
+        label: "Test certificate".into(),
+    });
+    let signed = if remove_before_signing { SIGNED_WITHOUT_ATTACHMENT } else { SIGNED_PLANS };
+    request.outbox[0].original = mailcraft_model::Original::new(signed.to_vec());
+    (id, request)
+}
+
+#[test]
+fn an_imap_sent_copy_retry_requires_the_original_signed_bytes() {
+    for (lose_original, remove_before_signing) in [(false, false), (true, false), (false, true)] {
+        let mut r = Rig::new(true, true);
+        let (id, request) = signed_plans(&mut r, remove_before_signing);
+        let signed = if remove_before_signing { SIGNED_WITHOUT_ATTACHMENT } else { SIGNED_PLANS };
+        r.imap.world().hang_up_on = Some(" LIST ".into());
+        let mut totals = SyncTotals::default();
+        mailcraft_net::sync_with(&request, &AtomicBool::new(false), &mut |piece| {
+            apply_sync_part(&mut r.s, &mut totals, piece).unwrap();
+        });
+        assert_eq!(totals.sent, 1, "{:?}", totals.errors);
+        assert!(r.smtp.world().delivered[0].data.as_bytes().ends_with(signed));
+        assert!(r.server("Sent Items").is_empty());
+
+        let stored = serde_json::to_vec(&r.s.mailbox).unwrap();
+        r.s = Session::at(serde_json::from_slice(&stored).unwrap(), 1_800_000_000, 0);
+        if lose_original {
+            r.s.mailbox.message_mut(id).unwrap().original = None;
+        }
+
+        r.imap.world().hang_up_on = None;
+        let mut again = sync_request(&r.s, r.account).unwrap();
+        again.password = PASSWORD.into();
+        assert!(again.outbox.is_empty(), "SMTP already accepted the message");
+        let result = mailcraft_net::sync(&again);
+        if lose_original {
+            assert!(result.errors.iter().any(|e| e.contains("the original signed bytes are missing")), "{:?}", result.errors);
+            assert!(r.server("Sent Items").is_empty(), "an unsigned copy must never be uploaded");
+            // Kept on this computer only, said once (one notice, #2657 review), and never tried again.
+            let said = apply_sync(&mut r.s, result).unwrap()["errors"].to_string();
+            assert!(
+                said.contains("the original signed bytes are missing. It won't be tried again.") && said.matches("Signed plans").count() == 1,
+                "{said}"
+            );
+            assert_eq!(r.waiting(), 0);
+            assert!(!r.sync()["errors"].to_string().contains("Signed plans"));
+            assert!(r.server("Sent Items").is_empty());
+        } else {
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let mut world = r.imap.world();
+            let copies = &world.mailbox("Sent Items").messages;
+            assert_eq!(copies.len(), 1);
+            assert!(copies[0].body.ends_with(signed), "APPEND must keep the exact signed MIME block");
+        }
+        assert_eq!(r.smtp.world().delivered.len(), 1);
+    }
+}
+
+#[test]
+fn an_imap_sent_copy_retry_does_not_restore_a_removed_attachment() {
+    let mut r = Rig::new(true, true);
+    let (id, request) = signed_plans(&mut r, false);
+    let sent = r.folder(FolderKind::Sent);
+    r.imap.world().hang_up_on = Some(" LIST ".into());
+    let mut totals = SyncTotals::default();
+    mailcraft_net::sync_with(&request, &AtomicBool::new(false), &mut |piece| {
+        let accepted = piece.sent.contains(&id);
+        apply_sync_part(&mut r.s, &mut totals, piece).unwrap();
+        if accepted {
+            assert_eq!(r.s.mailbox.message(id).unwrap().folder, sent);
+            r.run("mail.removeAttachment", json!({"id": id, "index": 0}));
+        }
+    });
+    assert_eq!(totals.sent, 1);
+    assert!(r.smtp.world().delivered[0].data.as_bytes().ends_with(SIGNED_PLANS));
+    let local = r.s.mailbox.message(id).unwrap();
+    assert!(local.parts_removed && local.attachments.is_empty());
+    assert!(local.original.is_none(), "the late retry result must not bring back the old MIME body");
+
+    r.imap.world().hang_up_on = None;
+    let mut retry = sync_request(&r.s, r.account).unwrap();
+    retry.password = PASSWORD.into();
+    assert!(retry.outbox.is_empty());
+    assert!(retry.places.iter().any(|place| place.message.id == id && place.marker.starts_with(SENT_SIGNED_COPY_MARKER)));
+    let result = mailcraft_net::sync(&retry);
+    assert!(result.errors.iter().any(|e| e.contains("the original signed bytes are missing")), "{:?}", result.errors);
+    apply_sync(&mut r.s, result).unwrap();
+    assert!(r.server("Sent Items").is_empty());
+    assert_eq!(r.s.mailbox.message(id).unwrap().folder, sent);
+    assert_eq!(r.smtp.world().delivered.len(), 1);
+    // Kept on this computer only: nothing waits, nothing goes up later.
+    assert_eq!(r.waiting(), 0);
+    r.sync();
+    assert!(r.server("Sent Items").is_empty());
+}
+
 /// A message from this computer moved, and one copied, into the Outbox and sent with Send Again
 /// (#704): each goes to its people once and is in Sent Items once, there and here. The send
 /// files it there; it isn't also put on the server as a message moved in.
@@ -717,4 +1121,218 @@ fn mail_from_this_computer_sent_from_the_outbox_with_send_again_is_in_sent_items
     assert_eq!(here, [("Copied out".to_string(), true), ("Moved out".to_string(), true)]);
     assert!(r.s.mailbox.queued.is_empty(), "{:?}", r.s.mailbox.queued);
     assert_eq!(r.waiting(), 0);
+}
+
+/// The copy of a signed message put in Sent by the run that sent it is its signed bytes as they
+/// were, and is said to be: the mailbox knows the server has them (#2657 review).
+#[test]
+fn an_imap_sent_copy_of_signed_bytes_is_said_to_be_the_original() {
+    let mut r = Rig::new(true, true);
+    let (id, request) = signed_plans(&mut r, false);
+    let result = mailcraft_net::sync(&request);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(r.imap.world().mailbox("Sent Items").messages.iter().any(|copy| copy.body.ends_with(SIGNED_PLANS)));
+    assert_eq!(result.placed.iter().filter(|p| p.message == id).map(|p| p.original).collect::<Vec<_>>(), [true]);
+}
+
+/// A signed message whose copy waits, with a file removed and moved off the account and back:
+/// its copy still goes up only as the signed bytes it went as, so it goes up never, unsigned
+/// (#2657 review).
+#[test]
+fn an_imap_sent_copy_moved_off_and_back_stays_signed_or_goes_nowhere() {
+    let mut r = Rig::new(true, true);
+    let (id, request) = signed_plans(&mut r, false);
+    let sent = r.folder(FolderKind::Sent);
+    r.imap.world().refuse = vec!["APPEND".into()];
+    apply_sync(&mut r.s, mailcraft_net::sync(&request)).unwrap();
+    r.imap.world().refuse.clear();
+    assert_eq!(r.s.mailbox.message(id).unwrap().folder, sent);
+    r.run("mail.removeAttachment", json!({"id": id, "index": 0}));
+    let local = r.s.mailbox.local_account();
+    let home = r.s.mailbox.add_folder(local, None, "Home").unwrap();
+    r.run("mail.move", json!({"id": id, "folder": home}));
+    r.run("mail.move", json!({"id": id, "folder": sent}));
+    let mut again = sync_request(&r.s, r.account).unwrap();
+    again.password = PASSWORD.into();
+    let result = mailcraft_net::sync(&again);
+    assert!(result.errors.iter().any(|e| e.contains("the original signed bytes are missing")), "{:?}", result.errors);
+    apply_sync(&mut r.s, result).unwrap();
+    assert!(r.server("Sent Items").is_empty(), "an unsigned copy must never be uploaded");
+    r.sync();
+    assert!(r.server("Sent Items").is_empty());
+    assert_eq!(r.smtp.world().delivered.len(), 1);
+}
+
+/// A flag or a read mark undone after it went to the server is taken back there too, and doesn't
+/// come back with the next run; what was changed on the server since stays (#3357).
+#[test]
+fn a_flag_and_a_read_mark_undone_after_they_went_up_are_undone_on_the_server() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let inbox = r.folder(FolderKind::Inbox);
+    let (id, uid) = r.s.mailbox.messages_in(inbox).find(|m| m.uid != 0 && !m.read && m.flag == FlagStatus::None).map(|m| (m.id, m.uid)).unwrap();
+    let there = |r: &Rig| {
+        let mut world = r.imap.world();
+        let m = world.mailbox("INBOX").messages.iter().find(|m| m.uid == uid).unwrap();
+        (m.has("\\Seen"), m.has("\\Flagged"))
+    };
+    let here = |r: &Rig| r.s.mailbox.message(id).map(|m| (m.read, m.flag == FlagStatus::Flagged)).unwrap();
+
+    r.run("mail.flag", json!({"id": id}));
+    r.sync();
+    assert_eq!(there(&r), (false, true));
+    r.run("edit.undo", json!({}));
+    assert_eq!((here(&r), r.waiting()), ((false, false), 1), "the undo waits to go up");
+    r.sync();
+    assert_eq!((here(&r), there(&r)), ((false, false), (false, false)));
+    r.run("edit.redo", json!({}));
+    r.sync();
+    assert_eq!((here(&r), there(&r)), ((false, true), (false, true)));
+
+    // Read on another device since: an undo of the flag leaves that alone.
+    r.imap.world().mailbox("INBOX").messages.iter_mut().find(|m| m.uid == uid).unwrap().flags.push_str(" \\Seen");
+    r.sync();
+    assert_eq!(here(&r), (true, true));
+    r.run("edit.undo", json!({}));
+    r.sync();
+    assert_eq!((here(&r), there(&r)), ((true, false), (true, false)));
+
+    r.run("mail.markUnread", json!({"id": id}));
+    r.sync();
+    assert_eq!(there(&r), (false, false));
+    r.run("edit.undo", json!({}));
+    r.sync();
+    assert_eq!((here(&r), there(&r)), ((true, false), (true, false)));
+}
+
+/// The marks a step left alone stay as they are when it is undone: a message read by opening it
+/// since, before any run and after one, and one read and moved elsewhere since (#3357).
+#[test]
+fn undoing_a_flag_leaves_the_read_mark_alone() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let archive = r.folder(FolderKind::Archive);
+    let marks = |r: &Rig, id| r.s.mailbox.message(id).map(|m| (m.read, m.flag == FlagStatus::Flagged)).unwrap();
+    for synced in [false, true] {
+        let id = r.titled(if synced { "Two" } else { "Three" });
+        r.run("mail.flag", json!({"id": id}));
+        if synced {
+            r.sync();
+        }
+        // (Opened: read with no step of its own.)
+        r.s.mailbox.message_mut(id).unwrap().read = true;
+        r.run("edit.undo", json!({}));
+        assert_eq!(marks(&r, id), (true, false), "synced: {synced}");
+        r.sync();
+        assert_eq!(marks(&r, id), (true, false), "synced: {synced}");
+    }
+
+    let id = r.titled("Four");
+    r.run("mail.flag", json!({"id": id}));
+    r.sync();
+    // (Moved with no step of its own, so that it is the same message in another place.)
+    r.s.mailbox.move_message(id, archive).unwrap();
+    r.s.mailbox.message_mut(id).unwrap().read = true;
+    r.sync();
+    let there = |r: &Rig| {
+        let mut world = r.imap.world();
+        let m = world.mailbox("Archive").messages.last().unwrap();
+        (m.has("\\Seen"), m.has("\\Flagged"))
+    };
+    assert_eq!((marks(&r, id), there(&r)), ((true, true), (true, true)));
+    r.run("edit.undo", json!({}));
+    r.sync();
+    assert_eq!(r.s.mailbox.message(id).unwrap().folder, archive);
+    assert_eq!((marks(&r, id), there(&r)), ((true, false), (true, false)));
+}
+
+/// Whether message `uid` of INBOX is flagged on the server.
+fn flagged_in_inbox(r: &Rig, uid: u32) -> bool {
+    r.imap.world().mailbox("INBOX").messages.iter().find(|m| m.uid == uid).unwrap().has("\\Flagged")
+}
+
+/// A run in which the flag of INBOX's message `uid` goes up and the server refuses its move.
+fn sync_with_the_move_refused(r: &mut Rig, uid: u32) {
+    r.imap.world().refuse.push("UID MOVE".into());
+    let mut request = sync_request(&r.s, r.account).unwrap();
+    request.password = PASSWORD.into();
+    let result = mailcraft_net::sync(&request);
+    assert!(!result.errors.is_empty(), "the move was to be refused");
+    apply_sync(&mut r.s, result).unwrap();
+    r.imap.world().refuse.clear();
+    assert!(flagged_in_inbox(r, uid) && r.s.mailbox.pending.len() == 1, "{:?}", r.s.mailbox.pending);
+}
+
+/// Flagged, then archived; the flag goes up and the server refuses the move. With both undone
+/// before the next run, the flag is taken back there: what the server last said of it was on the
+/// waiting move alone, which undoing the move drops (#3359 review).
+#[test]
+fn a_flag_is_undone_on_the_server_after_a_refused_move_is_undone() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let (inbox, archive) = (r.folder(FolderKind::Inbox), r.folder(FolderKind::Archive));
+    let here = |r: &Rig, id| r.s.mailbox.message(id).map(|m| (m.folder, m.flag == FlagStatus::Flagged)).unwrap();
+    let id = r.titled("Three");
+    r.run("mail.flag", json!({"id": id}));
+    r.run("mail.move", json!({"id": id, "folder": archive}));
+    sync_with_the_move_refused(&mut r, 3);
+    r.run("edit.undo", json!({}));
+    assert_eq!(here(&r, id), (inbox, true));
+    r.run("edit.undo", json!({}));
+    assert_eq!((here(&r, id), r.waiting()), ((inbox, false), 1), "the undo waits to go up");
+    r.sync();
+    assert_eq!((here(&r, id), flagged_in_inbox(&r, 3)), ((inbox, false), false));
+    // Redone, both go up again.
+    r.run("edit.redo", json!({}));
+    r.run("edit.redo", json!({}));
+    r.settled();
+    assert_eq!(here(&r, id), (archive, true));
+    assert!(r.imap.world().mailbox("Archive").messages.last().unwrap().has("\\Flagged"));
+}
+
+/// Archived, then flagged; the flag goes up and the server refuses the move. The flag undone while
+/// the move still waits is taken back there too (#3359 review).
+#[test]
+fn a_flag_is_undone_on_the_server_while_a_refused_move_waits() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let archive = r.folder(FolderKind::Archive);
+    let id = r.titled("Four");
+    r.run("mail.move", json!({"id": id, "folder": archive}));
+    r.run("mail.flag", json!({"id": id}));
+    sync_with_the_move_refused(&mut r, 4);
+    r.run("edit.undo", json!({}));
+    r.settled();
+    let m = r.s.mailbox.message(id).unwrap();
+    assert_eq!((m.folder, m.flag), (archive, FlagStatus::None));
+    assert!(!r.imap.world().mailbox("Archive").messages.last().unwrap().has("\\Flagged"));
+}
+
+/// Undoing a change of the date alone doesn't bring back a flag cleared on another device since,
+/// here or there; on a message still flagged the date goes back (#3359 review).
+#[test]
+fn undoing_a_flags_date_does_not_bring_a_flag_back() {
+    let mut r = Rig::new(true, true);
+    r.sync();
+    let flag = |r: &Rig, id| r.s.mailbox.message(id).map(|m| (m.flag == FlagStatus::Flagged, m.flag_due.is_some())).unwrap();
+    for (title, uid, cleared) in [("Three", 3, false), ("Four", 4, true)] {
+        let id = r.titled(title);
+        r.run("mail.flag", json!({"id": id}));
+        r.sync();
+        r.run("mail.flag", json!({"id": id, "due": "2027-02-01"}));
+        assert_eq!(flag(&r, id), (true, true));
+        if cleared {
+            let mut world = r.imap.world();
+            let m = world.mailbox("INBOX").messages.iter_mut().find(|m| m.uid == uid).unwrap();
+            m.flags = m.flags.replace("\\Flagged", "");
+        }
+        r.sync();
+        assert_eq!(flag(&r, id).0, !cleared);
+        r.run("edit.undo", json!({}));
+        assert_eq!((flag(&r, id).0, r.waiting()), (!cleared, 0), "nothing of it goes to the server");
+        assert!(cleared || !flag(&r, id).1, "the date is as it was");
+        r.sync();
+        assert_eq!(flag(&r, id).0, !cleared);
+        assert_eq!(r.imap.world().mailbox("INBOX").messages.iter().find(|m| m.uid == uid).unwrap().has("\\Flagged"), !cleared);
+    }
 }

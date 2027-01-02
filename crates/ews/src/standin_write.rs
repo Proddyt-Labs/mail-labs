@@ -9,8 +9,8 @@
 //! Item ids change when an item is moved, as the service's do; folder ids don't. A change that
 //! is made is one more revision, so that a later read tells of it.
 
-use crate::soap::{MESSAGES, TYPES};
-use crate::standin::{Check, Folder, Refusal, State, error_message, invalid, response};
+use crate::soap::{MESSAGES, TYPES, Version};
+use crate::standin::{BeforeSp1, Check, Folder, Refusal, State, error_message, invalid, response};
 use crate::standin_mail::{Item, ItemChange, ItemLog};
 use crate::xml::{Node, escape};
 
@@ -103,8 +103,36 @@ impl State {
         self.items.iter().position(|i| i.id == id)
     }
 
+    /// Whether `operation` tells the server not to answer read receipts (`SuppressReadReceipts`,
+    /// [MS-OXWSCORE]): a boolean, which only a version from Exchange 2013 SP1's on has, and
+    /// Exchange 2010's schema not at all (unless it [takes any version](State::takes_any_version):
+    /// then the version asked for says). An Exchange 2013 from before SP1 has it or not as
+    /// [`State::before_sp1`] says.
+    fn suppresses_receipts(&self, operation: &Node) -> Result<bool, Refusal> {
+        let Some(value) = operation.attribute("SuppressReadReceipts") else { return Ok(false) };
+        let asked = self.versions.last().and_then(|v| Version::ALL.iter().find(|known| known.as_str() == v.as_str()));
+        let known = match self.before_sp1 {
+            Some(release) => release == BeforeSp1::KnowsSuppression && asked.is_some_and(|v| v.has_preview()),
+            None => asked.is_some_and(|v| v.has_receipt_suppression()),
+        };
+        if (self.exchange2010 && !self.takes_any_version) || !known {
+            return Err(invalid("SuppressReadReceipts is not in the schema of this version"));
+        }
+        match value.trim() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => Err(invalid("SuppressReadReceipts is true or false")),
+        }
+    }
+
     fn update_item(&mut self, operation: &Node) -> Answer {
-        Check::is(operation, MESSAGES, "UpdateItem", &["MessageDisposition", "ConflictResolution"])?;
+        Check::is(
+            operation,
+            MESSAGES,
+            "UpdateItem",
+            &["MessageDisposition", "ConflictResolution", "SendMeetingInvitationsOrCancellations", "SuppressReadReceipts"],
+        )?;
+        let suppressed = self.suppresses_receipts(operation)?;
         if operation.attribute("MessageDisposition") != Some("SaveOnly") {
             return Err(invalid("MessageDisposition is SaveOnly here"));
         }
@@ -131,6 +159,13 @@ impl State {
                 }
                 continue;
             };
+            if self.exchange2010 && id.attribute("ChangeKey").is_none_or(str::is_empty) {
+                messages.push_str(&error_message("UpdateItem", "ErrorChangeKeyRequiredForWriteOperations"));
+                if first.is_empty() {
+                    first = "ErrorChangeKeyRequiredForWriteOperations".into();
+                }
+                continue;
+            }
             if resolution == "NeverOverwrite"
                 && let Some(key) = id.attribute("ChangeKey")
                 && self.items.get(at).is_some_and(|i| i.change_key != key)
@@ -171,6 +206,9 @@ impl State {
                             "false" => false,
                             _ => return Err(invalid("IsRead is true or false")),
                         };
+                        if item.read && !suppressed {
+                            self.receipts_answered.push(item.id.clone());
+                        }
                     }
                     "item:Importance" => {
                         let v = value("Importance").ok_or_else(|| invalid("Importance is missing"))?.text.trim().to_owned();
@@ -180,6 +218,9 @@ impl State {
                         item.importance = v;
                     }
                     "item:Flag" => {
+                        if self.exchange2010 {
+                            return Err(invalid("the schema has no item:Flag"));
+                        }
                         if self.lacks_flag {
                             messages.push_str(&error_message("UpdateItem", "ErrorInvalidPropertyForOperation"));
                             if first.is_empty() {
@@ -230,6 +271,14 @@ impl State {
                             _ => return Err(invalid("IsReadReceiptRequested is true or false")),
                         };
                     }
+                    "message:IsDeliveryReceiptRequested" => {
+                        let v = value("IsDeliveryReceiptRequested").ok_or_else(|| invalid("IsDeliveryReceiptRequested is missing"))?;
+                        item.delivery_receipt = match v.text.trim() {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(invalid("IsDeliveryReceiptRequested is true or false")),
+                        };
+                    }
                     other => return Err(invalid(format!("{other} is no property this stand-in updates"))),
                 }
             }
@@ -252,6 +301,20 @@ impl State {
             }
         }
         Ok((200, first, response("UpdateItem", &messages)))
+    }
+
+    /// Whether the folder `id` is in the mailbox's archive (#1818): under its `archiveroot`.
+    fn in_archive(&self, id: &str) -> bool {
+        let mut at = id.to_owned();
+        // (Bounded: a stand-in's folders could be made to loop.)
+        for _ in 0..64 {
+            let Some(folder) = self.folders.iter().find(|f| f.id == at) else { return false };
+            if folder.distinguished == "archiveroot" {
+                return true;
+            }
+            at.clone_from(&folder.parent);
+        }
+        false
     }
 
     /// Moves the item at `at` into `folder` under a new id, as the service does.
@@ -283,10 +346,14 @@ impl State {
             Check::is(r, MESSAGES, "ReturnNewItemIds", &[])?;
         }
         let Some(folder) = self.folder_of(to)? else { return no(name, "ErrorFolderNotFound") };
+        let into_archive = self.in_archive(&folder.id);
         let mut messages = String::new();
         let mut first = String::new();
         for (id, _) in ids {
+            // (Into another mailbox, between the mailbox and its archive, Exchange says no new id.)
+            let across = self.at(&id).and_then(|at| self.items.get(at)).is_some_and(|item| self.in_archive(&item.folder) != into_archive);
             let (code, inner) = match self.at(&id).and_then(|at| self.relocate(at, &folder, name == "CopyItem")) {
+                Some(_) if across => ("NoError", ok_message(name, "<m:Items/>")),
                 Some(item) => ("NoError", ok_message(name, &format!("<m:Items><t:Message>{}</t:Message></m:Items>", item_id_xml(&item)))),
                 None => ("ErrorItemNotFound", error_message(name, "ErrorItemNotFound")),
             };
@@ -300,6 +367,7 @@ impl State {
 
     fn delete_item(&mut self, operation: &Node) -> Answer {
         Check::is(operation, MESSAGES, "DeleteItem", &["DeleteType", "SendMeetingCancellations", "AffectedTaskOccurrences", "SuppressReadReceipts"])?;
+        let suppressed = self.suppresses_receipts(operation)?;
         let kind = Check::attribute(operation, "DeleteType")?.to_owned();
         if !["HardDelete", "SoftDelete", "MoveToDeletedItems"].contains(&kind.as_str()) {
             return Err(invalid("DeleteType is HardDelete, SoftDelete or MoveToDeletedItems"));
@@ -314,6 +382,9 @@ impl State {
             let (code, inner) = match found {
                 None => ("ErrorItemNotFound", error_message("DeleteItem", "ErrorItemNotFound")),
                 Some(at) => {
+                    if !suppressed && self.items.get(at).is_some_and(|item| !item.read) {
+                        self.receipts_answered.push(id.clone());
+                    }
                     if kind == "MoveToDeletedItems" {
                         if let Some(deleted) = self.folder("deleteditems", true).cloned() {
                             self.relocate(at, &deleted, false);
@@ -376,6 +447,7 @@ impl State {
             cc: Vec::new(),
             reply_to: Vec::new(),
             read_receipt: false,
+            delivery_receipt: false,
             received: "2026-10-14T16:00:00Z".into(),
             sent: "2026-10-14T16:00:00Z".into(),
             read: true,
@@ -393,6 +465,7 @@ impl State {
             files: Vec::new(),
             mime: Vec::new(),
             conversation: String::new(),
+            element: "Message".into(),
         };
         if let Some(mime) = message.child_in(TYPES, "MimeContent") {
             let bytes = crate::b64::decode(&mime.text, 64 << 20).ok_or_else(|| invalid("MimeContent is Base64"))?;
@@ -405,6 +478,13 @@ impl State {
             item.subject = header("Subject");
             item.message_id = header("Message-ID");
             item.mime = bytes;
+            if let Some(flag) = message.child_in(TYPES, "IsDeliveryReceiptRequested") {
+                item.delivery_receipt = match flag.text.trim() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(invalid("IsDeliveryReceiptRequested is true or false")),
+                };
+            }
         } else {
             let order = [
                 "Subject",
@@ -416,6 +496,7 @@ impl State {
                 "CcRecipients",
                 "BccRecipients",
                 "IsReadReceiptRequested",
+                "IsDeliveryReceiptRequested",
                 "ReplyTo",
             ];
             let parts = Check::children(message, TYPES, &order)?;
@@ -450,7 +531,12 @@ impl State {
                 Some("true") => true,
                 Some(_) => return Err(invalid("IsReadReceiptRequested is true or false")),
             };
-            item.reply_to = parts.get(9).copied().flatten().map(people_of).unwrap_or_default();
+            item.delivery_receipt = match parts.get(9).copied().flatten().map(|n| n.text.trim()) {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => return Err(invalid("IsDeliveryReceiptRequested is true or false")),
+            };
+            item.reply_to = parts.get(10).copied().flatten().map(people_of).unwrap_or_default();
             item.preview = item.body.1.chars().take(200).collect();
             item.message_id = format!("<{}@example.org>", self.issued.saturating_add(1));
         }
@@ -466,6 +552,10 @@ impl State {
             let out = if item.mime.is_empty() { format!("Subject: {}\r\n\r\n{}", item.subject, item.body.1).into_bytes() } else { item.mime.clone() };
             self.outgoing.push(out);
             item.draft = false;
+        }
+        if disposition == "SendOnly" {
+            // Sent and not kept: no copy in Sent Items.
+            return yes("CreateItem", "<m:Items/>");
         }
         let xml = item_id_xml(&item);
         self.item_log.push(ItemLog { rev: self.rev, folder: folder.id, id: item.id.clone(), kind: ItemChange::Create });
@@ -614,6 +704,10 @@ impl State {
             return Err(invalid("this stand-in renames folders only"));
         }
         let name = set.child_in(TYPES, "Folder").map(|f| f.text_of("DisplayName").trim().to_owned()).ok_or_else(|| invalid("Folder is missing"))?;
+        // (As Exchange does: a folder is changed only when it is named with its change key.)
+        if id.attribute("ChangeKey").is_none_or(str::is_empty) {
+            return no("UpdateFolder", "ErrorChangeKeyRequiredForWriteOperations");
+        }
         let id = Check::attribute(id, "Id")?.to_owned();
         // (A distinguished folder is renamed as any other: what Exchange does is not documented
         // here, and a client never asks it, #779.)
@@ -636,6 +730,16 @@ impl State {
         // (The server's own folders stay where they are.)
         if self.folders.iter().any(|f| f.id == id && !f.distinguished.is_empty()) {
             return no("MoveFolder", "ErrorMoveDistinguishedFolder");
+        }
+        // (Nor does one go where another of its name is.)
+        let name = self.folders.iter().find(|f| f.id == id).map(|f| f.name.clone()).unwrap_or_default();
+        if self.folders.iter().any(|f| f.id != id && f.parent == parent.id && f.name.eq_ignore_ascii_case(&name)) {
+            return no("MoveFolder", "ErrorMoveCopyFailed");
+        }
+        // (Nor into itself, or into one that lies in it.)
+        let above = |id: &String| self.folders.iter().find(|f| f.id == *id).map(|f| f.parent.clone()).filter(|p| !p.is_empty());
+        if std::iter::successors(Some(parent.id.clone()), above).take(self.folders.len().saturating_add(1)).any(|up| up == id) {
+            return no("MoveFolder", "ErrorMoveCopyFailed");
         }
         self.rev = self.rev.saturating_add(1);
         let rev = self.rev;

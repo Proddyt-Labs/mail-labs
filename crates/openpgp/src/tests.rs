@@ -23,7 +23,7 @@ fn no(_: &Fingerprint, _: &str) -> bool {
 
 /// The outcome alone, for the tests that don't look at what is covered.
 fn verify(message: &[u8], from: &str, keys: &KeyRing, now: u64, verified: impl Fn(&Fingerprint, &str) -> bool) -> Option<Outcome> {
-    crate::verify(message, from, keys, now, verified).map(|c| c.outcome)
+    crate::message::verify(message, from, keys, now, verified).map(|c| c.outcome)
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn a_signed_message_inside_a_mailing_list_wrapper_is_found_but_only_partly_signe
         "From: list@example.org\r\nContent-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n--outer\r\n{content_type}\r\n\r\n{body}\r\n--outer\r\nContent-Type: text/plain\r\n\r\nList footer\r\n--outer--\r\n"
     );
     // The footer isn't signed: the signature is good, but the message isn't Verified.
-    let checked = crate::verify(wrapped.as_bytes(), ALICE, &ring(&[&alice]), LATER, yes).unwrap();
+    let checked = crate::message::verify(wrapped.as_bytes(), ALICE, &ring(&[&alice]), LATER, yes).unwrap();
     assert_eq!(checked.coverage, Coverage { whole: false, path: vec![0], span: None });
     let Outcome::Valid { why, .. } = checked.outcome else { panic!("{checked:?}") };
     assert_eq!(why, NotVerified { partly_signed: true, ..NotVerified::default() });
@@ -429,7 +429,8 @@ fn dsa_and_version_3_signatures_are_refused() {
 fn the_unhashed_area_never_decides_who_is_blamed() {
     use pgp::packet::{Subpacket, SubpacketData};
     use pgp::types::{KeyDetails, Password};
-    let mallory = secret("Mallory <mallory@example.org>", Make { seed: 6, ..Make::default() });
+    // Mallory's key is older than Alice's (2026-01-01), which is made below.
+    let mallory = secret("Mallory <mallory@example.org>", Make { seed: 6, created: Some(1_767_225_600), ..Make::default() });
     let bob = secret("Bob <bob@example.org>", Make { seed: 2, ..Make::default() });
     let keys = ring(&[&bob]);
     let t = made(&mallory);
@@ -445,12 +446,22 @@ fn the_unhashed_area_never_decides_who_is_blamed() {
 
     // An issuer only in the unhashed area finds a key, which counts because it fits.
     let alice = secret(ALICE, Make::default());
-    let mut config = config(&alice.primary_key, pgp::packet::SignatureType::Binary, t, vec![]);
+    let mut config = config(&alice.primary_key, pgp::packet::SignatureType::Binary, made(&alice), vec![]);
     config.hashed_subpackets.retain(|p| matches!(p.data, SubpacketData::SignatureCreationTime(_)));
     config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerFingerprint(alice.primary_key.fingerprint())).unwrap()];
     let sig = config.sign(&alice.primary_key, &Password::empty(), SIGNED_PART.as_bytes()).unwrap();
     let outcome = verify(&with_signature(sig), "Carol <carol@example.org>", &ring(&[&alice, &bob]), LATER, yes);
     assert!(matches!(outcome, Some(Outcome::Valid { .. })), "{outcome:?}");
+}
+
+#[test]
+fn a_signature_dated_before_its_key_was_made_is_refused() {
+    let alice = secret(ALICE, Make::default());
+    let keys = ring(&[&alice]);
+    let outcome = verify(&signed_at(&alice, made(&alice)), ALICE, &keys, LATER, yes);
+    assert!(matches!(outcome, Some(Outcome::Verified(_))), "the same second: {outcome:?}");
+    let outcome = verify(&signed_at(&alice, made(&alice) - 1), ALICE, &keys, LATER, yes);
+    assert!(matches!(outcome, Some(Outcome::CantCheck { why: CantCheck::Unreadable, .. })), "a second before: {outcome:?}");
 }
 
 #[test]
@@ -532,4 +543,23 @@ fn running_out_of_checks_before_the_signers_key_is_tried_is_unreadable() {
     cx.verifications.set(crate::check::MAX_VERIFICATIONS);
     let outcome = crate::check::check(&packets(&alice, b"data", made(&alice)), b"data", &cx);
     assert!(matches!(outcome, Outcome::CantCheck { why: CantCheck::Unreadable, .. }), "{outcome:?}");
+}
+
+#[test]
+fn a_signature_inside_an_encrypted_message_with_text_around_it_is_only_partly_signed() {
+    let alice = secret(ALICE, Make::default());
+    let keys = ring(&[&alice]);
+    let sig = packets(&alice, b"data", made(&alice));
+    let whole = crate::verify_inside(&sig, b"data", ALICE, &keys, LATER, true, yes);
+    assert!(whole.coverage.whole);
+    assert!(matches!(whole.outcome, Outcome::Verified(_)), "{:?}", whole.outcome);
+    // Text around the encrypted block, which nobody signed: Valid at best, partly signed.
+    let part = crate::verify_inside(&sig, b"data", ALICE, &keys, LATER, false, yes);
+    assert!(!part.coverage.whole);
+    let Outcome::Valid { why, .. } = part.outcome else { panic!("{:?}", part.outcome) };
+    assert_eq!(why, NotVerified { partly_signed: true, ..NotVerified::default() });
+    // An unverified key keeps its reason and gains the partial one.
+    let part = crate::verify_inside(&sig, b"data", ALICE, &keys, LATER, false, no);
+    let Outcome::Valid { why, .. } = part.outcome else { panic!("{:?}", part.outcome) };
+    assert_eq!(why, NotVerified { partly_signed: true, key_unverified: true, ..NotVerified::default() });
 }

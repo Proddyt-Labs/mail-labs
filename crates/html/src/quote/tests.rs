@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
-use crate::corpus;
+use crate::{MAX_INPUT, corpus};
 
 /// Every attribute in `html`, read back with the tokenizer: name and value.
 fn attributes(html: &str) -> Vec<(String, String)> {
@@ -38,9 +38,9 @@ fn assert_inert(out: &str, what: &str) {
 #[test]
 fn layout_and_pictures_keep_their_look() {
     let html = "<table width=\"600\" cellpadding=\"0\" style=\"border-collapse:collapse\" bgcolor=\"#ffffff\"><tr>\
-                <td align=\"center\" valign=\"top\" style=\"color:#336;font-family:Calibri\" colspan=\"2\"><img src=\"cid:logo@news.example\" alt=\"Logo\" width=\"120\" height=\"40\"></td></tr>\
+                <td align=\"center\" valign=\"top\" style=\"color:#336;font-family:Calibri\" colspan=\"2\"><img src=\"cid:logo@news.example\" width=\"120\" height=\"40\"></td></tr>\
                 <tr><td><p class=\"MsoNormal\"><b>Five</b> <font color=\"#c00\" face=\"Arial\" size=\"2\">new</font> arrivals<br></p></td>\
-                <td><ul><li>one</li><li>two</li></ul><a href=\"https://shop.example/a?b=1&amp;c=2\" title=\"Shop\">Shop</a></td></tr></table>";
+                <td><ul><li>one</li><li>two</li></ul><a href=\"https://shop.example/a?b=1&amp;c=2\" id=\"Shop\">Shop</a></td></tr></table>";
     assert_eq!(quotable(html), html);
     // Unquoted values are quoted, names are lower case, and a remote picture of a size stays.
     assert_eq!(
@@ -119,7 +119,7 @@ fn attributes_go_by_list() {
     // The first of a name counts.
     assert_eq!(quotable("<p align=left align=right>t</p>"), "<p align=\"left\">t</p>");
     // Values are escaped again.
-    assert_eq!(quotable("<p title='say \"hi\" &amp; <go>'>t</p>"), "<p title=\"say &quot;hi&quot; &amp; &lt;go&gt;\">t</p>");
+    assert_eq!(quotable("<p lang='say \"hi\" &amp; <go>'>t</p>"), "<p lang=\"say &quot;hi&quot; &amp; &lt;go&gt;\">t</p>");
 }
 
 #[test]
@@ -152,7 +152,8 @@ fn pictures_from_the_message_or_the_web_and_never_trackers() {
     ] {
         assert_eq!(quotable(gone), "", "{gone}");
     }
-    assert_eq!(quotable("<img src=\"cid:dot\" width=1>"), "<img src=\"cid:dot\" width=\"1\">");
+    // (One in the message too small to see isn't drawn either.)
+    assert_eq!(quotable("<img src=\"cid:dot\" width=1>"), "");
     assert_eq!(quotable("<img src=\"HTTPS://example.org/hero.jpg\" width=600>"), "<img src=\"HTTPS://example.org/hero.jpg\" width=\"600\">");
     // An address is read the way the reading pane reads it, and carried that way.
     assert_eq!(quotable("<img src=\"//example.org/a.png\">"), "<img src=\"https://example.org/a.png\">");
@@ -223,8 +224,8 @@ fn the_corpus_keeps_its_text_and_loses_its_trackers() {
     for (name, html) in corpus::messages() {
         let out = quotable(html);
         assert_inert(&out, name);
-        // What a reader sees of it is the same.
-        assert_eq!(crate::to_text(&out), crate::to_text(html), "{name}");
+        // What a reader sees of it is the same (the pictures in the message drawn, not described).
+        assert_eq!(crate::quote_to_text(&out), crate::quote_to_text(html), "{name}");
     }
     let remote = quotable(corpus::HOSTILE_REMOTE);
     assert!(!remote.contains("evil.example/pixel.gif") && !remote.contains("HIDDEN-ONE") && !remote.contains("phone home.</p><script"));
@@ -297,4 +298,51 @@ fn what_a_style_sheet_hid_is_not_carried() {
     let out = quotable(html);
     assert!(out.contains("KEPT") && !out.contains("PREHEADER") && !out.contains("MOBILE") && !out.contains("<style"), "{out}");
     assert_eq!(quotable(&out), out);
+}
+
+/// #1652: the picture an HTML signature can't be saved with, as its address is written.
+#[test]
+fn a_signature_names_the_first_picture_that_is_a_file_here() {
+    let found = |html: &str| signature_file_picture(html);
+    for src in [
+        "logo.png",
+        "images/a:b.png",
+        "/images/logo.png",
+        "./logo.png",
+        "file:///home/priya/badge.png",
+        "FILE:logo.png",
+        "fi\nle:///logo.png",
+        r"C:\Signatures\logo.png",
+        "c:/logo.png",
+        r"\\server\share\logo.png",
+        "///share/logo.png",
+        "Standard_files/image001.png",
+    ] {
+        let html = format!("<p>Priya</p><img src=\"https://lumen.example/a.png\"><table><tr><td><img alt=\"Logo\" src=\"{src}\"></td></tr></table>");
+        assert_eq!(found(&html).as_deref(), Some(src));
+        assert!(!signature_html(&html, None).contains("Logo"), "{src} is not sent");
+    }
+    assert_eq!(found("<img src=\"one.png\"><img src=\"two.png\">").as_deref(), Some("one.png"));
+    assert_eq!(found("<img src=\"a&amp;b.png\">").as_deref(), Some("a&b.png"));
+}
+
+/// What goes out, what has no address, and what would not be sent from the web either is no
+/// reason to refuse a signature.
+#[test]
+fn a_signature_with_no_picture_from_a_file_names_none() {
+    for html in [
+        "",
+        "<p>logo.png</p><a href=\"logo.png\">logo</a>",
+        "<img src=\"https://lumen.example/logo.png\"><img src=\"HTTP://lumen.example/logo.png\"><img src=\"//lumen.example/logo.png\">",
+        "<img src=\"cid:logo\"><img src=\"data:image/png;base64,AAAA\"><img src=\"data:nonsense\">",
+        "<img><img src=\"\"><img src=\" \">",
+        "<!-- <img src=\"logo.png\"> --><template><img src=\"logo.png\"></template><noscript><img src=\"logo.png\"></noscript>",
+        "<!--[if gte vml 1]><v:imagedata src=\"Standard_files/image001.png\"/><![endif]-->",
+        "<img hidden src=\"logo.png\"><img style=\"display:none\" src=\"logo.png\"><div hidden><img src=\"logo.png\"></div>",
+        "<style>.no{display:none}</style><img class=\"no\" src=\"logo.png\">",
+        "<img width=\"1\" height=\"1\" src=\"spacer.gif\">",
+        "<img src=\"logo.png\"><body><p>Priya</p></body>",
+    ] {
+        assert_eq!(signature_file_picture(html), None, "{html}");
+    }
 }

@@ -124,6 +124,37 @@ fn hostile_names_stay_on_one_line() {
     assert_eq!(one_line(&"x".repeat(1_000_000), 10), format!("{}…", "x".repeat(9)));
     assert_eq!(one_line("  a\r\nb\u{7}  ", 100), "a b");
     assert_eq!(one_line("\n\n", 100), "");
+    // A display name that shows nothing gives way to the company, which the second line and the
+    // card's then don't say again (#454).
+    let hidden = Contact {
+        display_name: "\u{200b}".into(),
+        company: "Harbor Books".into(),
+        emails: vec![Labeled::new("work", "hello@harborbooks.example")],
+        ..Default::default()
+    };
+    assert_eq!(
+        (shown_name(&hidden).as_str(), subtitle(&hidden).as_str(), role_line(&hidden).as_str()),
+        ("Harbor Books", "hello@harborbooks.example", "")
+    );
+    // So with a company or an address that the name shows otherwise than it is kept.
+    for company in ["Harbor  Books", "Harbor\u{200b} Books"] {
+        let org = Contact { company: company.into(), emails: hidden.emails.clone(), ..Default::default() };
+        assert_eq!((shown_name(&org).as_str(), subtitle(&org).as_str(), role_line(&org).as_str()), ("Harbor Books", "hello@harborbooks.example", ""));
+    }
+    let bare = Contact { emails: vec![Labeled::new("", "ann@example.org\u{200b}")], ..Default::default() };
+    assert_eq!((shown_name(&bare).as_str(), subtitle(&bare).as_str(), avatar_address(&bare).initials().as_str()), ("ann@example.org", "", "A"));
+    // A company or a title that shows nothing leaves no "·" behind.
+    let blank = Contact {
+        display_name: "Ann".into(),
+        company: "\u{200b}".into(),
+        title: "\u{200b}".into(),
+        department: "Orders".into(),
+        emails: vec![Labeled::new("", "ann@example.org")],
+        ..Default::default()
+    };
+    assert_eq!((subtitle(&blank).as_str(), role_line(&blank).as_str()), ("ann@example.org", "Orders"));
+    let first = Contact { display_name: "\u{202e}".into(), first: "Ada".into(), ..Default::default() };
+    assert_eq!(shown_name(&first), "Ada");
     let long = Contact { display_name: "n".repeat(100_000), company: "c".repeat(100_000), title: "t".repeat(100_000), ..Default::default() };
     assert!(shown_name(&long).chars().count() <= 200 && subtitle(&long).chars().count() <= 300 && role_line(&long).chars().count() <= 400);
 }
@@ -215,6 +246,30 @@ fn recent_mail_is_the_newest_from_or_to_any_address() {
     assert!(recent_mail(&mb, &Contact::default(), 8).is_empty());
 }
 
+/// The card marks the first of several e-mail addresses, numbers or addresses with a small star
+/// named Primary, and a list of one has none (#3041).
+#[test]
+fn the_card_marks_the_primary_entry_of_a_list_of_several() {
+    use egui_kittest::kittest::Queryable;
+    let mut w = testing::window("view.people");
+    let id = people::sorted(&w.state().session, "")[0];
+    let set = |w: &mut egui_kittest::Harness<'_, MailApp>, emails: usize, phones: usize| {
+        let mails: Vec<_> = (0..emails).map(|n| serde_json::json!({"label": "work", "value": format!("n{n}@example.org")})).collect();
+        let numbers: Vec<_> = (0..phones).map(|n| serde_json::json!({"label": "work", "value": format!("0{n}")})).collect();
+        w.state_mut().run("people.edit", serde_json::json!({"id": id, "emails": mails, "phones": numbers, "addresses": []})).unwrap();
+        w.state_mut().run("people.select", serde_json::json!({"id": id})).unwrap();
+        w.run_steps(4);
+    };
+    set(&mut w, 1, 1);
+    assert_eq!(w.query_all_by_label("Primary").count(), 0);
+    set(&mut w, 3, 2);
+    assert_eq!(w.query_all_by_label("Primary").count(), 2);
+    // Before the line's icon, on the left of the card.
+    assert!(w.query_all_by_label("Primary").all(|star| star.rect().center().x < 640.0));
+    set(&mut w, 2, 0);
+    assert_eq!(w.query_all_by_label("Primary").count(), 1);
+}
+
 #[test]
 fn the_contact_forms_delete_asks_first() {
     // #186: Delete in a contact's form gives way to the question, and only its answer deletes.
@@ -243,6 +298,9 @@ fn the_contact_forms_delete_asks_first() {
 fn clicks_and_keys_work_the_list() {
     use egui::{Key, PointerButton};
     let mut w = testing::window("view.people");
+    // (The reminders due in the sample would lie over the first rows.)
+    w.state_mut().execute("ui.dismissReminder", serde_json::json!({"all": true})).unwrap();
+    w.run_steps(2);
     let ids = people::sorted(&w.state().session, "");
     let at = |w: &egui_kittest::Harness<'_, MailApp>, id: Id| w.state().hit.rect("contact", id).unwrap().center();
     let selected = |w: &egui_kittest::Harness<'_, MailApp>| w.state().session.sel.contact;
@@ -417,4 +475,150 @@ fn the_lines_under_the_name_are_cleaned_too() {
     };
     assert_eq!(subtitle(&c), "Harbor Books · orders@harborbooks.example");
     assert_eq!(role_line(&c), "Buyer · Harbor Books");
+}
+
+/// The card says why a contact an agent made or gave an address doesn't bring pictures, and says
+/// nothing of the owner's own (#891).
+#[test]
+fn the_card_says_when_a_contact_is_the_agents() {
+    use egui_kittest::kittest::Queryable;
+    let mut mine = contact("Owen", "Kite");
+    assert_eq!(agent_note(&mine), None);
+    mine.by_agent = true;
+    let note = agent_note(&mine).unwrap();
+    assert!(note.contains("Until you edit it"), "{note}");
+
+    // And the window draws it on that contact's card only.
+    let mut w = testing::window("view.people");
+    w.state_mut().execute("ui.dismissReminder", json!({"all": true})).unwrap();
+    let ids = people::sorted(&w.state().session, "");
+    let (agents, owners) = (ids[0], ids[1]);
+    w.state_mut().session.mailbox.contact_mut(agents).unwrap().by_agent = true;
+    for (id, shown) in [(agents, true), (owners, false)] {
+        w.state_mut().execute("people.select", json!({"id": id})).unwrap();
+        w.run();
+        assert_eq!(w.query_by_label_contains("Until you edit it").is_some(), shown, "{id}");
+    }
+}
+
+/// Email is drawn as the buttons beside it are, an icon and a text, and comes first (#3457).
+#[test]
+fn the_cards_email_button_is_as_the_others_in_its_row() {
+    use egui_kittest::kittest::Queryable;
+    let mut w = testing::window("view.people");
+    w.state_mut().execute("ui.dismissReminder", json!({"all": true})).unwrap();
+    let id =
+        people::sorted(&w.state().session, "").into_iter().find(|id| w.state().session.mailbox.contact(*id).unwrap().address().is_some()).unwrap();
+    w.state_mut().execute("people.select", json!({"id": id})).unwrap();
+    w.run();
+    let favorite = w.get_all_by_label("Favorite").map(|n| n.rect()).max_by(|a, b| a.min.y.total_cmp(&b.min.y)).unwrap();
+    let in_row = |label: &str| w.get_all_by_label(label).map(|n| n.rect()).find(|r| r.y_range().contains(favorite.center().y)).unwrap();
+    let (email, edit) = (in_row("Email"), in_row("Edit"));
+    assert_eq!(email.y_range(), edit.y_range(), "as high as the others");
+    assert!(email.max.x < edit.min.x && edit.max.x < favorite.min.x, "{email:?} {edit:?} {favorite:?}");
+    // Around its text, the room the others have: the icon's.
+    let room =
+        |text: &str, r: egui::Rect| r.width() - w.ctx.fonts_mut(|f| f.layout_no_wrap(text.into(), regular(12.0), egui::Color32::WHITE).size().x);
+    assert!((room("Email", email) - room("Edit", edit)).abs() < 1.0, "{email:?} {edit:?}");
+    // And it writes to the contact.
+    testing::click(&mut w, email.center(), egui::PointerButton::Primary, 1);
+    let to = w.state().session.mailbox.contact(id).unwrap().address().unwrap().email.clone();
+    assert!(w.state().session.compose.as_ref().is_some_and(|c| c.to.contains(&to)));
+}
+
+#[test]
+fn a_home_number_reads_as_home_not_as_the_ribbon_tab() {
+    let _restore = crate::i18n::RestoreLanguage::hold();
+    crate::i18n::set_current(crate::i18n::Lang::German);
+    assert_eq!(label_text("home"), "Privat");
+    assert_eq!(tl!("Home"), "Start");
+}
+
+/// The headings and the chosen row are filled to the list's edge: the pane's line is drawn over
+/// them, so it has no gap at them.
+#[test]
+fn the_panes_line_is_drawn_over_the_headings() {
+    let mut h = super::testing::window("view.people");
+    let _ = h.state_mut().execute("ui.dismissReminder", serde_json::json!({"all": true}));
+    h.run_steps(3);
+    let pane = h.state().hit.rect_in(0, "sidePane", 0).expect("the pane at the left");
+    let shapes = &h.output().shapes;
+    let edge = shapes.iter().rposition(|s| matches!(&s.shape, egui::Shape::Path(p) if p.points.iter().any(|p| p.x == pane.left() + 0.5)));
+    let fills: Vec<usize> = shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            matches!(&s.shape, egui::Shape::Rect(r) if r.fill.a() > 0
+                && (r.rect.left() - pane.left()).abs() < 0.5
+                && r.rect.right() <= pane.right() + 0.5
+                && r.rect.height() < 60.0
+                && pane.y_range().contains(r.rect.center().y))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!fills.is_empty(), "no heading in the list");
+    assert!(edge.is_some_and(|edge| fills.iter().all(|i| *i < edge)), "{edge:?} {fills:?}");
+}
+
+/// #2895: a contact's phone row calls the number as it is stored, and a row that is no plain
+/// number is no link.
+#[test]
+fn a_phone_row_calls_the_stored_number() {
+    assert_eq!(call_target("(555) 555-0123").as_deref(), Some("tel:5555550123"));
+    assert_eq!(call_target(" +44 (0)20 7946 0018 ").as_deref(), Some("tel:+442079460018"));
+    assert_eq!(call_target("555.555.0123").as_deref(), Some("tel:5555550123"));
+    assert_eq!(call_target("911").as_deref(), Some("tel:911"));
+    assert_eq!(call_target("030/1234567").as_deref(), Some("tel:0301234567"));
+    // The (0) that isn't called doesn't count: these are one number of 15 digits.
+    for same in ["+49 (0)30 12345678901", "+49 30 12345678901"] {
+        assert_eq!(call_target(same).as_deref(), Some("tel:+493012345678901"), "{same}");
+    }
+    // White space between the parts of one number: no two of them could each be a whole one.
+    for (one, link) in [
+        ("020 7946 0018", "tel:02079460018"),
+        ("+44 20 7946 0018", "tel:+442079460018"),
+        ("+49 (0)1511 2345678", "tel:+4915112345678"),
+        ("0049 171 1234567", "tel:00491711234567"),
+        ("+86 138 0013 8000", "tel:+8613800138000"),
+        ("1 800 555 0123", "tel:18005550123"),
+    ] {
+        assert_eq!(call_target(one).as_deref(), Some(link), "{one}");
+    }
+    // An extension, other words or digits of another script: calling the digits alone would
+    // call another number than the row shows.
+    for none in [
+        "",
+        "ask at the desk",
+        "12",
+        "x",
+        "(555) 555-0123 ext 4567",
+        "555-555-0123 x12",
+        "555-555-0123;ext=12",
+        "\u{660}\u{662}\u{660} 7946 0018",
+        "555-0123 (home)",
+        // Two numbers in one row, or a `+` that would be lost.
+        "555-0123 / 555-0124",
+        "555-0123/ 555-0124",
+        "555-0123/555-0124",
+        "030/1234567/89",
+        "555-0123 555-0124",
+        "555 0123 555 0124",
+        "555-0123\u{a0}555-0124",
+        "555-0123 - 555-0124",
+        "030/1234567 7654321",
+        "(555) 555-0123 (555) 555-0124",
+        "+1 555 555 0123 +1 555 555 0124",
+        "(+44) 20 7946 0018",
+        "+49 (0)30 123456789012",
+        "+49 30 123456789012",
+    ] {
+        assert_eq!(call_target(none), None, "{none:?}");
+    }
+    // A number is short: no more than that is looked at, however long a field a card brings (this
+    // is asked at each frame).
+    let spaced = |spaces: usize| format!("123{}4567", " ".repeat(spaces));
+    assert_eq!(call_target(&spaced(CALL_MAX - 7)).as_deref(), Some("tel:1234567"));
+    for spaces in [CALL_MAX - 6, 64_000] {
+        assert_eq!(call_target(&spaced(spaces)), None, "{spaces}");
+    }
 }

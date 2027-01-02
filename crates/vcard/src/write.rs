@@ -18,11 +18,19 @@ use crate::text::{escape, multi, single};
 /// phone numbers, postal addresses and web sites with nothing in them are left out. Keys are
 /// written as `KEY;TYPE=X509;ENCODING=b:` and `KEY;TYPE=PGP;ENCODING=b:`; one that would not read
 /// back as itself is left out, and so is the address of a key, which vCard 3.0 has no form for.
+/// A picture is written as `PHOTO;ENCODING=b;TYPE=JPEG:` (or `PNG`, `GIF`).
 pub fn write(contacts: &[&Contact]) -> String {
     let mut out = String::new();
     for contact in contacts {
-        card(&mut out, contact);
+        card(&mut out, contact, false);
     }
+    out
+}
+
+/// One card, in vCard 4.0 (RFC 6350) for `v4`, else 3.0.
+pub(crate) fn one_card(contact: &Contact, v4: bool) -> String {
+    let mut out = String::new();
+    card(&mut out, contact, v4);
     out
 }
 
@@ -40,7 +48,7 @@ fn optional(out: &mut String, name: &str, value: &str) {
 }
 
 /// The `TYPE` of an e-mail or postal address label, when the format has one for it.
-fn place_type(label: &str) -> Option<&'static str> {
+pub(crate) fn place_type(label: &str) -> Option<&'static str> {
     match label {
         "work" => Some("WORK"),
         "home" => Some("HOME"),
@@ -49,7 +57,7 @@ fn place_type(label: &str) -> Option<&'static str> {
     }
 }
 
-fn phone_type(label: &str) -> Option<&'static str> {
+pub(crate) fn phone_type(label: &str) -> Option<&'static str> {
     match label {
         "mobile" => Some("CELL"),
         "fax" => Some("FAX"),
@@ -60,7 +68,7 @@ fn phone_type(label: &str) -> Option<&'static str> {
 
 /// One labelled property. `kind` is the type the property always has (`INTERNET`), `known` the
 /// type its label stands for; a label without one goes into an `X-ABLabel` of the same group.
-fn labeled(out: &mut String, groups: &mut u32, name: &str, kind: Option<&str>, known: Option<&str>, label: &str, value: &str) {
+pub(crate) fn labeled(out: &mut String, groups: &mut u32, name: &str, kind: Option<&str>, known: Option<&str>, label: &str, value: &str) {
     let types: Vec<&str> = kind.into_iter().chain(known).collect();
     let params = if types.is_empty() { String::new() } else { format!(";TYPE={}", types.join(",")) };
     let custom = if known.is_some() { String::new() } else { field(label) };
@@ -73,9 +81,9 @@ fn labeled(out: &mut String, groups: &mut u32, name: &str, kind: Option<&str>, k
     }
 }
 
-fn card(out: &mut String, c: &Contact) {
+fn card(out: &mut String, c: &Contact, v4: bool) {
     fold(out, "BEGIN:VCARD");
-    fold(out, "VERSION:3.0");
+    fold(out, if v4 { "VERSION:4.0" } else { "VERSION:3.0" });
     fold(out, &format!("N:{};{};{};;", field(&c.last), field(&c.first), field(&c.middle)));
     fold(out, &format!("FN:{}", field(&c.name())));
     optional(out, "NICKNAME", &c.nickname);
@@ -90,7 +98,7 @@ fn card(out: &mut String, c: &Contact) {
     for email in &c.emails {
         let value = field(&email.value);
         if !value.is_empty() {
-            labeled(out, &mut groups, "EMAIL", Some("INTERNET"), place_type(&email.label), &email.label, &value);
+            labeled(out, &mut groups, "EMAIL", (!v4).then_some("INTERNET"), place_type(&email.label), &email.label, &value);
         }
     }
     for phone in &c.phones {
@@ -103,7 +111,7 @@ fn card(out: &mut String, c: &Contact) {
         // Post office box and extended address stay empty: the model keeps them in the street.
         let value = format!(
             ";;{};{};{};{};{}",
-            field(&address.street),
+            escape(multi(&address.street).trim()),
             field(&address.city),
             field(&address.region),
             field(&address.postal_code),
@@ -117,7 +125,7 @@ fn card(out: &mut String, c: &Contact) {
     if let Some(day) = c.birthday {
         // A date that exists, whatever the fields say.
         let day = Date::new(day.year, day.month, day.day).unwrap_or_else(|| Date::from_days(day.to_days()));
-        fold(out, &format!("BDAY:{}", day.iso()));
+        fold(out, &format!("BDAY:{}", if v4 { day.iso().replace('-', "") } else { day.iso() }));
     }
     let notes = escape(&multi(&c.notes));
     if !notes.is_empty() {
@@ -129,6 +137,9 @@ fn card(out: &mut String, c: &Contact) {
     }
     for key in c.keys.iter().filter_map(crate::key::line).take(Contact::MAX_KEYS) {
         fold(out, &key);
+    }
+    if let Some(photo) = c.picture.as_ref().and_then(crate::photo::line) {
+        fold(out, &photo);
     }
     optional(out, "UID", &c.uid);
     if c.favorite {
@@ -181,6 +192,7 @@ mod tests {
                     region: "CA".into(),
                     postal_code: "94000".into(),
                     country: "USA".into(),
+                    ..Default::default()
                 },
                 PostalAddress { label: "home".into(), ..Default::default() },
                 PostalAddress { label: "Cabin".into(), city: "Pinewood".into(), ..Default::default() },

@@ -299,6 +299,22 @@ fn the_other_systems_run_the_browser_variable_and_the_desktops_openers_without_a
 }
 
 #[test]
+fn a_mail_or_phone_address_skips_the_browser_variable_for_the_desktops_openers() {
+    // #2969: a browser handed `tel:` only asks what to do with it; xdg-open asks the scheme's handler.
+    for url in ["tel:+15555550123", "mailto:noor@example.org?subject=Hi"] {
+        let commands = unix_commands(url, Some("firefox --new-tab %s:lynx"));
+        let programs: Vec<_> = commands.iter().map(|c| c.get_program().to_string_lossy().into_owned()).collect();
+        assert_eq!(programs.first().map(String::as_str), Some("xdg-open"), "{url}");
+        assert!(!programs.iter().any(|p| p == "firefox" || p == "lynx"), "{url}");
+        assert_eq!(commands.len(), unix_commands(url, None).len(), "{url}");
+        assert_eq!(arguments(&commands[0]), [url]);
+    }
+    // Web pages still go to `$BROWSER` first.
+    let commands = unix_commands("https://a.example/", Some("firefox"));
+    assert_eq!(commands[0].get_program(), "firefox");
+}
+
+#[test]
 fn an_address_too_long_for_windows_command_line_is_refused_not_cut() {
     let fits = format!("https://a.example/{}", "x".repeat(WINDOWS_MAX_ARGUMENT - 30));
     assert!(windows_command(&fits, None).is_some());

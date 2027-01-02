@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Built into mailcraft.exe and mailcraft-cli.exe (their build.rs).
+
+  Windows looks for a library beside the program before it looks in its own folder, so a file
+  somebody put beside a portable mailcraft.exe (a download folder, say) could be loaded in place of
+  the system's. Two things stop that: the linker flag /DEPENDENTLOADFLAG:0x800 for what the program
+  imports by name, and this list for what is asked for while it runs (the graphics libraries, by
+  wgpu, ash and khronos-egl; uxtheme and shcore by muda) or by the system's own libraries.
+  `loadFrom` sends each name to System32 and nowhere else: one that isn't there isn't loaded.
+
+  packaging/ci/planted-dll.ps1 tries every name with a planted library, and every library the
+  program is seen to load; one it finds loaded from the program's folder is added here.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <file name="vulkan-1.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="opengl32.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="glu32.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="libEGL.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="libGLESv2.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3d12.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3d12core.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3d11.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3d10warp.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dxgi.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dxcore.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dcomp.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dxcompiler.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dxil.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3dcompiler_47.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3dscache.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="renderdoc.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="directxdatabasehelper.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="uxtheme.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dwmapi.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="shcore.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="version.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="winmm.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="userenv.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="profapi.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="cryptbase.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="cryptsp.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="cryptnet.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="propsys.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="wtsapi32.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="netapi32.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="iphlpapi.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dnsapi.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="secur32.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="sspicli.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="bcrypt.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="ncrypt.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="msimg32.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="textshaping.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="textinputframework.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="coremessaging.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="coreuicomponents.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="windowscodecs.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dbghelp.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dbgcore.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="powrprof.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="umpdc.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="urlmon.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="winhttp.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="wininet.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="winsta.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="winspool.drv" loadFrom="%SystemRoot%\system32\"/>
+  <file name="oleacc.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="uiautomationcore.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="usp10.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="rmclient.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="resourcepolicyclient.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="devobj.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dxilconv.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3d9.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3d10.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3d10_1.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3d10core.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d3d10_1core.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="d2d1.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dwrite.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="wintypes.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="kernel.appcore.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="ntmarta.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="drvstore.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="windows.storage.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="wldp.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="apphelp.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="mscms.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="twinapi.appcore.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="bcp47langs.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="bcp47mrm.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="inputhost.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="directmanipulation.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="ninput.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dataexchange.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="atlthunk.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="edputil.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="mswsock.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="rasadhlp.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="fwpuclnt.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dhcpcsvc.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dhcpcsvc6.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="winnsi.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="ntasn1.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="gpapi.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="rsaenh.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="dpapi.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="msasn1.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="hid.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="avrt.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="mmdevapi.dll" loadFrom="%SystemRoot%\system32\"/>
+  <file name="microsoft.internal.warppal.dll" loadFrom="%SystemRoot%\system32\"/>
+</assembly>

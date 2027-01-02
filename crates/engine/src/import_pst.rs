@@ -52,6 +52,11 @@ pub const BATCH_BYTES: u64 = 64 << 20;
 /// an import that would pass this stops with an error saying the file is too large to import
 /// without a mailbox file, rather than run the computer out of memory.
 pub const MEMORY_BUDGET: u64 = if cfg!(test) { 1 << 20 } else { 256 << 20 };
+/// Most bytes of contacts' pictures one import keeps (64 MiB: as much as one vCard file may
+/// bring). Counted apart from [`MEMORY_BUDGET`], so that pictures, which are held in memory with a
+/// mailbox file or without one, never take the room a later message needs; a picture past it is
+/// left out, named in the report, and its contact comes in without it.
+pub const PICTURE_BUDGET: u64 = MEMORY_BUDGET / 4;
 /// Attachments this small stay in their message (the size the mailbox file keeps inline).
 #[cfg(not(target_arch = "wasm32"))]
 const SPILL_MIN: usize = 1024;
@@ -204,6 +209,8 @@ pub struct Outcome {
     pub report: Report,
     pub categories: Vec<(String, Rgb)>,
     pub identity: String,
+    /// What a dry run counted of the contacts' pictures; an import counts them as they come in.
+    pictures: Pictures,
 }
 
 /// What the window has waiting for `file.importPst` with `staged`.
@@ -248,8 +255,7 @@ fn open_path(path: &str) -> Result<std::io::BufReader<std::fs::File>, CmdError> 
 /// The keys of every message and contact brought in from a .pst file ([`PST_ITEM_HEADER`],
 /// [`Contact::imported`]).
 pub fn known_keys(mb: &Mailbox) -> HashSet<String> {
-    let messages =
-        mb.messages.values().filter_map(|m| m.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(PST_ITEM_HEADER)).map(|(_, v)| v.clone()));
+    let messages = mb.messages.values().filter_map(|m| m.header(PST_ITEM_HEADER).map(str::to_string));
     messages.chain(known_plans_and_people(mb)).collect()
 }
 
@@ -378,6 +384,7 @@ impl Spiller {
                 let digest = crate::store::Digest::of(&a.data);
                 match crate::store::stash(path, &digest, &a.data) {
                     Ok(r) => {
+                        crate::store::note_kept_meeting(a);
                         a.kept = Some(r);
                         a.data = std::sync::Arc::default();
                     }
@@ -549,6 +556,7 @@ pub fn read<R: Read + Seek>(
     progress.folders_total.store(brought.len(), Ordering::Relaxed);
 
     let mut batch = Batch { identity: identity.clone(), ..Default::default() };
+    let mut pictures = Pictures::default();
     // The file's empty mail folders, made at the end unless the file holds contacts and no mail (a file of
     // contacts alone, with an empty Inbox and Deleted Items, makes none).
     let empty_folders: Vec<Vec<String>> = brought.iter().filter(|b| b.mail && !b.merged && !b.path.is_empty()).map(|b| b.path.clone()).collect();
@@ -764,7 +772,8 @@ pub fn read<R: Read + Seek>(
                 let mut c = built.contact;
                 c.imported = key(&identity, nid);
                 c.imported_from = job.file.chars().take(mailcraft_model::MAX_NAME).collect();
-                let shown = if c.name().is_empty() { "contact".to_string() } else { format!("contact \"{}\"", c.name()) };
+                let named = c.shown_name(80);
+                let shown = if named.is_empty() { "contact".to_string() } else { format!("contact \"{named}\"") };
                 if let Some(n) = built.members {
                     report.note(&shown, &b.shown, &format!("a distribution list, kept as a contact listing its members ({n})"));
                 }
@@ -772,6 +781,7 @@ pub fn read<R: Read + Seek>(
                     report.note(&shown, &b.shown, n);
                 }
                 if job.dry_run {
+                    pictures.count(&mut c);
                     continue;
                 }
                 batch.bytes = batch.bytes.saturating_add(item::held_contact(&c));
@@ -866,7 +876,7 @@ pub fn read<R: Read + Seek>(
     if !cancelled && let Some(path) = report.first_short() {
         return Err(failed!("the import couldn't account for every item of {path}", path = path));
     }
-    Ok(Outcome { report, categories, identity })
+    Ok(Outcome { report, categories, identity, pictures })
 }
 
 /// A value of an item's summary as text (the subject a list gives).
@@ -947,9 +957,9 @@ pub fn categories(xml: &str) -> Vec<(String, Rgb)> {
         if !tag.starts_with(char::is_whitespace) {
             continue;
         }
-        let Some(name) = attribute(tag, "name").and_then(|n| mailcraft_model::clean_name(&n)) else { continue };
+        let Some(name) = attribute(tag, "name").and_then(|n| mailcraft_model::remote::category_name(&n)) else { continue };
         let color = attribute(tag, "color").and_then(|c| c.trim().parse::<i64>().ok()).and_then(mailcraft_model::preset_category_color);
-        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+        if !out.iter().any(|(n, _)| mailcraft_model::sync::same_category(n, &name)) {
             out.push((name, color.unwrap_or(mailcraft_model::GREY_CATEGORY)));
         }
         if out.len() >= MAX_CATEGORIES {
@@ -1046,8 +1056,10 @@ fn calendar_place(s: &Session, v: &Value) -> Result<Option<Id>, CmdError> {
         Some(Value::Number(n)) => {
             let id = n.as_u64().ok_or_else(|| crate::cmd::bad("`places.calendar` is a calendar id or \"new\""))?;
             let calendar = s.mailbox.calendar(id).ok_or_else(|| failed!("no calendar with id {id}", id = id))?;
-            if !calendar.origin.is_local() {
-                return Err(fail("a .pst file is imported into a calendar on this computer only, never an account on a server"));
+            if !calendar.is_own() {
+                return Err(fail(
+                    "a .pst file is imported into a calendar of your own on this computer only, never an account on a server or a subscribed calendar",
+                ));
             }
             Ok(Some(id))
         }
@@ -1128,9 +1140,48 @@ pub struct Running {
     calendar: Option<Id>,
     /// Bytes this import has added to memory ([`MEMORY_BUDGET`]).
     resident: u64,
+    /// The contacts' pictures it has kept and left out.
+    pictures: Pictures,
     /// The attachments held in memory, by content, so that a file carried by many messages is one
     /// copy (#815).
     shared: HashMap<[u8; 32], std::sync::Arc<Vec<u8>>>,
+}
+
+/// Most contacts named one by one in the report for a picture left out for room.
+const MAX_PICTURES_LEFT_OUT: usize = 200;
+
+/// The contacts' pictures of one import, counted against [`PICTURE_BUDGET`] apart from the
+/// messages' memory: they are held in memory whether or not there is a mailbox file.
+#[derive(Default)]
+struct Pictures {
+    /// Bytes of those kept.
+    kept: u64,
+    /// The contacts that came in without theirs because there was no room left for it, as the
+    /// report names them (at most [`MAX_PICTURES_LEFT_OUT`]), and how many more.
+    left_out: Vec<String>,
+    more: usize,
+}
+
+impl Pictures {
+    /// Count a contact's picture.
+    ///
+    /// A picture there is no room left for is left out, and the contact comes in without it (the
+    /// report names it): a picture is never written to the mailbox file's content folder, so
+    /// stopping the import would not help, with a file or without one.
+    fn count(&mut self, c: &mut mailcraft_model::Contact) {
+        let cost = c.picture.as_ref().map_or(0, |p| p.data.len() as u64);
+        if self.kept.saturating_add(cost) > PICTURE_BUDGET {
+            c.picture = None;
+            if self.left_out.len() < MAX_PICTURES_LEFT_OUT {
+                let name = c.name();
+                self.left_out.push(if name.is_empty() { "contact".to_string() } else { format!("contact \"{name}\"") });
+            } else {
+                self.more = self.more.saturating_add(1);
+            }
+            return;
+        }
+        self.kept = self.kept.saturating_add(cost);
+    }
 }
 
 impl Running {
@@ -1159,6 +1210,7 @@ impl Running {
             plans: Default::default(),
             calendar: None,
             resident: 0,
+            pictures: Pictures::default(),
             shared: HashMap::new(),
         };
         if let Place::Under(id) = place {
@@ -1185,12 +1237,8 @@ impl Running {
     fn own_folder(&mut self, s: &mut Session, name: &str) -> Result<Id, CmdError> {
         let mb = &s.mailbox;
         let prefix = format!("{}:", self.identity);
-        let holding: HashSet<Id> = mb
-            .messages
-            .values()
-            .filter(|m| m.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(PST_ITEM_HEADER) && v.starts_with(&prefix)))
-            .map(|m| m.folder)
-            .collect();
+        let holding: HashSet<Id> =
+            mb.messages.values().filter(|m| m.header_values(PST_ITEM_HEADER).any(|v| v.starts_with(&prefix))).map(|m| m.folder).collect();
         let made_before = s.pst_tops.get(&self.identity).copied();
         for n in 1..100u32 {
             let candidate = if n == 1 { name.to_string() } else { format!("{name} ({n})") };
@@ -1311,7 +1359,7 @@ impl Running {
         }
         let prefix = format!("{}:", self.identity);
         let earlier = s.mailbox.events.values().find(|e| e.imported.starts_with(&prefix)).map(|e| e.calendar);
-        if let Some(id) = earlier.filter(|id| s.mailbox.calendar(*id).is_some_and(|c| c.origin.is_local())) {
+        if let Some(id) = earlier.filter(|id| s.mailbox.calendar(*id).is_some_and(|c| c.is_own())) {
             self.calendar = Some(id);
             return Ok(id);
         }
@@ -1407,10 +1455,15 @@ pub fn apply(s: &mut Session, place: &Place, batch: Batch) -> Result<usize, CmdE
     };
     let (made, added, contacts, resident) = (run.made.len(), run.added.len(), run.contacts.len(), run.resident);
     let plans = [run.plans.events.len(), run.plans.tasks.len(), run.plans.notes.len(), run.plans.journal.len()];
+    let left_out = (run.pictures.left_out.len(), run.pictures.more, run.pictures.kept);
     let r = put(s, &mut run, batch);
     if r.is_err() {
         run.roll_back(s, made, added, contacts, plans);
         run.forget_unused(resident);
+        // (The contacts taken out again aren't in the report either, nor do their pictures count.)
+        run.pictures.left_out.truncate(left_out.0);
+        run.pictures.more = left_out.1;
+        run.pictures.kept = left_out.2;
     }
     s.pst_running = Some(run);
     r
@@ -1453,6 +1506,7 @@ fn put(s: &mut Session, run: &mut Running, batch: Batch) -> Result<usize, CmdErr
         n = n.saturating_add(1);
     }
     for mut c in batch.contacts {
+        run.pictures.count(&mut c);
         c.id = 0;
         c.origin = Default::default();
         let id = s.mailbox.add_contact(c);
@@ -1466,7 +1520,7 @@ fn put(s: &mut Session, run: &mut Running, batch: Batch) -> Result<usize, CmdErr
             e.calendar = run.calendar(s, &batch.calendar_name)?;
         }
         // (Gone while the file was read: an event never falls to another, perhaps a server's.)
-        if !s.mailbox.calendar(e.calendar).is_some_and(|c| c.origin.is_local()) {
+        if !s.mailbox.calendar(e.calendar).is_some_and(|c| c.is_own()) {
             return Err(fail("the calendar the .pst file was being imported into was removed: the import stopped"));
         }
         let id = s.mailbox.add_event(e).map_err(|e| fail(e.to_string()))?;
@@ -1500,7 +1554,7 @@ fn put(s: &mut Session, run: &mut Running, batch: Batch) -> Result<usize, CmdErr
 /// An import that came in a batch at a time (`staged`) is kept here as one step to undo; one
 /// run as a single command is one already.
 pub fn finish(s: &mut Session, place: &Place, outcome: Outcome, staged: bool) -> Result<Value, CmdError> {
-    let Outcome { mut report, categories, identity } = outcome;
+    let Outcome { mut report, categories, identity, pictures } = outcome;
     let dry = report.dry_run;
     let mut run = s.pst_running.take().filter(|r| r.identity == identity);
     let categories_before = s.mailbox.categories.clone();
@@ -1540,6 +1594,14 @@ pub fn finish(s: &mut Session, place: &Place, outcome: Outcome, staged: bool) ->
     if !dry && contacts_only {
         s.view.module = if report.contacts_seen > 0 { crate::Module::People } else { crate::Module::Calendar };
     }
+    let pictures = run.as_ref().map_or(&pictures, |r| &r.pictures);
+    let why = "its picture is left out: the pictures this import brings in already take all the memory kept for them";
+    for what in &pictures.left_out {
+        report.note(what, "", why);
+    }
+    for _ in 0..pictures.more {
+        report.note("contact", "", why);
+    }
     if staged && let Some(r) = run {
         s.keep_import_step_with(IMPORT_LABEL, &r.added, &r.contacts, &r.plans, &r.made, categories_before);
     }
@@ -1573,12 +1635,23 @@ pub fn end_staged(s: &mut Session) {
 /// the file's (cut short), "import report" and the time; one that is there already, or a link,
 /// is never written over: the next free `(2)`, `(3)` is taken.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_report(s: &Session, report: &Report) -> Option<String> {
+pub(crate) fn write_report(s: &Session, report: &Report) -> Option<String> {
     use std::io::Write;
-    let dir = s.path.as_ref()?.parent()?.to_path_buf();
+    // (Not beside an encrypted mailbox, whose folders' and messages' names it would tell.)
+    if !matches!(crate::store::sealed_id(s.path.as_ref()?), Ok(None)) {
+        return None;
+    }
+    // (Beside the file itself, not a link to it: where its encryption finds it; and nowhere while where that is
+    // isn't known.)
+    let file = crate::store::place_of(s.path.as_ref()?).ok()?;
+    let dir = file.parent()?.to_path_buf();
     let when = mailcraft_time::format_iso_utc(s.now());
     let stem: String = folder_name(&report.file).chars().take(REPORT_NAME_CHARS).collect();
-    let text = report.to_text(&when);
+    let mut text = report.to_text(&when);
+    // (For [`reports_beside`]: a folder may hold more than one mailbox.)
+    if let Some(name) = file.file_name().and_then(|n| n.to_str()).filter(|n| !n.contains(char::is_control)) {
+        text.push_str(&format!("{MAILBOX}{name}\n"));
+    }
     for n in 1..=100u32 {
         let more = if n == 1 { String::new() } else { format!(" ({n})") };
         let name = crate::opening::export_name_or(&format!("{stem} import report {}{more}", when.replace(':', "-")), "txt", "pst import report");
@@ -1594,6 +1667,84 @@ fn write_report(s: &Session, report: &Report) -> Option<String> {
         }
     }
     None
+}
+
+/// How the last line of a report begins, which says whose it is: the mailbox file's name follows.
+#[cfg(not(target_arch = "wasm32"))]
+const MAILBOX: &str = "Mailbox file: ";
+
+/// What [`reports_beside`] found.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct Reports {
+    /// This mailbox's; and any that a cloud drive put away, by its stand-in: whose it is can't be seen.
+    pub(crate) ours: Vec<std::path::PathBuf>,
+    /// Those that may be another mailbox's, or this one's by a name it had before.
+    pub(crate) unsure: Vec<std::path::PathBuf>,
+}
+
+/// The reports [`write_report`] left beside the mailbox file `file`: called as it calls them, and
+/// beginning as it begins them. With another mailbox in the folder, one that doesn't say whose it is
+/// (those of released versions don't) may be the other's. One that names another mailbox is that
+/// one's while it is there; with none of that name, either may have been renamed since.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reports_beside(file: &std::path::Path) -> Reports {
+    use std::io::{Read as _, Seek as _};
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let begins = |path: &std::path::Path| {
+        let mut head = [0u8; report::BEGINS.len()];
+        crate::io::regular_file(path).is_ok_and(|mut f| f.read_exact(&mut head).is_ok()) && head == *report::BEGINS.as_bytes()
+    };
+    let named = |name: &str| name.contains(" import report ") && name.ends_with(".txt");
+    // (Whether it is this mailbox's; `None` where it doesn't say, or names one that isn't there.)
+    let its_own = |path: &std::path::Path| -> Option<bool> {
+        let mut end = Vec::new();
+        let read = crate::io::regular_file(path).ok().and_then(|mut f| {
+            let len = f.metadata().ok()?.len();
+            f.seek(std::io::SeekFrom::Start(len.saturating_sub(4096))).ok()?;
+            f.take(4096).read_to_end(&mut end).ok()
+        });
+        let end = String::from_utf8_lossy(&end);
+        read?;
+        let name = end.lines().last().and_then(|l| l.strip_prefix(MAILBOX))?;
+        if file.file_name().is_some_and(|f| f == name) {
+            return Some(true);
+        }
+        // (A name alone: the report may say anything.)
+        let there = std::path::Path::new(name).file_name().is_some_and(|f| f == name)
+            && [name.to_string(), format!(".{name}.icloud")].iter().any(|n| std::fs::symlink_metadata(parent.join(n)).is_ok());
+        there.then_some(false)
+    };
+    let backups = crate::cmd::graph_switch::backups_of(file);
+    let is_other = |name: &std::ffi::OsStr| {
+        std::path::Path::new(name).extension().is_some_and(|x| x == crate::io::MAILBOX_EXT)
+            && file.file_name() != Some(name)
+            && !backups.iter().any(|b| b.file_name() == Some(name))
+    };
+    let mut others = false;
+    let mut found = Vec::new();
+    let mut out = Reports::default();
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten().take(100_000) {
+        let name = entry.file_name();
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        others |= is_other(&name);
+        if name.to_str().and_then(crate::store::stood_in).is_some_and(named) {
+            out.ours.push(entry.path());
+        } else if name.to_str().is_some_and(named) && begins(&entry.path()) {
+            found.push(entry.path());
+        }
+    }
+    for path in found {
+        match its_own(&path) {
+            _ if !others => out.ours.push(path),
+            Some(true) => out.ours.push(path),
+            Some(false) => {}
+            None => out.unsure.push(path),
+        }
+    }
+    out
 }
 
 /// Most characters of the file's name in its report's name, so that "import report" and the

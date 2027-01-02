@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! macOS open-documents and quit Apple events.
+//! macOS open-documents, get-URL (`mailto:` links, #514) and quit Apple events.
 //!
 //! Finder double-clicks, Open With, drops on the Dock icon and `open -a MailCraft note.eml` don't
 //! pass paths on the command line: LaunchServices sends the running (or just-launched) app a
@@ -47,7 +47,20 @@ pub fn poll(inbox: &Inbox, app: &mut MailApp, ctx: &egui::Context) {
                     app.open_from_system(p);
                 }
             }
-            Event::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            // A `mailto:` link opened elsewhere (a web page, another program) once MailCraft is
+            // the system's mail program (#514): a new message, and the window comes forward, as
+            // when a later start hands a link over.
+            Event::Url(url) => match crate::single_instance::link_from_system(&url) {
+                Some(link) => {
+                    app.open_from_system(&link);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                None => app.note_left_alone(1),
+            },
+            Event::Quit => crate::quit::request(ctx),
+            // (A kind of event a later version of the adapter hands on, which this one doesn't know.)
+            _ => {}
         }
     }
 }

@@ -1,0 +1,11 @@
+0.20.0
+• Yahoo, iCloud, GMX and other IMAP accounts
+• Security fixes: please update
+• Known tracking codes come off links
+• Archive and Delete at the bottom of an open message
+• Unread mail stands out; one notification group per account
+• What you do here reaches your mail server within seconds
+• Deleting for good asks first
+• Calendar files ask before they are added
+• Scrolling no longer swipes a message by mistake
+• Fastmail and other servers refused as "Revoked" now connect

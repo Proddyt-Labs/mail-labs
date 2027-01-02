@@ -33,7 +33,7 @@ pub(crate) fn label(k: KeepOffline) -> &'static str {
 impl MailApp {
     /// `ui.keepOffline`: the slider was moved (and, when shorter, the owner said yes).
     pub(crate) fn keep_offline(&mut self, p: &Value) -> Result<Value, String> {
-        let account = p.get("account").and_then(Value::as_u64).ok_or_else(|| tl!("`account` is required").to_string())?;
+        let account = mailcraft_engine::p::u64(p, "account").ok_or_else(|| tl!("`account` is required").to_string())?;
         let keep = p
             .get("keepOffline")
             .and_then(Value::as_str)
@@ -119,7 +119,7 @@ pub(crate) fn step_slider(ui: &mut egui::Ui, index: &mut usize, count: usize) ->
 }
 
 /// "Mail to keep offline" for `account` (a Microsoft account of its own: a shared mailbox
-/// follows it), as a slider over Outlook's steps from 3 days to All, with the step in words.
+/// follows it; or an IMAP account, #653), as a slider over Outlook's steps from 3 days to All, with the step in words.
 /// Moving it runs `ui.keepOffline` once it is let go (a shorter window asks first); while it is
 /// dragged it only shows where it is. Answers the step it shows.
 pub(crate) fn slider(app: &mut MailApp, ui: &mut egui::Ui, account: mailcraft_model::Id, now: KeepOffline) -> KeepOffline {
@@ -202,7 +202,7 @@ mod tests {
         app.offline_tick();
         assert_eq!(whole(&app), [true, false, true], "kept until the next start");
         let mailbox = app.session.mailbox.clone();
-        app.session.replace_mailbox(mailbox);
+        app.session.replace_mailbox(mailbox, app.session.path.clone());
         app.offline_tick();
         assert_eq!(whole(&app), [true, false, false]);
 
@@ -214,7 +214,7 @@ mod tests {
             }
             _ => panic!("no question"),
         }
-        app.dialog = None;
+        app.set_dialog(None);
         assert_eq!(app.session.mailbox.keep_offline_of(account), KeepOffline::Week1, "Cancel");
         // Said yes: the window is shorter, and what is outside goes at the next frame.
         app.run("ui.keepOffline", json!({"account": account, "keepOffline": "3d", "confirmed": true})).unwrap();

@@ -74,6 +74,9 @@ pub struct DraftState {
     /// It asks for a read receipt.
     #[serde(skip_serializing_if = "is_false")]
     pub read_receipt: bool,
+    /// It asks for a delivery receipt.
+    #[serde(skip_serializing_if = "is_false")]
+    pub delivery_receipt: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<SyncedAttachment>,
 }
@@ -90,6 +93,7 @@ impl DraftState {
             reply_to: m.reply_to.clone(),
             importance: m.importance,
             read_receipt: m.read_receipt,
+            delivery_receipt: m.delivery_receipt,
             attachments: m
                 .attachments
                 .iter()
@@ -131,6 +135,19 @@ pub struct ServerDraft {
     /// (#611), wherever it lies.
     #[serde(skip_serializing_if = "is_false")]
     pub theirs: bool,
+    /// A clear copy of it in the server's Drafts, made by a save whose answer never came back, was
+    /// looked for once, after it was sent or queued Encrypted (#30 part 7): not looked for again.
+    #[serde(skip_serializing_if = "is_false")]
+    pub clear_looked: bool,
+    /// The words written in it here were lost with their content file before a server had them: they
+    /// are the server's, earlier ones (asked for while it is not fetched), and its owner is told so
+    /// until it is saved again (#3255). The rest of it is as it was made here.
+    #[serde(skip_serializing_if = "is_false")]
+    pub earlier: bool,
+    /// The server's id of the version changed there, when a run found that both were changed and this one
+    /// let go of it: that version comes down as a draft of its own, as much an agent's as this one is.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub other: String,
 }
 
 impl ServerDraft {
@@ -254,8 +271,20 @@ pub struct DraftUp {
     /// `IsReadReceiptRequested`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_receipt: Option<bool>,
+    /// Whether it asks for a delivery receipt (Graph's `isDeliveryReceiptRequested`, Exchange's
+    /// `IsDeliveryReceiptRequested`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_receipt: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<AttachmentsUp>,
+    /// For a draft that is made by itself (not with create-reply): the `Message-ID` it answers
+    /// and the `References` chain, oldest first, without angle brackets, as the draft has them
+    /// here (#1814). Empty for one the server has already, and for an answer made with
+    /// create-reply, which has its own.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub in_reply_to: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
 }
 
 impl DraftUp {
@@ -269,6 +298,7 @@ impl DraftUp {
             || self.reply_to.is_some()
             || self.importance.is_some()
             || self.read_receipt.is_some()
+            || self.delivery_receipt.is_some()
     }
 
     /// The same without what its attachments hold, for an answer.
@@ -303,6 +333,9 @@ pub struct DraftDone {
     /// The server's change key of it after all of this, when it was read.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub change_key: String,
+    /// The Message-ID the server gave it, read with the change key; a server's word (#1175).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub message_id: String,
     /// The fields named went up.
     #[serde(skip_serializing_if = "is_false")]
     pub fields: bool,
@@ -322,7 +355,9 @@ pub struct DraftDone {
 pub const MAX_SENDS: usize = 100;
 
 /// A message of the Outbox to send (R3.4.2, S27): as the draft the server has (brought up to date
-/// first) when it was saved as one, else with `sendMail` as MIME.
+/// first) when it was saved as one, else with `sendMail` as MIME. A Microsoft message that asks
+/// for a delivery receipt and was never saved as a draft is still handed over as MIME; the send
+/// makes a draft from it so `isDeliveryReceiptRequested` can be set, then sends that draft.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SendUp {
@@ -331,6 +366,16 @@ pub struct SendUp {
     pub draft: Option<DraftUp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mime: Option<Box<Message>>,
+    /// A Microsoft account's draft on the server that a Digitally signed message saved as one
+    /// was (#30 R19): the message goes as MIME, its own bytes (sending the draft would have the
+    /// server build it again), and the draft is taken away once it has gone. Empty otherwise.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub discard: String,
+    /// A personal Microsoft account's message sent over SMTP (#2603) whose draft on the server was
+    /// made and its id never came back: the draft's marker, by which the run finds it in Drafts
+    /// before the message goes, to take it away after. Empty otherwise.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub discard_marker: String,
 }
 
 /// What became of a message sent.
@@ -352,6 +397,11 @@ pub enum SendOutcome {
 /// was written in, nor on its behalf (Graph's `ErrorSendAsDenied`, #70). Said with the mailbox's
 /// address where the owner reads it; nothing is ever sent from another address instead.
 pub const SEND_AS_DENIED: &str = "you don't have permission to send as this shared mailbox";
+
+/// Why a personal Microsoft account's mail didn't go when Microsoft has turned off sending by SMTP
+/// for that mailbox (#2603, `535 5.7.139 … SmtpClientAuthentication is disabled`): nothing the owner
+/// or MailCraft can change. The engine says what to do instead where the message is read.
+pub const SMTP_SENDING_OFF: &str = "Microsoft has turned off sending from mail programs for this account";
 
 /// What stands for a draft of an Exchange server account in a delete that is queued when its
 /// server id is not known (its make was not answered): the draft's marker, found in Drafts by
@@ -375,10 +425,20 @@ pub struct SendDone {
     pub outcome: SendOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<DraftDone>,
-    /// An Exchange server account's draft that was sent as a message of its own: its server id
-    /// when the server still has it after a send that is clear (taking it away failed), else
-    /// empty; the draft's [`marker_id`] when its id was not known and could not be found. The
-    /// takeaway is queued as an ordinary delete; the send is not made again.
+    /// An Exchange server account's draft that was sent as a message of its own, which the server
+    /// still has as the send is told of, after a send that is clear: its server id, or its
+    /// [`marker_id`] when its id is not known; else empty. The takeaway is queued as an ordinary
+    /// delete, which the run may say is done right after; the send is not made again.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub draft_left: String,
+    /// The Bcc recipients of an Encrypted message whose message of their own went in this run
+    /// (#30 part 7), whatever became of the rest: a send again gives them nothing more.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blind_sent: Vec<String>,
+    /// The Message-ID the server gave the message as it took it, when it said one (#2952 review):
+    /// Outlook.com's SMTP server writes its own in place of the message's, and files its copy in
+    /// Sent Items under it. Empty when it said none, and for any other way of sending. A server's
+    /// word: held to size where it is taken in.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub filed_as: String,
 }

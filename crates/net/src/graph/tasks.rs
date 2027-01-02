@@ -339,6 +339,7 @@ pub(super) fn push_tasks_at(base: &str, token: &str, upload: &TasksUpload, zone:
                 false
             }
             403 => {
+                super::log_refusal(Doing::Tasks, reply.status, &reply.body, &[token, sent, &list, &op.id]);
                 done.result = TaskResult::Denied;
                 done.error = "this account may not change its to-dos".into();
                 true

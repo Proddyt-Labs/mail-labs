@@ -158,3 +158,68 @@ fn emptying_a_big_microsoft_deleted_items_is_quick_and_has_the_server_delete_eac
         .collect();
     assert_eq!((deletes.len(), s.mailbox.queued.len()), (N as usize, N as usize));
 }
+
+/// An account of its own with Deleted Items holding only the folder Clients, two messages in it
+/// and one in a folder under it (#3342): the session, its Inbox and its Deleted Items.
+fn only_folders() -> (Session, Id, Id) {
+    let mut mb = Mailbox::with_local_account("Ada Lovelace", "ada@example.org");
+    let account = mb.accounts[0].id;
+    let (inbox, deleted) = (mb.folder_of_kind(account, FolderKind::Inbox).unwrap(), mb.folder_of_kind(account, FolderKind::Deleted).unwrap());
+    let clients = mb.add_folder(account, Some(deleted), "Clients").unwrap();
+    let under = mb.add_folder(account, Some(clients), "Old").unwrap();
+    for folder in [clients, clients, under] {
+        mb.add_message(Message { folder, ..Default::default() }).unwrap();
+    }
+    (Session::new(mb), inbox, deleted)
+}
+
+#[test]
+fn deleted_items_with_only_folders_can_be_emptied_and_counts_their_mail() {
+    let (mut s, _, deleted) = only_folders();
+    s.run("folder.select", &json!({"id": deleted})).unwrap();
+    assert!(s.enabled("folder.empty"));
+    // (As its button runs it: no folder named.)
+    let answer = s.run("folder.empty", &json!({})).unwrap();
+    assert_eq!(answer, json!({"removed": 3, "folders": 2, "permanently": true}));
+    assert!(s.mailbox.messages.is_empty());
+    assert!(!s.enabled("folder.empty"), "nothing is left in it");
+}
+
+#[test]
+fn emptying_says_whether_the_mail_went_for_good() {
+    let (mut s, inbox, deleted) = only_folders();
+    let account = s.mailbox.accounts[0].id;
+    let junk = s.mailbox.folder_of_kind(account, FolderKind::Junk).unwrap();
+    let ordinary = s.mailbox.add_folder(account, Some(inbox), "Clients").unwrap();
+    let in_junk = s.mailbox.add_folder(account, Some(junk), "Sorted").unwrap();
+    let in_deleted = s.mailbox.folders.iter().find(|f| f.parent == Some(deleted)).unwrap().id;
+    let empties = |s: &mut Session, folder: Id, for_good: bool| {
+        let id = s.mailbox.add_message(Message { folder, ..Default::default() }).unwrap();
+        assert_eq!(s.run("folder.empty", &json!({"id": folder})).unwrap()["permanently"], for_good);
+        assert_eq!(s.mailbox.message(id).is_none(), for_good);
+    };
+    for (folder, for_good) in [(inbox, false), (ordinary, false), (in_junk, false), (junk, true), (in_deleted, true)] {
+        empties(&mut s, folder, for_good);
+    }
+    // An account with no Deleted Items (an online archive may have none) has nowhere to move it.
+    let mut s = Session::new(Mailbox::with_local_account("Ada Lovelace", "ada@example.org"));
+    let account = s.mailbox.accounts[0].id;
+    let (inbox, deleted) = (s.mailbox.inbox().unwrap(), s.mailbox.folder_of_kind(account, FolderKind::Deleted).unwrap());
+    s.mailbox.remove_folders(&[deleted]);
+    empties(&mut s, inbox, true);
+}
+
+/// A standard folder can lie in Deleted Items on a Microsoft or an Exchange server, and is listed
+/// there: it can't be deleted, so it isn't counted, and the rest goes without it.
+#[test]
+fn a_standard_folder_in_deleted_items_stays_and_is_not_counted() {
+    let (mut s, _, deleted) = only_folders();
+    let account = s.mailbox.accounts[0].id;
+    let archive = s.mailbox.folder_of_kind(account, FolderKind::Archive).unwrap();
+    s.mailbox.folder_mut(archive).unwrap().set_parent(Some(deleted));
+    let kept = s.mailbox.add_message(Message { folder: archive, ..Default::default() }).unwrap();
+    assert_eq!((crate::cmd::folder::emptied(&s, deleted).len(), crate::cmd::folder::emptied_with(&s, deleted).len()), (3, 2));
+    let answer = s.run("folder.empty", &json!({"id": deleted})).unwrap();
+    assert_eq!(answer, json!({"removed": 3, "folders": 2, "permanently": true}));
+    assert!(s.mailbox.message(kept).is_some());
+}

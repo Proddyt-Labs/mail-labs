@@ -65,6 +65,7 @@ fn the_cli_removes_what_came_from_the_accounts_server() {
     s.run("file.saveAs", &json!({"path": before})).unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_mailcraft-cli"))
+        .env("MAILCRAFT_NO_PREFS", "1")
         .arg("run")
         .arg("--file")
         .arg(&before)

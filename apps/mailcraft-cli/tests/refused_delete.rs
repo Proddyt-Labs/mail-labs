@@ -17,7 +17,9 @@ use mailcraft_model::{Attachment, FolderKind, Id, Message};
 use serde_json::json;
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_mailcraft-cli"))
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_mailcraft-cli"));
+    cli.env("MAILCRAFT_NO_PREFS", "1");
+    cli
 }
 
 /// A Microsoft account whose server lists an Inbox ("in").

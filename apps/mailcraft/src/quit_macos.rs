@@ -47,9 +47,11 @@ pub fn install_app_menu(ctx: &Context, name: &str) -> Result<(), Box<dyn std::er
     menu.append(&app_menu)?;
     menu.init_for_nsapp();
     let ctx = ctx.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        on_menu_event(&ctx, event.id.as_ref());
-    }));
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+        if !crate::tray::on_menu_event(&ctx, event.id.as_ref()) {
+            on_menu_event(&ctx, event.id.as_ref());
+        }
+    })));
     // The native menu refers to its items for as long as the program runs: keep them.
     std::mem::forget((menu, app_menu, quit));
     Ok(())

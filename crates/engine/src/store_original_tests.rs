@@ -41,9 +41,10 @@ fn the_original_is_kept_outside_named_read_back_and_written_whole() {
     let path = tmp.file();
     save(&path, &mb).unwrap();
     clear_cache();
-    // The record has none of it and names the content file, which holds it.
-    let record = prepare(id, mb.messages.get(&id).unwrap(), &mut HashMap::new()).unwrap();
-    assert!(!String::from_utf8_lossy(&record.json).contains("multipart/signed"));
+    // The record has none of it (its closing boundary, say: the header's Content-Type line is
+    // kept for a rule) and names the content file, which holds it.
+    let record = prepare(id, mb.messages.get(&id).unwrap(), &mut HashMap::new(), None).unwrap();
+    assert!(!String::from_utf8_lossy(&record.json).contains("--b--"));
     assert_eq!(record.parts.original.map(|p| p.r.len), Some(bytes.len() as u64));
     assert!(String::from_utf8_lossy(&record.refs).contains("\"original\""));
     assert_eq!(fs::read(blob_file(&path, &bytes)).unwrap(), bytes);
@@ -74,7 +75,7 @@ fn the_original_is_kept_outside_named_read_back_and_written_whole() {
     // Brought in and safely on disk, it can be let go of again, and is named once more.
     let mut m = Message::clone(s.mailbox.message(id).unwrap());
     m.original = Original::new(bytes.clone());
-    let lean = evictable(&path, id, &m).expect("an original safely on disk can be let go of");
+    let lean = evictable(&KeptNow::of(&path).unwrap(), id, &m).expect("an original safely on disk can be let go of");
     assert!(lean.original_bytes().is_none() && lean.has_original());
 
     // A save of the message changed (a read mark) names what the file named; a sweep keeps it.

@@ -36,7 +36,7 @@ pub(crate) enum Mode {
 
 /// What the server does to a connection, to see what the program does about it.
 #[derive(Default)]
-struct Misbehaviour {
+pub(crate) struct Misbehaviour {
     /// A connection is closed (the answer says so) after this many requests of the real run.
     close_after: Option<usize>,
     /// The first request of this operation is done, and its answer is never sent: the connection
@@ -45,6 +45,50 @@ struct Misbehaviour {
     /// An NTLM sign-in covers the one request it came with (IIS `Persistent-Auth: false`): the
     /// answer says so, and the next request on the connection without credentials gets 401.
     one_request_per_sign_in: bool,
+    /// The connection is dropped after the answer to its first request, with no word of it in the
+    /// answer (a server or a proxy that closes it while the client is already sending the next).
+    close_after_first_answer: bool,
+    /// The operations of the service this server answered, in order.
+    served_ops: Vec<String>,
+    /// So many sign-ins with the right password are refused, as by one of several servers behind a
+    /// load balancer (#2325); with `stray_of`, only with a request of that operation (Basic).
+    pub(crate) stray: usize,
+    pub(crate) stray_of: Option<&'static str>,
+    /// The password is no longer the right one.
+    pub(crate) changed: bool,
+    /// How many sign-ins with a password this server refused for either reason.
+    pub(crate) refused: usize,
+    /// The refusal of this number gets no answer: the connection is dropped, once.
+    pub(crate) silent_at: Option<usize>,
+    /// Answers in chunks, as `GetStreamingEvents` is answered.
+    pub(crate) chunked: bool,
+    /// Such an answer ends after its head, with none of its body.
+    pub(crate) cut_after_head: bool,
+    /// So many such answers stop after their head, until the channel's other end is gone.
+    pub(crate) held_after_head: Vec<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Misbehaviour {
+    /// Whether a sign-in, with `body`, is refused though the password was right.
+    fn refuses(&mut self, body: &[u8]) -> bool {
+        let here = self.stray_of.is_none_or(|operation| String::from_utf8_lossy(body).contains(operation));
+        let stray = self.stray > 0 && here;
+        if stray {
+            self.stray -= 1;
+        }
+        let refuses = stray || self.changed;
+        self.refused += usize::from(refuses);
+        refuses
+    }
+
+    /// Whether the refusal just counted is never sent.
+    fn is_silent(&mut self) -> bool {
+        let silent = self.silent_at == Some(self.refused);
+        if silent {
+            self.silent_at = None;
+        }
+        silent
+    }
 }
 
 pub(crate) struct Server {
@@ -54,7 +98,7 @@ pub(crate) struct Server {
     /// How many connections were accepted, and the schemes of the `Authorization` fields seen.
     connections: Arc<AtomicUsize>,
     pub(crate) schemes: Arc<Mutex<Vec<String>>>,
-    misbehaves: Arc<Mutex<Misbehaviour>>,
+    pub(crate) misbehaves: Arc<Mutex<Misbehaviour>>,
 }
 
 impl Drop for Server {
@@ -143,9 +187,10 @@ fn connection(
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     // NTLM ties the sign-in to the connection: where it is.
-    let (mut negotiate, mut challenge, mut signed_in, mut served) = (String::new(), Vec::new(), false, 0usize);
+    let (mut negotiate, mut challenge, mut signed_in, mut served, mut asked) = (String::new(), Vec::new(), false, 0usize, 0usize);
     loop {
         let Some((fields, body)) = read_request(&mut stream)? else { return Ok(()) };
+        asked += 1;
         let authorization = fields.iter().find(|(n, _)| n == "authorization").map(|(_, v)| v.clone()).unwrap_or_default();
         let scheme = authorization.split(' ').next().unwrap_or_default().to_ascii_lowercase();
         // (A request with no credential must carry no body: a message is not uploaded to be turned away.)
@@ -157,6 +202,13 @@ fn connection(
         };
         let mut proceed = mode == Mode::Basic;
         match mode {
+            Mode::Basic if !authorization.is_empty() && misbehaves.lock().unwrap().refuses(&body) => {
+                if misbehaves.lock().unwrap().is_silent() {
+                    return Ok(());
+                }
+                write_answer(&mut stream, 401, &offered, b"", false)?;
+                return Ok(());
+            }
             Mode::Basic => {}
             Mode::Kerberos => {
                 write_answer(&mut stream, 401, &offered, b"", true)?;
@@ -172,15 +224,22 @@ fn connection(
                         write_answer(&mut stream, 401, &[format!("NTLM {text}")], b"", true)?;
                         continue;
                     }
-                    if verifies(PASSWORD, "ada", "CORP", &negotiate, &challenge, token) {
+                    // (Refused for either reason, a wrong password is counted too, as with Basic.)
+                    if !misbehaves.lock().unwrap().refuses(&body) && verifies(PASSWORD, "ada", "CORP", &negotiate, &challenge, token) {
                         signed_in = true;
                     } else {
+                        if misbehaves.lock().unwrap().is_silent() {
+                            return Ok(());
+                        }
                         write_answer(&mut stream, 401, &offered, b"", true)?;
                         continue;
                     }
                 }
                 if !signed_in {
                     write_answer(&mut stream, 401, &offered, b"", true)?;
+                    if asked == 1 && misbehaves.lock().unwrap().close_after_first_answer {
+                        return Ok(());
+                    }
                     continue;
                 }
                 proceed = true;
@@ -191,12 +250,33 @@ fn connection(
             write_answer(&mut stream, 401, &offered, b"", true)?;
             continue;
         }
+        // (The stand-in looks at Basic itself, which such an answer doesn't get to.)
+        let (chunked, cut) = {
+            let m = misbehaves.lock().unwrap();
+            (m.chunked, m.cut_after_head)
+        };
+        if chunked && mode == Mode::Basic && authorization != standin.state().authorization {
+            write_answer(&mut stream, 401, &offered, b"", false)?;
+            return Ok(());
+        }
+        if chunked {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+            let held = misbehaves.lock().unwrap().held_after_head.pop();
+            if let Some(held) = held {
+                let _ = held.recv();
+            }
+            if !cut {
+                stream.write_all(b"4\r\n<x/>\r\n4\r\n<y/>\r\n0\r\n\r\n")?;
+            }
+            return stream.flush();
+        }
         let secret = if mode == Mode::Basic { Secret::new(&authorization) } else { Secret::new(&standin.state().authorization) };
         let request = HttpRequest::soap(url, &secret, String::from_utf8_lossy(&body).into_owned()).unwrap();
         let operation =
             String::from_utf8_lossy(&body).split("<m:").nth(1).map(|rest| rest.split([' ', '>', '/']).next().unwrap_or_default().to_owned());
         let response = block_on(standin.exchange(&request)).unwrap().unwrap();
         served += 1;
+        misbehaves.lock().unwrap().served_ops.extend(operation.clone());
         if response.status() != 401 {
             let mut m = misbehaves.lock().unwrap();
             if m.drop_answer_of.is_some() && m.drop_answer_of == operation.as_deref() {
@@ -225,19 +305,21 @@ fn connection(
     }
 }
 
-fn window(server: &Server) -> (MailApp, Id) {
+pub(crate) fn window(server: &Server) -> (MailApp, Id) {
     let session = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
     let mut app = MailApp::new(session, Services::default());
-    (app.autosave, app.auto_sync) = (false, false);
+    app.autosave = false;
+    app.session.driver.set_auto_sync(false);
     let ctx = egui::Context::default();
     let (run_ctx, fetch_ctx) = (ctx.clone(), ctx);
     app.services.ews = Some(Box::new(move |job| crate::ews_runner::run_mail(job, &run_ctx)));
-    app.services.ews_fetch = Some(Box::new(move |job| crate::ews_runner::run_fetch(job, &fetch_ctx)));
+    let places = crate::download_places::Places::new();
+    app.services.ews_fetch = Some(Box::new(move |job| crate::ews_runner::run_fetch(job, &fetch_ctx, &places)));
     let added = app.execute("account.add", json!({"email": ME, "kind": "exchange", "ews": {"url": server.url, "username": USER}})).unwrap();
     (app, added["id"].as_u64().unwrap())
 }
 
-fn send_receive(app: &mut MailApp, params: Value) -> Value {
+pub(crate) fn send_receive(app: &mut MailApp, params: Value) -> Value {
     let started = app.execute("ui.sync", params).unwrap();
     for _ in 0..6_000 {
         app.poll_sync();
@@ -250,16 +332,16 @@ fn send_receive(app: &mut MailApp, params: Value) -> Value {
     panic!("the run didn't end");
 }
 
-fn here(app: &MailApp, account: Id, subject: &str) -> Option<Id> {
+pub(crate) fn here(app: &MailApp, account: Id, subject: &str) -> Option<Id> {
     app.session.mailbox.messages.values().find(|m| m.account == account && m.subject == subject).map(|m| m.id)
 }
 
-fn first_run(app: &mut MailApp, account: Id) {
+pub(crate) fn first_run(app: &mut MailApp, account: Id) {
     send_receive(app, json!({"account": account, "password": PASSWORD}));
     assert!(app.session.sync_status.starts_with("Up to date"), "{}", app.session.sync_status);
 }
 
-fn write_and_send(app: &mut MailApp, account: Id, subject: &str) {
+pub(crate) fn write_and_send(app: &mut MailApp, account: Id, subject: &str) {
     app.run("mail.new", json!({"account": account, "to": "zoe@example.org", "subject": subject})).unwrap();
     app.run("compose.send", json!({})).unwrap();
 }
@@ -275,7 +357,11 @@ fn an_ntlm_server_is_signed_in_to_on_one_connection_and_never_given_the_password
     assert!(schemes.iter().all(|s| s.is_empty() || s == "ntlm"), "{schemes:?}");
     // The first request had no credential; then the three legs; then every request on that connection.
     assert!(schemes.first().is_some_and(String::is_empty));
-    assert_eq!(server.connections.load(Ordering::Relaxed), 2, "one to learn the offer, one held for the sign-in and the run");
+    assert_eq!(
+        server.connections.load(Ordering::Relaxed),
+        1,
+        "the first request's connection learns the offer, is signed in on, and is held for the run"
+    );
     assert!(server.standin.state().requests.len() > 4);
 }
 
@@ -317,11 +403,12 @@ fn a_server_that_keeps_a_sign_in_for_one_request_is_signed_in_to_again_for_each_
     for subject in ["Kickoff", "Budget", "Agenda"] {
         assert!(here(&app, account, subject).is_some(), "{subject}");
     }
-    // One connection to learn the offer, then one fresh sign-in for every request served: none
-    // signed in twice, and no refused request tried more than once.
+    // The first request's connection learns the offer and is signed in on for that request; every
+    // other request served gets a fresh sign-in on a new connection: none signed in twice, and no
+    // refused request tried more than once.
     let served = server.standin.state().requests.len();
     assert!(served > 3, "{served}");
-    assert_eq!(server.connections.load(Ordering::Relaxed), 1 + served);
+    assert_eq!(server.connections.load(Ordering::Relaxed), served);
     assert!(server.schemes.lock().unwrap().iter().all(|s| s.is_empty() || s == "ntlm" || s == "anonymous-with-body"));
 
     write_and_send(&mut app, account, "Quarterly");
@@ -344,8 +431,8 @@ fn a_wrong_password_on_a_server_that_keeps_a_sign_in_for_one_request_is_still_tu
     // Nothing of the sign-in is in what the person is told.
     assert!(!status.contains("NTLM") && !status.contains("not the password") && !status.contains(USER), "{status}");
     assert!(here(&app, account, "Kickoff").is_none());
-    // The offer, then one sign-in that was refused: not tried again.
-    assert_eq!(server.connections.load(Ordering::Relaxed), 2);
+    // The offer is learned on the connection that then signs in; that one sign-in was refused: not tried again.
+    assert_eq!(server.connections.load(Ordering::Relaxed), 1);
     assert_eq!(send_receive(&mut app, json!({"account": account}))["pending"], "password");
 }
 
@@ -362,6 +449,41 @@ fn a_connection_the_server_closes_mid_run_is_opened_again_and_signed_in_again() 
         assert!(here(&app, account, subject).is_some(), "{subject}");
     }
     assert!(server.connections.load(Ordering::Relaxed) > 3, "{}", server.connections.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_connection_the_server_drops_after_the_first_answer_is_replaced_for_the_sign_in() {
+    let server = serve(Mode::Ntlm);
+    server.standin.state().deliver("inbox", "Kickoff", false);
+    server.misbehaves.lock().unwrap().close_after_first_answer = true;
+    let (mut app, account) = window(&server);
+    first_run(&mut app, account);
+    assert!(here(&app, account, "Kickoff").is_some());
+    // The first connection learned the offer and was dropped; the sign-in and the run are on a second.
+    assert_eq!(server.connections.load(Ordering::Relaxed), 2);
+}
+
+/// What the server answered in a first run, in order.
+fn operations_of_a_first_run(first_connection_dropped: bool) -> Vec<String> {
+    let server = serve(Mode::Ntlm);
+    server.standin.state().deliver("inbox", "Kickoff", false);
+    server.misbehaves.lock().unwrap().close_after_first_answer = first_connection_dropped;
+    let (mut app, account) = window(&server);
+    first_run(&mut app, account);
+    let served = server.misbehaves.lock().unwrap();
+    served.served_ops.clone()
+}
+
+/// The first request of a run is made, not given up: the connection that learned the offer is dropped
+/// without a word, the sign-in legs (which have no body) go to a new one, and the request is answered
+/// as it is on a server that drops nothing. The count of connections can't tell this from a first
+/// request that failed and was passed over (a failed `own_folders` is "no such folders", and the next
+/// request opens a new connection), so the operations the server answered are compared.
+#[test]
+fn the_first_request_is_answered_when_the_connection_that_learned_the_offer_is_dropped() {
+    let steady = operations_of_a_first_run(false);
+    assert!(!steady.is_empty());
+    assert_eq!(operations_of_a_first_run(true), steady);
 }
 
 #[test]
@@ -491,4 +613,94 @@ fn what_a_server_without_a_flag_lacks_is_left_as_it_is() {
     let asked = server.standin.state().requests.iter().filter(|r| r.operation == "UpdateItem").count();
     send_receive(&mut app, json!({"account": account}));
     assert_eq!(server.standin.state().requests.iter().filter(|r| r.operation == "UpdateItem").count(), asked);
+}
+
+/// Whether the server has a folder of this id.
+fn has_folder(server: &Server, id: &str) -> bool {
+    server.standin.state().folders.iter().any(|f| f.id == id)
+}
+
+/// Clients is moved into Old, which is deleted for good before the server hears of either: both are
+/// gone from the server too, not Old alone (#3343).
+#[test]
+fn both_folders_are_gone_from_the_server_after_deleting_the_one_that_took_the_other() {
+    let server = serve(Mode::Basic);
+    let (clients, old) = {
+        let mut state = server.standin.state();
+        let folders = (state.add_folder("Clients"), state.add_folder("Old"));
+        state.deliver(&folders.0, "Kickoff", false);
+        folders
+    };
+    let (mut app, account) = window(&server);
+    first_run(&mut app, account);
+    let id = |app: &MailApp, there: &str| app.session.mailbox.folder_by_server(account, there);
+    // (`execute`, as the owner's yes to each question runs it.)
+    let (clients_here, old_here) = (id(&app, &clients).unwrap(), id(&app, &old).unwrap());
+    app.run("folder.move", json!({"id": clients_here, "parent": old_here})).unwrap();
+    app.execute("folder.delete", json!({"id": old_here})).unwrap();
+    app.execute("folder.delete", json!({"id": old_here})).unwrap();
+    send_receive(&mut app, json!({"account": account}));
+    assert!(app.session.sync_status.starts_with("Up to date"), "{}", app.session.sync_status);
+    assert_eq!((has_folder(&server, &clients), has_folder(&server, &old)), (false, false));
+    assert_eq!((id(&app, &clients), id(&app, &old)), (None, None));
+    assert!(here(&app, account, "Kickoff").is_none());
+}
+
+/// Clients is deleted for good while the run that moved it into Deleted Items was under way: the
+/// next folder list names it, as it moved, and it stays gone here and goes there (#3362).
+#[test]
+fn a_folder_deleted_for_good_while_it_is_listed_stays_gone_and_goes_on_the_server() {
+    let server = serve(Mode::Basic);
+    let clients = server.standin.state().add_folder("Clients");
+    let (mut app, account) = window(&server);
+    first_run(&mut app, account);
+    let clients_here = app.session.mailbox.folder_by_server(account, &clients).unwrap();
+    app.execute("folder.delete", json!({"id": clients_here})).unwrap();
+    // The run is on its way, with the move alone; the owner deletes the folder for good meanwhile.
+    app.execute("ui.sync", json!({"account": account})).unwrap();
+    app.execute("folder.delete", json!({"id": clients_here})).unwrap();
+    for _ in 0..6_000 {
+        app.poll_sync();
+        assert!(app.session.mailbox.folder_by_server(account, &clients).is_none(), "it came back");
+        if !app.syncing() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    send_receive(&mut app, json!({"account": account}));
+    assert!(!has_folder(&server, &clients));
+    assert!(app.session.mailbox.folder_by_server(account, &clients).is_none());
+}
+
+/// A mailbox saved with two folders in each other (#3304), opened again: the next run moves nothing
+/// on the server.
+#[test]
+fn a_saved_loop_of_folders_moves_nothing_on_the_server() {
+    let server = serve(Mode::Basic);
+    let ids: Vec<String> = {
+        let mut state = server.standin.state();
+        let ids: Vec<String> = ["Projects", "Clients", "Old", "Invoices"].iter().map(|name| state.add_folder(name)).collect();
+        for (at, parent) in [(1, 0), (2, 0), (3, 1)] {
+            let parent = ids[parent].clone();
+            state.folders.iter_mut().find(|f| f.id == ids[at]).unwrap().parent = parent;
+        }
+        ids
+    };
+    let lie = |server: &Server| -> Vec<String> {
+        let state = server.standin.state();
+        ids.iter().map(|id| state.folders.iter().find(|f| f.id == *id).unwrap().parent.clone()).collect()
+    };
+    let before = lie(&server);
+    let (mut app, account) = window(&server);
+    first_run(&mut app, account);
+    let id = |app: &MailApp, n: usize| app.session.mailbox.folder_by_server(account, &ids[n]).unwrap();
+    let (projects, clients) = (id(&app, 0), id(&app, 1));
+    app.session.mailbox.folder_mut(projects).unwrap().set_parent(Some(clients));
+    app.session.mailbox.repair();
+    let paths = |app: &MailApp| -> Vec<String> { (0..4).map(|n| app.session.mailbox.folder_path(id(app, n))).collect() };
+    assert_eq!(paths(&app), ["Projects", "Projects/Clients", "Projects/Old", "Projects/Clients/Invoices"]);
+    send_receive(&mut app, json!({"account": account}));
+    assert_eq!(server.standin.state().requests.iter().filter(|r| r.operation == "MoveFolder").count(), 0);
+    assert_eq!(lie(&server), before);
+    assert_eq!(paths(&app), ["Projects", "Projects/Clients", "Projects/Old", "Projects/Clients/Invoices"]);
 }

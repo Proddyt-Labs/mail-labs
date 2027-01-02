@@ -10,12 +10,14 @@
 //! [`text_preview`] give the first words of a message on one line, for a message list.
 //! [`quotable`] writes a message's HTML out again for the original under a reply or forward: its
 //! look, without anything that runs, embeds or tracks; [`quotable_with_pictures`] with the
-//! pictures written into it, each to go as a part of its own.
+//! pictures written into it, each to go as a part of its own. [`link_addresses`] makes links of the
+//! web and e-mail addresses written as ordinary text, for a message that is being read.
 //!
 //! There is no CSS engine here. A short whitelist of presentational facts is read from inline
 //! `style` attributes and old-style attributes (`style.rs`): text and background colour, bold,
 //! italic, underline, strike, alignment, font size, whether something is hidden, and whether a
-//! paragraph has a margin or a table cell a border at all. The message's `<style>` blocks are
+//! paragraph has a margin or a table cell a border at all, and the picture behind a table, a cell
+//! or a block (`bg.rs`), when it is attached to the message or written into it (never one on the web). The message's `<style>` blocks are
 //! read for the same whitelist and nothing else (`sheet.rs`: selectors, specificity, order,
 //! `!important`, within caps); they are never run and nothing in them is fetched.
 //!
@@ -24,26 +26,44 @@
 //! [`MAX_TABLE_DEPTH`], [`MAX_CELLS`]), and the work is linear in the input.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod bg;
+mod bidi;
 mod blocks;
+mod copied;
 #[doc(hidden)]
 pub mod corpus;
 mod data;
 mod entities;
+pub mod fonts;
+mod found;
+mod grid;
+mod imgs;
 mod look;
 mod media;
 mod preview;
 mod quote;
 mod sheet;
+mod shown;
 mod style;
 mod text;
 mod tokenizer;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
-pub use blocks::{MAX_HIDDEN_TEXT, Read, parse, parse_in, parse_text, parse_text_own};
-pub use data::{MAX_DATA_PICTURE_BYTES, MAX_DATA_PICTURES, MAX_DATA_PICTURES_BYTES, Picture};
+pub use bg::{BgOffset, BgPicture, BgRepeat, BgSize, MAX_BG_OFFSET_PX, MAX_BG_SIZE_PX};
+pub use bidi::{MAX_LTR_RUNS, has_right_to_left, ltr_runs};
+pub use blocks::{
+    InPlace, MAX_HIDDEN_TEXT, Read, measured, parse, parse_in, parse_text, parse_text_in_place, parse_text_own, parse_text_with_tables,
+    parse_text_with_tables_in_place,
+};
+pub use copied::{COPIED_CELL_MARK, CopiedCells, copied_cells};
+pub use data::{MAX_DATA_PICTURE_BYTES, MAX_DATA_PICTURES, MAX_DATA_PICTURES_BYTES, Picture, looks_like_svg};
 pub use entities::{escape, unescape};
+pub use found::{MAX_FOUND_LINKS, link_addresses, without_links};
+pub use grid::{Grid, Place, grid};
+pub use imgs::{ImgTag, TextImg, img_tags, text_imgs};
 pub use media::{Env, MAX_ENVS as MAX_MEDIA_ENVS, envs as media_envs, verdicts as media_verdicts};
 
 /// The media lists of a message's style sheets and `<style media>` attributes, each once, in the
@@ -53,9 +73,13 @@ pub fn media_lists(html: &str) -> Vec<String> {
     sheet::media_lists(html)
 }
 pub use preview::{MAX_PREVIEW_CHARS, preview, text_preview};
-pub use quote::{WrittenPicture, quotable, quotable_with_pictures};
+pub use quote::{WrittenPicture, quotable, quotable_in, quotable_with_pictures, signature_file_picture, signature_html, split_draft_quote};
+pub use shown::{
+    MAX_PICTURES, MAX_STAND_IN_CHARS, Shown, Withheld, is_offered, never_shows_text_part, shown, shown_counted, shown_text, shows_html,
+    stand_in_label,
+};
 pub use style::{MAX_FAMILIES, MAX_FONT_PX};
-pub use text::{blocks_to_text, from_text, text_and_hidden, text_blocks, to_text};
+pub use text::{autolink, blocks_to_text, from_text, quote_to_text, text_and_hidden, text_blocks, to_text};
 
 /// How many rules a style sheet's text gives, as the reading of a message's `<style>` blocks reads
 /// it ([`MAX_SHEET_BYTES`] of it, [`MAX_SHEET_RULES`] rules). For the fuzz target.
@@ -91,8 +115,10 @@ pub const MAX_TABLE_ROWS: usize = 1_000;
 pub const MAX_TABLE_COLUMNS: usize = 64;
 
 /// Deepest tables (and blocks with a background of their own) may nest; a table nested deeper
-/// keeps its text and loses its grid.
-pub const MAX_TABLE_DEPTH: usize = 12;
+/// keeps its text and loses its grid. Templates built by column builders nest a button or a row
+/// of a product and its picture 14 to 18 deep (a wrapper, a centred column, a section, a column,
+/// a cell for each); the reading pane's own limit is above this (`reading::layout::MAX_NESTING`).
+pub const MAX_TABLE_DEPTH: usize = 20;
 
 /// Most table cells one document keeps.
 pub const MAX_CELLS: usize = 20_000;
@@ -103,6 +129,10 @@ pub const MAX_ROW_SPAN: u16 = 200;
 /// The smallest font size a message can ask for, in CSS pixels. Smaller text is shown at this
 /// size (text of 2 pixels or less is a hiding trick and is not shown at all).
 pub const MIN_FONT_PX: u8 = 10;
+
+/// The furthest a message can raise or lower text ([`Span::rise`]), in hundredths of the size of
+/// the text round it, however deep its superscripts nest.
+pub const MAX_RISE: i8 = 60;
 
 /// A colour a message asks for (sRGB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -243,6 +273,10 @@ impl Sides {
 pub struct Span {
     pub text: String,
     pub bold: bool,
+    /// The weight, from 1 to 1000, when the message asks for one that is neither 400 nor 700
+    /// (`bold` is set from 600); `None` is 700 for bold text and 400 for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u16>,
     pub italic: bool,
     pub underline: bool,
     pub strike: bool,
@@ -250,6 +284,22 @@ pub struct Span {
     /// Where the text leads. Shared by every span of one link, so a link cut into many spans by
     /// the styles inside it is held once.
     pub link: Option<Arc<str>>,
+    /// Where the text would have led, its link taken off ([`without_links`]): to be shown, never opened.
+    #[serde(skip)]
+    pub inert: Option<Arc<str>>,
+    /// A link drawn without its line: the link itself says so (`text-decoration: none` in its
+    /// style or a rule of the message's style sheet). A link is underlined otherwise, as in a
+    /// browser; `underline` is a line the message asks for whether or not it is a link.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
+    /// The link is MailCraft's own, made of an address that stands in the message as ordinary text
+    /// ([`link_addresses`]): it leads where its text says, and the sender made no link there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub found: bool,
+    /// The span goes on the one before it, which [`link_addresses`] cut where an address starts or
+    /// ends: the two were one span of the message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
     /// The text colour the message asks for. A UI checks it against the background it really
     /// paints on before using it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,6 +318,15 @@ pub struct Span {
     /// into the composer keeps the first, when it is one of the few the composer knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
+    /// How far the text is raised above the line it stands in (superscript), or below 0 lowered
+    /// (subscript), in hundredths of the size of the text on that line: at most [`MAX_RISE`] either
+    /// way, 0 for ordinary text. A UI makes no line taller for it.
+    #[serde(default, skip_serializing_if = "is_zero_i8")]
+    pub rise: i8,
+}
+
+fn is_zero_i8(n: &i8) -> bool {
+    *n == 0
 }
 
 impl Span {
@@ -279,19 +338,6 @@ impl Span {
     /// Text that opens `url`.
     pub fn linked(text: impl Into<String>, url: impl Into<Arc<str>>) -> Span {
         Span { text: text.into(), link: Some(url.into()), ..Span::default() }
-    }
-
-    /// Whether two spans look the same, whatever their text.
-    pub fn same_format(&self, other: &Span) -> bool {
-        self.bold == other.bold
-            && self.italic == other.italic
-            && self.underline == other.underline
-            && self.strike == other.strike
-            && self.code == other.code
-            && self.link == other.link
-            && self.color == other.color
-            && self.background == other.background
-            && self.size == other.size
     }
 }
 
@@ -350,6 +396,10 @@ pub struct Block {
     pub quote: u8,
     #[serde(default)]
     pub align: Align,
+    /// The block reads from the right (its direction, not the side its text stands at): a list
+    /// item's marker hangs at the right then, whatever the alignment (#603).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rtl: bool,
     /// Blank lines above the block: 0 when it follows the one before directly (the lines of an
     /// Outlook or Gmail message), 1 for an ordinary paragraph gap, up to 3. Always 0 for the first
     /// block of its container.
@@ -360,6 +410,11 @@ pub struct Block {
     /// container, nor where a line break or a block of its own came in between.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub beside: bool,
+    /// The block is part of a list item: the item itself, or a further paragraph, heading,
+    /// preformatted text, picture, rule or table inside one, and the blocks of that table's cells. What
+    /// it looks like is its `kind`; a paste into the composer reads all of it as the item's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_item: bool,
     /// Room above the block in pixels, from a margin of the block or the one above (the larger of
     /// the two), at most [`MAX_BOX_PX`]. When it is set it is the gap, instead of `space`'s.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
@@ -377,6 +432,15 @@ pub struct Block {
     /// How a rule looks, where the source draws it with a border (a `Rule` block only).
     #[serde(default, skip_serializing_if = "is_default_line")]
     pub line: Line,
+    /// Which list item (`<li>`) text or a rule is directly or further inside of, counted from 1 in the
+    /// order they open: what tells the blocks of one item from the next one's. 0 for none, and
+    /// for a picture or a table.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub item: u32,
+    /// The marker and the depth of the list item a rule stands at the start of, before any of the
+    /// item's text (a `Rule` block only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leads: Option<(Marker, u8)>,
 }
 
 fn is_no_inset(inset: &[u8; 2]) -> bool {
@@ -385,6 +449,10 @@ fn is_no_inset(inset: &[u8; 2]) -> bool {
 
 fn is_default_line(line: &Line) -> bool {
     *line == Line::default()
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 fn is_zero_u8(n: &u8) -> bool {
@@ -399,8 +467,12 @@ impl Block {
             spans,
             quote: 0,
             align: Align::Left,
+            rtl: false,
             space: 0,
             beside: false,
+            in_item: false,
+            item: 0,
+            leads: None,
             gap: 0,
             line_height: None,
             inset: [0, 0],
@@ -420,6 +492,9 @@ impl Block {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Table {
     pub rows: Vec<Row>,
+    /// The composer requested that empty rows and columns be preserved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compose_grid: bool,
     /// The widest row, in columns (at most [`MAX_TABLE_COLUMNS`]).
     pub columns: u16,
     pub layout: bool,
@@ -453,6 +528,9 @@ pub struct Table {
     /// A box on a line: the room its margins keep free left and right of it, in pixels.
     #[serde(default, skip_serializing_if = "is_no_inset")]
     pub box_margin: [u8; 2],
+    /// A picture behind the whole table, over its background colour (#601).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_picture: Option<Box<BgPicture>>,
     /// A box on a line that the source floats to a side: a table with `align="left"` or
     /// `"right"` among two or more such tables that are all its holder holds. Its block's `align`
     /// is the side. The boxes that float left stand from the left edge of the line in their order,
@@ -492,6 +570,21 @@ pub struct Cell {
     /// Where its content sits in the row, its own or its row's; `None` when the source says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valign: Option<VAlign>,
+    /// A picture behind what it holds, over its background colour (#601).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_picture: Option<Box<BgPicture>>,
+    /// Hidden in its place (`visibility: hidden` and the like): it keeps its slot in the grid and
+    /// shows nothing, not even its row's colour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// Nothing in it, but room of its own by the padding its style gives: a spacer, kept as a row
+    /// or column of its table.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spacer: bool,
+    /// Room in pixels kept below what it holds by spacer rows at its foot, over its padding (said
+    /// or not), at most [`MAX_BOX_PX`].
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub room_below: u8,
 }
 
 impl Default for Cell {
@@ -508,6 +601,10 @@ impl Default for Cell {
             padding: None,
             radius: 0,
             valign: None,
+            bg_picture: None,
+            held: false,
+            spacer: false,
+            room_below: 0,
         }
     }
 }
@@ -519,6 +616,25 @@ pub fn has_text(blocks: &[Block]) -> bool {
         BlockKind::Image { .. } | BlockKind::Rule => false,
         _ => b.spans.iter().any(|s| !s.text.trim().is_empty()),
     })
+}
+
+/// Every picture behind a table or a cell in `blocks` (#601), in reading order (a table's before
+/// its cells'), looking inside tables.
+pub fn bg_pictures(blocks: &[Block]) -> Vec<&BgPicture> {
+    fn walk<'a>(blocks: &'a [Block], out: &mut Vec<&'a BgPicture>) {
+        for b in blocks {
+            if let BlockKind::Table(table) = &b.kind {
+                out.extend(table.bg_picture.as_deref());
+                for cell in table.rows.iter().flat_map(|r| &r.cells) {
+                    out.extend(cell.bg_picture.as_deref());
+                    walk(&cell.blocks, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(blocks, &mut out);
+    out
 }
 
 /// Every picture block in `blocks`, in reading order, looking inside tables.
@@ -539,6 +655,143 @@ pub fn images(blocks: &[Block]) -> Vec<&Block> {
     let mut out = Vec::new();
     walk(blocks, &mut out);
     out
+}
+
+/// The `cid:` address each `<img>` element of `html` asks for its picture by (one of the
+/// message's own parts), in order, read as the reading pane reads it: with its own tokenizer, so
+/// that an `<img>` start tag is one exactly where the pane reads one, never a `<` it reads as text
+/// or passes over (in a comment, a doctype or `<?…>`, another tag's attribute value, or the
+/// content of `script`, `style`, `title`, `iframe`, `noembed`, `noframes`, `textarea` or `xmp`),
+/// and only as far as the pane reads (at most [`MAX_INPUT`] bytes besides the pictures written
+/// into the message); and the address as the pane takes it for the picture (a
+/// [`BlockKind::Image`]'s `src`): the element's first `src` among the attributes the pane keeps,
+/// its character references decoded, tabs and line breaks taken out, as [`is_safe_url`] allows
+/// it. The pane draws no other `<img>` picture by `cid:` (a picture behind a box, #601, is not
+/// one of these). Of these, it may still leave out some by its layout of the whole message: one
+/// in a `<template>`, hidden by an attribute or a style (in one look of the message or in all of
+/// them), of two pixels or less, or past the most blocks it lays out ([`MAX_BLOCKS`]). Reads at
+/// most `most_tokens` tokens ([`CidSources::cut`]), and is linear in `html`.
+pub fn cid_sources(html: &str, most_tokens: usize) -> CidSources<'_> {
+    // (What the pane looks at, at most.)
+    let html = truncate(html, MAX_INPUT_WITH_PICTURES);
+    // (An `<img>` start tag begins with these bytes, in any letter case: with none, nothing is read.)
+    let b = html.as_bytes();
+    let mut at = 0usize;
+    let mut any = false;
+    while let Some(lt) = b.get(at..).and_then(|rest| rest.iter().position(|c| *c == b'<')).map(|i| i.saturating_add(at)) {
+        if b.get(lt.saturating_add(1)..lt.saturating_add(4)).is_some_and(|name| name.eq_ignore_ascii_case(b"img")) {
+            any = true;
+            break;
+        }
+        at = lt.saturating_add(1);
+    }
+    CidSources { tokens: tokenizer::Tokenizer::new(html), read: 0, most: most_tokens, pictures: 0, cut: false, done: !any }
+}
+
+/// Of the `cid:` addresses `asked` ([`cid_sources`]), those some look of the message has a place
+/// for: it draws a picture for the address, or leaves it out for its size alone (a spacer of two
+/// pixels or less). Not one every look leaves out: in a `<template>`, hidden by an attribute or a
+/// style, or past what the pane lays out ([`MAX_BLOCKS`], a table's caps). And whether every look
+/// was asked: when the message has more than are told apart ([`MAX_MEDIA_ENVS`]), or a long one
+/// has more than are laid out (`MAX_LAID_OUT` bytes in all), another may still draw the others.
+/// Last, how many looks it was laid out in: what it cost, for a caller with a budget.
+///
+/// The message is laid out once for each look its `@media` gives it ([`media_envs`]), the wide
+/// light one first, until each address has its place: once, for most mail.
+pub fn cids_shown(html: &str, asked: &HashSet<String>) -> (HashSet<String>, bool, usize) {
+    if asked.is_empty() {
+        return (HashSet::new(), true, 0);
+    }
+    let (mut shown, mut looks) = (HashSet::new(), 0usize);
+    let mut place = |env: &Env| {
+        looks = looks.saturating_add(1);
+        shown.extend(blocks::cid_pictures(html, env).into_iter().filter(|src| asked.contains(src)));
+        shown.len() >= asked.len()
+    };
+    if place(&Env::default()) {
+        return (shown, true, looks);
+    }
+    let (envs, every) = media::envs(&media_lists(html));
+    let most = MAX_LAID_OUT / html.len().clamp(1, MAX_INPUT);
+    // (The first is the wide light one.)
+    let all = envs.iter().take(most).skip(1).any(&mut place);
+    (shown, all || (every && envs.len() <= most), looks)
+}
+
+/// Most bytes of HTML [`cids_shown`] lays out in all: two looks of the longest message, every one
+/// of an ordinary one.
+const MAX_LAID_OUT: usize = 2 * MAX_INPUT;
+
+/// The addresses [`cid_sources`] gives.
+pub struct CidSources<'a> {
+    tokens: tokenizer::Tokenizer<'a>,
+    /// Tokens read so far, and the most that may be.
+    read: usize,
+    most: usize,
+    /// The text of the pictures written into the message so far, which the pane doesn't count
+    /// against [`MAX_INPUT`].
+    pictures: usize,
+    /// It stopped at `most`, short of the end.
+    cut: bool,
+    /// Nothing more to give.
+    done: bool,
+}
+
+impl CidSources<'_> {
+    /// Whether there is nothing more to give: told at once, before anything is read, of HTML with
+    /// no `<img>`.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Whether it stopped at the most tokens it may read, short of the end of the HTML. (Where
+    /// the pane stops reading, at [`MAX_INPUT`], it stops too, and that is the end.)
+    pub fn cut(&self) -> bool {
+        self.cut
+    }
+}
+
+impl Iterator for CidSources<'_> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        while !self.done {
+            let Some(token) = self.tokens.next() else { break };
+            self.read = self.read.saturating_add(1);
+            if self.read > self.most {
+                self.cut = true;
+                break;
+            }
+            // (The pane stops at the first token that ends past what it reads, as `build_with`
+            // counts it.)
+            if let tokenizer::Token::Open(tag) = &token
+                && let Some(text) = blocks::picture_text(tag)
+            {
+                self.pictures = self.pictures.saturating_add(text.len());
+            }
+            if self.tokens.pos().saturating_sub(self.pictures) > MAX_INPUT {
+                break;
+            }
+            // (As the pane's `Builder::image` takes the picture.)
+            let tokenizer::Token::Open(tag) = token else { continue };
+            if tag.name != "img" {
+                continue;
+            }
+            if let Some(src) = tag.attr("src").filter(|src| is_cid(src)).and_then(|src| blocks::picture_url(Some(src))) {
+                return Some(src);
+            }
+        }
+        self.done = true;
+        None
+    }
+}
+
+/// Whether a picture's address, as the pane takes it ([`blocks::picture_url`]: tabs and line
+/// breaks taken out, white space trimmed), is a `cid:` one: told before that, so that an address on
+/// the web isn't parsed for nothing.
+fn is_cid(src: &str) -> bool {
+    let mut scheme = src.trim_start().chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).take(4);
+    "cid:".chars().all(|want| scheme.next().is_some_and(|c| c.eq_ignore_ascii_case(&want)))
 }
 
 /// Whether a link may be followed or a picture loaded: `http`, `https`, `mailto`, `tel` and `cid`
@@ -563,6 +816,23 @@ pub fn is_safe_url(url: &str) -> bool {
         return mailcraft_link::WebLink::parse(url).is_some();
     }
     true
+}
+
+/// How a reader lays out the blocks of this crate, in points (dp on a phone): one set of rules for
+/// the desktop and the phone, so that a message looks alike on both (#1966).
+pub mod reading {
+    use super::Table;
+
+    /// A layout table is stacked rather than given columns that hold something narrower than this.
+    pub const MIN_LAYOUT_COLUMN: u8 = 110;
+    /// The gap in front of a box on a line that the source parts from the box before it by white
+    /// space ([`Table::spaced`]), and the gap between the lines of such boxes.
+    pub const BOX_GAP: u8 = 4;
+
+    /// The gap in front of `table` when it is a box on a line after another.
+    pub fn box_gap(table: &Table) -> u8 {
+        if table.spaced { BOX_GAP } else { 0 }
+    }
 }
 
 /// Unicode's format characters (general category Cf): the one list, in `mailcraft-names` (#454).
@@ -593,16 +863,44 @@ pub(crate) fn is_blank(c: char) -> bool {
 }
 
 #[cfg(test)]
+mod bg_tests;
+#[cfg(test)]
+mod cid_sources_tests;
+#[cfg(test)]
+mod cids_shown_tests;
+#[cfg(test)]
+mod comment_tests;
+#[cfg(test)]
+mod copied_tests;
+#[cfg(test)]
+mod data_svg_tests;
+#[cfg(test)]
 mod data_tests;
 #[cfg(test)]
 mod float_tests;
+#[cfg(test)]
+mod found_tests;
+#[cfg(test)]
+mod grid_tests;
+#[cfg(test)]
+mod imgs_tests;
 #[cfg(test)]
 mod inline_tests;
 #[cfg(test)]
 mod nested_align_tests;
 #[cfg(test)]
+mod rtl_tests;
+#[cfg(test)]
+mod shown_tests;
+#[cfg(test)]
+mod spacing_tests;
+#[cfg(test)]
 mod text_link_tests;
+#[cfg(test)]
+mod two_column_tests;
 
+#[cfg(test)]
+mod rise_tests;
 #[cfg(test)]
 mod url_tests;
 
@@ -688,10 +986,6 @@ mod tests {
             ..Block::new(BlockKind::ListItem { marker: Marker::Number(2), depth: 1 }, vec![Span::linked("x", "https://example.org")])
         };
         assert_eq!(b.text(), "x");
-        assert!(Span::plain("a").same_format(&Span::plain("b")));
-        assert!(!Span::plain("a").same_format(&Span::linked("a", "cid:x")));
-        assert!(!Span::plain("a").same_format(&Span { color: Some(Rgb(1, 2, 3)), ..Span::plain("a") }));
-        assert!(!Span::plain("a").same_format(&Span { size: Some(16), ..Span::plain("a") }));
     }
 
     #[test]

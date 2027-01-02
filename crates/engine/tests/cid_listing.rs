@@ -38,12 +38,8 @@ fn session() -> Session {
 
 /// Whether `m` has its file listed: in the list, `has:attachment` and a rule's "has an attachment".
 fn listed(m: &Message) -> bool {
-    let all = [
-        m.listed_attachments().count() == 1,
-        m.has_attachments(),
-        Query::parse("has:attachment").matches(m, 0),
-        Condition::HasAttachment.matches_as(m, false),
-    ];
+    let all =
+        [m.listed_attachments().count() == 1, m.has_attachments(), Query::parse("has:attachment").matches(m, 0), Condition::HasAttachment.matches(m)];
     assert!(all.iter().all(|x| *x == all[0]), "{all:?}");
     all[0]
 }
@@ -92,6 +88,19 @@ fn a_picture_an_img_asks_for_is_shown_in_place_and_goes_with_a_reply() {
     // Only mentioned, it is listed like any other file.
     let m = mailcraft_mime_model::parse(&raw("<p>cid:z9@a.example</p>", "image/png", PNG_B64));
     assert!(listed(&m));
+}
+
+/// A picture the pane has just room for (its last block) stays in the quote of a reply, whose
+/// header lines come before it: its file goes with it.
+#[test]
+fn a_picture_at_the_last_place_the_pane_has_goes_with_a_reply() {
+    let html = |lines: usize| format!("{}<img src=\"cid:z9@a.example\">", "<p>a</p>".repeat(lines));
+    let read = |lines: usize| mailcraft_mime_model::parse(&raw(&html(lines), "image/png", PNG_B64));
+    let last = (19_900..=20_000).rev().find(|lines| !listed(&read(*lines))).unwrap();
+    assert!(listed(&read(last + 1)));
+    let mut s = session();
+    let (pictures, sent) = reply_carries(&mut s, read(last));
+    assert_eq!((pictures.len(), sent.len()), (1, 1), "{last}");
 }
 
 fn pst_item(subject: &str, html: &str, name: &str, mime: &str, data: &[u8], hidden: bool) -> MessageSpec {
@@ -149,4 +158,119 @@ fn a_pst_files_inline_part_is_a_picture_an_img_asks_for() {
     assert!(!mentioned.attachments[0].inline && listed(&mentioned));
     let shown = found("picture asked for");
     assert!(shown.attachments[0].inline && !listed(&shown));
+}
+
+/// A message as Exchange writes one whose signature pictures it holds as files (`isInline:
+/// false`): the HTML and its pictures side by side in `multipart/mixed`, each picture
+/// `attachment` with a `Content-ID` (`<…>`).
+fn mixed(html: &str, content_ids: &[&str]) -> Vec<u8> {
+    let mut out = format!(
+        "From: Sender <sender@a.example>\r\nTo: Avery Quinn <avery@lumen.example>\r\nSubject: signature\r\n\
+         Message-ID: <sig@a.example>\r\nDate: Wed, 14 Oct 2026 15:00:00 +0000\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n"
+    );
+    for (n, content_id) in content_ids.iter().enumerate() {
+        out.push_str(&format!(
+            "--B\r\nContent-Type: image/png; name=\"image00{n}.png\"\r\nContent-Disposition: attachment; filename=\"image00{n}.png\"\r\n\
+             Content-ID: {content_id}\r\nContent-Transfer-Encoding: base64\r\n\r\n{PNG_B64}\r\n"
+        ));
+    }
+    out.push_str("--B--\r\n");
+    out.into_bytes()
+}
+
+const SIG: &str = "<image001.png@01DB0000.0000AAAA>";
+
+/// The files the sent forward of `m` has.
+fn forward_sends(m: Message) -> Vec<mailcraft_model::Attachment> {
+    let mut s = session();
+    let mut m = m;
+    m.folder = s.mailbox.inbox().unwrap();
+    m.account = s.mailbox.accounts[0].id;
+    let id = s.mailbox.add_message(m).unwrap();
+    s.run("mail.forward", &json!({"id": id})).unwrap();
+    s.run("compose.set", &json!({"to": "robin@b.example"})).unwrap();
+    let sent = s.run("compose.send", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.mailbox.message(sent).unwrap().attachments.clone()
+}
+
+#[test]
+fn a_picture_the_html_draws_is_shown_in_place_whatever_its_disposition_says() {
+    for html in [
+        "<p>Regards <img src=\"cid:image001.png@01DB0000.0000AAAA\"></p>",
+        // Another letter case, and angle brackets in the address.
+        "<p>Regards <img src=\"CID:<IMAGE001.PNG@01db0000.0000aaaa>\"></p>",
+    ] {
+        let m = mailcraft_mime_model::parse(&mixed(html, &[SIG]));
+        assert!(!listed(&m), "{html}");
+        // A reply carries it with its quote, as a picture of the text.
+        let (pictures, sent) = reply_carries(&mut session(), m.clone());
+        assert_eq!((pictures.len(), sent.len()), (1, 1), "{html}");
+        // A forward carries it as a picture of the text too, not as a file; so it does from a
+        // message read in before this was told (its part not marked inline).
+        let mut old = m.clone();
+        old.attachments[0].inline = false;
+        for m in [m, old] {
+            let sent = forward_sends(m);
+            assert!(sent.len() == 1 && sent[0].inline, "{html}");
+        }
+    }
+    // A picture with a Content-ID that the HTML doesn't ask for stays a file.
+    let m = mailcraft_mime_model::parse(&mixed("<p>Regards</p>", &[SIG]));
+    assert!(listed(&m));
+}
+
+#[test]
+fn a_file_labelled_attachment_is_listed_when_its_img_is_never_drawn() {
+    let src = "cid:image001.png@01DB0000.0000AAAA";
+    for html in [
+        format!("<p>Hi</p><img src=\"{src}\" style=\"display:none\">"),
+        format!("<p>Hi</p><div style=\"display: none\"><img src=\"{src}\"></div>"),
+        format!("<p>Hi</p><img hidden src=\"{src}\">"),
+        format!("<p>Hi</p><img src=\"{src}\" width=\"1\" height=\"1\">"),
+        format!("<p>Hi</p><img src=\"{src}\" style=\"width:1px;height:1px\">"),
+        format!("<p>Hi</p><template><img src=\"{src}\"></template>"),
+        format!("<style>p {{ color: red }} /* <img src=\"{src}\"> */</style><p>Hi</p>"),
+        format!("<script>var x = '<img src=\"{src}\">';</script><p>Hi</p>"),
+        format!("<p>Hi</p><textarea><img src=\"{src}\"></textarea>"),
+        format!("<title><img src=\"{src}\"></title><p>Hi</p>"),
+    ] {
+        let m = mailcraft_mime_model::parse(&mixed(&html, &[SIG]));
+        assert!(listed(&m), "{html}");
+        let sent = forward_sends(m);
+        assert!(sent.len() == 1 && !sent[0].inline, "{html}");
+    }
+}
+
+/// #2806: the same of a picture its sender labelled inline, however the HTML hides it; a reply
+/// doesn't carry it, a forward does.
+#[test]
+fn a_picture_labelled_inline_is_listed_when_no_look_draws_it() {
+    let img = "<img src=\"cid:image001.png@01DB0000.0000AAAA\">";
+    for html in [
+        format!("<p>Hi</p><template>{img}</template>"),
+        format!("<p>Hi</p><div hidden>{img}</div>"),
+        format!("<p>Hi</p><div style=\"display:none\">{img}</div>"),
+        format!("<style>.h {{ display: none }}</style><p>Hi</p><p class=h>{img}</p>"),
+    ] {
+        let mut m = mailcraft_mime_model::parse(&mixed(&html, &[SIG]));
+        m.attachments[0].inline = true;
+        assert!(listed(&m), "{html}");
+        let (pictures, sent) = reply_carries(&mut session(), m.clone());
+        assert!(pictures.is_empty() && sent.is_empty(), "{html}: {pictures:?} {sent:?}");
+        assert_eq!(forward_sends(m).len(), 1, "{html}");
+    }
+    // Drawn by the narrow look alone, it is shown in place.
+    let narrow =
+        format!("<style>.n {{ display: none }} @media (max-width: 600px) {{ .n {{ display: block }} }}</style><p>Hi</p><p class=n>{img}</p>");
+    let mut m = mailcraft_mime_model::parse(&mixed(&narrow, &[SIG]));
+    m.attachments[0].inline = true;
+    assert!(!listed(&m));
+}
+
+#[test]
+fn of_two_parts_with_one_content_id_only_the_one_drawn_is_shown_in_place() {
+    let m = mailcraft_mime_model::parse(&mixed("<p>Hi <img src=\"cid:image001.png@01DB0000.0000AAAA\"></p>", &[SIG, SIG]));
+    assert_eq!(m.listed_attachments().map(|(i, _)| i).collect::<Vec<_>>(), [1]);
+    assert!(m.has_attachments());
 }

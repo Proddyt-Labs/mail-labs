@@ -82,7 +82,7 @@ fn starting(a: &MailApp, draft: Id) -> Vec<(&'static str, Value)> {
 /// The question the window shows, and what waits for its answer.
 fn asked(a: &MailApp) -> Option<(String, Value)> {
     match &a.dialog {
-        Some(Dialog::DiscardDraft { then, params }) => Some((then.clone(), params.clone())),
+        Some(Dialog::DiscardDraft { then, params, .. }) => Some((then.clone(), params.clone())),
         _ => None,
     }
 }
@@ -142,7 +142,9 @@ fn a_message_with_changes_asks_and_cancel_leaves_it_as_it_was() {
         let before = (a.session.compose.clone(), a.session.mailbox.clone());
         let r = a.run(id, params.clone()).unwrap();
         assert_eq!(r["pending"], "discardDraft", "{id}");
-        assert_eq!(asked(&a), Some((id.to_string(), params)), "{id}");
+        let mut pinned = params;
+        pinned["compose"] = json!(a.session.compose_id());
+        assert_eq!(asked(&a), Some((id.to_string(), pinned)), "{id}");
         assert_eq!(a.session.compose, before.0, "{id}: nothing happens before the answer");
         a.dialog = None;
         leave_message(&mut a, "cancel", id, json!({}));
@@ -279,7 +281,7 @@ fn the_question_opened_by_name_runs_nothing_after_it() {
         let before = outbox(&a);
         a.execute("ui.dialog", json!({"name": "discardDraft", "then": "compose.send", "params": {"id": 1}})).unwrap();
         let (then, params) = asked(&a).unwrap();
-        assert_eq!((then.as_str(), &params), ("", &json!({})), "nothing waits");
+        assert_eq!((then.as_str(), &params), ("", &json!({"compose": a.session.compose_id()})), "nothing waits");
         a.dialog = None;
         leave_message(&mut a, answer, &then, params);
         assert_eq!(outbox(&a), before, "{answer}: nothing was sent");

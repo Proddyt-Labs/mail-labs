@@ -19,6 +19,8 @@ pub const MAX_NOTES: usize = 2000;
 pub const MAX_ROWS: usize = 2000;
 /// Most damaged parts of the file listed.
 const MAX_DAMAGE: usize = 200;
+/// How every report begins, by which one is known again ([`super::reports_beside`]).
+pub(super) const BEGINS: &str = "MailCraft: import of the .pst file ";
 /// Most characters of a subject or a folder's path in the report.
 const MAX_TEXT: usize = 200;
 
@@ -226,7 +228,7 @@ impl Report {
             out.push_str(&s);
             out.push('\n');
         };
-        line(format!("MailCraft: import of the .pst file {} ", short(&self.file)));
+        line(format!("{BEGINS}{} ", short(&self.file)));
         line(format!("When: {when}"));
         if self.name.is_empty() {
             line("Into: this computer".to_string());

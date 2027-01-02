@@ -1,0 +1,13 @@
+# ZAP's baseline scan of the browser build (security-baseline.yml): what stops the run. A rule that
+# isn't here only warns. Tab-separated: rule, FAIL or IGNORE, and the CASA requirement or the reason.
+10010	FAIL	(CASA-2.3.2: cookie without HttpOnly)
+10011	FAIL	(CASA-2.3.1: cookie without Secure)
+10017	FAIL	(CASA-5.1.7: script from another site)
+10021	FAIL	(CASA-5.1.7: X-Content-Type-Options missing)
+10023	FAIL	(CASA-6.2.1: debug error messages)
+10024	FAIL	(CASA-2.1.1: sensitive information in a URL)
+10033	FAIL	(CASA-3.1.6: directory browsing)
+10038	FAIL	(CASA-5.1.7: Content-Security-Policy missing)
+10098	FAIL	(CASA-6.3.1: cross-domain misconfiguration)
+90022	FAIL	(CASA-6.2.1: application error disclosure)
+10020	IGNORE	(Framing is left to the host on purpose: packaging/web/README.md)

@@ -289,7 +289,7 @@ fn keys_are_capped_per_card_and_per_text() {
     // What one text keeps of keys in all: the cards after the allowance is spent keep none.
     let card = |n: u8| format!("BEGIN:VCARD\r\nFN:C{n}\r\nKEY;TYPE=X509;ENCODING=b:{}\r\nEND:VCARD\r\n", STANDARD.encode(certificate(&[n], &[0])));
     let text: String = (0..5).map(card).collect();
-    let got = crate::read::parse_keeping(&text, 25);
+    let got = crate::read::parse_keeping(&text, crate::read::Room { keys: 25, ..crate::read::Room::FULL });
     assert_eq!(got.iter().map(|c| c.keys.len()).collect::<Vec<_>>(), [1, 1, 0, 0, 0]);
     assert_eq!(parse(&text).iter().map(|c| c.keys.len()).sum::<usize>(), 5);
 }

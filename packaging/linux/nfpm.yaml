@@ -14,7 +14,7 @@ section: mail
 priority: optional
 maintainer: ${MAILCRAFT_MAINTAINER}
 vendor: MailCraft contributors
-homepage: https://github.com/UCS-Care-Group/mailcraft
+homepage: https://github.com/UCSLabs/mailcraft
 license: MIT OR Apache-2.0
 description: |-
   Open-source, native mail, calendar, contacts and tasks program that works the way Outlook users expect.
@@ -53,16 +53,18 @@ overrides:
     suggests:
       - gnome-keyring
   rpm:
+    # Match shared-library provides across Fedora and openSUSE. All of the Linux RPM
+    # targets built by package.sh are 64-bit.
     depends:
-      - libxkbcommon
-      - libxkbcommon-x11
-      - (vulkan-loader or libglvnd-egl)
+      - libxkbcommon.so.0()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+      - (libvulkan.so.1()(64bit) or libEGL.so.1()(64bit))
     recommends:
-      - libwayland-client
-      - libX11
-      - libXcursor
-      - libXi
-      - libXrandr
+      - libwayland-client.so.0()(64bit)
+      - libX11.so.6()(64bit)
+      - libXcursor.so.1()(64bit)
+      - libXi.so.6()(64bit)
+      - libXrandr.so.2()(64bit)
       - mesa-vulkan-drivers
       - xdg-desktop-portal
       # xdg-open, the first opener tried for an attachment (#445).
@@ -77,6 +79,8 @@ contents:
   - src: ${STAGE}/usr/bin/mailcraft-cli
     dst: /usr/bin/mailcraft-cli
     file_info: { mode: 0755 }
+  # The tree includes usr/share/doc/mailcraft: NOTICE and LICENSE-en_US-dictionary.txt
+  # (the SCOWL copyright notice), staged by package.sh next to the other licence files.
   - src: ${STAGE}/usr/share/
     dst: /usr/share/
     type: tree

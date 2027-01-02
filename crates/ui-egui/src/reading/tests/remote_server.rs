@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Whose `Authentication-Results` header is believed when a remembered sender's pictures are
-//! downloaded: only the topmost one, and only when the account's own server wrote it.
+//! downloaded: only one the account's own server wrote, as its place among the headers says.
 //!
 //! The hosts and addresses are invented.
 
@@ -19,12 +19,21 @@ fn imap(host: &str) -> Account {
     account(AccountKind::Imap, host)
 }
 
+/// The hop at which the account's server took the mail in: what it wrote of it lies above.
+const INTAKE: &str = "from mail.sender.example (mail.sender.example [198.51.100.7]) by mx.example.org with ESMTPS id 1";
+
 fn message(headers: &[&str]) -> Message {
     Message {
         from: Address::new("Shop", "news@shop.example"),
         // (As the server has it: mail from a file is nobody's word.)
         uid: 7,
-        headers: headers.iter().map(|value| ("Authentication-Results".to_string(), value.to_string())).collect(),
+        headers: headers
+            .iter()
+            .map(|value| ("Authentication-Results".to_string(), value.to_string()))
+            .chain([("Received".to_string(), INTAKE.to_string())])
+            .collect(),
+        // Split as a message read by this version is.
+        hops_kept: true,
         ..Message::default()
     }
 }
@@ -278,8 +287,8 @@ fn the_servers_dmarc_verdict_is_never_overruled_by_a_signature() {
 
 /// A header longer than is read loses its last, cut-off clause, and one that ends inside a
 /// quoted string or a comment loses the clause left open: the signer's `d=` is the signer's to
-/// choose, and the start of `shop.example.evil.example` is not `shop.example`. Nor does a
-/// signature count in a header not read to its end, whose DMARC verdict may be in the rest.
+/// choose, and the start of `shop.example.evil.example` is not `shop.example`. Nor does a pass
+/// count in a header not read to its end: the rest may take it back.
 #[test]
 fn a_clause_cut_off_or_left_open_is_not_read() {
     let lumen = imap("imap.lumen.example");
@@ -298,8 +307,8 @@ fn a_clause_cut_off_or_left_open_is_not_read() {
     let dmarc_cut = format!("{head}dkim=pass header.s={}; {cut_dmarc}.evil.example", "x".repeat(fill));
     assert!(dmarc_cut.chars().take(4_000).collect::<String>().ends_with(cut_dmarc));
     assert!(!says(&dmarc_cut));
-    // A `dmarc=pass` before the cut still counts; a signature doesn't, as the verdict may follow.
-    assert!(says(&format!("{head}{PASS}; {pad}{cut_at}.evil.example")));
+    // Neither a `dmarc=pass` nor a signature before the cut counts: a failure may follow (#3280).
+    assert!(!says(&format!("{head}{PASS}; {pad}{cut_at}.evil.example")));
     assert!(!says(&format!("{head}dkim=pass header.d=shop.example; {pad}{cut_at}.evil.example")));
     // Left open: a quoted string or a comment that never ends.
     assert!(!says("mx.lumen.example; dkim=pass header.i=\"@shop.example"));
@@ -345,7 +354,10 @@ fn mail_imported_from_a_file_is_never_vouched_for() {
 
 /// The message as the server hands it over, read the way every message is read.
 fn delivered(results: &str) -> Message {
-    let raw = format!("Authentication-Results: {results}\r\nFrom: News <news@victim.example>\r\nSubject: x\r\n\r\nHello\r\n");
+    let raw = format!(
+        "Authentication-Results: {results}\r\nReceived: from mail.victim.example (mail.victim.example [198.51.100.7]) by mx.lumen.example \
+         with ESMTPS id 1\r\nFrom: News <news@victim.example>\r\nSubject: x\r\n\r\nHello\r\n"
+    );
     Message { uid: 7, ..mailcraft_engine::mime::parse(raw.as_bytes()) }
 }
 

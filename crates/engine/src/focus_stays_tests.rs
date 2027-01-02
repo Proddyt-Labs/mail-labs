@@ -506,7 +506,11 @@ fn undo_brings_back_what_was_kept() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.sel.focus(), Some(listed[1]));
     assert!(read(&s, listed[1]));
-    assert_eq!(ids(&mut s), listed);
+    // The message Delete went to was read there (#2004), which Undo leaves as a click's mark:
+    // selected no more, it leaves the Unread tab.
+    assert!(read(&s, listed[2]));
+    let kept: Vec<Id> = listed.iter().copied().filter(|id| *id != listed[2]).collect();
+    assert_eq!(ids(&mut s), kept);
 }
 
 #[test]
@@ -562,10 +566,14 @@ fn a_deleted_or_moved_message_leaves_at_once() {
     run(&mut s, "mail.select", json!({"id": listed[1]}));
     run(&mut s, "mail.delete", json!({}));
     assert!(!ids(&mut s).contains(&listed[1]));
+    let mut gone_to = s.sel.messages.clone();
     let archive = s.mailbox.folder_of_kind(s.mailbox.accounts[0].id, FolderKind::Archive).unwrap();
     run(&mut s, "mail.select", json!({"id": listed[0]}));
     run(&mut s, "mail.move", json!({"folder": archive}));
     assert!(!ids(&mut s).contains(&listed[0]));
+    gone_to.extend(s.sel.messages.iter().copied());
+    // The messages Delete and Move went to were read there (#2004): unread again, for the search.
+    run(&mut s, "mail.markUnread", json!({"ids": gone_to}));
     // A search of every folder leaves out Deleted Items.
     run(&mut s, "view.filter", json!({"value": "all"}));
     run(&mut s, "view.search", json!({"query": "is:unread", "scope": "everywhere"}));

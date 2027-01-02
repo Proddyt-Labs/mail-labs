@@ -98,13 +98,28 @@ impl Lang {
                     "US" | "PH" | "CA" => return US,
                     "AU" | "NZ" => (true, 0),
                     "IN" => (true, 6),
+                    "IL" => (false, 6),
                     _ => (false, 0),
                 };
                 Conventions { twelve_hour, week_start, pad_numeric: true, day_first: true }
             }
-            Lang::French | Lang::German | Lang::Spanish | Lang::Italian | Lang::Dutch | Lang::Romanian => {
+            Lang::French | Lang::German | Lang::Spanish | Lang::Italian | Lang::Dutch | Lang::Romanian | Lang::Georgian | Lang::Turkish => {
                 Conventions { twelve_hour: false, week_start: 0, pad_numeric: true, day_first: true }
             }
+            Lang::Hebrew => Conventions { twelve_hour: false, week_start: 6, pad_numeric: true, day_first: true },
+            // Finland: day first, a 24-hour clock, weeks from Monday, numbers not padded (3.10.2025).
+            Lang::Finnish => Conventions { twelve_hour: false, week_start: 0, pad_numeric: false, day_first: true },
+            Lang::Polish | Lang::Slovenian | Lang::Czech => Conventions { twelve_hour: false, week_start: 0, pad_numeric: true, day_first: true },
+            // Brazil: day/month/year, 24-hour clock, weeks from Sunday (CLDR pt-BR).
+            Lang::PortugueseBrazil => Conventions { twelve_hour: false, week_start: 6, pad_numeric: true, day_first: true },
+            // Portugal: day/month/year, 24-hour clock, weeks from Monday (CLDR pt-PT).
+            Lang::PortuguesePortugal => Conventions { twelve_hour: false, week_start: 0, pad_numeric: true, day_first: true },
+            Lang::Hungarian | Lang::ChineseSimplified => Conventions { twelve_hour: false, week_start: 0, pad_numeric: true, day_first: false },
+            // Japan: a 24-hour clock, the week from Sunday, year-month-day.
+            Lang::Japanese => Conventions { twelve_hour: false, week_start: 6, pad_numeric: true, day_first: false },
+            // Korean writes `오후 9:30`, its weeks start on Sunday, and `2026. 10. 3.` is
+            // written without padding.
+            Lang::Korean => Conventions { twelve_hour: true, week_start: 6, pad_numeric: false, day_first: false },
         }
     }
 }
@@ -285,6 +300,11 @@ pub fn weekday_month_day_long<W: Words + ?Sized>(w: &W, d: Day) -> String {
     fmt(w.t(WEEKDAY_MONTH_DAY), &[("weekday", weekday_name(w, d.weekday)), ("month", month_name(w, d.month)), ("day", &d.day.to_string())])
 }
 
+/// `AM` before noon (`hour` 0–23), `PM` from it.
+pub fn am_pm<W: Words + ?Sized>(w: &W, hour: u8) -> &str {
+    w.t(if hour % 24 < 12 { AM } else { PM })
+}
+
 /// `9:30 AM`, or `09:30` on a 24-hour clock. Out-of-range numbers wrap (hour 24 is 0).
 pub fn time<W: Words + ?Sized>(w: &W, hour: u8, minute: u8, twelve_hour: bool) -> String {
     let hour = hour % 24;
@@ -296,7 +316,7 @@ pub fn time<W: Words + ?Sized>(w: &W, hour: u8, minute: u8, twelve_hour: bool) -
         0 => 12,
         h => h,
     };
-    fmt(w.t(CLOCK_12), &[("hour", &h.to_string()), ("minute", &minute), ("ampm", w.t(if hour < 12 { AM } else { PM }))])
+    fmt(w.t(CLOCK_12), &[("hour", &h.to_string()), ("minute", &minute), ("ampm", am_pm(w, hour))])
 }
 
 /// The date column of a message list for something at `at` (`hour`:`minute`), `days_ago` days
@@ -447,10 +467,14 @@ mod tests {
     fn each_language_has_its_own_clock_and_week() {
         assert_eq!(Lang::English.conventions(), Conventions { twelve_hour: true, week_start: 6, pad_numeric: false, day_first: false });
         assert_eq!(Lang::Pseudo.conventions(), Lang::English.conventions());
-        for lang in [Lang::French, Lang::German, Lang::Spanish, Lang::Italian, Lang::Dutch, Lang::Romanian] {
+        for lang in [Lang::French, Lang::German, Lang::Spanish, Lang::Italian, Lang::Dutch, Lang::Romanian, Lang::Georgian] {
             let c = lang.conventions();
             assert_eq!((c.twelve_hour, c.week_start, c.pad_numeric), (false, 0, true), "{lang:?}");
         }
+        let he = Lang::Hebrew.conventions();
+        assert_eq!((he.twelve_hour, he.week_start, he.pad_numeric, he.day_first), (false, 6, true, true));
+        let en_il = Lang::English.conventions_in(Some("IL"));
+        assert_eq!((en_il.twelve_hour, en_il.week_start, en_il.pad_numeric, en_il.day_first), (false, 6, true, true));
     }
 
     /// English outside the US, Canada and the Philippines writes the day first (#978).
@@ -504,5 +528,11 @@ mod tests {
         assert!(long(&Lang::French, SUN).contains("dimanche") && long(&Lang::French, SUN).contains("octobre"));
         assert_eq!(said(Lang::Dutch), ("zondag 11 oktober 2026".into(), "03-10-2025".into(), "21:05".into()));
         assert_eq!(said(Lang::Romanian), ("duminică, 11 octombrie 2026".into(), "03.10.2025".into(), "21:05".into()));
+        assert_eq!(said(Lang::Hungarian), ("2026. október 11., vasárnap".into(), "2025. 10. 03.".into(), "21:05".into()));
+        assert_eq!(said(Lang::Georgian), ("კვირა, 11 ოქტომბერი, 2026".into(), "03.10.2025".into(), "21:05".into()));
+        assert_eq!(said(Lang::Japanese), ("2026年10月11日 (日曜日)".into(), "2025/10/03".into(), "21:05".into()));
+        assert_eq!(said(Lang::Korean), ("2026년 10월 11일 일요일".into(), "2025. 10. 3.".into(), "21:05".into()));
+        assert_eq!(said(Lang::Turkish), ("11 Ekim 2026 Pazar".into(), "03.10.2025".into(), "21:05".into()));
+        assert_eq!(said(Lang::Finnish), ("sunnuntai 11. lokakuuta 2026".into(), "3.10.2025".into(), "21:05".into()));
     }
 }

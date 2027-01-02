@@ -44,8 +44,11 @@ fn the_app_answers_a_challenge_with_a_proof_of_the_key() {
     let v: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(v["ok"], true);
     let given = v["result"]["proof"].as_str().unwrap();
-    assert!(proof::proof_ok(KEY, &nonce, given));
-    assert!(!proof::proof_ok(KEY, &proof::new_nonce().unwrap(), given), "bound to the nonce");
+    let (bridge, app) = (s.local_addr().unwrap(), s.peer_addr().unwrap());
+    assert!(proof::proof_ok(KEY, &nonce, bridge, app, given));
+    assert_eq!(v["result"]["version"], 2);
+    assert!(!proof::proof_ok(KEY, &proof::new_nonce().unwrap(), bridge, app, given), "bound to the nonce");
+    assert!(!proof::proof_ok(KEY, &nonce, app, bridge, given), "bound to the direction");
     assert!(!line.contains(KEY), "the key itself is never sent");
     // It authorised nothing: a request without the key is still refused.
     line.clear();

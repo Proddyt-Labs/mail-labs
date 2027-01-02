@@ -397,3 +397,66 @@ fn any_change_to_a_meeting_in_a_shared_mailbox_waits_for_sending_from_it() {
     let upload = crate::cmd::remote::event_upload(&s, shared).unwrap();
     assert!(!upload.ops.is_empty() && upload.ops.iter().all(mailcraft_model::remote::EventOp::mails_others), "{upload:?}");
 }
+
+#[test]
+fn an_account_added_by_an_alias_is_reminded_of_its_other_calendars_and_lists_them_as_its_own() {
+    // Added by an alias (or a sign-in name): its server names the owner of its calendars by the
+    // mailbox's main address, the main calendar's owner too (#661).
+    const ALIAS: &str = "o.wner@example.org";
+    let mut s = Session::at(mailcraft_model::Mailbox::with_local_account("", ""), NOW, 0);
+    let a = s.run("account.add", &json!({"email": ALIAS, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
+    let me = Some(CalendarOwner { address: OWNER.into(), name: "Owner".into() });
+    let bo = Some(CalendarOwner { address: "bo@example.org".into(), name: "Bo".into() });
+    let calendars = vec![
+        RemoteCalendar { id: "own-main".into(), name: "Calendar".into(), main: true, rights: Rights::Edit, owner: me.clone(), ..Default::default() },
+        RemoteCalendar { id: "work".into(), name: "Work".into(), rights: Rights::Edit, owner: me, ..Default::default() },
+        RemoteCalendar { id: "bo".into(), name: "Bo".into(), rights: Rights::Read, owner: bo, ..Default::default() },
+    ];
+    apply_calendars(&mut s, &CalendarsDownload { account: a, email: ALIAS.into(), complete: true, calendars, ..Default::default() }).unwrap();
+    let soon = NOW + 600;
+    apply_events(&mut s, &download(a, ALIAS, "work", vec![event("w", "Work's", soon)])).unwrap();
+    apply_events(&mut s, &download(a, ALIAS, "bo", vec![event("b", "Bo's", soon)])).unwrap();
+    let due: Vec<String> = due_reminders(&s, s.local_now()).into_iter().map(|r| r.title).collect();
+    assert_eq!(due, ["Work's"], "the owner's other calendar reminds, a colleague's doesn't");
+    let groups: Vec<(String, Vec<String>)> = calendar_groups(&s)
+        .iter()
+        .filter(|g| g.account != 0)
+        .map(|g| (g.title.clone(), g.calendars.iter().map(|id| s.mailbox.calendar(*id).map(|c| c.name.clone()).unwrap_or_default()).collect()))
+        .collect();
+    assert_eq!(
+        groups,
+        vec![
+            ("My Calendars".to_string(), vec!["Calendar".to_string(), "Work".to_string()]),
+            ("Shared Calendars".to_string(), vec!["Bo".to_string()]),
+        ]
+    );
+}
+
+/// Exchange's GlobalObjectId for a third-party `uid` (MS-OXOCAL 2.2.1.27), without a terminator.
+fn wrapped(uid: &str) -> String {
+    let data: Vec<u8> = b"vCal-Uid\x01\0\0\0".iter().copied().chain(uid.bytes()).collect();
+    let size = u32::try_from(data.len()).unwrap().to_le_bytes();
+    let hex: String = size.iter().chain(&data).map(|b| format!("{b:02X}")).collect();
+    format!("{}{hex}", concat!("040000008200E00074C5B7101A82E008", "0000000000000000000000000000000000000000"))
+}
+
+/// #2807: a meeting Exchange keeps in a shared mailbox's own calendar under its wrapped ID is the
+/// one the invitation in the shared mailbox's Inbox answers: that calendar is the shared mailbox's
+/// own, not somebody else's.
+#[test]
+fn a_shared_mailboxs_meeting_under_the_exchange_uid_is_answered_in_its_calendar() {
+    let (mut s, _, shared) = editable();
+    let start = mailcraft_time::DateTime::new(mailcraft_time::Date::new(2026, 10, 15).unwrap(), 14, 0, 0).unwrap().to_timestamp(0);
+    let theirs = RemoteEvent {
+        organizer: Some(mailcraft_model::Address::new("Bo Marsh", "bo@example.org")),
+        attendees: vec![mailcraft_model::Attendee { address: mailcraft_model::Address::new("Support", SHARED), ..Default::default() }],
+        is_organizer: Some(false),
+        uid: wrapped("uid-plan"),
+        ..event("e-5", "Planning", start)
+    };
+    apply_events(&mut s, &download(shared, SHARED, "", vec![theirs])).unwrap();
+    let meeting = s.mailbox.events.values().find(|e| e.origin.id == "e-5").unwrap().id;
+    let request = request_in(&mut s, shared, "uid-plan");
+    let said = s.run("calendar.invitation", &json!({"message": request})).unwrap();
+    assert_eq!((said["event"].as_u64(), said["answerable"].as_bool()), (Some(meeting), Some(true)), "{said}");
+}

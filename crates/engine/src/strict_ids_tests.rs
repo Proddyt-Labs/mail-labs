@@ -50,11 +50,17 @@ fn a_reply_or_send_again_named_wrongly_is_refused_and_changes_nothing() {
     let mut s = sample();
     let (selected, _) = two(&s);
     s.sel.messages = vec![selected];
-    for command in ["mail.reply", "mail.replyAll", "mail.editDraft", "mail.sendAgain"] {
-        for params in wrong("id").into_iter().chain(wrong("ids")).chain([json!({"ids": [selected, selected]})]) {
+    for command in ["mail.reply", "mail.replyAll", "mail.editDraft", "mail.sendAgain", "mail.react"] {
+        for mut params in wrong("id").into_iter().chain(wrong("ids")).chain([json!({"ids": [selected, selected]})]) {
+            // (React also needs its emoji, so that it is the naming that is refused.)
+            if command == "mail.react" {
+                params["emoji"] = json!("\u{1F44D}");
+            }
+            let before = s.mailbox.messages.len();
             let r = s.run(command, &params);
             assert!(matches!(r, Err(CmdError::Params(_))), "{command} {params}: {r:?}");
             assert!(s.compose.is_none(), "{command} {params}");
+            assert_eq!(s.mailbox.messages.len(), before, "{command} {params}: nothing was made");
         }
     }
     // Left out, it is the selection; named as a list of one, that one.
@@ -128,7 +134,7 @@ fn the_gate_asks_about_what_the_command_acts_on() {
     let said = describe(&s, "mail.reply", &json!({"ids": [named]}));
     assert!(said.contains(&subject(named)), "{said}");
     for params in wrong("id").into_iter().chain(wrong("ids")).chain([json!({"ids": [selected, named]})]) {
-        for command in ["mail.reply", "mail.replyAll", "mail.sendAgain"] {
+        for command in ["mail.reply", "mail.replyAll", "mail.sendAgain", "mail.react"] {
             assert!(matches!(check(&s, command, &params, &Class::ALL), Verdict::Refuse(_)), "{command} {params}");
         }
     }
@@ -143,11 +149,13 @@ fn a_question_names_the_event_a_command_acts_on_not_a_message_beside_it() {
     let subject = s.mailbox.message(message).map(|m| m.subject.clone()).unwrap();
     s.sel.event = None;
     // `calendar.forward` and `calendar.delete` act on `id` and don't read `message`: the question
-    // names the event, never the mail a `message` beside it names.
+    // is about the event, and the mail a `message` beside it names is only said to be given too.
     for command in ["calendar.forward", "calendar.delete"] {
         let said = describe(&s, command, &json!({"id": event, "message": message, "to": "x@example.org", "send": true}));
         assert!(said.contains(&title), "{command}: {said}");
-        assert!(!said.contains("meeting request") && !said.contains(&subject), "{command}: {said}");
+        assert!(!said.contains("meeting request"), "{command}: {said}");
+        let at = |text: &str| said.find(text);
+        assert!(at(&subject).is_none() || (at(&title) < at("; with ") && at("; with ") < at(&subject)), "{command}: {said}");
     }
     // An answer to a request in the mail still names the request.
     let said = describe(&s, "calendar.respond", &json!({"message": message, "response": "accept"}));

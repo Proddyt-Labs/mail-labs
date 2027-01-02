@@ -14,7 +14,8 @@
 //! The header's fields (subject, sender, address, date, recipients) are selected the same way,
 //! by themselves: as in Outlook, a selection is in the header or in the body, not across both.
 //!
-//! What is copied is plain text, put together from what the layout knows of each text
+//! What is copied is plain text (and, beside it, HTML with the look the message gave the text, for
+//! what it is pasted into: [`super::copy_html`]), put together from what the layout knows of each text
 //! ([`super::layout::Join`]): a line break between blocks and the blank lines the message has between its
 //! paragraphs, a tab between the cells of a table row, list markers in front of their items, a
 //! link's words rather than its address, nothing for a picture that is shown and the description
@@ -99,7 +100,8 @@ pub trait Surface {
     fn count(&self) -> usize;
     /// How long the `seg`th is: its characters, or 1 for a picture.
     fn len(&self, seg: usize) -> usize;
-    /// Its text, when it is one.
+    /// Its text as it is drawn, when it is one: where its words begin and end. A copy can give
+    /// some of its characters in another order ([`Self::write`], [`crate::upright`], #2909).
     fn text(&self, seg: usize) -> Option<&str>;
     /// Whether it goes on in the paragraph of the one before it.
     fn continues(&self, seg: usize) -> bool;
@@ -150,6 +152,15 @@ pub fn copied<S: Surface + ?Sized>(surface: &S, lo: Point, hi: Point) -> String 
 }
 
 /// Characters `from..to` of `text`: cut at character boundaries, and at the end of the text.
+/// The characters `part` of `shown` (by their order) as they were written: the same characters,
+/// unless some were turned round to be drawn ([`crate::upright`], #2909).
+fn written_part<'a>(shown: &'a str, written: Option<&crate::upright::Written>, part: Range<usize>) -> std::borrow::Cow<'a, str> {
+    match written {
+        Some(written) => std::borrow::Cow::Owned(written.part(part)),
+        None => std::borrow::Cow::Borrowed(char_slice(shown, part.start, part.end)),
+    }
+}
+
 pub fn char_slice(text: &str, from: usize, to: usize) -> &str {
     if from >= to {
         return "";
@@ -280,6 +291,7 @@ impl Surface for Laid {
 
     fn text(&self, seg: usize) -> Option<&str> {
         match self.segment(seg).map(|item| &item.kind) {
+            // Where words begin and end, by the characters as they are drawn.
             Some(ItemKind::Text(text)) => Some(&text.job.text),
             _ => None,
         }
@@ -292,7 +304,7 @@ impl Surface for Laid {
     fn write(&self, out: &mut String, seg: usize, part: Range<usize>, first: bool) -> bool {
         match self.segment(seg).map(|item| &item.kind) {
             Some(ItemKind::Text(text)) => {
-                let piece = char_slice(&text.job.text, part.start, part.end);
+                let piece = written_part(&text.job.text, text.written.as_ref(), part.start..part.end);
                 if piece.is_empty() {
                     return false;
                 }
@@ -303,7 +315,7 @@ impl Surface for Laid {
                 if part.start == 0 {
                     out.push_str(&text.lead);
                 }
-                out.push_str(piece);
+                out.push_str(&piece);
                 true
             }
             // A picture that is not shown is copied as what it says it shows, when it is whole
@@ -369,8 +381,13 @@ pub fn hit(ctx: &egui::Context, laid: &Laid, at: Pos2) -> Option<Hit> {
 #[derive(Clone)]
 pub struct HeaderField {
     galley: Arc<Galley>,
+    /// The text as it was written, when the galley's differs ([`crate::upright`], #2909).
+    written: Option<crate::upright::Written>,
     /// What a copy writes between it and the field before.
     join: &'static str,
+    /// The whole text, when `galley` was laid out with only part of it, and how many characters
+    /// from its start are shown before it is cut.
+    whole: Option<(Arc<String>, usize)>,
 }
 
 impl HeaderField {
@@ -401,14 +418,20 @@ impl Surface for [HeaderField] {
         let Some(field) = self.get(seg) else { return false };
         // A field that is cut short with an ellipsis is copied whole when it is selected to its end.
         let to = if field.galley.elided && part.end >= field.shown() { usize::MAX } else { part.end };
-        let piece = char_slice(field.galley.text(), part.start, to);
+        // So is one laid out only in part, from a start in what it shows of the whole text.
+        let whole = field.whole.as_ref().filter(|(_, cut)| part.end >= field.shown() && part.start < *cut);
+        let piece = match (whole, &field.written, to) {
+            (Some((whole, _)), ..) => std::borrow::Cow::Borrowed(char_slice(whole, part.start, usize::MAX)),
+            (None, Some(written), usize::MAX) => std::borrow::Cow::Borrowed(written.text()),
+            (None, written, _) => written_part(field.galley.text(), written.as_ref(), part.start..to),
+        };
         if piece.is_empty() {
             return false;
         }
         if !first {
             out.push_str(field.join);
         }
-        out.push_str(piece);
+        out.push_str(&piece);
         true
     }
 }
@@ -441,7 +464,13 @@ struct Shown {
     /// Where its text's origin is.
     pos: Pos2,
     galley: Arc<Galley>,
+    /// The text as it was written, when the galley's differs.
+    written: Option<crate::upright::Written>,
     response: Response,
+    /// What of it may be painted: a line in a scroll area is cut at its edge (#2734).
+    clip: Rect,
+    /// [`HeaderField::whole`].
+    whole: Option<(Arc<String>, usize)>,
 }
 
 /// The fields of a header as they are laid out, to be painted once the pointer has had its say
@@ -454,11 +483,29 @@ pub(super) struct Fields {
 impl Fields {
     /// Lay `label` out where a label goes, as the text of `field`. It is not painted yet.
     pub(super) fn add(&mut self, ui: &mut Ui, field: Field, label: egui::Label) {
+        self.add_written(ui, field, label, None);
+    }
+
+    /// [`Self::add`], `label`'s text being `written` turned as [`crate::upright`] turns it: what is
+    /// read out, shown whole and copied is `written`.
+    pub(super) fn add_written(&mut self, ui: &mut Ui, field: Field, label: egui::Label, written: Option<crate::upright::Written>) {
         let (pos, galley, response) = label.selectable(false).sense(sense(ui)).layout_in_ui(ui);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+        let text: Arc<str> = Arc::from(written.as_ref().map_or_else(|| galley.text(), |w| w.text()));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &*text));
         // What is cut short is shown whole when the pointer rests on it.
-        let response = if galley.elided { response.on_hover_text(galley.text().to_string()) } else { response };
-        self.shown.push(Shown { field, pos, galley, response });
+        let response = if galley.elided { response.on_hover_text(text.to_string()) } else { response };
+        let clip = ui.clip_rect();
+        self.shown.push(Shown { field, pos, galley, written, response, clip, whole: None });
+    }
+
+    /// [`Self::add`], `label` showing only part of `whole` when that is given (with how many
+    /// characters of it are shown): a copy that goes to the end of what is shown takes the rest of
+    /// `whole` with it ([`HeaderField`]'s `write`).
+    pub(super) fn add_part(&mut self, ui: &mut Ui, field: Field, label: egui::Label, whole: Option<(String, usize)>) {
+        self.add(ui, field, label);
+        if let Some(shown) = self.shown.last_mut() {
+            shown.whole = whole.map(|(text, cut)| (Arc::new(text), cut));
+        }
     }
 }
 
@@ -472,7 +519,7 @@ pub(super) fn sense(ui: &Ui) -> Sense {
 fn hit_fields(shown: &[Shown], pos: Pos2) -> Option<Hit> {
     let mut best: Option<(f32, usize)> = None;
     for (seg, field) in shown.iter().enumerate() {
-        let distance = field.response.rect.distance_sq_to_pos(pos);
+        let distance = field.response.interact_rect.distance_sq_to_pos(pos);
         if best.is_none_or(|(least, _)| distance < least) {
             best = Some((distance, seg));
         }
@@ -491,6 +538,44 @@ pub struct Selections {
     places: Vec<PlaceState>,
     /// The place the pointer last went down in.
     focus: Option<Place>,
+    /// A key that scrolls the message in that place, waiting for its body to be shown (#1739).
+    scroll: Option<(Place, Scroll)>,
+}
+
+/// How far a key scrolls a message's body (#1739).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Scroll {
+    /// A line up (`-1`) or down (`1`), or across with Left (`-1`) and Right (`1`).
+    Line {
+        down: i8,
+        across: i8,
+    },
+    /// What can be seen of it, less a line: up (`-1`) or down (`1`).
+    Page(i8),
+    /// The top (Home) or the end (End).
+    Top,
+    End,
+}
+
+/// The scroll a key gives a message's body: the arrows, Page Up and Down, Space and Shift+Space,
+/// Home and End, with no Ctrl or Alt.
+pub(crate) fn scroll_of(key: egui::Key, modifiers: egui::Modifiers) -> Option<Scroll> {
+    use egui::Key;
+    if modifiers.command || modifiers.ctrl || modifiers.alt {
+        return None;
+    }
+    Some(match key {
+        Key::ArrowUp => Scroll::Line { down: -1, across: 0 },
+        Key::ArrowDown => Scroll::Line { down: 1, across: 0 },
+        Key::ArrowLeft => Scroll::Line { down: 0, across: -1 },
+        Key::ArrowRight => Scroll::Line { down: 0, across: 1 },
+        Key::PageUp => Scroll::Page(-1),
+        Key::PageDown => Scroll::Page(1),
+        Key::Space => Scroll::Page(if modifiers.shift { -1 } else { 1 }),
+        Key::Home => Scroll::Top,
+        Key::End => Scroll::End,
+        _ => return None,
+    })
 }
 
 /// A place a message is read in: what is selected there, and what the pointer is doing.
@@ -502,6 +587,8 @@ pub struct PlaceState {
     viewport: egui::ViewportId,
     /// The pointer was over it then.
     hovered: bool,
+    /// The header may stay visible while an attachment replaces the body.
+    body_visible: bool,
     selection: Option<Selection>,
     /// What the pointer took where it went down, for a drag to go on from.
     pressed: Option<(Zone, Anchor<Point>)>,
@@ -511,8 +598,17 @@ pub struct PlaceState {
     extending: bool,
     /// The header's fields as they were last shown.
     header: Vec<HeaderField>,
+    /// Which of the To, Cc and Bcc lines are wrapped whole rather than cut short (#2734).
+    pub(super) recipients_open: [bool; 3],
     /// The link that was under the pointer when the body's menu was asked for.
     menu_link: Option<Arc<str>>,
+    /// What holds for the links of the body shown here.
+    link_rules: crate::links::Rules,
+    /// The picture that was under the pointer then, when it is one that is shown.
+    menu_picture: Option<Pick>,
+    /// Whether the system has a window to pick the program a picture opens with (#288), as the
+    /// host said at the last frame: Open With… is in the picture's menu only then.
+    can_open_with: bool,
     /// A copy was asked for of a selection that reaches the end of a message that was still
     /// being laid out: it is made when the layout is whole.
     copy_when_laid: bool,
@@ -538,12 +634,17 @@ impl PlaceState {
             frame: 0,
             viewport: egui::ViewportId::ROOT,
             hovered: false,
+            body_visible: true,
             selection: None,
             pressed: None,
             dragging: None,
             extending: false,
             header: Vec::new(),
+            recipients_open: [false; 3],
             menu_link: None,
+            link_rules: crate::links::Rules::default(),
+            menu_picture: None,
+            can_open_with: false,
             copy_when_laid: false,
             seen: None,
             mine: false,
@@ -555,6 +656,17 @@ impl PlaceState {
     /// Another message is shown here now.
     fn reset(&mut self, message: Id) {
         *self = PlaceState { message, frame: self.frame, viewport: self.viewport, ..PlaceState::new(self.place) };
+    }
+
+    /// The To, Cc or Bcc line `which` is wrapped whole, or folded again; what was selected in the
+    /// header goes, for the lines are laid out anew (#2734).
+    pub(super) fn toggle_recipients(&mut self, which: usize) {
+        if let Some(open) = self.recipients_open.get_mut(which) {
+            *open = !*open;
+        }
+        if self.selection.as_ref().is_some_and(|s| s.zone == Zone::Header) {
+            (self.selection, self.pressed, self.dragging) = (None, None, None);
+        }
     }
 
     /// Something that could be copied is selected (as far as can be told without the text).
@@ -596,12 +708,58 @@ impl PlaceState {
         self.dragging == Some(Zone::Body)
     }
 
+    /// A link was followed: the click on it selects nothing, however long it took. With the
+    /// button `held` again by the end of that frame, what the new press took is kept.
+    pub(super) fn unselect(&mut self, held: bool) {
+        if !held {
+            (self.pressed, self.dragging) = (None, None);
+        }
+        let taken = self.extending || self.dragging.is_some() || self.pressed.is_some_and(|(_, took)| took.unit != Unit::Char);
+        if !(held && taken) {
+            self.selection = None;
+        }
+    }
+
+    pub(super) fn set_link_rules(&mut self, rules: crate::links::Rules) {
+        self.link_rules = rules;
+    }
+
     pub(super) fn menu_link(&self) -> Option<Arc<str>> {
         self.menu_link.clone()
     }
 
     pub(super) fn set_menu_link(&mut self, link: Option<Arc<str>>) {
         self.menu_link = link;
+    }
+
+    pub(super) fn menu_picture(&self) -> Option<Pick> {
+        self.menu_picture.clone()
+    }
+
+    pub(super) fn set_menu_picture(&mut self, picture: Option<&super::layout::PictureItem>) {
+        self.menu_picture = picture.and_then(|picture| self.pick(picture));
+    }
+
+    /// The picture as Save Picture As and Open take it. (A drawing is shown, but is not one of the
+    /// kinds they write: none for it, #565.)
+    pub(super) fn pick(&self, picture: &super::layout::PictureItem) -> Option<Pick> {
+        (!mailcraft_html::looks_like_svg(&picture.data)).then(|| Pick::new(self.message, picture))
+    }
+
+    pub(super) fn can_open_with(&self) -> bool {
+        self.can_open_with
+    }
+
+    pub(super) fn set_can_open_with(&mut self, can: bool) {
+        self.can_open_with = can;
+    }
+
+    /// The picture at `seg` is what is selected in the body (a right click on a picture that is
+    /// not in what is selected): Copy then takes that picture alone.
+    pub(super) fn select_picture(&mut self, seg: usize) {
+        self.selection = Some(Selection::new(Zone::Body, Point { seg, at: 0 }, Point { seg, at: 1 }));
+        (self.pressed, self.dragging, self.extending) = (None, None, false);
+        self.seen = self.extent();
     }
 
     /// The message that is shown has no body to select in: nothing of it is selected, and no
@@ -757,6 +915,29 @@ impl Selections {
     pub(crate) fn focus(&self) -> Option<Place> {
         self.focus
     }
+
+    /// The place the keys scroll in a window: the one the pointer last went down in, while it is
+    /// still on screen with the message it went down on (#1739). Hovering alone leaves the keys to
+    /// the message list.
+    pub(crate) fn scroll_target(&self, viewport: egui::ViewportId, frame: u64) -> Option<Place> {
+        let focus = self.focus?;
+        self.live(viewport, frame).any(|s| s.place == focus).then_some(focus)
+    }
+
+    /// The main window's reading pane, when it shows a message.
+    pub(crate) fn pane_shown(&self, viewport: egui::ViewportId, frame: u64) -> Option<Place> {
+        (viewport == egui::ViewportId::ROOT && self.live(viewport, frame).any(|s| s.place == Place::Pane)).then_some(Place::Pane)
+    }
+
+    /// Scroll the message in `place` as `scroll` says, when its body is next shown.
+    pub(crate) fn scroll(&mut self, place: Place, scroll: Scroll) {
+        self.scroll = Some((place, scroll));
+    }
+
+    /// The scroll waiting for the body in `place`, taken.
+    pub(crate) fn take_scroll(&mut self, place: Place) -> Option<Scroll> {
+        self.scroll.take_if(|(at, _)| *at == place).map(|(_, scroll)| scroll)
+    }
 }
 
 /// What the pointer did in this frame to a text that can be selected.
@@ -787,7 +968,9 @@ impl Gesture {
         let mut gesture = Gesture { pressed: None, dragged: None, clicked: false, held, menu: None, shift };
         for response in responses {
             // A press let go of in the same frame (a tap on a touchpad) is a press all the same.
-            if down && (response.is_pointer_button_down_on() || response.clicked()) {
+            // egui does not say so of one that follows the end of a drag in the same frame.
+            let again = held && response.drag_stopped_by(PointerButton::Primary) && response.contains_pointer();
+            if down && (response.is_pointer_button_down_on() || response.clicked() || again) {
                 gesture.pressed = origin.or(response.interact_pointer_pos()).or(now).map(|pos| (pos, unit));
             }
             if response.dragged_by(PointerButton::Primary) {
@@ -810,6 +993,66 @@ pub(super) enum Action {
     Copy,
     SelectAll,
     CopyLink(Arc<str>),
+    /// The link as written, its tracking codes and all: opened, or its address copied.
+    OpenOriginalLink(Arc<str>),
+    CopyOriginalLink(Arc<str>),
+    SavePicture(Pick),
+    /// Open the picture with the computer's program for pictures, or (`true`) with the program the
+    /// owner picks in the system's window (#288).
+    OpenPicture(Pick, bool),
+}
+
+/// The picture a right click was on, for Save Picture As: of a part of the message (`cid:`) its
+/// address, else the bytes the pane shows (a `data:` picture, or one downloaded from the web at
+/// the owner's yes: the pane's cache holds it, and nothing is fetched again for this).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Pick {
+    message: Id,
+    cid: Option<Arc<str>>,
+    data: Arc<Vec<u8>>,
+}
+
+impl Pick {
+    pub(super) fn new(message: Id, picture: &super::layout::PictureItem) -> Pick {
+        Pick { message, cid: picture.cid.clone(), data: picture.data.clone() }
+    }
+
+    /// The parameters of `mail.savePicture`: a picture's address when the stored message holds
+    /// that part, else the bytes the window showed. A part of an encrypted message the window
+    /// opened is never in the stored message (no command reads what a message opened to, #30),
+    /// whether or not the opened view is still kept when Save is chosen; and a part of the stored
+    /// one with the same address lies outside what was encrypted, not the picture shown (#2423).
+    pub(super) fn params(&self, session: &mailcraft_engine::Session) -> Value {
+        let stored = |src: &str| {
+            session
+                .mailbox
+                .message(self.message)
+                .is_some_and(|m| !session.stored_encrypted(m) && mailcraft_model::shown::part_for(&m.attachments, src).is_some())
+        };
+        match &self.cid {
+            Some(src) if stored(src) => json!({"id": self.message, "src": &**src}),
+            _ => json!({"data": mailcraft_engine::cmd::base64_encode(&self.data)}),
+        }
+    }
+
+    /// The parameters of `ui.openPicture` (#288): those of [`Pick::params`], with the program to
+    /// pick (`with`) and where the picture is shown, so that one of an Encrypted message is asked
+    /// about first (`attachment_open::picture_question`): the message it is shown in, also when
+    /// its bytes are given; and for the original quoted below a message being written, that it is
+    /// that quote's, which keeps whether its original was Encrypted even once that is deleted.
+    pub(super) fn open_params(&self, session: &mailcraft_engine::Session, place: Place, with: bool) -> Value {
+        let mut params = self.params(session);
+        if let Some(map) = params.as_object_mut() {
+            map.insert("with".into(), json!(with));
+            if self.message != 0 {
+                map.entry("id").or_insert(json!(self.message));
+            }
+            if place == Place::Quote {
+                map.insert("quote".into(), json!(true));
+            }
+        }
+        params
+    }
 }
 
 /// `place` as a command's parameters.
@@ -822,18 +1065,44 @@ fn params(place: Place) -> Value {
     }
 }
 
+/// The parameters of `ui.copyLinkAddress` from a menu at `place`.
+fn link_params(place: Place, url: &str, original: bool) -> Value {
+    let mut p = params(place);
+    if let Some(map) = p.as_object_mut() {
+        map.insert("url".into(), json!(url));
+        map.insert("original".into(), json!(original));
+    }
+    p
+}
+
 pub(super) fn act(app: &mut MailApp, place: Place, action: Action) {
     let _ = match action {
         Action::Copy => app.run("ui.copySelection", params(place)),
         Action::SelectAll => app.run("ui.selectAllInMessage", params(place)),
-        Action::CopyLink(url) => app.run("ui.copyLinkAddress", json!({"url": &*url})),
+        Action::CopyLink(url) => app.run("ui.copyLinkAddress", link_params(place, &url, false)),
+        Action::CopyOriginalLink(url) => app.run("ui.copyLinkAddress", link_params(place, &url, true)),
+        // (As the click on the link is: not a command, which could open any address.)
+        Action::OpenOriginalLink(url) => {
+            if let Some(ctx) = &app.ctx {
+                ctx.open_url(egui::OpenUrl::new_tab(url.to_string()));
+            }
+            Ok(json!({}))
+        }
+        Action::SavePicture(pick) => {
+            let params = pick.params(&app.session);
+            app.run("mail.savePicture", params)
+        }
+        Action::OpenPicture(pick, with) => {
+            let params = pick.open_params(&app.session, place, with);
+            app.run(crate::attachment_open::OPEN_PICTURE, params)
+        }
     };
 }
 
 /// A message is about to be shown at `place`. What was selected there in another message is
 /// forgotten; where the pointer goes down says whom the keys are for; and the keys that are
 /// about a selection are acted on: Ctrl+C copies it, Escape lets go of it.
-pub(super) fn begin(app: &mut MailApp, ui: &Ui, m: &Message, place: Place) {
+pub(super) fn begin(app: &mut MailApp, ui: &Ui, m: &Message, place: Place, body_visible: bool) {
     let ctx = ui.ctx();
     let frame = super::images::frame(ctx);
     let viewport = ctx.viewport_id();
@@ -853,6 +1122,10 @@ pub(super) fn begin(app: &mut MailApp, ui: &Ui, m: &Message, place: Place) {
     let fresh = state.message != m.id || state.frame.saturating_add(1) < frame;
     if fresh {
         state.reset(m.id);
+    }
+    state.body_visible = body_visible;
+    if !body_visible && state.selection.as_ref().is_some_and(|selection| selection.zone == Zone::Body) {
+        (state.selection, state.pressed, state.dragging, state.copy_when_laid) = (None, None, None, false);
     }
     (state.frame, state.viewport, state.hovered) = (frame, viewport, inside);
     if fresh && had_keys {
@@ -894,7 +1167,7 @@ pub(super) fn begin(app: &mut MailApp, ui: &Ui, m: &Message, place: Place) {
     }
     // In the main window the shortcuts see Ctrl+A first and send it here when it is for a
     // message ([`select_all_params`]); a window of the system has its keys to itself.
-    if all && viewport != egui::ViewportId::ROOT && selections.key_target(viewport, frame) == Some(place) {
+    if all && body_visible && viewport != egui::ViewportId::ROOT && selections.key_target(viewport, frame) == Some(place) {
         actions.push(Action::SelectAll);
     }
     for action in actions {
@@ -936,9 +1209,16 @@ impl Marks {
     }
 }
 
-/// The items of a text's menu: Copy, and for the body Select All and, on a link, Copy Link
-/// Address. What was chosen.
-pub(super) fn menu(ui: &mut Ui, can_copy: bool, body: bool, link: Option<&Arc<str>>) -> Option<Action> {
+/// The items of a text's menu: Copy, and for the body Select All, on a picture Save Picture As,
+/// and, on a link, Copy Link Address. What was chosen.
+pub(super) fn menu(
+    ui: &mut Ui,
+    can_copy: bool,
+    body: bool,
+    link: Option<(&Arc<str>, bool)>,
+    picture: Option<&Pick>,
+    can_open_with: bool,
+) -> Option<Action> {
     let item = |ui: &mut Ui, enabled: bool, label: &str, key: &str| crate::text_menu::menu_item(ui, enabled, label, key).clicked();
     let mut chosen = None;
     if item(ui, can_copy, "Copy", "Mod+C") {
@@ -947,10 +1227,29 @@ pub(super) fn menu(ui: &mut Ui, can_copy: bool, body: bool, link: Option<&Arc<st
     if body && item(ui, true, "Select All", "Mod+A") {
         chosen = Some(Action::SelectAll);
     }
-    if let Some(url) = link {
+    // (Only a picture that is shown has one: a blocked picture is a stand-in, and has no bytes.)
+    if let Some(pick) = picture {
         ui.separator();
-        if item(ui, true, "Copy Link Address", "") {
+        if item(ui, true, tl_later!("Open"), "") {
+            chosen = Some(Action::OpenPicture(pick.clone(), false));
+        }
+        if can_open_with && item(ui, true, tl_later!("Open With…"), "") {
+            chosen = Some(Action::OpenPicture(pick.clone(), true));
+        }
+        if item(ui, true, tl_later!("Save Picture As…"), "") {
+            chosen = Some(Action::SavePicture(pick.clone()));
+        }
+    }
+    if let Some((url, cleaned)) = link {
+        ui.separator();
+        if item(ui, true, tl_later!("Copy Link Address"), "") {
             chosen = Some(Action::CopyLink(url.clone()));
+        }
+        if cleaned && item(ui, true, tl_later!("Open Original Link"), "") {
+            chosen = Some(Action::OpenOriginalLink(url.clone()));
+        }
+        if cleaned && item(ui, true, tl_later!("Copy Original Link"), "") {
+            chosen = Some(Action::CopyOriginalLink(url.clone()));
         }
     }
     if chosen.is_some() {
@@ -1006,7 +1305,15 @@ pub(super) fn header(app: &mut MailApp, ui: &Ui, place: Place, mut fields: Field
     let mut selected = None;
     let mut dragging = false;
     if let Some(state) = app.text_selection.state(place) {
-        let header: Vec<HeaderField> = shown.iter().map(|field| HeaderField { galley: field.galley.clone(), join: field.field.join() }).collect();
+        let header: Vec<HeaderField> = shown
+            .iter()
+            .map(|field| HeaderField {
+                galley: field.galley.clone(),
+                written: field.written.clone(),
+                join: field.field.join(),
+                whole: field.whole.clone(),
+            })
+            .collect();
         if pressed_elsewhere {
             (state.selection, state.dragging) = (None, None);
         }
@@ -1034,12 +1341,12 @@ pub(super) fn header(app: &mut MailApp, ui: &Ui, place: Place, mut fields: Field
         {
             marks.text(&mut galley, part);
         }
-        ui.painter().galley(field.pos, galley, ui.visuals().text_color());
+        ui.painter().with_clip_rect(field.clip).galley(field.pos, galley, ui.visuals().text_color());
         if field.response.hovered() || dragging {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
         field.response.context_menu(|ui| {
-            if let Some(chosen) = menu(ui, selected.is_some(), false, None) {
+            if let Some(chosen) = menu(ui, selected.is_some(), false, None, None, false) {
                 action = Some(chosen);
             }
         });
@@ -1067,7 +1374,7 @@ fn place_of(app: &MailApp, p: &Value) -> Result<Place, String> {
     match p.get("window") {
         None | Some(Value::Null) if p.get("pane").and_then(Value::as_bool) == Some(true) => Ok(Place::Pane),
         None | Some(Value::Null) => Ok(app.text_selection.focus.unwrap_or(Place::Pane)),
-        Some(id) => id.as_u64().map(Place::Window).ok_or_else(|| "`window` is a message window's number".to_string()),
+        Some(id) => mailcraft_engine::p::whole(id).map(Place::Window).ok_or_else(|| "`window` is a message window's number".to_string()),
     }
 }
 
@@ -1087,6 +1394,7 @@ fn selected_text(ctx: &egui::Context, state: &PlaceState) -> Option<String> {
             let header = state.header.as_slice();
             Some(range(header, selection).map(|(lo, hi)| copied(header, lo, hi)).unwrap_or_default())
         }
+        Zone::Body if !state.body_visible => Some(String::new()),
         Zone::Body => super::view::with_laid(ctx, state.place, state.message, |laid| {
             if !laid.done && selection.anchor.max(selection.head).seg >= laid.count() {
                 return None;
@@ -1145,12 +1453,55 @@ fn copy(app: &mut MailApp, p: &Value) -> Result<Value, String> {
         state.copy_when_laid = true;
         return Ok(json!({"pending": true}));
     };
-    if text.is_empty() {
+    // A selection that is one picture and no words is copied as that picture, for a program that
+    // takes pictures (what is pasted is the picture, not its HTML); where the system has no place for
+    // one, the picture goes as HTML like any other.
+    let picture = if text.trim().is_empty() { selected_picture(&ctx, state) } else { None };
+    if let Some(bytes) = &picture
+        && app.services.clipboard.as_ref().is_some_and(|board| board.put_image(bytes).is_ok())
+    {
+        return Ok(json!({"picture": true, "bytes": bytes.len()}));
+    }
+    // A selection of pictures alone has no text, but its HTML carries them.
+    let html = selected_html(&ctx, state);
+    if text.is_empty() && html.is_none() && picture.is_none() {
         return Err(nothing());
     }
     let chars = text.chars().count();
-    ctx.copy_text(for_clipboard(&text));
+    let plain = for_clipboard(&text);
+    // The look goes beside the text, for what it is pasted into (a signature, a message, a
+    // document); a system that can't take HTML gets the text alone, as before.
+    match (html, app.services.clipboard.as_ref()) {
+        (Some(html), Some(board)) if board.put(&html, &plain).is_ok() => {}
+        // A picture that could not be put anywhere has no text to leave on the clipboard in its place.
+        _ if plain.is_empty() && picture.is_some() => return Err(tl!("This picture can't be copied").to_string()),
+        _ if plain.is_empty() => return Err(nothing()),
+        _ => ctx.copy_text(plain),
+    }
     Ok(json!({"chars": chars}))
+}
+
+/// What is selected in the body at `place` as HTML, with the look the message gave it
+/// ([`super::copy_html`]). `None` when there is none to keep: the selection is in the header, the
+/// body is not laid out to the end of it, or the text is plain.
+fn selected_html(ctx: &egui::Context, state: &PlaceState) -> Option<String> {
+    let selection = state.selection.as_ref().filter(|selection| selection.zone == Zone::Body && state.body_visible)?;
+    super::view::with_laid(ctx, state.place, state.message, |laid| {
+        let (lo, hi) = range(laid, selection)?;
+        super::copy_html::copied_html(laid, lo, hi)
+    })
+    .flatten()
+}
+
+/// The picture that is all of what is selected in the body at `place`, as its own bytes
+/// ([`super::copy_html::lone_picture`]); `None` when it is anything else.
+fn selected_picture(ctx: &egui::Context, state: &PlaceState) -> Option<std::sync::Arc<Vec<u8>>> {
+    let selection = state.selection.as_ref().filter(|selection| selection.zone == Zone::Body && state.body_visible)?;
+    super::view::with_laid(ctx, state.place, state.message, |laid| {
+        let (lo, hi) = range(laid, selection)?;
+        super::copy_html::lone_picture(laid, lo, hi)
+    })
+    .flatten()
 }
 
 /// Select the whole body of the message that is read at a place.
@@ -1160,7 +1511,11 @@ fn select_all(app: &mut MailApp, p: &Value) -> Result<Value, String> {
     let nothing = || tl!("No message is being read there").to_string();
     // The owner's Ctrl+A or Select All, or the control channel's (an agent's or a script's).
     let mine = !app.driven;
-    let state = app.text_selection.state(place).filter(|s| frame.is_some_and(|frame| s.frame.saturating_add(1) >= frame)).ok_or_else(nothing)?;
+    let state = app
+        .text_selection
+        .state(place)
+        .filter(|s| s.body_visible && frame.is_some_and(|frame| s.frame.saturating_add(1) >= frame))
+        .ok_or_else(nothing)?;
     state.selection = Some(Selection::new(Zone::Body, Point::START, Point::END));
     (state.pressed, state.dragging, state.extending) = (None, None, false);
     (state.seen, state.mine) = (state.extent(), mine);
@@ -1180,8 +1535,23 @@ fn copy_link(app: &mut MailApp, p: &Value) -> Result<Value, String> {
         return Err(tl!("That is not a link's address").to_string());
     }
     let ctx = app.ctx.clone().ok_or_else(|| tl!("No message is being read there").to_string())?;
-    ctx.copy_text(url.to_string());
-    Ok(json!({"chars": url.chars().count()}))
+    let place = if p.get("quote").and_then(Value::as_bool) == Some(true) {
+        Place::Quote
+    } else if p.get("preview").and_then(Value::as_bool) == Some(true) {
+        Place::Preview
+    } else {
+        place_of(app, p)?
+    };
+    // The rules of the body shown there (its sender's unsubscribe addresses, whether it is the
+    // owner's own); the setting as it is now, also with no body on screen.
+    let unshown = || crate::links::Rules { untouched: place == Place::Preview, ..Default::default() };
+    let mut rules = app.text_selection.state(place).map_or_else(unshown, |state| state.link_rules.clone());
+    rules.on = app.ui.remove_tracking_codes;
+    let original = p.get("original").and_then(Value::as_bool) == Some(true);
+    let copied = if original { None } else { rules.clean(url) }.unwrap_or_else(|| url.to_string());
+    let chars = copied.chars().count();
+    ctx.copy_text(copied);
+    Ok(json!({"chars": chars}))
 }
 
 /// What is selected in the messages on screen, for `ui.inspect`: where, in which of its texts,
@@ -1227,7 +1597,7 @@ mod tests {
         // The reading pane, a message window inside the main window with the pointer over it,
         // and one that is a window of the system, at frame 10.
         let places = vec![shown(pane, main, 10, false, false), shown(inside, main, 10, true, true), shown(outside, own, 10, false, true)];
-        let mut all = Selections { places, focus: None };
+        let mut all = Selections { places, focus: None, scroll: None };
         // Nowhere did the pointer go down: the keys are for what it is over, in each window.
         assert_eq!((all.key_target(main, 10), all.copy_target(main, 10, false)), (Some(inside), Some(inside)));
         // A window of the system shows one message, and its keys are that message's.
@@ -1263,3 +1633,7 @@ mod tests {
         assert!(all.state(pane).is_none() && all.state(Place::Window(100 + MAX_PLACES as u64 * 3 - 1)).is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "select_copy_tests.rs"]
+mod select_copy_tests;

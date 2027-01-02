@@ -938,6 +938,8 @@ pub enum AttachSpec {
     Props(Vec<(u16, Value)>),
     /// An OLE object (method 6): these bytes in a subnode of its own.
     Ole(Vec<u8>),
+    /// An OLE object whose subnode holds this, and which says of itself that it is so many bytes.
+    OleSaying(Data, u32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1112,6 +1114,15 @@ fn message(l: &Layout, m: &MessageSpec) -> (Vec<Vec<u8>>, Vec<SubNode>) {
                     let props = vec![(0x3705, int32(6)), (0x3704, text(l, "Picture (Metafile)")), (0x3701, Value { ty: OBJECT, bytes: obj })];
                     (props, data.len(), 6)
                 }
+                AttachSpec::OleSaying(data, size) => {
+                    aspill.next += 1;
+                    let onid = (aspill.next << 5) | 0x01;
+                    aspill.subnodes.push(SubNode { nid: onid, data: data.clone(), subnodes: Vec::new() });
+                    let mut obj = onid.to_le_bytes().to_vec();
+                    obj.extend_from_slice(&size.to_le_bytes());
+                    let props = vec![(0x3705, int32(6)), (0x3704, text(l, "Picture (Metafile)")), (0x3701, Value { ty: OBJECT, bytes: obj })];
+                    (props, 0, 6)
+                }
             };
             let ablocks = pc(l, &aprops, &mut aspill);
             subs.push(SubNode { nid, data: Data::Blocks(ablocks), subnodes: aspill.subnodes });
@@ -1120,7 +1131,7 @@ fn message(l: &Layout, m: &MessageSpec) -> (Vec<Vec<u8>>, Vec<SubNode>) {
                 AttachSpec::Message(inner) => inner.subject.clone(),
                 AttachSpec::Object(_) => "object".into(),
                 AttachSpec::Props(_) => "attachment".into(),
-                AttachSpec::Ole(_) => "Picture (Metafile)".into(),
+                AttachSpec::Ole(_) | AttachSpec::OleSaying(..) => "Picture (Metafile)".into(),
             };
             arows.push((
                 nid,

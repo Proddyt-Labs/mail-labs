@@ -6,60 +6,46 @@
 //! them. Nothing here leaves this machine; every name and id is invented.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod graph_rig;
+
 use std::time::{Duration, Instant};
 
-use mailcraft_engine::Session;
+use graph_rig::Rig;
 use mailcraft_engine::cmd::graph_mail::{apply_graph_mail, graph_mail_request, unpushed};
-use mailcraft_model::{FolderKind, Id, Mailbox, Message};
-use mailcraft_net::graph::standin::{StandIn, TOKEN};
+use mailcraft_model::{FolderKind, Message};
+use mailcraft_net::graph::standin::TOKEN;
 use serde_json::{Value, json};
 
-/// A session with one Microsoft account kept in step through Graph,
-/// and a stand-in for its server. Each test has a mailbox address of its own: the gate that
-/// counts a mailbox's requests is the process's.
-struct Rig {
-    server: StandIn,
-    s: Session,
-    account: Id,
-}
-
 impl Rig {
-    fn new(address: &str) -> Rig {
-        let server = StandIn::start().unwrap();
-        let mut s = Session::at(Mailbox::with_local_account("", ""), 1_800_000_000, 0);
-        let account = s.run("account.add", &json!({"email": address, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
-        Rig { server, s, account }
-    }
-
     /// One run: what the engine asks for, done by the network side against the stand-in, and
     /// taken in. What taking it in answered.
-    fn run(&mut self) -> Value {
+    fn run_folders(&mut self) -> Value {
         let request = graph_mail_request(&self.s, self.account).unwrap();
         let _routed = self.server.route();
         let result = mailcraft_net::graph::sync_folders(TOKEN, &request);
         apply_graph_mail(&mut self.s, result).unwrap()
     }
 
-    fn here(&self, name: &str) -> &mailcraft_model::Folder {
+    fn folder_here(&self, name: &str) -> &mailcraft_model::Folder {
         self.s.mailbox.folders.iter().find(|f| f.account == self.account && f.name == name).unwrap_or_else(|| panic!("no folder {name} here"))
     }
 
     fn server_id(&self, name: &str) -> String {
-        self.here(name).server.as_ref().map(|s| s.id.clone()).unwrap_or_default()
+        self.folder_here(name).server.as_ref().map(|s| s.id.clone()).unwrap_or_default()
     }
 }
 
 #[test]
 fn folders_made_here_are_there_whole_under_their_parent() {
     let mut rig = Rig::new("made-here@example.org");
-    let first = rig.run();
+    let first = rig.run_folders();
     assert_eq!(first["errors"], json!([]), "{first}");
     let inbox = rig.s.mailbox.folder_of_kind(rig.account, FolderKind::Inbox).unwrap();
     assert!(rig.s.mailbox.folder(inbox).unwrap().server.is_some(), "the Inbox is the server's");
     let sales = rig.s.run("folder.new", &json!({"name": "Sales/Marketing", "parent": inbox})).unwrap()["id"].as_u64().unwrap();
     rig.s.run("folder.new", &json!({"name": "A\\B", "parent": sales})).unwrap();
     assert_eq!(unpushed(&rig.s, rig.account), 2);
-    let answer = rig.run();
+    let answer = rig.run_folders();
     assert_eq!((answer["pushed"].as_u64(), answer["errors"].clone()), (Some(2), json!([])), "{answer}");
     assert_eq!(unpushed(&rig.s, rig.account), 0);
     let state = rig.server.state();
@@ -69,7 +55,7 @@ fn folders_made_here_are_there_whole_under_their_parent() {
     assert_eq!(rig.server_id("Sales/Marketing"), there.id);
     drop(state);
     // Nothing is made twice by the next run.
-    rig.run();
+    rig.run_folders();
     assert_eq!(rig.server.state().folders.iter().filter(|f| f.name == "Sales/Marketing").count(), 1);
     assert_eq!(rig.s.mailbox.folders.iter().filter(|f| f.name == "Sales/Marketing").count(), 1);
 }
@@ -82,13 +68,13 @@ fn folders_renamed_moved_and_deleted_there_are_so_here_with_their_id_and_mail() 
         let inbox = state.well_known("inbox");
         (state.add_folder("Projects", Some(&inbox)), state.add_folder("Archive me", None), state.add_folder("Old", None))
     };
-    rig.run();
-    let here = rig.here("Projects").id;
+    rig.run_folders();
+    let here = rig.folder_here("Projects").id;
     let kept = rig.s.mailbox.add_message(Message { account: rig.account, folder: here, subject: "Kick-off".into(), ..Default::default() }).unwrap();
     let in_old = rig
         .s
         .mailbox
-        .add_message(Message { account: rig.account, folder: rig.here("Old").id, subject: "Gone with it".into(), ..Default::default() })
+        .add_message(Message { account: rig.account, folder: rig.folder_here("Old").id, subject: "Gone with it".into(), ..Default::default() })
         .unwrap();
     {
         // Another program renames one, moves one into Deleted Items, and deletes one for good.
@@ -100,12 +86,12 @@ fn folders_renamed_moved_and_deleted_there_are_so_here_with_their_id_and_mail() 
         state.move_folder(&archive_me, &deleted);
         state.remove_folder(&old);
     }
-    let answer = rig.run();
+    let answer = rig.run_folders();
     assert_eq!(answer["removed"], 1, "{answer}");
     let f = rig.s.mailbox.folder(here).unwrap();
     assert_eq!((f.name.as_str(), f.parent, f.server.as_ref().unwrap().id.as_str()), ("Projects 2026", None, projects.as_str()));
     assert_eq!(rig.s.mailbox.message(kept).unwrap().folder, here, "its mail stays with it");
-    assert_eq!(rig.here("Archive me").parent, rig.s.mailbox.folder_of_kind(rig.account, FolderKind::Deleted));
+    assert_eq!(rig.folder_here("Archive me").parent, rig.s.mailbox.folder_of_kind(rig.account, FolderKind::Deleted));
     assert!(rig.s.mailbox.message(in_old).is_none() && !rig.s.mailbox.folders.iter().any(|f| f.name == "Old"));
 }
 
@@ -116,13 +102,13 @@ fn folders_renamed_moved_and_deleted_here_are_so_there() {
         let mut state = rig.server.state();
         (state.add_folder("Alpha", None), state.add_folder("Beta", None), state.add_folder("Gamma", None))
     };
-    rig.run();
+    rig.run_folders();
     let inbox = rig.s.mailbox.folder_of_kind(rig.account, FolderKind::Inbox).unwrap();
-    let (alpha, beta, gamma) = (rig.here("Alpha").id, rig.here("Beta").id, rig.here("Gamma").id);
+    let (alpha, beta, gamma) = (rig.folder_here("Alpha").id, rig.folder_here("Beta").id, rig.folder_here("Gamma").id);
     rig.s.run("folder.rename", &json!({"id": alpha, "name": "Alpha/One"})).unwrap();
     rig.s.run("folder.move", &json!({"id": beta, "parent": inbox})).unwrap();
     rig.s.run("folder.delete", &json!({"id": gamma})).unwrap();
-    let answer = rig.run();
+    let answer = rig.run_folders();
     assert_eq!((answer["pushed"].as_u64(), answer["errors"].clone()), (Some(3), json!([])), "{answer}");
     {
         let state = rig.server.state();
@@ -134,7 +120,7 @@ fn folders_renamed_moved_and_deleted_here_are_so_there() {
     }
     // And from there, for good: the server deletes it too.
     rig.s.run("folder.delete", &json!({"id": gamma})).unwrap();
-    rig.run();
+    rig.run_folders();
     assert!(!rig.server.state().folders.iter().any(|f| f.id == c));
     assert_eq!(unpushed(&rig.s, rig.account), 0);
 }
@@ -148,12 +134,12 @@ fn a_listing_cut_short_removes_nothing() {
         state.add_folder("Apollo", Some(&projects));
         projects
     };
-    rig.run();
-    let apollo = rig.here("Apollo").id;
+    rig.run_folders();
+    let apollo = rig.folder_here("Apollo").id;
     rig.s.mailbox.add_message(Message { account: rig.account, folder: apollo, subject: "Launch".into(), ..Default::default() }).unwrap();
     // The server can't list what is in Projects just now.
     rig.server.state().broken_lists.push(projects);
-    let answer = rig.run();
+    let answer = rig.run_folders();
     assert_eq!((answer["complete"].as_bool(), answer["removed"].as_u64()), (Some(false), Some(0)), "{answer}");
     assert!(rig.s.mailbox.folder(apollo).is_some() && rig.s.mailbox.count(apollo) == 1);
 }
@@ -168,7 +154,7 @@ fn a_busy_server_pauses_and_the_run_resumes() {
         state.retry_after = Some(1);
     }
     let started = Instant::now();
-    let answer = rig.run();
+    let answer = rig.run_folders();
     assert!(started.elapsed() >= Duration::from_millis(950), "the server's second was waited out");
     assert_eq!((answer["errors"].clone(), answer["complete"].as_bool()), (json!([]), Some(true)), "{answer}");
     assert!(rig.s.mailbox.folders.iter().any(|f| f.name == "Projects"));
@@ -189,9 +175,9 @@ fn a_folder_marked_as_the_servers_own_is_left_alone_in_a_run_whose_extra_names_f
         own
     };
     // An earlier run marked it (#756).
-    let first = rig.run();
+    let first = rig.run_folders();
     assert_eq!(first["errors"], json!([]), "{first}");
-    let co = rig.here("Conversation History").id;
+    let co = rig.folder_here("Conversation History").id;
     assert!(rig.s.mailbox.folder(co).unwrap().server_owned());
     // A rename and a move left behind (an earlier version's, say: the commands refuse them now).
     let deleted = rig.s.mailbox.folder_of_kind(rig.account, FolderKind::Deleted);
@@ -206,7 +192,7 @@ fn a_folder_marked_as_the_servers_own_is_left_alone_in_a_run_whose_extra_names_f
         rig.server.state().fail_next.push(("POST /v1.0/$batch".into(), 500, "ServiceUnavailable".into()));
     }
     let from = rig.server.state().requests.len();
-    let answer = rig.run();
+    let answer = rig.run_folders();
     assert_eq!(answer["errors"], json!([]), "{answer}");
     // Nothing but reads went to the server about it, and it is as the server has it.
     let state = rig.server.state();

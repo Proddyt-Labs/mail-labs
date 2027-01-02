@@ -44,9 +44,20 @@ fn laid(ctx: &egui::Context, paragraph: &Paragraph, pictures: &[Picture], width:
 fn laid_counted(ctx: &egui::Context, paragraph: &Paragraph, pictures: &[Picture], width: f32) -> (Para, usize) {
     let mut layout = Layout::default();
     let mut out = None;
-    ctx.run_ui(egui::RawInput::default(), |ui| out = Some(layout.lay(ui.ctx(), paragraph, 0, false, pictures, &Tokens::light(), width)))
-        .textures_delta
-        .clear();
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        out = Some(layout.lay(
+            ui.ctx(),
+            paragraph,
+            0,
+            LayoutKey::at(false, false),
+            pictures,
+            &Tokens::light(),
+            width,
+            &mut crate::fonts::Chooser::new(ui.ctx()),
+        ))
+    })
+    .textures_delta
+    .clear();
     (out.expect("laid out in the frame"), layout.layouts)
 }
 
@@ -211,9 +222,19 @@ fn a_picture_in_a_list_item_fits_the_room_after_its_indent() {
 
 /// The body's layout, kept between frames, synchronised with `paragraphs` at `width`.
 fn synced(ctx: &egui::Context, layout: &mut Layout, paragraphs: &[Paragraph], pictures: &[Picture], width: f32) {
-    let key = LayoutKey { width: width as u32, dark: false, scale: 1f32.to_bits(), plain: false, pictures: pictures_key(pictures), families: 0 };
+    let key = LayoutKey {
+        width: width as u32,
+        zoom: 1f32.to_bits(),
+        dark: false,
+        scale: 1f32.to_bits(),
+        plain: false,
+        pictures: pictures_key(pictures),
+        marks: false,
+        fonts: 0,
+        ink: 0,
+    };
     ctx.run_ui(egui::RawInput::default(), |ui| {
-        layout.sync(ui.ctx(), paragraphs, pictures, key, &Tokens::light(), width);
+        layout.sync(ui.ctx(), paragraphs, pictures, None, key, &Tokens::light(), width);
     })
     .textures_delta
     .clear();
@@ -470,4 +491,22 @@ fn many_pictures_among_words_laid_out_all_at_once_are_drawn_inside_and_over_noth
     }
     // (The pictures left were marked all at once in most of them.)
     assert!(at_once >= 50, "{at_once}");
+}
+
+/// A horizontal line (#3108) is as wide as the body, on a row of its own, and the caret stands at
+/// either end of it, in an HTML message and in one turned to plain text.
+#[test]
+fn a_horizontal_line_is_as_wide_as_the_body() {
+    let ctx = ctx();
+    for runs in [vec![Run::rule()], vec![Run::plain("above "), Run::rule(), Run::plain(" below")]] {
+        let p = laid(&ctx, &para(runs), &[], 300.0);
+        let [(local, rect)] = p.rules[..] else { panic!("one line") };
+        assert!(rect.min.x.abs() < 1.0 && (rect.width() - 300.0).abs() < 1.0, "{rect:?}");
+        assert_eq!(p.object_at(local), Some(rect));
+        assert!(p.height() >= rect.max.y - 1.0);
+        if p.chars > 1 {
+            assert!(rect.min.y >= char_at(&p, 0).max.y - 1.0, "under the text before it");
+            assert!(char_at(&p, local + 2).min.y >= rect.max.y - 1.0, "and above the text after it");
+        }
+    }
 }

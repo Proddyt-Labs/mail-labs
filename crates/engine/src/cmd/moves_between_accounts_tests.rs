@@ -972,6 +972,8 @@ fn moved_to_this_computer_its_original_stays_while_a_file_of_it_cant_be_read_her
     let dir = std::env::temp_dir().join(format!("mailcraft-451-files-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("moved.mailcraft");
+    // (Saved and opened by one installation, whose own word the file is.)
+    crate::store::own::TEST_SETTINGS.set(Some(dir.join("settings")));
     s.run("file.save", &json!({"path": path})).unwrap();
     // Opened again: the attachment is on disk, read back whole, and the server's copy may go.
     let mut s = Session::empty();
@@ -1359,7 +1361,7 @@ fn a_message_held_in_an_account_now_microsofts_comes_back_held_when_refused() {
     apply_sync(&mut s, SyncResult { account: b, unplaced: vec![copy], ..Default::default() }).unwrap();
     assert_eq!(at(&s, copy), (a, outbox, 0));
     assert_eq!(s.mailbox.message(copy).unwrap().held, mailcraft_model::MOVED_INTO_OUTBOX);
-    assert_eq!(super::graph_send::waiting(&s.mailbox, a), 0, "it would go to everybody it names");
+    assert_eq!(super::graph_send::waiting(&s, a), 0, "it would go to everybody it names");
 }
 
 /// "Two" moved into the Inbox of a second IMAP account, whose server took it and didn't say
@@ -1639,7 +1641,7 @@ fn moving_many_at_once_does_what_moving_each_in_turn_does() {
 }
 
 #[test]
-fn what_is_moving_out_of_a_server_is_found_at_once_as_it_is_for_each_message() {
+fn what_is_moving_out_of_a_server_is_found_and_what_moves_within_one_is_not() {
     let (mut s, a, kept) = imap();
     let archive = s.mailbox.folder_of_kind(a, FolderKind::Archive).unwrap();
     // Out of the IMAP account onto this computer, and within it.
@@ -1652,9 +1654,7 @@ fn what_is_moving_out_of_a_server_is_found_at_once_as_it_is_for_each_message() {
     let body = Body { text: "All of it.".into(), html: None };
     let m = s.mailbox.add_message(Message { folder: inbox, subject: "Receipt".into(), server: Some(server), body, ..Default::default() }).unwrap();
     s.run("mail.move", &json!({"ids": [m], "folder": kept})).unwrap();
-    let each: std::collections::HashSet<Id> = s.mailbox.messages.keys().copied().filter(|id| s.mailbox.moving_out_of_a_server(*id)).collect();
-    assert_eq!(each, [titled(&s, "Two"), m].into_iter().collect());
-    assert_eq!(s.mailbox.moving_out_of_servers(), each);
+    assert_eq!(s.mailbox.moving_out_of_servers(), [titled(&s, "Two"), m].into_iter().collect());
 }
 
 #[test]
@@ -1695,12 +1695,22 @@ fn ids_named_wrongly_never_move_or_copy_the_selected_message_onto_another_server
     assert_eq!((at(&s, one).0, at(&s, two).0, s.mailbox.messages.len()), (ms, a, 5));
 }
 
+/// The IMAP accounts' folders as their servers' listings give them: the accounts' own. A folder
+/// no listing has said is the account's own is asked about as one other people read
+///.
+fn listed_as_own(s: &mut Session, accounts: &[Id]) {
+    for f in s.mailbox.folders.iter_mut().filter(|f| accounts.contains(&f.account) && !f.remote.is_empty()) {
+        f.theirs = Some(false);
+    }
+}
+
 #[test]
 fn an_agent_is_asked_before_it_puts_mail_on_another_accounts_server() {
     use crate::agent::{Access, Class, classify, describe};
     let (mut s, a, kept) = imap();
     let ms = microsoft(&mut s, OWNER);
     let b = second_imap(&mut s);
+    listed_as_own(&mut s, &[a, b]);
     let (theirs, other) = (s.mailbox.folder_of_kind(ms, FolderKind::Inbox).unwrap(), s.mailbox.folder_of_kind(b, FolderKind::Inbox).unwrap());
     let archive = s.mailbox.folder_of_kind(a, FolderKind::Archive).unwrap();
     let two = titled(&s, "Two");
@@ -1729,13 +1739,16 @@ fn an_agent_is_asked_before_a_rule_puts_mail_on_another_accounts_server() {
     use crate::agent::{Access, Class, classify, describe};
     let (mut s, a, kept) = imap();
     let b = second_imap(&mut s);
+    listed_as_own(&mut s, &[a, b]);
     let (inbox, other) = (s.mailbox.folder_of_kind(a, FolderKind::Inbox).unwrap(), s.mailbox.folder_of_kind(b, FolderKind::Inbox).unwrap());
     let two = titled(&s, "Two");
-    let rule = |folder: Id| json!({"name": "R", "conditions": [{"type": "subjectContains", "value": "two"}], "actions": [{"type": "moveTo", "value": folder}]});
+    let rule = |folder: Id| json!({"name": "R", "account": a, "conditions": [{"type": "subjectContains", "value": "two"}], "actions": [{"type": "moveTo", "value": folder}]});
     // Made, made from a message, switched on or run: into another account's folder, as a send;
     // onto this computer, a change of rules as ever.
     assert_eq!(classify(&s, "rules.add", &rule(other)), Access::Owner(Class::Send));
     assert_eq!(classify(&s, "rules.add", &rule(kept)), Access::Owner(Class::Settings));
+    // Asked as a send, it is a change of rules too: `--allow send` alone doesn't let it run (#661).
+    assert_eq!(crate::agent::also(&s, "rules.add", &rule(other), Class::Send), [Class::Settings]);
     assert_eq!(classify(&s, "rules.fromMessage", &json!({"id": two, "folder": other})), Access::Owner(Class::Send));
     assert_eq!(classify(&s, "rules.fromMessage", &json!({"id": two, "folder": kept})), Access::Owner(Class::Settings));
     // Made from a message of the account it files into: the rule is for that account's mail
@@ -1756,6 +1769,9 @@ fn an_agent_is_asked_before_a_rule_puts_mail_on_another_accounts_server() {
     s.run("rules.enable", &json!({"id": made, "value": true})).unwrap();
     let what = describe(&s, "rules.run", &json!({"folder": inbox}));
     assert!(what.contains("which move mail onto the server of blake@other.example"), "{what}");
+    // One rule named: "which moves".
+    let what = describe(&s, "rules.run", &json!({"folder": inbox, "id": made}));
+    assert!(what.contains("which moves mail onto the server of blake@other.example"), "{what}");
     // A rule for one account's mail that files it in that account's own folder puts nothing on
     // another server: switched on, or named to run over another account's folder.
     let own = json!({"name": "Own", "account": b, "conditions": [{"type": "subjectContains", "value": "two"}], "actions": [{"type": "moveTo", "value": other}]});
@@ -1823,7 +1839,7 @@ fn a_rule_files_new_microsoft_mail_into_gmail_once_it_has_come_down_whole() {
     let inbox = s.mailbox.folder_of_kind(ms, FolderKind::Inbox).unwrap();
     // Read once already: what comes now is new mail, which the rules sort.
     s.mailbox.folder_mut(inbox).unwrap().server.as_mut().unwrap().caught_up = true;
-    let rule = json!({"name": "Rota", "conditions": [{"type": "subjectContains", "value": "rota"}], "actions": [{"type": "moveTo", "value": gmail}]});
+    let rule = json!({"name": "Rota", "account": ms, "conditions": [{"type": "subjectContains", "value": "rota"}], "actions": [{"type": "moveTo", "value": gmail}]});
     s.run("rules.add", &rule).unwrap();
     let there = GraphMessage {
         server: ServerMessage { id: "R1".into(), folder: "in".into(), ..Default::default() },
@@ -1838,7 +1854,7 @@ fn a_rule_files_new_microsoft_mail_into_gmail_once_it_has_come_down_whole() {
     // and Gmail is given nothing of it until then.
     let rota = titled(&s, "Rota");
     assert_eq!((at(&s, rota), s.mailbox.message(rota).unwrap().unfetched), ((a, gmail, 0), true));
-    let fetch = crate::cmd::graph_down::fetch_queue_passing_over(&s.mailbox, ms, 10, 1_800_000_000, &Default::default());
+    let fetch = crate::cmd::graph_down::fetch_queue_passing_over(&s.mailbox, ms, 10, 1_800_000_000, &Default::default(), None);
     assert_eq!(fetch, ["R1"]);
     assert!(sync_request(&s, a).unwrap().places.is_empty());
     let mime = b"Message-ID: <rota@example.org>\r\nFrom: boss@example.org\r\nSubject: Rota\r\nX-MS-Exchange-Organization-AuthAs: Internal\r\n\r\nThe rota, all of it.\r\n".to_vec();
@@ -1854,4 +1870,81 @@ fn a_rule_files_new_microsoft_mail_into_gmail_once_it_has_come_down_whole() {
     assert_eq!(at(&s, rota), (a, gmail, 40));
     let changes = graph_mail_request(&s, ms).unwrap().messages;
     assert!(changes.iter().any(|c| matches!(c, MessageChange::MovedOut { message, id } if *message == rota && id == "R1")), "{changes:?}");
+}
+
+/// A Microsoft message that isn't downloaded yet and was moved into an IMAP folder (where the IMAP
+/// run fetches it) goes back where it came from: the guard against moving an IMAP account's own
+/// previews is not for it (#653). Opening it there can't help, it has no UID yet.
+#[test]
+fn an_unfetched_microsoft_message_moved_into_an_imap_folder_can_go_back() {
+    let (mut s, a, _) = imap();
+    let ms = microsoft(&mut s, OWNER);
+    let gmail = s.mailbox.folder_of_kind(a, FolderKind::Inbox).unwrap();
+    let inbox = s.mailbox.folder_of_kind(ms, FolderKind::Inbox).unwrap();
+    let there = GraphMessage {
+        server: ServerMessage { id: "R1".into(), folder: "in".into(), ..Default::default() },
+        from: Address::new("", "boss@example.org"),
+        subject: "Rota".into(),
+        message_id: "rota@example.org".into(),
+        ..Default::default()
+    };
+    let page = MessagePage { folder: "in".into(), messages: vec![there], ..Default::default() };
+    apply_graph_mail(&mut s, GraphMailResult { account: ms, email: OWNER.into(), pages: vec![page], partial: true, ..Default::default() }).unwrap();
+    let rota = titled(&s, "Rota");
+    assert!(s.mailbox.message(rota).unwrap().unfetched);
+    s.run("mail.move", &json!({"ids": [rota], "folder": gmail})).unwrap();
+    assert_eq!(at(&s, rota).1, gmail);
+    // Back: not "isn't downloaded yet" (the next Send/Receive would be the only way out).
+    s.run("mail.move", &json!({"ids": [rota], "folder": inbox})).unwrap();
+    assert_eq!(at(&s, rota), (ms, inbox, 0));
+    assert!(s.mailbox.message(rota).unwrap().moving_out.is_none());
+}
+
+/// Where each message titled `subject` is: its account, its folder's name, its UID and its server id.
+fn where_titled(s: &Session, subject: &str) -> Vec<(Id, String, u32, Option<String>)> {
+    let folder = |m: &Message| s.mailbox.folder(m.folder).map(|f| f.name.clone()).unwrap_or_default();
+    s.mailbox
+        .messages
+        .values()
+        .filter(|m| m.subject == subject)
+        .map(|m| (m.account, folder(m), m.uid, m.server.as_ref().map(|x| x.id.clone())))
+        .collect()
+}
+
+/// A message of the Microsoft account `ms`, whole here, that its server has as `id` in its Inbox.
+fn receipt(s: &mut Session, ms: Id, id: &str) -> Id {
+    let folder = s.mailbox.folder_of_kind(ms, FolderKind::Inbox).unwrap();
+    let server = ServerMessage { id: id.into(), folder: "in".into(), ..Default::default() };
+    let body = Body { text: "Paid.".into(), html: None };
+    s.mailbox.add_message(Message { folder, subject: "Receipt".into(), body, server: Some(server), ..Default::default() }).unwrap()
+}
+
+/// #765 small check (on main too): a message copied to another folder of a Microsoft account,
+/// with the index of the server's mail built after the copy was made here and before the server
+/// answered (an Inbox pass looked something up): when that folder is then listed, the copy is
+/// there once, not twice.
+#[test]
+fn a_copy_listed_after_its_answer_shows_once_though_the_index_was_built_before() {
+    let mut s = Session::empty();
+    let ms = microsoft(&mut s, OWNER);
+    let archive = s.mailbox.folder_of_kind(ms, FolderKind::Archive).unwrap();
+    let m = receipt(&mut s, ms, "AAkA7");
+    s.run("mail.copy", &json!({"ids": [m], "folder": archive})).unwrap();
+    let page = MessagePage { folder: "in".into(), removed: vec!["ZZZ".into()], ..Default::default() };
+    let pass = GraphMailResult { account: ms, email: OWNER.into(), pages: vec![page], partial: true, inbox_pass: true, ..Default::default() };
+    apply_graph_mail(&mut s, pass).unwrap();
+    let copy = graph_mail_request(&s, ms).unwrap().messages.into_iter().find(|c| matches!(c, MessageChange::Copy { .. })).unwrap();
+    let made = MessageOutcome::Done { categories: None, flag: None, folder: "ar".into(), id: "AAkC1".into() };
+    let messages = vec![MessageChangeDone { change: copy, outcome: made, there: None }];
+    apply_graph_mail(&mut s, GraphMailResult { account: ms, email: OWNER.into(), messages, partial: true, ..Default::default() }).unwrap();
+    let there = GraphMessage {
+        server: ServerMessage { id: "AAkC1".into(), folder: "ar".into(), ..Default::default() },
+        subject: "Receipt".into(),
+        ..Default::default()
+    };
+    let page = MessagePage { folder: "ar".into(), messages: vec![there], ..Default::default() };
+    apply_graph_mail(&mut s, GraphMailResult { account: ms, email: OWNER.into(), pages: vec![page], partial: true, ..Default::default() }).unwrap();
+    let mut seen = where_titled(&s, "Receipt");
+    seen.sort_by(|a, b| a.3.cmp(&b.3));
+    assert_eq!(seen, [(ms, "Inbox".to_string(), 0, Some("AAkA7".to_string())), (ms, "Archive".to_string(), 0, Some("AAkC1".to_string()))]);
 }

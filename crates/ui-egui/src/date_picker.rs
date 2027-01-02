@@ -137,7 +137,10 @@ impl Calendar<'_> {
             ("previous", tl!("Previous Month"), -1, r.min.x + 12.0, open.month != first_day().start_of_month()),
             ("next", tl!("Next Month"), 1, r.max.x - 12.0, open.month != last_day().start_of_month()),
         ];
+        let rtl = crate::rtl::is_rtl();
         for (icon, tip, by, x, enabled) in arrows {
+            // Mirrored in Hebrew: the previous month's arrow at the right, and pointing right.
+            let x = if rtl { r.min.x + r.max.x - x } else { x };
             let br = Rect::from_center_size(pos2(x, r.center().y), vec2(24.0, 24.0));
             let resp = ui.interact(br, state_id.with(by), if enabled { Sense::CLICK } else { Sense::hover() });
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tip));
@@ -145,7 +148,8 @@ impl Calendar<'_> {
                 ui.painter().rect_filled(br, 4.0, if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
             }
             let ink = if enabled { t.icon } else { t.text_disabled };
-            icons::paint(ui.painter(), Rect::from_center_size(br.center(), vec2(12.0, 12.0)), icon, ink, if enabled { t.accent } else { ink });
+            let glyph = if rtl { if by < 0 { "next" } else { "previous" } } else { icon };
+            icons::paint(ui.painter(), Rect::from_center_size(br.center(), vec2(12.0, 12.0)), glyph, ink, if enabled { t.accent } else { ink });
             if enabled && resp.on_hover_text(tip).clicked() {
                 open.month = open.month.add_months(by);
                 // The keyboard's day follows, to the same day of that month.
@@ -158,7 +162,7 @@ impl Calendar<'_> {
         let (r, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
         for i in 0..7u8 {
             let weekday = Weekday::from_index(i64::from(self.week_start.index()) + i64::from(i));
-            let x = r.min.x + (f32::from(i) + 0.5) * CELL.x;
+            let x = r.min.x + (f32::from(column(i)) + 0.5) * CELL.x;
             ui.painter().text(pos2(x, r.center().y), Align2::CENTER_CENTER, tl!(weekday.short()), regular(10.0), t.text_dim);
         }
         // The days: one widget has the keyboard, on one day; each day is clicked, and named for
@@ -176,7 +180,8 @@ impl Calendar<'_> {
             });
             for key in [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::PageUp, Key::PageDown] {
                 if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key))
-                    && let Some(day) = moved(open.active, key)
+                    // The grid runs right to left in Hebrew, so the left arrow goes to the later day.
+                    && let Some(day) = moved(open.active, if !crate::rtl::is_rtl() { key } else { match key { Key::ArrowLeft => Key::ArrowRight, Key::ArrowRight => Key::ArrowLeft, k => k } })
                 {
                     open.active = day;
                     open.month = day.start_of_month();
@@ -198,7 +203,7 @@ impl Calendar<'_> {
                 continue;
             }
             let day = Date::from_days(days);
-            let cell = Rect::from_min_size(pos2(area.min.x + (n % 7) as f32 * CELL.x, area.min.y + (n / 7) as f32 * CELL.y), CELL);
+            let cell = Rect::from_min_size(pos2(area.min.x + f32::from(column((n % 7) as u8)) * CELL.x, area.min.y + (n / 7) as f32 * CELL.y), CELL);
             let resp = ui.interact(cell, state_id.with(("day", days)), Sense::CLICK);
             let current = self.current == Some(day);
             resp.widget_info(|| WidgetInfo::selected(Role::Button, true, current, crate::dates::long(day)));
@@ -209,7 +214,7 @@ impl Calendar<'_> {
         }
         ui.add_space(4.0);
         let mut in_buttons = false;
-        ui.horizontal(|ui| {
+        crate::rtl::line(ui, |ui| {
             let today = ui.button(tl!("Today"));
             in_buttons |= today.has_focus();
             if today.clicked() {
@@ -227,6 +232,11 @@ impl Calendar<'_> {
         ui.ctx().data_mut(|d| d.insert_temp(state_id, open));
         picked
     }
+}
+
+/// The column a weekday (0 = the week's first) is drawn in: from the right in Hebrew.
+fn column(i: u8) -> u8 {
+    if crate::rtl::is_rtl() { 6 - i.min(6) } else { i }
 }
 
 /// One day of the grid: filled when the field holds it, outlined when it is today, a ring round

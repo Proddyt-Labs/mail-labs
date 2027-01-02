@@ -69,7 +69,7 @@ fn file(password: Option<&str>) -> Vec<u8> {
 
 fn cli(args: &[&str], password: Option<&str>) -> (bool, Value, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mailcraft-cli"));
-    cmd.args(args).env_remove("MAILCRAFT_PST_PASSWORD");
+    cmd.env("MAILCRAFT_NO_PREFS", "1").args(args).env_remove("MAILCRAFT_PST_PASSWORD");
     if let Some(p) = password {
         cmd.env("MAILCRAFT_PST_PASSWORD", p);
     }

@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The list of format characters and the other characters that show nothing against Unicode 17.0,
-//! and the two steps a name takes: what they remove, what they keep, how they cut, and that a name
-//! cleaned once stays as it is.
+//! and the two steps a name takes: what they remove, what they keep, how they cut (a name shown,
+//! where a letter ends), how far a name shown is read, and that a name cleaned once stays as it is.
 
 use super::*;
 use proptest::prelude::*;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// General category Cf in Unicode 17.0 (`DerivedGeneralCategory.txt`): 21 ranges, 170 characters.
 const CF: [(u32, u32); 21] = [
@@ -286,6 +287,57 @@ fn a_hostile_name_comes_out_short() {
     assert_eq!(incoming(&fillers, 120), None);
 }
 
+#[test]
+fn a_name_shown_is_cut_where_a_letter_ends() {
+    for (text, max, expected) in [
+        // An accent written after its letter goes with it.
+        ("Zoe\u{301} Ada", 4, "Zo…"),
+        ("Zoe\u{301} Ada", 5, "Zoe\u{301}…"),
+        ("e\u{301}x", 2, "…"),
+        // An emoji joined to another, with a skin tone, or in a keycap is one.
+        ("Ada 👩\u{200d}💻 Lovelace", 6, "Ada…"),
+        ("Ada 👩\u{200d}💻 Lovelace", 8, "Ada 👩\u{200d}💻…"),
+        ("👨\u{200d}👩\u{200d}👧 Ada", 4, "…"),
+        ("👋\u{1f3fd}x", 2, "…"),
+        ("1\u{fe0f}\u{20e3}x", 3, "…"),
+        ("❤\u{fe0f}x", 2, "…"),
+        // A flag is two letters that show, the second never without the first.
+        ("🇬🇧🇺🇦xy", 4, "🇬🇧…"),
+        ("🇬🇧🇺🇦xy", 5, "🇬🇧🇺🇦…"),
+        // A joiner between two letters that stay apart is left out with the second.
+        ("ab\u{200d}cd", 4, "ab…"),
+        ("می\u{200c}خواهم", 3, "می…"),
+    ] {
+        assert_eq!(shown(text, max), expected, "{text:?} at {max}");
+    }
+    // A name kept is cut at the character, as it always was.
+    assert_eq!(incoming("Zoe\u{301} Ada", 3).as_deref(), Some("Zoe"));
+    assert_eq!(incoming("❤\u{fe0f}", 1).as_deref(), Some("❤"));
+    // One letter longer than the room, with a hundred thousand accents: an ellipsis, at once.
+    let heavy = format!("a{}", "\u{301}".repeat(100_000));
+    let started = std::time::Instant::now();
+    assert_eq!(shown(&heavy, 80), "…");
+    assert_eq!(shown(&format!("Ada {heavy}"), 80), "Ada…");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_name_shown_is_read_no_further_than_its_limit() {
+    // Nothing that shows in the first 65,536 characters: nothing shown, and no ellipsis, so that
+    // the window shows the address instead.
+    let hidden = format!("{}Ada", "\u{200b}".repeat(MAX_READ));
+    assert_eq!(shown(&hidden, 80), "");
+    assert_eq!(shown(&format!("{}Ada", " ".repeat(MAX_READ)), 80), "");
+    // Something that shows before it: what lies past it may show, so the ellipsis says so.
+    let spread = format!("Ada{}Lovelace", "\u{200b}".repeat(MAX_READ));
+    assert_eq!(shown(&spread, 80), "Ada…");
+    // Just inside it, all of it is read.
+    assert_eq!(shown(&format!("{}Ada", "\u{200b}".repeat(MAX_READ - 3)), 80), "Ada");
+    // A name kept is read to its end, as it always was.
+    assert_eq!(incoming(&hidden, 120).as_deref(), Some("Ada"));
+    assert_eq!(incoming(&spread, 120).as_deref(), Some("AdaLovelace"));
+}
+
 /// Text with every kind of character the steps treat apart, and some that are kept.
 fn name_text() -> impl Strategy<Value = String> {
     let piece = prop_oneof![
@@ -367,6 +419,20 @@ fn cut_late(name: &str, full: &str, max: usize) -> bool {
     rest.is_empty() || name.chars().count() + next > max
 }
 
+/// Whether `name`, cut from `full` for `max` characters where a letter ends, is as long as it could
+/// be: it ends where a letter of `full` ends (a joiner after it left out), and the next letter,
+/// with the space before it, would not have fitted.
+fn cut_at_a_letter(name: &str, full: &str, max: usize) -> bool {
+    let rest = full.get(name.len()..).unwrap_or_default();
+    if rest.is_empty() {
+        return true;
+    }
+    let start = name.len() + rest.chars().take_while(|c| is_joiner(*c)).map(char::len_utf8).sum::<usize>();
+    let at_a_letter = full.grapheme_indices(true).any(|(at, _)| at == start);
+    let next = full.grapheme_indices(true).find(|(at, letter)| *at >= start && *letter != " ").map_or(full.len(), |(at, letter)| at + letter.len());
+    at_a_letter && full.get(..next).unwrap_or_default().chars().count() > max
+}
+
 /// What either step makes: one line, a space only between two characters that show, a joiner
 /// only inside a word, a variation selector only right after a character that shows, and nothing
 /// else that shows nothing.
@@ -419,7 +485,7 @@ proptest! {
             let kept = name.strip_suffix('…').unwrap_or_default();
             prop_assert!(name.ends_with('…') && full.starts_with(kept), "{:?} from {:?}", name, full);
             prop_assert!(is_clean(kept), "{:?} from {:?}", name, full);
-            prop_assert!(cut_late(kept, &full, max - 1), "{:?} from {:?} at {}", name, full, max);
+            prop_assert!(cut_at_a_letter(kept, &full, max - 1), "{:?} from {:?} at {}", name, full, max);
         }
     }
 }

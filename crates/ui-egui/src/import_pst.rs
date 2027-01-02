@@ -136,7 +136,7 @@ impl ImportPst {
     /// Calendars on this computer the file's calendar items can go into.
     fn local_calendars(app: &MailApp) -> Vec<(u64, String)> {
         let mut out: Vec<(u64, String)> =
-            app.session.mailbox.calendars.iter().filter(|c| c.origin.is_local()).map(|c| (c.id, c.name.clone())).take(LISTED).collect();
+            app.session.mailbox.calendars.iter().filter(|c| c.is_own()).map(|c| (c.id, c.name.clone())).take(LISTED).collect();
         out.sort_by_key(|c| c.1.to_lowercase());
         out
     }
@@ -329,7 +329,9 @@ impl ImportPst {
         let folders = Self::local_folders(app);
         ui.horizontal(|ui| {
             let mut picked = self.under.is_some();
-            if ui.radio(picked, tl!("Under a folder on this computer:")).clicked() && !picked {
+            // With no folder on this computer there is nothing to pick: the choice is greyed out
+            // and the line under it says why, instead of springing back when clicked (#2908).
+            if ui.add_enabled(!folders.is_empty(), egui::RadioButton::new(picked, tl!("Under a folder on this computer:"))).clicked() && !picked {
                 picked = true;
                 self.under = folders.first().map(|f| f.0);
             }
@@ -342,6 +344,12 @@ impl ImportPst {
                 });
             });
         });
+        if folders.is_empty() {
+            ui.label(
+                RichText::new(tl!("There is no folder on this computer yet. Import into a new folder first; later imports can go under it."))
+                    .color(t.text_dim),
+            );
+        }
         ui.add_space(6.0);
         ui.label(RichText::new(tl!("Put the contacts")).strong());
         ui.label(tl!("Into your contacts on this computer, each marked as imported from the file."));
@@ -400,7 +408,7 @@ impl ImportPst {
             );
         });
         ui.label(crate::i18n::fmt(tl!("{done} of {total}"), &[("done", &done.to_string()), ("total", &tln!(total as u64, "{n} item", "{n} items"))]));
-        ui.add(egui::ProgressBar::new((done as f32 / total.max(1) as f32).clamp(0.0, 1.0)));
+        crate::import_tree::progress_bar(ui, done as f32 / total.max(1) as f32);
         let stopping = p.is_cancelled();
         ui.label(
             RichText::new(if stopping {

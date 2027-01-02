@@ -10,7 +10,7 @@
 //! once per change ([`Session::rev`]) and hands the same counts to everyone until the next.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use mailcraft_model::{GmailCategory, Id, Mailbox, Message};
 
@@ -212,11 +212,71 @@ impl Session {
         if let Some((at, counts)) = &self.counts_cache
             && *at == key
         {
-            return counts.clone();
+            let counts = counts.clone();
+            // (Of the mailbox as it is: what it is now stands for them, for the next change.)
+            if !self.counts_seen.as_ref().is_some_and(|seen| seen.of(&counts)) {
+                self.counts_seen = Some(Seen::new(&counts, &self.mailbox.messages));
+            }
+            return counts;
+        }
+        // Changed since they were counted: carried through the messages that changed, found by
+        // the chunks of the mailbox that changed (#2594: mail taken in by a run or by the
+        // background, outside a command, counted every message again each time). Too many, or
+        // no messages to compare with, and they are counted again.
+        let seen = self.counts_seen.take();
+        if self.counts_caught_up(seen)
+            && let Some((at, counts)) = &mut self.counts_cache
+        {
+            *at = key;
+            let counts = counts.clone();
+            self.counts_seen = Some(Seen::new(&counts, &self.mailbox.messages));
+            return counts;
         }
         let counts = Arc::new(FolderCounts::of(&self.mailbox));
+        self.counts_seen = Some(Seen::new(&counts, &self.mailbox.messages));
         self.counts_cache = Some((key, counts.clone()));
         counts
+    }
+
+    /// The cached counts brought in step with the mailbox as it is now from `seen`, the messages
+    /// they were counted over, through what changed since in what they count: whether they now
+    /// stand for it. Not when they aren't of `seen` (or there are none), and not when too much
+    /// changed to carry, when they are let go of, to be counted again. (The mailbox can change
+    /// under the same revision, a sync's mail before it says so: the counts are carried by the
+    /// messages, never taken to stand for the mailbox as it is by their key, #3025 review.)
+    pub(crate) fn counts_caught_up(&mut self, seen: Option<Seen>) -> bool {
+        let Some(seen) = seen else { return false };
+        let Some((at, mut counts)) = self.counts_cache.take() else { return false };
+        if !seen.of(&counts) {
+            self.counts_cache = Some((at, counts));
+            return false;
+        }
+        let changes: Vec<(Id, Option<Arc<Message>>, Option<Arc<Message>>)> = self
+            .mailbox
+            .messages
+            .changes(&seen.messages)
+            .into_iter()
+            .filter(|(_, was, is)| match (was, is) {
+                // (What the counts don't count changed: nothing for them.)
+                (Some(was), Some(is)) => {
+                    (was.folder, was.account, was.read, was.gmail_category) != (is.folder, is.account, is.read, is.gmail_category)
+                }
+                _ => true,
+            })
+            .map(|(id, was, is)| (id, was.cloned(), is.cloned()))
+            .collect();
+        drop(seen);
+        if changes.is_empty() || Arc::make_mut(&mut counts).apply(&changes) {
+            self.counts_cache = Some((at, counts));
+            return true;
+        }
+        false
+    }
+
+    /// The messages of the mailbox as it is now are what the cached counts stand for (they were
+    /// just brought in step with it).
+    pub(crate) fn counts_seen_again(&mut self) {
+        self.counts_seen = self.counts_cache.as_ref().map(|(_, counts)| Seen::new(counts, &self.mailbox.messages));
     }
 
     /// The counts, when they are of the mailbox as it is now ([`Session::folder_counts`] was
@@ -225,5 +285,25 @@ impl Session {
     pub fn fresh_counts(&self) -> Option<&FolderCounts> {
         let key = (self.rev(), self.mailbox.messages.len());
         self.counts_cache.as_ref().filter(|(at, _)| *at == key).map(|(_, counts)| counts.as_ref())
+    }
+}
+
+/// The messages the counts in [`Session::folder_counts`] were last of, and which counts those
+/// are. (A copy of the map shares its chunks: it costs the map of them, not the messages.) The
+/// counts are held weakly: changed in place since (`Arc::make_mut`, a command carrying them
+/// through its changes), they are another allocation, and these messages stand for nothing.
+pub(crate) struct Seen {
+    counts: Weak<FolderCounts>,
+    messages: mailcraft_model::Messages,
+}
+
+impl Seen {
+    pub(crate) fn new(counts: &Arc<FolderCounts>, messages: &mailcraft_model::Messages) -> Seen {
+        Seen { counts: Arc::downgrade(counts), messages: messages.clone() }
+    }
+
+    /// Whether `counts` are what was counted of these messages.
+    pub(crate) fn of(&self, counts: &Arc<FolderCounts>) -> bool {
+        std::ptr::eq(self.counts.as_ptr(), Arc::as_ptr(counts))
     }
 }

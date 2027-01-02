@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use mailcraft_time::{DAY, Date, DateTime, MINUTE, Timestamp, Zone};
 
-use crate::{Event, Id, Mailbox, Occurrence};
+use crate::{Event, Id, Mailbox, Occurrence, Recurrence};
 
 /// The zone the calendar is shown in: its offset from UTC (minutes east) at an instant.
 pub type OffsetAt<'a> = &'a dyn Fn(Timestamp) -> i32;
@@ -228,6 +228,44 @@ impl Event {
         }
     }
 
+    /// The series as it is said to a program that counts the start as its first occurrence
+    /// whether the rule names it or not: starting on the first day that it has here. Where that can't
+    /// be its start (the clocks skip its time that day, or it is on another day here than the rest
+    /// are), the start stays, counts, and is a day it skips. `None` when it starts on one of its days,
+    /// or has none at all.
+    pub fn from_first_day(&self, here: OffsetAt) -> Option<Event> {
+        let rule = self.recurrence.as_ref().filter(|rule| !rule.start_counts)?;
+        let anchor = self.anchor(here);
+        let start = anchor.as_ref().map_or(self.start.date, |anchor| anchor.first.date);
+        if rule.names(start) {
+            return None;
+        }
+        let one = Recurrence { count: rule.count.map_or(Some(1), |count| Some(count.min(1))), ..rule.clone() };
+        let days = start.days_until(*one.dates(start, start, Date { year: 9999, month: 12, day: 31 }, &[]).first()?);
+        let first = self.start.date.add_days(days);
+        let mut out = self.clone();
+        let fits = match anchor {
+            Some(anchor) => {
+                let begins = anchor.instant(first);
+                out.set_instants(begins, begins.saturating_add(anchor.length), here);
+                out.start.date == first && anchor.zone.wall(begins) == DateTime { date: first.add_days(-anchor.shift), ..anchor.first }
+            }
+            None => {
+                (out.start, out.end) = (self.start.add_days(days), self.end.add_days(days));
+                let length = |event: &Event| event.instants(here).1.saturating_sub(event.instants(here).0);
+                self.all_day || (wall_at(out.instants(here).0, here) == out.start && length(&out) == length(self))
+            }
+        };
+        if !fits {
+            out = self.clone();
+            out.exceptions.push(self.start.date);
+            if let Some(rule) = &mut out.recurrence {
+                (rule.start_counts, rule.count) = (true, rule.count.map(|count| count.saturating_add(1)));
+            }
+        }
+        Some(out)
+    }
+
     /// When the occurrence of the series' day `day` starts, as an instant. For a timed series.
     pub fn occurrence_instant(&self, day: Date, here: OffsetAt) -> Timestamp {
         match self.anchor(here) {
@@ -273,7 +311,7 @@ impl Event {
     /// none, so that it goes on repeating by the clock it was made by, and the days it names
     /// one by one are moved by as many days as its first occurrence moves; the number of days is
     /// returned for what else names days of that series.
-    fn rebased(&self, from: Zone, to: Zone) -> Option<(Event, i64)> {
+    pub fn rebased(&self, from: Zone, to: Zone) -> Option<(Event, i64)> {
         if self.all_day {
             return None;
         }
@@ -335,8 +373,9 @@ impl Mailbox {
             return 0;
         }
         let Some(from) = self.written_in() else {
-            // (A name nobody knows is left: a program that knows it can still read the times.)
-            if self.zone.is_empty() {
+            // (A name nobody knows is left while there are times: a program that knows it can still
+            // read them.)
+            if self.zone.is_empty() || !self.has_times() {
                 self.zone = to.id();
             }
             return 0;
@@ -368,7 +407,7 @@ impl Mailbox {
         }
         // What waits to be sent, and what was sent and is yet to be seen on the server (the
         // event a deletion took away): the same moments as before.
-        let waiting = self.event_changes.iter_mut().filter_map(|change| change.base.as_deref_mut());
+        let waiting = self.event_changes.iter_mut().flat_map(|change| change.base.as_deref_mut().into_iter().chain(&mut change.tried));
         let sent = self.event_checks.iter_mut().filter_map(|check| check.base.as_deref_mut());
         for base in waiting.chain(sent) {
             if let Some((fresh, _)) = base.rebased(from, to) {
@@ -411,7 +450,7 @@ mod tests {
 
     use super::*;
     use crate::remote::{EventChange, EventChangeKind, EventCheck};
-    use crate::{Freq, Origin, Recurrence};
+    use crate::{Freq, Origin};
 
     fn d(y: i32, m: u8, day: u8) -> Date {
         Date::new(y, m, day).unwrap()
@@ -434,7 +473,7 @@ mod tests {
     fn old_mailbox() -> Mailbox {
         let mut mailbox = Mailbox::with_local_account("Ada", "ada@example.org");
         let calendar = mailbox.default_calendar().unwrap();
-        let mut add = |event: Event| mailbox.add_event(Event { calendar, ..event }).unwrap();
+        let mut add = |event: Event| mailbox.events.insert(event.id, std::sync::Arc::new(Event { calendar, ..event }));
         add(timed(101, at(2026, 10, 12, 9, 0), 60));
         add(Event { all_day: true, start: at(2026, 10, 14, 0, 0), end: at(2026, 10, 16, 0, 0), ..timed(102, at(2026, 10, 14, 0, 0), 0) });
         add(Event {

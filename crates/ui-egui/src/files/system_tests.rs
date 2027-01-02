@@ -93,6 +93,46 @@ fn calendar_and_contact_files_from_the_system_are_imported_only_on_the_owners_wo
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A name that doesn't tell the kind changes nothing: the file's first bytes do, as they would for
+/// the import.
+#[test]
+fn a_file_whose_name_says_no_kind_is_treated_as_what_it_holds() {
+    let dir = scratch("nameless");
+    let eml = "From: Maya <maya@lumen.example>\r\nSubject: Nameless\r\n\r\nHello.\r\n";
+    let mbox = "From maya@lumen.example Wed Oct 14 10:00:00 2026\nFrom: Maya <maya@lumen.example>\nSubject: Nameless\n\nHello.\n";
+    // Each with the title of the question it has to wait for; a message opens in a window instead.
+    for (name, text, title) in [
+        ("meeting", ICS, Some("Import Calendar File")),
+        ("meeting.txt", ICS, Some("Import Calendar File")),
+        ("robin", VCF, Some("Import Contacts")),
+        ("letters", mbox, Some("Import Mail")),
+        ("note", eml, None),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        let plain = path.to_string_lossy().into_owned();
+        // (`file:///tmp/…`, and on Windows `file:///C:/…`.)
+        let url = format!("file:///{}", plain.replace('\\', "/").trim_start_matches('/'));
+        for handed in [plain, url] {
+            let mut a = app();
+            let held = |a: &MailApp| {
+                let mb = &a.session.mailbox;
+                (mb.events.len(), mb.contacts.len(), mb.messages.len())
+            };
+            let before = held(&a);
+            a.open_from_system(&handed);
+            assert_eq!(held(&a), before, "{name}: nothing is imported before the owner says so");
+            let asked = match &a.dialog {
+                Some(Dialog::Confirm { command, ask, .. }) if command == "file.import" => Some(ask.title.as_str()),
+                _ => None,
+            };
+            assert_eq!(asked, title, "{name}");
+            assert_eq!(a.windows.is_empty(), title.is_some(), "{name}: a message is read in a window of its own");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn files_waiting_to_be_asked_about_are_bounded() {
     let mut a = app();

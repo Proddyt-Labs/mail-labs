@@ -119,8 +119,8 @@ fn folders_made_renamed_moved_and_deleted_here_are_so_there() {
         FolderChange::Create { folder: 41, name: "A\\B".into(), parent: String::new(), parent_folder: Some(40) },
         FolderChange::Create { folder: 42, name: "In the Inbox".into(), parent: inbox.clone(), parent_folder: None },
         FolderChange::Rename { folder: 43, id: old.clone(), name: "New name".into() },
-        FolderChange::Move { folder: 44, id: wanders.clone(), parent: inbox.clone() },
-        FolderChange::Move { folder: 45, id: going.clone(), parent: deleted.clone() },
+        FolderChange::Move { folder: 44, id: wanders.clone(), name: String::new(), parent: inbox.clone() },
+        FolderChange::Move { folder: 45, id: going.clone(), name: String::new(), parent: deleted.clone() },
         FolderChange::Delete { id: gone_for_good.clone(), shown: Default::default() },
     ];
     let result = run(&server, changes);
@@ -163,6 +163,111 @@ fn a_folder_made_before_whose_answer_was_lost_is_found_not_made_twice() {
         other => panic!("{other:?}"),
     }
     assert_eq!(server.state().folders.iter().filter(|f| f.name.eq_ignore_ascii_case("receipts")).count(), 1);
+}
+
+/// #3382: a folder another change of the run names is one MailCraft knows, never the new one of its
+/// name. The new one is made once that change has gone up, in the same run, and so is what goes in it.
+#[test]
+fn a_new_folder_is_never_taken_for_one_that_goes_away_in_the_same_run() {
+    for (what, in_deleted) in [("deleted", false), ("deleted", true), ("moved", false), ("renamed", false)] {
+        let server = StandIn::start().unwrap();
+        let (deleted, parent, old, kickoff) = {
+            let mut state = server.state();
+            let deleted = state.well_known("deleteditems");
+            let parent = if in_deleted { deleted.clone() } else { state.well_known("inbox") };
+            let old = state.add_folder("Clients", Some(&parent));
+            let kickoff = state.mailbox.add(&parent, "Kickoff", 1_790_000_000);
+            (deleted, parent, old, kickoff)
+        };
+        let away = match what {
+            "deleted" => FolderChange::Delete { id: old.clone(), shown: Default::default() },
+            "moved" => FolderChange::Move { folder: 39, id: old.clone(), name: "Clients".into(), parent: deleted.clone() },
+            _ => FolderChange::Rename { folder: 39, id: old.clone(), name: "Customers".into() },
+        };
+        let request = GraphMailRequest {
+            changes: vec![
+                FolderChange::Create { folder: 40, name: "clients".into(), parent: parent.clone(), parent_folder: None },
+                FolderChange::Create { folder: 41, name: "2027".into(), parent: String::new(), parent_folder: Some(40) },
+                away,
+            ],
+            messages: vec![mailcraft_model::sync::MessageChange::Move { message: 1, id: kickoff.clone(), to: String::new(), to_folder: Some(40) }],
+            ..request(Vec::new())
+        };
+        let result = sync_folders_with(&server.url(), TOKEN, &request, Arc::new(Gate::new()), QUICK);
+        assert!(result.errors.is_empty(), "{what}: {:?}", result.errors);
+        let made: HashMap<u64, GraphFolder> = result
+            .changes
+            .iter()
+            .filter_map(|done| match (&done.change, &done.outcome) {
+                (FolderChange::Create { folder, .. }, ChangeOutcome::Done { folder: there }) => Some((*folder, there.clone())),
+                _ => None,
+            })
+            .collect();
+        // (Read before anything is asserted: no lock is held by a test that fails.)
+        let (folders, filed) = {
+            let state = server.state();
+            (state.folders.clone(), state.mailbox.messages[&kickoff].folder.clone())
+        };
+        let new = made.get(&40).unwrap_or_else(|| panic!("{what}: not made: {:?}", result.changes));
+        assert_ne!(new.id, old, "{what}: another folder than the old one");
+        assert_eq!(folders.iter().find(|f| f.id == new.id).map(|f| f.parent.as_str()), Some(parent.as_str()), "{what}");
+        assert_eq!(made.get(&41).map(|f| f.parent.as_str()), Some(new.id.as_str()), "{what}: the folder made in it");
+        assert_eq!(filed, new.id, "{what}: its mail");
+    }
+}
+
+/// #3382: while the old folder is still there (its deletion was turned down), the new one waits for
+/// the next run rather than being tied to it.
+#[test]
+fn a_new_folder_waits_while_the_old_one_of_its_name_stays() {
+    let server = StandIn::start().unwrap();
+    let old = server.state().add_folder("Clients", None);
+    // Mail the owner never saw: the folder isn't deleted (AU3-H7).
+    server.state().mailbox.add(&old, "Late", 1_790_000_000);
+    let changes = vec![
+        FolderChange::Create { folder: 40, name: "Clients".into(), parent: String::new(), parent_folder: None },
+        FolderChange::Delete { id: old.clone(), shown: Default::default() },
+    ];
+    let result = run(&server, changes);
+    assert!(matches!(result.changes.as_slice(), [FolderChangeDone { outcome: ChangeOutcome::NotShown { items: 1 }, .. }]), "{:?}", result.changes);
+    assert!(result.errors.is_empty() && server.state().folders.iter().any(|f| f.id == old));
+}
+
+#[test]
+fn a_folder_found_after_a_conflict_is_the_one_of_that_name() {
+    // (#454) A folder named with nothing that shows is listed as "Folder": one made here as
+    // "Folder" that the server has already is found as that one, not as it, listed first.
+    let server = StandIn::start().unwrap();
+    server.state().add_folder("\u{200b}", None);
+    let there = server.state().add_folder("Folder", None);
+    let result = run(&server, vec![FolderChange::Create { folder: 40, name: "Folder".into(), parent: String::new(), parent_folder: None }]);
+    match &result.changes[0].outcome {
+        ChangeOutcome::Done { folder } => assert_eq!(folder.id, there),
+        other => panic!("{other:?}"),
+    }
+    // Nor one of two spaces, listed as `Team Projects`; and what was moved into the folder made
+    // here goes into that one.
+    let inbox = server.state().well_known("inbox");
+    let id = server.state().mailbox.generate(&inbox, 1, 1_790_000_000)[0].clone();
+    let subject = server.state().mailbox.messages[&id].subject.clone();
+    let spaced = server.state().add_folder("Team  Projects", None);
+    let there = server.state().add_folder("Team Projects", None);
+    let request = GraphMailRequest {
+        changes: vec![FolderChange::Create { folder: 41, name: "Team Projects".into(), parent: String::new(), parent_folder: None }],
+        messages: vec![mailcraft_model::sync::MessageChange::Move { message: 1, id: id.clone(), to: String::new(), to_folder: Some(41) }],
+        ..request(Vec::new())
+    };
+    let result = sync_folders_with(&server.url(), TOKEN, &request, Arc::new(Gate::new()), QUICK);
+    match &result.changes[0].outcome {
+        ChangeOutcome::Done { folder } => assert_eq!(folder.id, there),
+        other => panic!("{other:?}"),
+    }
+    let moved = server.state().mailbox.messages.values().find(|m| m.subject == subject).map(|m| m.folder.clone());
+    assert_eq!(moved, Some(there.clone()));
+    // The listing says which of them the server names otherwise.
+    let listed = result.listing.unwrap();
+    let cleaned = |id: &str| listed.folders.iter().find(|f| f.id == id).map(|f| (f.name.as_str(), f.name_cleaned));
+    assert_eq!((cleaned(&spaced), cleaned(&there)), (Some(("Team Projects", true)), Some(("Team Projects", false))));
 }
 
 #[test]
@@ -210,10 +315,10 @@ fn a_folder_the_server_says_is_its_own_is_answered_so_and_the_run_goes_on() {
     let result = run(
         &server,
         vec![
-            FolderChange::Move { folder: 40, id: rss.clone(), parent: deleted.clone() },
+            FolderChange::Move { folder: 40, id: rss.clone(), name: String::new(), parent: deleted.clone() },
             FolderChange::Delete { id: feeds.clone(), shown: mailcraft_model::sync::Shown::of("Feeds kept", [feeds.as_str()], []) },
-            FolderChange::Move { folder: 42, id: kept, parent: deleted.clone() },
-            FolderChange::Move { folder: 43, id: odd, parent: deleted },
+            FolderChange::Move { folder: 42, id: kept, name: String::new(), parent: deleted.clone() },
+            FolderChange::Move { folder: 43, id: odd, name: String::new(), parent: deleted },
         ],
     );
     let outcomes: Vec<&ChangeOutcome> = result.changes.iter().map(|done| &done.outcome).collect();
@@ -418,12 +523,22 @@ fn any_json() -> impl Strategy<Value = Value> {
     })
 }
 
+#[test]
+fn a_folder_named_with_what_shows_nothing_is_a_folder() {
+    // (#454) Cleaned as every name is; one of nothing that shows is called Folder, one of nothing
+    // at all isn't one.
+    let named = |name: &str| entry_of(&json!({"id": "F1", "displayName": name, "childFolderCount": 0})).map(|e| e.name);
+    assert_eq!(named("Team\n  Projects").as_deref(), Some("Team Projects"));
+    assert_eq!(named("\u{200b}\u{3164}").as_deref(), Some("Folder"));
+    assert_eq!(named(" \t\u{7} "), None);
+}
+
 proptest! {
     #[test]
     fn any_answer_is_a_folder_or_nothing(value in any_json(), bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
         if let Some(entry) = entry_of(&value) {
             prop_assert!(!entry.id.is_empty() && entry.id.len() <= MAX_ID && entry.id.bytes().all(|b| b.is_ascii_graphic()));
-            prop_assert!(!entry.name.is_empty() && entry.name.chars().count() <= MAX_NAME && !entry.name.chars().any(char::is_control));
+            prop_assert!(!entry.name.is_empty() && entry.name.chars().count() <= mailcraft_model::MAX_NAME && !entry.name.chars().any(char::is_control));
         }
         // A page of anything at all: a list of entries, or an error, never a panic.
         if let Ok(page) = crate::graph::page_of(&bytes) {

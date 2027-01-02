@@ -10,19 +10,24 @@
 //! - what is written goes into a folder that, with every link followed, lies in DIR, as a new
 //!   file (`create_new`: an existing file, or a link of any kind in its place, is never written
 //!   through or over), never hidden (a leading dot), with the extension the command produces
-//!   (any but programs, scripts, web pages and macro-capable Office files, the kinds the attachment opener refuses or asks about, for an attachment).
+//!   (any but programs, scripts, web pages, macro-capable Office files, Markdown, and keys,
+//!   certificates and signatures: the kinds the attachment opener refuses or asks about first, for an attachment);
+//! - what was looked at is opened folder by folder from DIR, never through a link
+//!   ([`mailcraft_engine::within`]): one that takes a folder's place meanwhile leads nowhere. On
+//!   Windows, which can't do that, only files directly in DIR are used.
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use mailcraft_engine::opening::is_risky;
+use mailcraft_engine::within::Folder;
 
 /// Largest file read for an agent.
 pub const MAX_READ: u64 = 64 << 20;
 
 #[derive(Clone, Debug)]
 pub struct FilesDir {
-    root: PathBuf,
+    root: Folder,
 }
 
 /// A file to be written, checked before the command runs.
@@ -48,20 +53,17 @@ fn extension(name: &str) -> Option<String> {
 impl FilesDir {
     /// `dir` must be a folder that exists.
     pub fn new(dir: &Path) -> Result<Self, String> {
-        let root = dir.canonicalize().map_err(|e| format!("--files {}: {e}", dir.display()))?;
-        if !root.is_dir() {
-            return Err(format!("--files {}: not a folder", dir.display()));
-        }
+        let root = Folder::open(dir).map_err(|e| format!("--files {}: {e}", dir.display()))?;
         Ok(Self { root })
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        self.root.path()
     }
 
     /// `given` under the root, refusing `..` and what names no file.
     fn join(&self, given: &str) -> Result<(PathBuf, String), String> {
-        let refuse = |why: &str| Err(format!("{given}: {why} (files are only read and written inside {})", self.root.display()));
+        let refuse = |why: &str| Err(format!("{given}: {why} (files are only read and written inside {})", self.root().display()));
         if given.trim().is_empty() || given.contains('\0') {
             return refuse("not a file name");
         }
@@ -69,13 +71,13 @@ impl FilesDir {
         if p.components().any(|c| matches!(c, Component::ParentDir)) {
             return refuse("`..` is not allowed");
         }
-        let joined = if p.is_absolute() { p.to_path_buf() } else { self.root.join(p) };
+        let joined = if p.is_absolute() { p.to_path_buf() } else { self.root().join(p) };
         let Some(name) = joined.file_name().and_then(|n| n.to_str()).map(str::to_string) else { return refuse("not a file name") };
         Ok((joined, name))
     }
 
     fn inside(&self, p: &Path) -> bool {
-        p.starts_with(&self.root)
+        p.starts_with(self.root())
     }
 
     /// The bytes of the file `given` names, and its name.
@@ -83,17 +85,14 @@ impl FilesDir {
         let (joined, name) = self.join(given)?;
         let real = joined.canonicalize().map_err(|e| format!("{given}: {e}"))?;
         if !self.inside(&real) {
-            return Err(format!("{given}: leads outside {} (a link that leaves it is not followed)", self.root.display()));
+            return Err(format!("{given}: leads outside {} (a link that leaves it is not followed)", self.root().display()));
         }
-        let meta = std::fs::metadata(&real).map_err(|e| format!("{given}: {e}"))?;
-        if !meta.is_file() {
-            return Err(format!("{given}: not a file"));
-        }
-        if meta.len() > MAX_READ {
+        let file = self.root.read(&real).map_err(|e| format!("{given}: {e}"))?;
+        if file.metadata().map_err(|e| format!("{given}: {e}"))?.len() > MAX_READ {
             return Err(format!("{given} is larger than {} MB", MAX_READ >> 20));
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(&real).and_then(|f| f.take(MAX_READ + 1).read_to_end(&mut bytes)).map_err(|e| format!("{given}: {e}"))?;
+        file.take(MAX_READ + 1).read_to_end(&mut bytes).map_err(|e| format!("{given}: {e}"))?;
         if bytes.len() as u64 > MAX_READ {
             return Err(format!("{given} is larger than {} MB", MAX_READ >> 20));
         }
@@ -112,14 +111,17 @@ impl FilesDir {
             return Err(format!("{given}: this command writes a .{ext} file; the name must end in .{ext}"));
         }
         if e.as_deref().is_some_and(is_risky) {
-            return Err(format!("{given}: programs, scripts, web pages and Office files that can run macros are not written for an agent"));
+            return Err(format!(
+                "{given}: programs, scripts, web pages, Office files that can run macros, Markdown, and keys, certificates and signatures (the kinds the attachment opener refuses or asks about first) are not written for an agent"
+            ));
         }
         let parent = joined.parent().ok_or_else(|| format!("{given}: no folder"))?;
         let real_parent = parent.canonicalize().map_err(|e| format!("{given}: {e}"))?;
         if !self.inside(&real_parent) {
-            return Err(format!("{given}: leads outside {} (a link that leaves it is not followed)", self.root.display()));
+            return Err(format!("{given}: leads outside {} (a link that leaves it is not followed)", self.root().display()));
         }
         let path = real_parent.join(&name);
+        self.root.reaches(&path).map_err(|e| format!("{given}: {e}"))?;
         if std::fs::symlink_metadata(&path).is_ok() {
             return Err(format!("{given} already exists; nothing is overwritten for an agent (choose a new name)"));
         }
@@ -129,7 +131,7 @@ impl FilesDir {
     /// Write a new file (never over one that is there, never through a link). What an agent
     /// saves came from mail: it is marked as from the Internet, as the owner's saves are (AU3-V6).
     pub fn write(&self, t: &Target, bytes: &[u8]) -> Result<(), String> {
-        mailcraft_engine::mark::write_new_from_mail(&t.path, bytes).map_err(|e| {
+        mailcraft_engine::mark::write_new_within(&self.root, &t.path, bytes).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 format!("{} already exists; nothing is overwritten for an agent", t.given)
             } else {
@@ -138,6 +140,11 @@ impl FilesDir {
         })
     }
 }
+
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "files_linked_tests.rs"]
+mod linked_tests;
 
 #[cfg(test)]
 mod tests {
@@ -168,9 +175,15 @@ mod tests {
         assert!(f.target("out.bat", "eml").is_err());
         assert!(f.target("out.bat", "").is_err());
         assert!(f.target(".profile", "").is_err());
+        // (On Windows nothing in a folder below is reached.)
+        #[cfg(windows)]
+        assert!(f.target("sub/out.eml", "eml").unwrap_err().contains("directly in the folder"));
+        #[cfg(not(windows))]
         let t = f.target("sub/out.eml", "eml").unwrap();
+        #[cfg(windows)]
+        let t = f.target("out.eml", "eml").unwrap();
         f.write(&t, b"x").unwrap();
-        assert_eq!(std::fs::read(root.join("sub/out.eml")).unwrap(), b"x");
+        assert_eq!(std::fs::read(&t.path).unwrap(), b"x");
         // Never over an existing file.
         assert!(f.target("note.txt", "").is_err());
         assert!(f.write(&Target { path: root.join("note.txt").canonicalize().unwrap(), given: "note.txt".into() }, b"over").is_err());

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: MailCraft contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Regenerate every app icon: the PNGs, the Windows .ico, the macOS .icns, the Linux hicolor tree
 # and its scalable SVG.
 #

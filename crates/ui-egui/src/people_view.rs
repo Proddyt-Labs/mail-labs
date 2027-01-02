@@ -10,6 +10,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use mailcraft_engine::PeopleSort;
 use mailcraft_engine::cmd::people;
+use mailcraft_model::contact_sync::{ContactField, LocalOnly};
 use mailcraft_model::{AccountChoice, Address, Contact, Id, Mailbox};
 use mailcraft_time::Date;
 use serde_json::json;
@@ -30,28 +31,32 @@ const NOTES_MAX: usize = 20_000;
 const PLACE_W: f32 = 200.0;
 
 pub fn show(app: &mut MailApp, ui: &mut Ui) {
+    // The organisation's address list, chosen in place of the contacts (#1262).
+    if app.address_book_shown().is_some() {
+        crate::address_book::show(app, ui);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let layout = list_layout(app, ui.ctx());
     keyboard(app, ui, &layout);
     keep_picked(app);
-    let frame = egui::Frame::NONE.fill(t.surface).stroke(Stroke::new(1.0, t.border));
-    let max = (ui.available_width() - 320.0).max(260.0);
-    egui::Panel::left("people_list")
-        .default_size(320.0f32.min(max))
-        .size_range(240.0..=max)
-        .resizable(true)
-        .frame(frame)
-        .show(ui, |ui| list(app, ui, &layout));
-    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.surface)).show(ui, |ui| card(app, ui, layout.total));
+    crate::nav::restore_side_width(app, ui);
+    let side = crate::nav::side_panel(app).show_separator_line(t.pane_rule).frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
+        let pane = crate::nav::left_sheet(app, ui, &t, t.surface);
+        list(app, ui, &layout);
+        crate::nav::sheet_line(ui.painter(), pane, &t);
+    });
+    crate::nav::keep_side_width(app, ui, side.response.rect);
+    let shown = egui::CentralPanel::default().frame(crate::nav::right_frame(&t, true)).show(ui, |ui| card(app, ui, layout.total));
+    crate::nav::sheet_right(ui.painter(), shown.response.rect, &t, true);
 }
 
 /// The contacts picked together are those still there and in the list, and only while the
 /// selected contact is one of them: selecting another one alone (a click, the arrow keys, a
 /// command) ends the pick.
 pub(crate) fn keep_picked(app: &mut MailApp) {
-    let contacts = &app.session.mailbox.contacts;
-    let shown = people::shown_account(&app.session);
-    app.people_picked.retain(|id| contacts.get(id).is_some_and(|c| shown.shows(&c.origin)));
+    let s = &app.session;
+    app.people_picked.retain(|id| s.mailbox.contacts.get(id).is_some_and(|c| people::shows(s, c)));
     if app.people_picked.len() < 2 || app.session.sel.contact.is_none_or(|c| !app.people_picked.contains(&c)) {
         app.people_picked.clear();
     }
@@ -191,46 +196,8 @@ impl<G: Copy + PartialEq> Layout<G> {
     }
 }
 
-/// Items arranged by categories, as Outlook lists them: each under each of its categories, those
-/// with none first, then the categories A to Z, in the order the items come in under each. Takes
-/// each item's id, its account and its categories; gives each row's heading (an index into the
-/// names given back, `None` for no category) and the names.
-pub(crate) fn by_category<'a>(
-    s: &mailcraft_engine::Session,
-    items: impl IntoIterator<Item = (Id, Id, &'a [String])>,
-) -> (Vec<(Id, Option<u32>)>, Vec<String>) {
-    use mailcraft_engine::list::{category_names, category_spellings};
-    let items: Vec<(Id, Id, &[String])> = items.into_iter().collect();
-    let spelling = category_spellings(s, items.iter().map(|(_, account, categories)| (*account, *categories)));
-    // (the heading's folded name, the item)
-    let mut placed: Vec<(Option<String>, Id)> = Vec::new();
-    for (id, _, categories) in items {
-        let filed = category_names(categories);
-        if filed.is_empty() {
-            placed.push((None, id));
-        }
-        placed.extend(filed.into_iter().map(|name| (Some(name), id)));
-    }
-    // Stable, so under each heading the items keep the order they came in.
-    placed.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut names: Vec<String> = Vec::new();
-    let mut last: Option<String> = None;
-    let rows = placed
-        .into_iter()
-        .map(|(name, id)| match name {
-            None => (id, None),
-            Some(name) => {
-                // Sorted by name, so a name not last seen is a new one, spelt as the mailbox spells it.
-                if last.as_ref() != Some(&name) {
-                    names.push(spelling.get(&name).map_or_else(|| name.clone(), |k| (*k).to_string()));
-                    last = Some(name);
-                }
-                (id, Some(u32::try_from(names.len().saturating_sub(1)).unwrap_or(u32::MAX)))
-            }
-        })
-        .collect();
-    (rows, names)
-}
+/// Items arranged by categories, as Outlook lists them ([`mailcraft_engine::list::items_by_category`]).
+pub(crate) use mailcraft_engine::list::items_by_category as by_category;
 
 /// How many items a list shows: one listed under several categories counts once.
 pub(crate) fn listed<G>(layout: &Layout<G>) -> usize {
@@ -240,7 +207,7 @@ pub(crate) fn listed<G>(layout: &Layout<G>) -> usize {
 /// Which of the selected item's rows has the selection, for an item a list shows more than once:
 /// the row clicked or stepped to, kept for the list `slot`; the first otherwise.
 pub(crate) fn chosen_copy(ctx: &egui::Context, slot: &'static str, selected: Option<Id>) -> u16 {
-    match ctx.data(|d| d.get_temp::<(Id, u16)>(egui::Id::unique(slot))) {
+    match ctx.data(|d| d.get_temp::<(Id, u16)>(crate::module_window::id(slot))) {
         Some((id, copy)) if Some(id) == selected => copy,
         _ => 0,
     }
@@ -270,31 +237,43 @@ pub(crate) fn row_selected(ctx: &egui::Context, slot: &'static str, selected: Op
 
 /// Remembers which of an item's rows was chosen ([`chosen_copy`]).
 pub(crate) fn choose_copy(ctx: &egui::Context, slot: &'static str, id: Id, copy: u16) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(slot), (id, copy)));
+    ctx.data_mut(|d| d.insert_temp(crate::module_window::id(slot), (id, copy)));
 }
 
 /// Whether the selected row is not the one this list showed last frame: a selection that changed
 /// (the keyboard, a command, a new item) is scrolled into view. The row, not only the item: Down
 /// from an item's last row under one category may reach its row under the next.
 pub(crate) fn selection_changed(ui: &Ui, slot: &'static str, selected: Option<(Id, u16)>) -> bool {
-    let slot = egui::Id::unique(slot);
+    let slot = crate::module_window::id(slot);
     let changed = ui.data(|d| d.get_temp::<Option<(Id, u16)>>(slot)) != Some(selected);
     ui.data_mut(|d| d.insert_temp(slot, selected));
     changed
 }
 
 /// A scrolling list that paints its headings and only the rows in view. `reveal` is a row to
-/// scroll to (`(id, copy)`); `row` paints one row (its item and copy) in the rectangle it is given.
+/// scroll to (`(id, copy)`); `to_foot` is for a list that runs down to the line at its pane's foot
+/// and ends there without fading: the room free after its last row
+/// ([`crate::nav::rows_to_foot`]); `row` paints one row (its item and copy) in the rectangle it is given.
 pub(crate) fn show_rows<G: Copy + PartialEq>(
     ui: &mut Ui,
     layout: &Layout<G>,
     reveal: Option<(Id, u16)>,
+    overlay_scroll_bars: bool,
+    to_foot: Option<f32>,
     label: impl Fn(G) -> String,
     mut row: impl FnMut(&mut Ui, Id, u16, Rect),
 ) {
     let t = Tokens::get(ui.ctx());
+    let plain = ui.style().clone();
+    if overlay_scroll_bars {
+        crate::widgets::overlay_scroll_style(ui, &t);
+    }
+    if to_foot.is_some() {
+        ui.spacing_mut().scroll.fade.strength = 0.0;
+    }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), layout.height), Sense::hover());
+        ui.set_style(plain.clone());
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), layout.height + to_foot.unwrap_or(0.0)), Sense::hover());
         let (origin, width) = (area.min, area.width());
         if let Some(r) = reveal.and_then(|row| layout.position(row)).and_then(|i| layout.rows.get(i)) {
             let heading = if r.heading.is_some() { GROUP_H } else { 0.0 };
@@ -309,6 +288,7 @@ pub(crate) fn show_rows<G: Copy + PartialEq>(
             row(ui, r.id, r.copy, Rect::from_min_size(pos2(origin.x, origin.y + r.top), vec2(width, layout.row_h)));
         }
     });
+    ui.set_style(plain);
 }
 
 /// The contact list as laid out, with the names of the categories its headings stand for when it
@@ -319,6 +299,8 @@ struct PeopleList {
     names: Vec<String>,
     /// How many contacts the account in view has, whatever the search.
     total: usize,
+    /// They are of more than one place (an account, this computer): each row says which.
+    labelled: bool,
 }
 
 impl std::ops::Deref for PeopleList {
@@ -331,18 +313,18 @@ impl std::ops::Deref for PeopleList {
 /// The layout kept between frames, with what it was made from.
 #[derive(Clone)]
 struct CachedLayout {
-    key: (u64, usize, String, PeopleSort, AccountChoice),
+    key: (u64, usize, String, PeopleSort, AccountChoice, Option<Id>),
     list: Arc<PeopleList>,
 }
 
 /// The list for the account and the search in view. Sorting every contact is the slow part, so the
 /// result is kept until the mailbox, the account, the search or the arrangement changes.
 fn list_layout(app: &MailApp, ctx: &egui::Context) -> Arc<PeopleList> {
-    let slot = egui::Id::unique("people_list_layout");
+    let slot = crate::module_window::id("people_list_layout");
     let s = &app.session;
     let query = &s.view.people_search;
     let shown = people::shown_account(s);
-    let key = (s.rev(), s.mailbox.contacts.len(), query.clone(), s.view.people_sort, shown);
+    let key = (s.rev(), s.mailbox.contacts.len(), query.clone(), s.view.people_sort, shown, people::shown_folder(s));
     if let Some(cached) = ctx.data(|d| d.get_temp::<CachedLayout>(slot)).filter(|c| c.key == key) {
         return cached.list;
     }
@@ -351,6 +333,8 @@ fn list_layout(app: &MailApp, ctx: &egui::Context) -> Arc<PeopleList> {
     let mut names: Vec<String> = Vec::new();
     let layout = match s.view.people_sort {
         PeopleSort::Name => Layout::new(ROW_H, contacts.map(|c| (c.id, group_of(c.favorite, &c.file_as())))),
+        // By first name, each under the first letter of its name as the row shows it (#1702).
+        PeopleSort::FirstName => Layout::new(ROW_H, contacts.map(|c| (c.id, group_of(c.favorite, &c.shown_name(200))))),
         // As Outlook lists them: a contact under each of its categories, those with none first,
         // then the categories A to Z, the contacts by name under each (the order they come in).
         PeopleSort::Categories => {
@@ -359,8 +343,9 @@ fn list_layout(app: &MailApp, ctx: &egui::Context) -> Arc<PeopleList> {
             Layout::new(ROW_H, rows.into_iter().map(|(id, i)| (id, i.map_or(Group::NoCategory, Group::Categories))))
         }
     };
-    let total = s.mailbox.contacts.values().filter(|c| shown.shows(&c.origin)).count();
-    let list = Arc::new(PeopleList { layout, names, total });
+    let of = || s.mailbox.contacts.values().filter(|c| people::shows(s, c));
+    let place = of().next().map(|c| c.origin.account);
+    let list = Arc::new(PeopleList { layout, names, total: of().count(), labelled: of().any(|c| Some(c.origin.account) != place) });
     ctx.data_mut(|d| d.insert_temp(slot, CachedLayout { key, list: list.clone() }));
     list
 }
@@ -387,17 +372,39 @@ pub(crate) fn clip_chars(s: &str, max: usize) -> String {
 }
 
 /// The name a row and the card show.
-fn shown_name(c: &Contact) -> String {
-    let name = one_line(&c.name(), 200);
+pub(crate) fn shown_name(c: &Contact) -> String {
+    let name = c.shown_name(200);
     if name.is_empty() { tl!("(no name)").to_string() } else { name }
+}
+
+/// The name a row shows: arranged by name, the surname comes first, as in the order they are in.
+fn row_name(c: &Contact, sort: PeopleSort) -> String {
+    if sort == PeopleSort::FirstName {
+        return shown_name(c);
+    }
+    // (As [`Contact::file_as`], with the middle name, which takes no part in the order. Each part as
+    // it is shown: one that shows nothing is as good as not there.)
+    let last = one_line(&c.last, 200);
+    let given = one_line(&mailcraft_model::full_name(&c.first, &c.middle, ""), 200);
+    match (last.is_empty(), given.is_empty()) {
+        (true, _) => shown_name(c),
+        (false, true) => last,
+        (false, false) => one_line(&format!("{last}, {given}"), 200),
+    }
+}
+
+/// Whether `text`, shown as the name is, says what the shown `name` already says (#454).
+fn says_the_name(text: &str, name: &str) -> bool {
+    one_line(text, 200).eq_ignore_ascii_case(name)
 }
 
 /// The second line of a row: company · e-mail, without repeating what the name already says.
 fn subtitle(c: &Contact) -> String {
-    let name = c.name();
+    // (The name as the row shows it above, #454.)
+    let name = c.shown_name(200);
     let company = c.company.trim();
     let email = c.primary_email().map(str::trim).unwrap_or("");
-    let parts: Vec<&str> = [company, email].into_iter().filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(name.trim())).collect();
+    let parts: Vec<&str> = [company, email].into_iter().filter(|p| !one_line(p, 200).is_empty() && !says_the_name(p, &name)).collect();
     one_line(&parts.join(" · "), 300)
 }
 
@@ -405,9 +412,8 @@ fn subtitle(c: &Contact) -> String {
 /// address, not from the address used as a name.
 fn avatar_address(c: &Contact) -> Address {
     let email = c.primary_email().unwrap_or("").trim();
-    let name = c.name();
-    let name = name.trim();
-    Address::new(if name.eq_ignore_ascii_case(email) { "" } else { name }, email)
+    let name = c.shown_name(200);
+    Address::new(if says_the_name(email, &name) { "" } else { &name }, email)
 }
 
 /// The recipient line for a message to one of the contact's addresses: `Name <address>`, or the
@@ -421,9 +427,11 @@ fn recipient(c: &Contact, email: &str) -> String {
 
 /// Title · company · department, skipping the empty ones and a company that is already the name.
 fn role_line(c: &Contact) -> String {
-    let name = c.name();
-    let company = Some(c.company.trim()).filter(|company| !company.eq_ignore_ascii_case(name.trim())).unwrap_or("");
-    let parts: Vec<&str> = [c.title.trim(), company, c.department.trim()].into_iter().filter(|p| !p.is_empty()).collect();
+    // (The name as the card shows it above, #454.)
+    let name = c.shown_name(200);
+    let company = Some(c.company.trim()).filter(|company| !says_the_name(company, &name)).unwrap_or("");
+    // (A part that shows nothing isn't one, #454.)
+    let parts: Vec<&str> = [c.title.trim(), company, c.department.trim()].into_iter().filter(|p| !one_line(p, 200).is_empty()).collect();
     one_line(&parts.join(" · "), 400)
 }
 
@@ -432,7 +440,8 @@ fn label_text(label: &str) -> String {
     let label = label.trim();
     for known in ["Work", "Home", "Mobile", "Other", "Main", "Fax"] {
         if label.eq_ignore_ascii_case(known) {
-            return tl!(known).to_string();
+            // (Not the ribbon tab of the same English name.)
+            return if known == "Home" { tlc!("a contact's address or number", "Home") } else { tl!(known) }.to_string();
         }
     }
     let mut chars = label.chars().filter(|c| !c.is_control());
@@ -500,7 +509,7 @@ fn recent_mail(mailbox: &Mailbox, c: &Contact, limit: usize) -> Vec<Id> {
 /// [`recent_mail`] for the selected contact, kept until the mailbox changes.
 fn recent_for(app: &MailApp, ctx: &egui::Context, c: &Contact) -> Arc<Vec<Id>> {
     type Cached = ((u64, usize, Id), Arc<Vec<Id>>);
-    let slot = egui::Id::unique("people_recent_mail");
+    let slot = crate::module_window::id("people_recent_mail");
     let key = (app.session.rev(), app.session.mailbox.messages.len(), c.id);
     if let Some((_, list)) = ctx.data(|d| d.get_temp::<Cached>(slot)).filter(|(k, _)| *k == key) {
         return list;
@@ -519,7 +528,12 @@ fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
 /// Up and Down move the selection and Enter opens the contact, unless a text field, a menu or a
 /// dialog has the keyboard.
 fn keyboard(app: &mut MailApp, ui: &Ui, layout: &Layout<Group>) {
-    if app.dialog.is_some() || ui.ctx().egui_wants_keyboard_input() || egui::Popup::is_any_open(ui.ctx()) || !ui.input(|i| i.modifiers.is_none()) {
+    if crate::keys::active(ui.ctx()) != crate::module_window::layer()
+        || app.dialog.is_some()
+        || ui.ctx().egui_wants_keyboard_input()
+        || egui::Popup::is_any_open(ui.ctx())
+        || !ui.input(|i| i.modifiers.is_none())
+    {
         return;
     }
     let none = egui::Modifiers::NONE;
@@ -570,15 +584,8 @@ fn list(app: &mut MailApp, ui: &mut Ui, layout: &PeopleList) {
     if resp.on_hover_text(tl!("New Contact")).clicked() {
         let _ = app.run("people.new", json!({}));
     }
-    let accounts = people::contact_accounts(&app.session.mailbox);
-    let shown = people::shown_account(&app.session);
-    if !accounts.is_empty() {
-        ui.add_space(2.0);
-        if let Some(choice) = widgets::account_choice(ui, &app.session.mailbox, &accounts, shown) {
-            let _ = app.run("view.peopleAccount", json!({"value": choice.code()}));
-        }
-        ui.add_space(8.0);
-    }
+    // Whose contacts, or an organisation's address list.
+    crate::address_book::book_choice(app, ui);
     let line = ui.cursor().min.y;
     ui.painter().line_segment([pos2(header.min.x, line), pos2(header.max.x, line)], Stroke::new(1.0, t.border));
 
@@ -589,13 +596,18 @@ fn list(app: &mut MailApp, ui: &mut Ui, layout: &PeopleList) {
     let selected = app.session.sel.contact;
     let at = chosen_row(ui.ctx(), PEOPLE_ROW, &layout.layout, selected);
     let reveal = selection_changed(ui, "people_list_seen", at).then_some(at).flatten();
-    let labelled = labelled(app);
-    show_rows(ui, layout, reveal, |g| group_label(g, &layout.names), |ui, id, copy, rect| contact_row(app, ui, id, copy, rect, labelled));
-}
-
-/// Whether each row says where its contact is: every account's contacts are in one list.
-fn labelled(app: &MailApp) -> bool {
-    people::shown_account(&app.session) == AccountChoice::All && !people::contact_accounts(&app.session.mailbox).is_empty()
+    let labelled = layout.labelled;
+    let (rows, room) = crate::nav::rows_to_foot(app, ui);
+    show_rows(
+        &mut ui.new_child(egui::UiBuilder::new().max_rect(rows)),
+        layout,
+        reveal,
+        app.overlay_scroll_bars,
+        Some(room),
+        |g| group_label(g, &layout.names),
+        |ui, id, copy, rect| contact_row(app, ui, id, copy, rect, labelled),
+    );
+    crate::nav::round_foot(ui.painter(), rows, room, &t);
 }
 
 fn empty_list(app: &mut MailApp, ui: &mut Ui, searching: bool) {
@@ -647,7 +659,7 @@ fn contact_row(app: &mut MailApp, ui: &mut Ui, id: Id, copy: u16, rect: Rect, la
         p.rect_filled(rect, 0.0, t.hover_subtle);
     }
     p.line_segment([pos2(rect.min.x + 54.0, rect.max.y), pos2(rect.max.x, rect.max.y)], Stroke::new(1.0, t.border.linear_multiply(0.7)));
-    widgets::avatar(ui, pos2(rect.min.x + 28.0, rect.center().y), 16.0, &avatar_address(&c));
+    crate::sender_images::contact_avatar(app, ui, pos2(rect.min.x + 28.0, rect.center().y), 16.0, c.id, &avatar_address(&c));
     let left = rect.min.x + 54.0;
     let mut right = rect.max.x - 12.0;
     if c.favorite {
@@ -668,7 +680,14 @@ fn contact_row(app: &mut MailApp, ui: &mut Ui, id: Id, copy: u16, rect: Rect, la
         let wide = p.layout_no_wrap(place.clone(), regular(11.5), t.text_dim).size().x.min(PLACE_W).min(width * 0.5);
         name_w = (width - paint_clipped(p, pos2(right - wide, name_y), wide, &place, regular(11.5), t.text_dim) - 8.0).max(0.0);
     }
-    paint_clipped(p, pos2(left, name_y), name_w, &shown_name(&c), if selected { semibold(13.0) } else { regular(13.0) }, t.text);
+    paint_clipped(
+        p,
+        pos2(left, name_y),
+        name_w,
+        &row_name(&c, app.session.view.people_sort),
+        if selected { semibold(13.0) } else { regular(13.0) },
+        t.text,
+    );
     paint_clipped(p, pos2(left, rect.min.y + 35.0), width, &second, regular(11.5), t.text_dim);
 
     // Ctrl-click (⌘ on a Mac) picks several contacts together, to merge (#506).
@@ -710,20 +729,28 @@ fn contact_row(app: &mut MailApp, ui: &mut Ui, id: Id, copy: u16, rect: Rect, la
         mi(ui, app, "Edit", "people.edit", json!({}));
         ui.separator();
         mi(ui, app, if favorite { "Remove from Favorites" } else { "Add to Favorites" }, "people.favorite", json!({"id": id}));
-        ui.menu_button(tl!("Categorize"), |ui| {
-            let contact = app.session.mailbox.contact(id);
-            let (account, carried) = (contact.map(|c| c.origin.account), contact.map(|c| c.categories.clone()).unwrap_or_default());
-            crate::ribbon::category_menu(
-                ui,
-                app,
-                account.as_slice(),
-                &carried,
-                "people.categorize",
-                |app, name| app.session.mailbox.contact(id).is_some_and(|c| c.categories.iter().any(|x| x.eq_ignore_ascii_case(name))),
-                None,
-            );
+        // (Off with Edit and Delete for a contact of a folder that can only be read.)
+        let categorize = app.enabled("people.categorize");
+        ui.add_enabled_ui(categorize, |ui| {
+            ui.menu_button(tl!("Categorize"), |ui| {
+                let contact = app.session.mailbox.contact(id);
+                let (account, carried) = (contact.map(|c| c.origin.account), contact.map(|c| c.categories.clone()).unwrap_or_default());
+                crate::ribbon::category_menu(
+                    ui,
+                    app,
+                    account.as_slice(),
+                    &carried,
+                    "people.categorize",
+                    |app, name| {
+                        app.session.mailbox.contact(id).is_some_and(|c| c.categories.iter().any(|x| mailcraft_model::sync::same_category(x, name)))
+                    },
+                    None,
+                );
+            })
         });
         ui.separator();
+        let ids = if several { app.people_picked.clone() } else { vec![id] };
+        mi(ui, app, "Move to Contacts Folder…", "people.moveToFolder", json!({"ids": ids}));
         mi(ui, app, "Export…", "file.exportContacts", json!({"ids": [id]}));
         mi(ui, app, "Delete", "people.delete", json!({"id": id}));
     });
@@ -745,16 +772,30 @@ fn card(app: &mut MailApp, ui: &mut Ui, total: usize) {
         ui.painter().text(pos2(r.center().x, y + 50.0), Align2::CENTER_CENTER, tl!("Select a contact to see the details"), regular(13.0), t.text_dim);
         return;
     };
-    egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("contact_card", c.id)).show(ui, |ui| {
+    // One scroll state for the card, at the top again for another contact: not one in egui's
+    // memory for every contact ever shown.
+    let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("contact_card");
+    let shown = crate::module_window::id("mailcraft-contact-card-shown");
+    if ui.ctx().data(|d| d.get_temp::<Id>(shown)) != Some(c.id) {
+        ui.ctx().data_mut(|d| d.insert_temp(shown, c.id));
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin { left: 28, right: 28, top: 24, bottom: 28 }).show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(CARD_W));
             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            // Where a list has more than one entry, the first is marked by a star before its
+            // icon, and every row leaves that room (#3041).
+            let several = c.emails.iter().filter(|e| !e.value.trim().is_empty()).count() > 1
+                || c.phones.iter().filter(|p| !p.value.trim().is_empty()).count() > 1
+                || c.addresses.iter().filter(|a| !a.is_empty()).count() > 1;
+            ui.data_mut(|d| d.insert_temp(star_room_id(), if several { STAR_ROOM } else { 0.0 }));
             card_header(app, ui, &c);
             ui.add_space(12.0);
             card_actions(app, ui, &c);
+            card_kept_in(app, ui, &c);
             card_contact(app, ui, &c);
-            card_account(app, ui, &c);
-            card_places(ui, &c);
+            card_places(app, ui, &c);
             card_birthday(app, ui, &c);
             crate::security::card_section(app, ui, &c);
             if !c.notes.trim().is_empty() {
@@ -771,17 +812,34 @@ fn card(app: &mut MailApp, ui: &mut Ui, total: usize) {
                     .wrap(),
                 );
             }
+            if let Some(note) = agent_note(&c) {
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(note).font(regular(12.0)).color(t.text_dim)).wrap());
+            }
             card_recent(app, ui, &c);
+            // Other views' lines (`field`) have no star.
+            ui.data_mut(|d| d.remove::<f32>(star_room_id()));
         });
     });
 }
 
+/// What the card says of a contact an agent made, or whose name or addresses it changed, which the
+/// owner hasn't edited since (#891): its addresses don't count as the owner's own for "Download pictures in mail
+/// from people in my contacts", whoever they were before. Editing the contact, even with nothing
+/// changed, is the owner's word that it is theirs.
+fn agent_note(c: &Contact) -> Option<String> {
+    c.by_agent.then(|| {
+        tl!("An agent made this contact, or changed its name or addresses. Until you edit it, its addresses don't bring pictures in mail from your contacts.")
+            .to_string()
+    })
+}
+
 /// The avatar, the name, what they do and where, and the categories.
-fn card_header(app: &MailApp, ui: &mut Ui, c: &Contact) {
+fn card_header(app: &mut MailApp, ui: &mut Ui, c: &Contact) {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(80.0, 80.0), Sense::hover());
-        widgets::avatar(ui, r.center(), 40.0, &avatar_address(c));
+        crate::sender_images::contact_avatar(app, ui, r.center(), 40.0, c.id, &avatar_address(c));
         ui.add_space(12.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
@@ -824,18 +882,25 @@ fn card_actions(app: &mut MailApp, ui: &mut Ui, c: &Contact) {
     let id = c.id;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-        if c.address().is_some() && widgets::primary_button(ui, tl!("Email"), true).clicked() {
+        if c.address().is_some() && widgets::icon_text_button(ui, "mail", tl!("Email"), true).clicked() {
             let _ = app.run("people.email", json!({"id": id}));
         }
-        // The card shows the selected contact, so Edit opens its form.
-        if widgets::icon_text_button(ui, "edit", tl!("Edit"), true).clicked() {
+        // The card shows the selected contact, so Edit opens its form. Edit and Delete are off for
+        // a contact of a folder that can only be read (#1917).
+        if widgets::icon_text_button(ui, "edit", tl!("Edit"), app.enabled("people.edit")).clicked() {
             let _ = app.run("people.edit", json!({}));
         }
         let tip = if c.favorite { tl!("Remove from Favorites") } else { tl!("Add to Favorites") };
         if widgets::icon_text_button(ui, if c.favorite { "starOn" } else { "star" }, tl!("Favorite"), true).on_hover_text(tip).clicked() {
             let _ = app.run("people.favorite", json!({"id": id}));
         }
-        if widgets::icon_text_button(ui, "delete", tl!("Delete"), true).clicked() {
+        if widgets::icon_text_button(ui, "move", tl!("Move…"), app.enabled("people.moveToFolder"))
+            .on_hover_text(tl!("Move to Contacts Folder…"))
+            .clicked()
+        {
+            let _ = app.run("people.moveToFolder", json!({"ids": [id]}));
+        }
+        if widgets::icon_text_button(ui, "delete", tl!("Delete"), app.enabled("people.delete")).clicked() {
             let _ = app.run("people.delete", json!({"id": id}));
         }
     });
@@ -851,17 +916,85 @@ pub(crate) fn section(ui: &mut Ui, title: &str) {
     ui.add_space(4.0);
 }
 
+/// The longest field, in bytes, that may be a number to call: 15 digits and the signs between them
+/// are far shorter, and a card from a file can hold a megabyte.
+const CALL_MAX: usize = 64;
+
+/// What a click on a phone row calls: the number as a `tel:` link, when the row holds nothing
+/// but a number (its digits and the signs a number is written with). A row that says more, such
+/// as an extension, that is written in other digits or that may hold two numbers, is no link: what
+/// would be called is not what the row shows (#2895).
+pub(crate) fn call_target(number: &str) -> Option<String> {
+    if number.len() > CALL_MAX {
+        return None;
+    }
+    let plain = number.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '\u{a0}' | '+' | '-' | '.' | '/' | '(' | ')'));
+    // (All the digits go into one call. `030/1234567` has its area code before the slash; a longer
+    // part there, or white space beside it, is a number of its own. No number has over 15 digits.)
+    let digits = |text: &str| text.chars().filter(char::is_ascii_digit).count();
+    let one = !number.trim().chars().skip(1).any(|c| c == '+')
+        && number.split_once('/').is_none_or(|(before, after)| {
+            digits(before) <= 6 && !before.ends_with(char::is_whitespace) && !after.starts_with(char::is_whitespace) && !after.contains('/')
+        })
+        && !two_numbers(number);
+    // (Counted as it is called: without the (0) of `+44 (0)20…`.)
+    if plain && one { mailcraft_model::signature::tel(number).filter(|link| digits(link) <= 15) } else { None }
+}
+
+/// Whether white space in `number` has seven digits or more on both sides, so that each could be a
+/// whole number (`555-0123 555-0124`). The `00` a number is called abroad with and a `(0)` that
+/// isn't called don't count: `0049 171 1234567` is one.
+fn two_numbers(number: &str) -> bool {
+    let number = number.trim().replace("(0)", "");
+    // The digits so far, and those before the first white space that has seven before it.
+    let (mut digits, mut before) = (0_usize, None);
+    for c in number.strip_prefix("00").unwrap_or(&number).chars() {
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else if c.is_whitespace() && digits >= 7 {
+            before.get_or_insert(digits);
+        }
+    }
+    before.is_some_and(|before| digits - before >= 7)
+}
+
 /// One line of a section: an icon, a value and its label. A `link` is a button.
-fn field(ui: &mut Ui, icon: &str, value: &str, label: &str, link: bool) -> egui::Response {
+pub(crate) fn field(ui: &mut Ui, icon: &str, value: &str, label: &str, link: bool) -> egui::Response {
+    field_marked(ui, icon, value, label, link, false)
+}
+
+/// The width the card's rows leave before their icons for the Primary star.
+const STAR_ROOM: f32 = 20.0;
+
+fn star_room_id() -> egui::Id {
+    egui::Id::unique("contact card star room")
+}
+
+/// [`STAR_ROOM`] while a card with a list of several is being drawn, else nothing.
+fn star_room(ui: &Ui) -> f32 {
+    ui.data(|d| d.get_temp(star_room_id())).unwrap_or(0.0)
+}
+
+/// [`field`], with a small filled star before its icon, named Primary, where the line is the first
+/// of several (#3041): the one mail goes to.
+fn field_marked(ui: &mut Ui, icon: &str, value: &str, label: &str, link: bool, primary: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), if link { Sense::click() } else { Sense::hover() });
     if link && resp.hovered() {
         ui.painter().rect_filled(r, 4.0, if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(16.0, 16.0)), icon, t.text_dim, t.accent);
+    let lead = star_room(ui);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + lead + 12.0, r.center().y), vec2(16.0, 16.0)), icon, t.text_dim, t.accent);
     let label_w = if label.is_empty() { 0.0 } else { text_width(ui, label, regular(11.5)) + 12.0 };
-    let x = r.min.x + 30.0;
+    let x = r.min.x + lead + 30.0;
+    if primary {
+        let star = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), vec2(14.0, 14.0));
+        icons::paint(ui.painter(), star, "starOn", t.icon, t.accent);
+        let said = ui.interact(star, ui.scope_id().with(("primary", r.min.y.to_bits())), Sense::hover());
+        said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tlc!("a contact's address or number", "Primary")));
+        said.on_hover_text(tlc!("a contact's address or number", "Primary"));
+    }
     let used = paint_clipped(
         ui.painter(),
         pos2(x, r.center().y),
@@ -875,77 +1008,234 @@ fn field(ui: &mut Ui, icon: &str, value: &str, label: &str, link: bool) -> egui:
     resp
 }
 
-/// Where the contact is kept, where there is more than one place it could be.
+/// Where the contact is kept, where there is more than one place it could be: its contacts
+/// folder ([`folder_name`]).
 fn kept_in(app: &MailApp, c: &Contact) -> Option<String> {
     let mailbox = &app.session.mailbox;
-    (c.origin.is_remote() || !people::contact_accounts(mailbox).is_empty()).then(|| widgets::place_name(mailbox, c.origin.account))
+    let place = match mailbox.contact_folder(c.folder) {
+        Some(_) => folder_name(mailbox, c.folder),
+        None => widgets::place_name(mailbox, c.origin.account),
+    };
+    (c.origin.is_remote() || people::has_contact_accounts(mailbox)).then_some(place)
 }
 
-/// Whether the contact is a copy of what its account's server keeps, which can't be changed here
-/// (`remote::changeable`): the card says so beside whose it is, before Edit or Delete is tried.
+/// What a contacts folder is called where it is shown (#1917): "Contacts (ada@example.org)" for
+/// an account's own, "Contacts (Sales team)" for a shared mailbox's, "Ada's shared contacts" for
+/// one a person shared; On this computer for 0, or a folder no account keeps.
+pub(crate) fn folder_name(mailbox: &Mailbox, folder: Id) -> String {
+    use mailcraft_model::contact_sync::FolderOwner;
+    let Some(f) = mailcraft_engine::cmd::contacts_remote::home(mailbox, folder) else {
+        return tl!("On this computer").to_string();
+    };
+    let whose = match &f.owner {
+        FolderOwner::Person(address) if f.is_main() => {
+            return crate::i18n::fmt(tl!("{person}'s shared contacts"), &[("person", &who(mailbox, address))]);
+        }
+        FolderOwner::Own => widgets::place_name(mailbox, f.account),
+        FolderOwner::Mailbox(address) | FolderOwner::Person(address) => who(mailbox, address),
+    };
+    crate::i18n::fmt(tl!("{folder} ({owner})"), &[("folder", &one_line(&f.name, 80)), ("owner", &whose)])
+}
+
+/// What a contacts folder is called under its account in the Folders view (#2727): as
+/// [`folder_name`] says it, but an account's own folders without the account, which the
+/// heading above them already names.
+pub(crate) fn folder_name_in_account(mailbox: &Mailbox, folder: Id) -> String {
+    use mailcraft_model::contact_sync::FolderOwner;
+    match mailcraft_engine::cmd::contacts_remote::home(mailbox, folder) {
+        Some(f) if matches!(f.owner, FolderOwner::Own) => match one_line(&f.name, 80) {
+            name if name.is_empty() || name == "Contacts" => tl!("Contacts").to_string(),
+            name => name,
+        },
+        _ => folder_name(mailbox, folder),
+    }
+}
+
+/// Who `address` is, for a folder's name: the account (a shared mailbox) or the contact of that
+/// address by name, else the address.
+fn who(mailbox: &Mailbox, address: &str) -> String {
+    let named = |name: &str| Some(one_line(name, 80)).filter(|n| !n.is_empty());
+    mailbox
+        .accounts
+        .iter()
+        .find(|a| a.email.trim().eq_ignore_ascii_case(address.trim()))
+        .and_then(|a| named(&a.name))
+        .or_else(|| mailbox.contact_by_email(address).and_then(|c| named(&c.name())))
+        .unwrap_or_else(|| one_line(address, 200))
+}
+
+/// Whether the contact is in a folder its account may only read (`contacts_remote::changeable`):
+/// the card says so beside whose it is, before Edit or Delete is tried.
 fn read_only_here(app: &MailApp, c: &Contact) -> bool {
-    mailcraft_engine::cmd::remote::keeper(&app.session.mailbox, &c.origin).is_some()
+    mailcraft_engine::cmd::contacts_remote::read_only(&app.session.mailbox, c)
 }
 
-fn card_account(app: &MailApp, ui: &mut Ui, c: &Contact) {
-    if let Some(place) = kept_in(app, c) {
-        section(ui, tl!("Account"));
-        if read_only_here(app, c) {
-            field(ui, "account", &place, tl!("Read-only"), false).on_hover_text(tl!(
-                "This account's server keeps this contact. Changes made here aren't sent back yet, so it can't be edited or deleted here. Favorite and categories are kept on this computer."
-            ));
+/// Kept in: the contact's contacts folder, whether it can only be read, and whether a change to
+/// it waits to go to the server (#1917).
+fn card_kept_in(app: &MailApp, ui: &mut Ui, c: &Contact) {
+    let Some(place) = kept_in(app, c) else { return };
+    ui.add_space(10.0);
+    let line = crate::i18n::fmt(tl!("Kept in: {folder}"), &[("folder", &place)]);
+    if read_only_here(app, c) {
+        field(ui, "account", &line, tl!("(read only)"), false).on_hover_text(tl!(
+            "This contacts folder can only be read, so this contact can't be edited or deleted here. Favorite is kept on this computer."
+        ));
+    } else {
+        field(ui, "account", &line, "", false);
+    }
+    if let Some(change) = app.session.mailbox.contact_changes.iter().find(|change| change.contact == c.id && change.wanted(&app.session.mailbox)) {
+        if change.unconfirmed != 0 {
+            ui.horizontal_top(|ui| {
+                let t = Tokens::get(ui.ctx());
+                ui.add_space(star_room(ui));
+                let (icon, _) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::hover());
+                icons::paint(ui.painter(), Rect::from_center_size(icon.center(), vec2(16.0, 16.0)), "sync", t.text_dim, t.accent);
+                ui.add(egui::Label::new(RichText::new(tl!("Waiting for the server to confirm this contact")).font(regular(13.0))).wrap());
+            });
+            if change.base.as_deref().is_some_and(|sent| ContactField::ALL.into_iter().any(|f| f.differs(c, sent))) {
+                ui.horizontal_top(|ui| {
+                    ui.add_space(30.0 + star_room(ui));
+                    ui.add(egui::Label::new(RichText::new(tl!("Not sent yet")).font(regular(13.0))).wrap());
+                });
+            }
         } else {
-            field(ui, "account", &place, "", false);
+            field(ui, "sync", tl!("Not sent yet"), "", false)
+                .on_hover_text(tl!("This change is on this computer and goes to the server at the next Send/Receive."));
+        }
+        // Keep the reason visible beside either status. An unconfirmed create can
+        // still need permission, even though it is held out of the upload queue.
+        let why = one_line(&change.error, 300);
+        if !why.is_empty() {
+            let t = Tokens::get(ui.ctx());
+            ui.horizontal(|ui| {
+                ui.add_space(30.0 + star_room(ui));
+                ui.add(egui::Label::new(RichText::new(why).font(regular(11.5)).color(t.text_dim)).wrap());
+            });
+        }
+    }
+}
+
+/// What the contact's server has no place for (#1917): nothing On this computer, nor for a
+/// server that keeps every entry.
+fn local_only(app: &MailApp, c: &Contact) -> LocalOnly {
+    mailcraft_model::contact_sync::local_only(&app.session.mailbox, c)
+}
+
+/// An entry's label and tooltip, marked when the server has no place for it: the label says it
+/// stays here, the tooltip (`why`) says why.
+fn marked(label: &str, tip: &str, why: Option<&str>) -> (String, String) {
+    match why {
+        None => (label.to_string(), tip.to_string()),
+        Some(why) => {
+            let mark = tl!("On this computer only");
+            let label = if label.is_empty() { mark.to_string() } else { format!("{label} · {mark}") };
+            (label, if tip.is_empty() { why.to_string() } else { format!("{tip}\n{why}") })
         }
     }
 }
 
 /// E-mail addresses (a click writes to that address) and phone numbers.
 fn card_contact(app: &mut MailApp, ui: &mut Ui, c: &Contact) {
-    let emails: Vec<_> = c.emails.iter().filter(|e| !e.value.trim().is_empty()).take(100).collect();
-    let phones: Vec<_> = c.phones.iter().filter(|p| !p.value.trim().is_empty()).take(100).collect();
+    let emails: Vec<_> = c.emails.iter().enumerate().filter(|(_, e)| !e.value.trim().is_empty()).take(100).collect();
+    let phones: Vec<_> = c.phones.iter().enumerate().filter(|(_, p)| !p.value.trim().is_empty()).take(100).collect();
     if emails.is_empty() && phones.is_empty() {
         return;
     }
+    let local = local_only(app, c);
     section(ui, tl!("Contact"));
-    for e in emails {
+    let (several_emails, several_phones) = (emails.len() > 1, phones.len() > 1);
+    for (n, (at, e)) in emails.into_iter().enumerate() {
         let shown = one_line(&e.value, 300);
-        let tip = crate::i18n::fmt(tl!("Write to {address}"), &[("address", &shown)]);
-        if field(ui, "mail", &shown, &label_text(&e.label), true).on_hover_text(tip).clicked() {
+        let why = local
+            .emails
+            .binary_search(&at)
+            .is_ok()
+            .then(|| tl!("Microsoft keeps three email addresses for a contact; this one stays on this computer."));
+        let (label, tip) = marked(&label_text(&e.label), &crate::i18n::fmt(tl!("Write to {address}"), &[("address", &shown)]), why);
+        if field_marked(ui, "mail", &shown, &label, true, several_emails && n == 0).on_hover_text(tip).clicked() {
             // The address as it is stored, not as it is shown.
             let _ = app.run("mail.new", json!({"to": recipient(c, &e.value)}));
         }
     }
-    for p in phones {
-        field(ui, "phone", &one_line(&p.value, 200), &label_text(&p.label), false);
+    for (n, (at, p)) in phones.into_iter().enumerate() {
+        let why = local
+            .phones
+            .binary_search(&at)
+            .is_ok()
+            .then(|| tl!("Microsoft keeps one mobile, two home and two business numbers for a contact; this one stays on this computer."));
+        let shown = one_line(&p.value, 200);
+        // A number with enough digits to call is a link to the computer's phone program; what
+        // is called is the number as it is stored, not as it is shown.
+        match call_target(&p.value) {
+            Some(url) => {
+                let (label, tip) = marked(&label_text(&p.label), &crate::i18n::fmt(tl!("Call {number}"), &[("number", &shown)]), why);
+                if field_marked(ui, "phone", &shown, &label, true, several_phones && n == 0).on_hover_text(tip).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            None => {
+                let (label, tip) = marked(&label_text(&p.label), "", why);
+                let line = field_marked(ui, "phone", &shown, &label, false, several_phones && n == 0);
+                if !tip.is_empty() {
+                    line.on_hover_text(tip);
+                }
+            }
+        }
     }
 }
 
 /// Postal addresses and websites.
-fn card_places(ui: &mut Ui, c: &Contact) {
-    let addresses: Vec<_> = c.addresses.iter().filter(|a| !a.is_empty()).take(100).collect();
+fn card_places(app: &MailApp, ui: &mut Ui, c: &Contact) {
+    let local = local_only(app, c);
+    let addresses: Vec<_> = c.addresses.iter().enumerate().filter(|(_, a)| !a.is_empty()).take(100).collect();
     if !addresses.is_empty() {
         section(ui, tl!("Address"));
-        for a in addresses {
+        let several_addresses = addresses.len() > 1;
+        for (n, (at, a)) in addresses.into_iter().enumerate() {
             let line = one_line(&a.one_line(), 500);
-            field(ui, "address", &line, &label_text(&a.label), false).on_hover_text(line.as_str());
+            let why = local
+                .addresses
+                .binary_search(&at)
+                .is_ok()
+                .then(|| tl!("Microsoft keeps one home, one business and one other address for a contact; this one stays on this computer."));
+            let (label, tip) = marked(&label_text(&a.label), &line, why);
+            field_marked(ui, "address", &line, &label, false, several_addresses && n == 0).on_hover_text(tip);
         }
     }
-    let sites: Vec<&str> = c.websites.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).take(100).collect();
+    let sites: Vec<(usize, &str)> = c.websites.iter().map(|w| w.trim()).enumerate().filter(|(_, w)| !w.is_empty()).take(100).collect();
     if !sites.is_empty() {
         section(ui, tl!("Websites"));
-        for site in sites {
+        for (at, site) in sites {
             let shown = one_line(site, 300);
+            let why = local
+                .websites
+                .binary_search(&at)
+                .is_ok()
+                .then(|| tl!("Microsoft keeps one web page for a contact; this one stays on this computer."));
             // Only plain web addresses open; anything else is text. What opens is the address as
             // it is stored, not as it is shown.
             match web_target(site) {
                 Some(url) => {
-                    if field(ui, "web", &shown, "", true).on_hover_text(one_line(&url, 300)).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    let rules = crate::links::Rules::new(app.ui.remove_tracking_codes);
+                    let clean = rules.clean(&url);
+                    let said = match &clean {
+                        Some(clean) => format!("{}\n{}", one_line(clean, 300), crate::links::removed()),
+                        None => one_line(&url, 300),
+                    };
+                    let (label, tip) = marked("", &said, why);
+                    let response = field(ui, "web", &shown, &label, true).on_hover_text(tip);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &shown));
+                    crate::links::menu(&response, &url, &rules);
+                    if response.clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(clean.unwrap_or(url)));
                     }
                 }
                 None => {
-                    field(ui, "web", &shown, "", false);
+                    let (label, tip) = marked("", "", why);
+                    let line = field(ui, "web", &shown, &label, false);
+                    if !tip.is_empty() {
+                        line.on_hover_text(tip);
+                    }
                 }
             }
         }
@@ -977,6 +1267,7 @@ fn card_recent(app: &mut MailApp, ui: &mut Ui, c: &Contact) {
     section(ui, tl!("Recent mail"));
     for id in recent.iter() {
         let Some(m) = app.session.mailbox.messages.get(id).cloned() else { continue };
+        let lead = star_room(ui);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
         app.hit.add("recentMail", *id, r);
         if resp.hovered() {
@@ -987,19 +1278,19 @@ fn card_recent(app: &mut MailApp, ui: &mut Ui, c: &Contact) {
         let from_them = c.has_email(&m.from.email);
         icons::paint(
             p,
-            Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(16.0, 16.0)),
+            Rect::from_center_size(pos2(r.min.x + lead + 12.0, r.center().y), vec2(16.0, 16.0)),
             if from_them { "mail" } else { "sent" },
             t.text_dim,
             t.accent,
         );
-        let date = crate::dates::list_label(m.date, app.session.now(), app.session.offset_at(m.date), app.session.prefs.twelve_hour);
+        let date = crate::dates::mail_label(&app.session, m.account, m.date);
         let date_w = p.text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, &date, regular(11.0), t.text_dim).width();
         let folder = app.session.mailbox.folder(m.folder).map(|f| one_line(crate::nav::folder_name(f), 60)).unwrap_or_default();
         let folder_w = text_width(ui, &folder, regular(11.0)).min(140.0);
         let folder_x = r.max.x - 8.0 - date_w.max(64.0) - 14.0 - folder_w;
         paint_clipped(p, pos2(folder_x, r.center().y), folder_w + 1.0, &folder, regular(11.0), t.text_dim);
         let subject = if m.subject.trim().is_empty() { tl!("(no subject)").to_string() } else { one_line(&m.subject, 300) };
-        let x = r.min.x + 30.0;
+        let x = r.min.x + lead + 30.0;
         paint_clipped(
             p,
             pos2(x, r.center().y),
@@ -1023,6 +1314,7 @@ pub(crate) mod testing {
     use mailcraft_engine::Session;
     use serde_json::json;
 
+    use crate::testing::TestWindow;
     use crate::{MailApp, Services};
 
     pub type Window = Harness<'static, MailApp>;
@@ -1040,22 +1332,9 @@ pub(crate) mod testing {
 
     /// The window on `mailbox`. Frames are 1/60 s apart, so a double click is one.
     pub fn window_on(mailbox: mailcraft_model::Mailbox, module: &str) -> Harness<'static, MailApp> {
-        let mut app = MailApp::new(Session::at(mailbox, now(), 0), Services::default());
-        app.autosave = false;
-        app.execute(module, json!({})).unwrap();
-        let mut window = Harness::builder()
-            .with_accessibility_check(false)
-            .allow_missing_glyphs()
-            .with_size(egui::vec2(1280.0, 800.0))
-            .with_step_dt(1.0 / 60.0)
-            .build_ui_state(
-                |ui, app: &mut MailApp| {
-                    let ctx = ui.ctx().clone();
-                    app.logic(&ctx);
-                    app.ui(ui);
-                },
-                app,
-            );
+        let mut window = TestWindow::new(1280.0, 800.0).frame_time(1.0 / 60.0).open(Session::at(mailbox, now(), 0), Services::default(), |app| {
+            app.execute(module, json!({})).unwrap();
+        });
         window.run_steps(5);
         window
     }
@@ -1108,6 +1387,8 @@ pub(crate) mod testing {
 mod account_tests;
 #[cfg(test)]
 mod arrange_tests;
+#[cfg(test)]
+mod folder_tests;
 
 #[cfg(test)]
 mod tests;

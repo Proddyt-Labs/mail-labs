@@ -9,52 +9,16 @@
 //! Nothing here leaves this machine; every message is invented.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::sync::atomic::AtomicBool;
+mod graph_rig;
 
+use graph_rig::{NOW, Rig};
 use mailcraft_charset::base64::STANDARD;
-use mailcraft_engine::Session;
-use mailcraft_engine::cmd::graph_mail::{apply_graph_fetch, apply_graph_mail, graph_fetch_request, graph_mail_request, unpushed};
-use mailcraft_model::{Id, Mailbox};
-use mailcraft_net::graph::standin::{Attached, StandIn, TOKEN};
+use mailcraft_engine::cmd::graph_mail::unpushed;
+use mailcraft_model::Id;
+use mailcraft_net::graph::standin::Attached;
 use serde_json::{Value, json};
 
-/// Friday 2027-01-15 08:00 UTC.
-const NOW: i64 = 1_800_000_000;
-
-struct Rig {
-    server: StandIn,
-    s: Session,
-    account: Id,
-}
-
 impl Rig {
-    fn new(address: &str) -> Rig {
-        let server = StandIn::start().unwrap();
-        let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
-        let account = s.run("account.add", &json!({"email": address, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
-        let mut rig = Rig { server, s, account };
-        // The folders first, so that a draft has a Drafts that is the server's.
-        rig.run();
-        rig
-    }
-
-    fn run(&mut self) -> Vec<Value> {
-        let request = graph_mail_request(&self.s, self.account).unwrap();
-        let _routed = self.server.route();
-        let cancel = AtomicBool::new(false);
-        let s = &mut self.s;
-        let mut answers = Vec::new();
-        mailcraft_net::graph::sync_mail(TOKEN, &request, &cancel, &mut |piece| answers.push(apply_graph_mail(s, piece).unwrap()));
-        answers
-    }
-
-    fn fetch(&mut self) -> Value {
-        let request = graph_fetch_request(&self.s, self.account, None, 100).unwrap();
-        let _routed = self.server.route();
-        let result = mailcraft_net::graph::fetch_messages(TOKEN, &request, &AtomicBool::new(false));
-        apply_graph_fetch(&mut self.s, result).unwrap()
-    }
-
     /// The drafts here: subject and server id.
     fn drafts_here(&self) -> Vec<(String, String)> {
         let mut all: Vec<(String, String)> = self
@@ -82,15 +46,11 @@ impl Rig {
         self.s.run("mail.new", &json!({"account": self.account, "to": to, "subject": subject, "body": body})).unwrap();
         self.s.run("compose.saveDraft", &json!({})).unwrap()["draft"].as_u64().unwrap()
     }
-
-    fn errors(answers: &[Value]) -> Vec<Value> {
-        answers.iter().flat_map(|a| a["errors"].as_array().cloned().unwrap_or_default()).collect()
-    }
 }
 
 #[test]
 fn a_draft_is_made_once_on_the_server_after_a_lost_answer_and_changed_in_place() {
-    let mut rig = Rig::new("drafts-once@example.org");
+    let mut rig = Rig::in_step("drafts-once@example.org");
     let draft = rig.write("kit@example.org", "Plans for Friday", "Shall we meet at ten?");
     assert_eq!(unpushed(&rig.s, rig.account), 1, "a saved draft waits to go up");
     rig.server.state().lose_next.push("POST /v1.0/me/messages".into());
@@ -131,7 +91,7 @@ fn a_draft_is_made_once_on_the_server_after_a_lost_answer_and_changed_in_place()
 
 #[test]
 fn an_answer_stays_in_its_conversation() {
-    let mut rig = Rig::new("drafts-reply@example.org");
+    let mut rig = Rig::in_step("drafts-reply@example.org");
     let source = {
         let mut state = rig.server.state();
         let inbox = state.well_known("inbox");
@@ -161,7 +121,7 @@ fn an_answer_stays_in_its_conversation() {
 /// forward a meeting request as itself): it carries the message whole as an `.eml`, and that alone.
 #[test]
 fn a_forward_as_an_attachment_carries_the_message_and_not_its_files() {
-    let mut rig = Rig::new("drafts-forward@example.org");
+    let mut rig = Rig::in_step("drafts-forward@example.org");
     let source = {
         let mut state = rig.server.state();
         let inbox = state.well_known("inbox");
@@ -199,7 +159,7 @@ fn a_forward_as_an_attachment_carries_the_message_and_not_its_files() {
 
 #[test]
 fn attachments_come_and_go_and_a_large_one_goes_by_upload_session() {
-    let mut rig = Rig::new("drafts-files@example.org");
+    let mut rig = Rig::in_step("drafts-files@example.org");
     rig.s.run("mail.new", &json!({"account": rig.account, "to": "kit@example.org", "subject": "Files"})).unwrap();
     let small = b"The notes.".to_vec();
     let large: Vec<u8> = (0..(3 * 1024 * 1024 + 4_321)).map(|n| (n % 251) as u8).collect();
@@ -236,7 +196,7 @@ fn attachments_come_and_go_and_a_large_one_goes_by_upload_session() {
 
 #[test]
 fn a_draft_edited_here_and_there_is_kept_twice() {
-    let mut rig = Rig::new("drafts-twice@example.org");
+    let mut rig = Rig::in_step("drafts-twice@example.org");
     let draft = rig.write("kit@example.org", "Agenda", "First words.");
     rig.run();
     let id = rig.drafts_there()[0].id.clone();
@@ -260,7 +220,7 @@ fn a_draft_edited_here_and_there_is_kept_twice() {
 
 #[test]
 fn a_draft_changed_elsewhere_only_comes_down_afresh_and_nothing_goes_up() {
-    let mut rig = Rig::new("drafts-there@example.org");
+    let mut rig = Rig::in_step("drafts-there@example.org");
     let draft = rig.write("kit@example.org", "Minutes", "Draft one.");
     rig.run();
     let id = rig.drafts_there()[0].id.clone();

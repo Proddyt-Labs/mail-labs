@@ -55,8 +55,8 @@ const MAX_FAILED_IN_A_ROW: usize = 3;
 /// and sizes come to well under this, and what is parsed of an answer takes much more memory than the answer.
 const LOCATE_BYTES: usize = 2 << 20;
 /// The type and the file name a download is asked for: a server may put them in its answer.
-const MESSAGE_TYPE: &str = "message/rfc822";
-const MESSAGE_NAME: &str = "message.eml";
+pub(crate) const MESSAGE_TYPE: &str = "message/rfc822";
+pub(crate) const MESSAGE_NAME: &str = "message.eml";
 
 /// What fetching one message came to.
 #[derive(Clone, PartialEq, Eq)]
@@ -190,7 +190,8 @@ pub async fn fetch_message<H: HttpExchange>(connection: &Connection<H>, email: &
 ///   [`MAX_MESSAGE`], an answer that isn't one): [`GraphFetchResult::failed`], which the background
 ///   passes over for the session. Three of these one after another stop the batch.
 /// - What stopped the batch: a line in [`GraphFetchResult::errors`], and [`GraphFetchResult::offline`]
-///   when the network is gone or [`GraphFetchResult::busy_for`] when the server asked to be left alone.
+///   when the network is gone, [`GraphFetchResult::busy_for`] when the server asked to be left alone or
+///   [`GraphFetchResult::auth_refused`] when it turned the sign-in down.
 ///
 /// At most the first hundred ids are read, and a batch brings about [`MAX_BATCH_OCTETS`] at most: what it
 /// does not get to is neither fetched, missing nor failed, and the next request names it again. The
@@ -310,6 +311,8 @@ fn stop(out: &mut GraphFetchResult, e: &Failure, secrets: &Redactor) {
     match e {
         Failure::Request(error @ Error::Busy { .. }) => out.busy_for = Some(busy_seconds(error).unwrap_or(0)),
         Failure::Request(Error::Transport(failure)) => out.offline = offline(*failure),
+        // (Not [`Error::Forbidden`]: a server may refuse one message to a sign-in it takes.)
+        Failure::Request(Error::CredentialsRefused) => out.auth_refused = true,
         _ => {}
     }
     out.errors.push(format!("Couldn't download the messages from the server: {}", said(secrets, e)));

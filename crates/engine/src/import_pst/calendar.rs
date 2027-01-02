@@ -617,7 +617,7 @@ pub fn build_task<R: Read + Seek>(
     let completed = done.then(|| time(TASK_DONE_ON).or_else(|| p.time(0x3008).and_then(filetime)).unwrap_or(0));
     let reminder = ids.id(REMINDER_SET).and_then(|id| p.bool(id)).unwrap_or(false);
     if ids.id(TASK_RECURS).and_then(|id| p.bool(id)).unwrap_or(false) {
-        notes.push("it repeats, which to-dos here don't: only this occurrence is brought in".to_string());
+        notes.push("it repeats: only this occurrence is brought in".to_string());
     }
     let files = m.attachments.iter().filter(|a| !a.properties.bool(0x7FFE).unwrap_or(false)).count();
     if files > 0 {

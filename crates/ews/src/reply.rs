@@ -11,8 +11,17 @@ use std::fmt;
 
 use crate::error::{DEFAULT_BACK_OFF_MS, Error, MAX_BACK_OFF_MS, MIN_BACK_OFF_MS, PolicyReason, ResponseClass, ResponseCode};
 use crate::http::HttpResponse;
-use crate::soap::{MESSAGES, SOAP};
+use crate::soap::{MESSAGES, SOAP, TYPES};
 use crate::xml::{self, Node};
+
+/// A partial listing can lose cached entries if treated as complete. Only an explicit
+/// affirmative paging flag confirms that the server has sent the last page.
+pub(crate) fn includes_last(flag: Option<&str>) -> bool {
+    flag.is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
+}
 
 /// The body of a SOAP answer that was not a fault.
 pub struct Reply {
@@ -92,6 +101,33 @@ impl Reply {
         all.children.iter().find_map(|child| Message::read(child).ok()?.ok().err().filter(|error| matches!(error, Error::Busy { .. })))
     }
 
+    /// The answer element of `operation` (`GetUserOofSettingsResponse` for `GetUserOofSettings`),
+    /// for an operation whose answer is not a list of response messages.
+    pub fn response(&self, operation: &str) -> Option<&Node> {
+        self.body.child_in(MESSAGES, &format!("{operation}Response"))
+    }
+
+    /// [`Reply::busy`] for a batch of changes (moves, deletes), which a server answers item by
+    /// item: a busy message beside one that says an item was done is that item's alone, and
+    /// the operation's own reader says so ([`crate::changes`]), so that what was done is not asked
+    /// for again. The whole request is busy when no message says anything was done.
+    pub fn busy_with_nothing_done(&self) -> Option<Error> {
+        let response = self.body.children.first()?;
+        let all = response.child_in(MESSAGES, "ResponseMessages")?;
+        let mut busy = None;
+        for child in &all.children {
+            match Message::read(child).map(|message| message.ok().map(|_| ())) {
+                // (An item was done: what is busy is for the reader to say.)
+                Ok(Ok(())) => return None,
+                Ok(Err(error @ Error::Busy { .. })) => {
+                    busy.get_or_insert(error);
+                }
+                _ => {}
+            }
+        }
+        busy
+    }
+
     /// The response messages of the answer to `operation` (`GetFolder`: the
     /// `GetFolderResponseMessage`s inside `GetFolderResponse`), in order.
     pub fn messages(&self, operation: &str) -> Result<Vec<Message<'_>>, Error> {
@@ -103,7 +139,9 @@ impl Reply {
 }
 
 impl<'n> Message<'n> {
-    fn read(node: &'n Node) -> Result<Self, Error> {
+    /// Reads one response message (an element of `ResponseMessageType`), wherever it lies: most
+    /// operations list theirs under `ResponseMessages`, a few ([MS-OXWOOF]) carry one by itself.
+    pub(crate) fn read(node: &'n Node) -> Result<Self, Error> {
         let class = node.attribute("ResponseClass").and_then(ResponseClass::from_name).ok_or(Error::Unexpected)?;
         let code = node.child_in(MESSAGES, "ResponseCode").map(|code| ResponseCode::from_name(&code.text)).ok_or(Error::Unexpected)?;
         // (`MessageXml` and its values are told by their local names: a server puts them in the
@@ -136,6 +174,53 @@ impl<'n> Message<'n> {
     }
 }
 
+/// How far an answer of `SyncFolderHierarchy` or `SyncFolderItems` takes its list. The check before a
+/// folder is deleted for good goes by it (AU3-H7, #3141, #3189): it needs proof that it saw the whole
+/// list. A run's read ends by the page's `last` alone, as what a list cut short misses comes in the next
+/// run; of the folder list it asks here only for [`Reach::Unread`], as nothing is removed for not being in
+/// such a one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// More may follow.
+    #[default]
+    More,
+    /// To the end: the server says so.
+    End,
+    /// The server doesn't say, but the answer brings nothing and has the very state it was asked from.
+    /// Asking on would be the same request, so there is no more to be read.
+    Still,
+    /// The answer isn't whole, or its reader passes over something in it: either may be of what the owner
+    /// wasn't shown.
+    Unread,
+}
+
+impl Reach {
+    /// How far the answer `message` takes its list. `flag` is the name of its last-page flag, `last`
+    /// whether a run's read takes it for the last page, and `same_state` whether it has the state it was
+    /// asked from.
+    pub(crate) fn of(message: &Message<'_>, flag: &str, last: bool, same_state: bool) -> Self {
+        // (A `Warning` is a request that wasn't carried through to its end, whatever the flag says.)
+        if message.class() != ResponseClass::Success {
+            return Self::Unread;
+        }
+        let node = message.node();
+        // (The readers take the first of a name in the messages' namespace, and the first item, folder or
+        // id of a change: with another beside it, that one is passed over.)
+        let alone = |name: &str| node.all(name).count() == node.child_in(MESSAGES, name).iter().count();
+        let changes = node.child_in(MESSAGES, "Changes").map(|changes| changes.children.as_slice()).unwrap_or_default();
+        // (A read-state change has the state beside its item.)
+        let holds_one = |change: &Node| change.children.len() <= if change.name == "ReadFlagChange" { 2 } else { 1 };
+        if !alone(flag) || !alone("Changes") || !changes.iter().all(|change| *change.namespace == *TYPES && holds_one(change)) {
+            return Self::Unread;
+        }
+        match node.child_in(MESSAGES, flag) {
+            Some(_) if last => Self::End,
+            None if same_state && changes.is_empty() => Self::Still,
+            _ => Self::More,
+        }
+    }
+}
+
 /// The text of the `Value` called `name` inside a `MessageXml`.
 fn value_of<'a>(message_xml: &'a Node, name: &str) -> Option<&'a str> {
     message_xml.children.iter().find(|value| value.name == "Value" && value.attribute("Name") == Some(name)).map(|value| value.text.trim())
@@ -147,7 +232,8 @@ fn value_of<'a>(message_xml: &'a Node, name: &str) -> Option<&'a str> {
 /// `BackOffMilliseconds` of its own or a `Value` of that name.
 fn busy_of(code: &ResponseCode, message_xml: Option<&Node>, direct: Option<&str>) -> (bool, Option<u32>) {
     let inner = message_xml.and_then(|xml| value_of(xml, "InnerErrorResponseCode")).map(ResponseCode::from_name);
-    let busy = *code == ResponseCode::ServerBusy || (*code == ResponseCode::InternalServerError && inner == Some(ResponseCode::ServerBusy));
+    let busy =
+        *code == ResponseCode::ServerBusy || (matches!(code, ResponseCode::InternalServerError { .. }) && inner == Some(ResponseCode::ServerBusy));
     let wait = direct.or_else(|| message_xml.and_then(|xml| value_of(xml, "BackOffMilliseconds"))).map(back_off_ms);
     (busy, wait)
 }

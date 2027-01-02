@@ -111,6 +111,36 @@ fn email_calendar_opens_a_message_with_the_days_and_sends_nothing() {
     assert_eq!(s.mailbox.messages.len(), messages, "nothing was sent or saved");
 }
 
+/// #2843: a link to join a call is often longer than 200 characters, and stands below more than a
+/// dozen lines: it reaches the message and the file whole, from the notes and from the place.
+#[test]
+fn a_long_link_in_the_notes_or_the_place_is_not_cut() {
+    let mut s = session();
+    let link = |host: &str| format!("https://{host}.example/join/{}", "a1B2".repeat(100));
+    let (notes, place) = (link("notes"), link("place"));
+    let description = format!("{}{notes}", "One more line\n".repeat(20));
+    add(&mut s, Event { title: "Call".into(), location: place.clone(), description, start: at(20, 9), end: at(20, 10), ..Default::default() });
+    run(&mut s, "calendar.email", json!({"from": "2026-10-20", "to": "2026-10-20", "detail": "full"}));
+    let text = body(&s);
+    assert!(text.lines().any(|l| l.trim() == notes), "{text}");
+    assert!(text.contains(&format!("({place})")), "{text}");
+    let file = String::from_utf8(s.compose.as_ref().unwrap().attachments[0].data.to_vec()).unwrap().replace("\r\n ", "");
+    assert!(file.contains(&notes) && file.contains(&place), "{file}");
+}
+
+/// Notes without end stop between two lines, never inside one.
+#[test]
+fn endless_notes_stop_at_the_end_of_a_line() {
+    let mut s = session();
+    let line = "n".repeat(3_000);
+    let description = [line.as_str(); 5].join("\n");
+    add(&mut s, Event { title: "Call".into(), description, start: at(20, 9), end: at(20, 10), ..Default::default() });
+    run(&mut s, "calendar.email", json!({"from": "2026-10-20", "to": "2026-10-20", "detail": "full"}));
+    let text = body(&s);
+    let notes: Vec<&str> = text.lines().map(str::trim).filter(|l| l.starts_with('n') || *l == "…").collect();
+    assert_eq!(notes, [line.as_str(), &line, &line, "…"]);
+}
+
 #[test]
 fn availability_alone_is_the_default_and_limited_adds_the_titles() {
     let mut s = session();
@@ -232,6 +262,29 @@ fn search_calendar_reads_the_search_box_language() {
     assert!(s.run("calendar.search", &json!({})).is_err());
 }
 
+/// #3535: an event is found under its own day from either side of a clock change.
+#[test]
+fn search_calendar_finds_an_event_on_its_day_across_a_clock_change() {
+    let mut s = session();
+    let calendar = s.mailbox.calendars[0].id;
+    (s.clock.offset, s.clock.zone) = (None, mailcraft_time::Zone::named("Europe/London"));
+    let day = |m: u8, day: u8, h: u8, min: u8| DateTime::new(Date::new(2026, m, day).unwrap(), h, min, 0).unwrap();
+    for (now, title, start, all_day, on, off) in [
+        (day(7, 1, 12, 0), "Holiday", day(12, 25, 0, 0), true, "2026-12-25", "2026-12-24"),
+        (day(12, 1, 12, 0), "Late train", day(7, 10, 23, 30), false, "2026-07-10", "2026-07-11"),
+    ] {
+        s.clock.now = Some(now.to_timestamp(0));
+        let end = if all_day { start.add_days(1) } else { start.add_minutes(15) };
+        let id = s.mailbox.add_event(Event { calendar, title: title.into(), start, end, all_day, ..Default::default() }).unwrap();
+        let mut found = |on: &str| -> Vec<Id> {
+            let a = run(&mut s, "calendar.search", json!({"query": format!("subject:\"{title}\" on:{on}")}));
+            a["events"].as_array().unwrap().iter().map(|e| e["id"].as_u64().unwrap()).collect()
+        };
+        assert_eq!(found(on), [id], "{title}");
+        assert!(found(off).is_empty(), "{title}");
+    }
+}
+
 #[test]
 fn starting_a_message_saves_the_one_being_written_and_opens_beside_it() {
     let mut s = session();
@@ -265,4 +318,35 @@ fn an_agent_may_open_these_beside_the_owners_message() {
     run(&mut s, "compose.set", json!({"subject": "Mine", "body": "Owner's words"}));
     assert_eq!(classify(&s, "calendar.contactAttendees", &json!({"id": planning})), Access::Safe);
     assert_eq!(classify(&s, "insert.calendar", &json!({})), Access::Safe, "the post-run check keeps the owner's message theirs");
+}
+
+/// The line breaks and the "…" count too.
+#[test]
+fn many_short_lines_of_notes_stay_within_the_limit() {
+    use super::share::{MAX_NOTES, notes_of};
+    let long = notes_of(&"n\n".repeat(20_000));
+    assert!(long.chars().count() <= MAX_NOTES && long.ends_with("n\n…"), "{}", long.chars().count());
+    let full = "n".repeat(MAX_NOTES - 2);
+    assert_eq!(notes_of(&full), full);
+    assert_eq!(notes_of(&format!("{full}\nmore")), format!("{full}\n…"));
+}
+
+/// More than a message holds: whole appointments are left out, and their number is said; the file
+/// has the same ones.
+#[test]
+fn appointments_past_what_a_message_holds_are_counted_not_cut() {
+    for notes in ["n".repeat(9_000), "n\n".repeat(4_000)] {
+        let mut s = session();
+        for _ in 0..150 {
+            add(&mut s, Event { title: "Call".into(), description: notes.clone(), start: at(20, 9), end: at(20, 10), ..Default::default() });
+        }
+        let listed = run(&mut s, "calendar.email", json!({"from": "2026-10-20", "to": "2026-10-20", "detail": "full"}))["events"].as_u64().unwrap();
+        let text = body(&s);
+        assert!((1..150).contains(&listed), "{listed}");
+        assert_eq!(text.matches("Call").count() as u64, listed);
+        assert_eq!(text.matches('n').count() as u64 / notes.matches('n').count() as u64, listed, "each whole");
+        assert!(text.lines().any(|l| l == format!("Appointments not listed: {}", 150 - listed)), "{}", &text[text.len() - 200..]);
+        let file = String::from_utf8(s.compose.as_ref().unwrap().attachments[0].data.to_vec()).unwrap();
+        assert_eq!(file.matches("BEGIN:VEVENT").count() as u64, listed);
+    }
 }
