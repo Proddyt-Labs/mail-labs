@@ -507,7 +507,7 @@ fn search(s: &mut Session, v: &Value) -> CmdResult {
         .values()
         .map(|e| e.as_ref())
         .filter(|e| shown.contains(&e.calendar))
-        .filter(|e| query.matches_in(&as_message(e, e.start.to_timestamp(here(s.now()))), &here))
+        .filter(|e| query.matches_in(&as_message(e, e.instants(&here).0), &here))
         .collect();
     found.sort_by_key(|e| (e.start, e.id));
     let more = found.len().saturating_sub(MAX_FOUND);
