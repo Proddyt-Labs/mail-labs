@@ -178,6 +178,8 @@ fn the_numbers_and_bullets_of_a_list_are_kept() {
     for mark in [r"\{", r"\}", r"\\", r"\'7b"] {
         assert_eq!(text(&format!(r"{{\rtf1\ansi\deff3{fonts}{{\pntext {mark}\tab}}\f0 item}}")), "\u{2022}\titem", "{mark}");
     }
+    // A control symbol may be what stands for a character given by its number.
+    assert_eq!(text(r"{\rtf1\ansi 1\u160\~2. \u8209\_x}"), "1\u{a0}2. \u{2011}x");
     // Only a symbol font makes a marker a bullet, and only a marker is made one.
     assert_eq!(text(&format!(r"{{\rtf1\ansi\deff3{fonts}{{\listtext\f0 1.\tab}}item}}")), "1.\titem");
     assert_eq!(text(&format!(r"{{\rtf1\ansi{fonts}\f3 \'a7}}")), "§");

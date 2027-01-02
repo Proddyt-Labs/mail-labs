@@ -541,10 +541,10 @@ fn read(rtf: &[u8], max: usize, html: bool) -> Result<(String, bool)> {
                         first = false;
                         star = true;
                     }
-                    b'~' => symbol(&mut out, &cur, '\u{A0}', &mut first),
+                    b'~' => symbol(&mut out, &cur, '\u{A0}', &mut first, &mut skip_chars),
                     b'_' => {
                         let hyphen = if out.html { '\u{AD}' } else { '\u{2011}' };
-                        symbol(&mut out, &cur, hyphen, &mut first);
+                        symbol(&mut out, &cur, hyphen, &mut first, &mut skip_chars);
                     }
                     b'-' | b'|' | b':' => first = false,
                     n if n.is_ascii_alphabetic() => {
@@ -629,9 +629,9 @@ fn take(skip: &mut u32) -> bool {
     }
 }
 
-fn symbol(out: &mut Out, cur: &Group, c: char, first: &mut bool) {
+fn symbol(out: &mut Out, cur: &Group, c: char, first: &mut bool, skip_chars: &mut u32) {
     *first = false;
-    if !cur.hidden() {
+    if !cur.hidden() && !take(skip_chars) {
         out.char(c);
     }
 }
