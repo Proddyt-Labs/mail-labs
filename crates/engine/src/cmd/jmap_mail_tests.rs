@@ -459,6 +459,31 @@ fn a_piece_that_had_to_be_cut_removes_nothing() {
     assert!(here(&s, account, "E1").is_some());
 }
 
+/// #3728: a message moved to another mailbox, whose window had to be cut before it: the whole
+/// window of the mailbox it left doesn't take it away, whichever of the two came first.
+#[test]
+fn a_piece_cut_earlier_in_a_run_keeps_the_runs_end_from_removing() {
+    let (mut s, account) = session();
+    run(&mut s, account, vec![window("M1", vec![email("E1", "One", 1)], true)], true);
+    // 500 others, then E1, which is past what is taken in.
+    let moved_to = || {
+        let mut many: Vec<GraphMessage> = (0..500i64).map(|n| email(&format!("N{n}"), "Many", 10 + n)).collect();
+        many.push(marks("E1", false, false));
+        window("M6", many, true)
+    };
+    for pages in [vec![window("M1", vec![], true), moved_to()], vec![moved_to(), window("M1", vec![], true)]] {
+        let answer = run(&mut s, account, pages, true);
+        assert_eq!(answer["removedMessages"].as_u64(), Some(0));
+        assert!(here(&s, account, "E1").is_some());
+    }
+    // A run that was cut and never came to its end is no part of the next one, which removes again
+    // what its whole windows left out.
+    apply_jmap_mail(&mut s, JmapMailResult { pages: vec![moved_to()], ..piece(account) }).unwrap();
+    s.run("sync.jmapRequest", &json!({})).unwrap();
+    assert_eq!(run(&mut s, account, vec![window("M1", vec![], true)], true)["removedMessages"].as_u64(), Some(1));
+    assert!(here(&s, account, "E1").is_none());
+}
+
 #[test]
 fn what_a_window_says_of_marks_alone_keeps_what_was_known_of_the_rest() {
     let (mut s, account) = session();
