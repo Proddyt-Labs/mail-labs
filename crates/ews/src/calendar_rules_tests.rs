@@ -1038,3 +1038,23 @@ fn a_series_whose_rule_cant_be_kept_comes_down_with_no_rule() {
     assert_eq!(day.series, "s-1");
     assert!(read.complete);
 }
+
+/// A new event says whether it reminds (#3646): with no reminder it isn't made with one at 0
+/// minutes, and with one it keeps its minutes, 0 among them.
+#[test]
+fn a_new_event_without_a_reminder_is_made_without_one() {
+    let made = |on: bool, minutes: u32| {
+        let server =
+            Script::new(&[ok("CreateItem", r#"<t:CalendarItem><t:ItemId Id="e-9" ChangeKey="ck-9"/></t:CalendarItem>"#), ok("UpdateItem", "")]);
+        let reminder = Some(mailcraft_model::remote::EventReminder { on, minutes });
+        let fields = EventFields { title: Some("Lunch".into()), reminder, ..Default::default() };
+        let op = EventOp { kind: EventChangeKind::Create, fields, ..Default::default() };
+        assert_eq!(push(&server, op).result, EventResult::Done);
+        let sent = server.asked().into_iter().find(|sent| sent.contains("<m:CreateItem")).unwrap();
+        let minutes = sent.split("<t:ReminderMinutesBeforeStart>").nth(1).map(|rest| rest.split('<').next().unwrap().to_owned());
+        (sent.contains("<t:ReminderIsSet>true<"), sent.contains("<t:ReminderIsSet>false<"), minutes)
+    };
+    assert_eq!(made(false, 0), (false, true, None));
+    assert_eq!(made(true, 0), (true, false, Some("0".into())));
+    assert_eq!(made(true, 15), (true, false, Some("15".into())));
+}

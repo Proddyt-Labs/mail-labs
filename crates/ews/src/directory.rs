@@ -1309,10 +1309,10 @@ pub fn calendar_item(event: &RemoteEvent, zone: &str, sender: Option<&Address>) 
         item = item.child(categories_element(&event.categories));
     }
     item = item.child(Element::new("t:Importance").text(importance_name(event.importance)));
+    // (Without one that is said too, and not left to the server.)
+    item = item.child(Element::new("t:ReminderIsSet").text(if event.reminder_minutes.is_some() { "true" } else { "false" }));
     if let Some(minutes) = event.reminder_minutes {
-        item = item
-            .child(Element::new("t:ReminderIsSet").text("true"))
-            .child(Element::new("t:ReminderMinutesBeforeStart").text(&minutes.min(MAX_REMINDER).to_string()));
+        item = item.child(Element::new("t:ReminderMinutesBeforeStart").text(&minutes.min(MAX_REMINDER).to_string()));
     }
     // The extended properties belong to the item's own part, before the calendar's.
     if let Some(sender) = sender {
