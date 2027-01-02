@@ -126,7 +126,9 @@ fn a_file_is_an_mbox_by_its_bytes_not_its_name() {
 fn hostile_names_are_made_harmless() {
     assert_eq!(tidy_name(".."), "Folder");
     assert_eq!(tidy_name("."), "Folder");
-    assert_eq!(tidy_name("a\0b\r\nc/d\\e"), "a b  c d e");
+    // Nor once a character that shows nothing is gone (#454).
+    assert_eq!(tidy_name(".\u{200b}."), "Folder");
+    assert_eq!(tidy_name("a\0b\r\nc/d\\e"), "a b c d e");
     assert_eq!(tidy_name(&"é".repeat(10_000)).chars().count(), 120);
     assert_eq!(tidy_name(""), "Folder");
     let mut s = session();
@@ -174,6 +176,57 @@ fn caps_give_a_partial_import_with_a_note() {
     let r = s.run("file.importFolderTree", &json!({"entries": [entry(&deep, &mbox(1, "deep")), entry("ok", &mbox(1, "ok"))], "name": "C"})).unwrap();
     assert_eq!(r["messages"], 1);
     assert_eq!(r["skipped"][0]["why"], "nested too deeply");
+}
+
+#[test]
+fn folders_side_by_side_whose_names_tidy_to_one_stay_apart() {
+    // (#454) Two spaces, a character that shows nothing or another case: each is a folder of its
+    // own, numbered as a .pst's are, and a message in both is in both. A file and the `.sbd`
+    // directory of its name are still one.
+    let long = "L".repeat(200);
+    let files = || {
+        vec![
+            entry("Team  Projects.mbox", &mbox(1, "same")),
+            entry("Team Projects.mbox", &mbox(1, "same")),
+            entry("Team  Projects.sbd/A", &mbox(1, "a1")),
+            entry("Team Projects.sbd/A", &mbox(1, "a2")),
+            entry("Inbox", &mbox(1, "upper")),
+            entry("inbox", &mbox(1, "lower")),
+            entry("Inbox.sbd/Sub", &mbox(1, "sub")),
+            entry(&long, &mbox(1, "long1")),
+            entry(&format!("{long}\u{200b}"), &mbox(1, "long2")),
+        ]
+    };
+    let mut s = session();
+    let dry = s.run("file.importFolderTree", &json!({"entries": files(), "name": "Kept", "dryRun": true})).unwrap();
+    let r = s.run("file.importFolderTree", &json!({"entries": files(), "name": "Kept"})).unwrap();
+    assert_eq!((r["messages"].as_u64(), r["duplicates"].as_u64()), (Some(9), Some(0)), "{r}");
+    let paths = |r: &Value| r["folders"].as_array().unwrap().iter().map(|f| f["path"].clone()).collect::<Vec<_>>();
+    assert_eq!(paths(&dry), paths(&r));
+    let top = folder_named(&s, None, "Kept").unwrap();
+    let subjects = |parent: Option<Id>, name: &str| -> Vec<String> {
+        let f = folder_named(&s, parent, name).unwrap_or_else(|| panic!("{name}"));
+        s.mailbox.messages_in(f).map(|m| m.subject.clone()).collect()
+    };
+    // The one already called so keeps the name.
+    let plain = folder_named(&s, Some(top), "Team Projects");
+    let second = folder_named(&s, Some(top), "Team Projects (2)");
+    assert_eq!(
+        (subjects(Some(top), "Team Projects"), subjects(Some(top), "Team Projects (2)")),
+        (vec!["same 0".to_string()], vec!["same 0".to_string()])
+    );
+    assert_eq!((subjects(plain, "A"), subjects(second, "A")), (vec!["a2 0".to_string()], vec!["a1 0".to_string()]));
+    let inbox = folder_named(&s, Some(top), "Inbox");
+    assert_eq!(
+        (subjects(Some(top), "Inbox"), subjects(Some(top), "inbox (2)"), subjects(inbox, "Sub")),
+        (vec!["upper 0".to_string()], vec!["lower 0".to_string()], vec!["sub 0".to_string()])
+    );
+    let numbered = format!("{} (2)", "L".repeat(116));
+    assert_eq!((subjects(Some(top), &"L".repeat(120)), subjects(Some(top), &numbered)), (vec!["long1 0".to_string()], vec!["long2 0".to_string()]));
+    // Brought in again, it adds nothing and makes no folder.
+    let folders = s.mailbox.folders.len();
+    let again = s.run("file.importFolderTree", &json!({"entries": files(), "name": "Kept"})).unwrap();
+    assert_eq!((again["messages"].as_u64(), again["duplicates"].as_u64(), s.mailbox.folders.len()), (Some(0), Some(9), folders), "{again}");
 }
 
 #[test]

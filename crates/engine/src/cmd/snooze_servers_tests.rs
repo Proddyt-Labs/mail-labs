@@ -51,7 +51,15 @@ fn an_imap_server_is_told_to_make_the_folder_and_move_the_message_and_then_to_mo
     let snoozed = s.mailbox.snoozed_folder(account).unwrap();
     assert_eq!(
         imap_ops(&s, account),
-        [RemoteOp::Move { message: m, from: "INBOX".into(), uid: 5, to: String::new(), to_folder: snoozed, create: vec!["Snoozed".into()] }]
+        [RemoteOp::Move {
+            message: m,
+            from: "INBOX".into(),
+            uid: 5,
+            to: String::new(),
+            to_folder: snoozed,
+            create: vec!["Snoozed".into()],
+            message_id: "kickoff@mail.example".into()
+        }]
     );
     // The server did it: the folder is its mailbox now, and the message has a UID there.
     s.mailbox.pending.clear();
@@ -63,7 +71,15 @@ fn an_imap_server_is_told_to_make_the_folder_and_move_the_message_and_then_to_mo
     assert_eq!(s.run("mail.returnDue", &json!({})).unwrap()["returned"], json!([m]));
     assert_eq!(
         imap_ops(&s, account),
-        [RemoteOp::Move { message: m, from: "Snoozed".into(), uid: 1, to: "INBOX".into(), to_folder: inbox, create: vec![] }]
+        [RemoteOp::Move {
+            message: m,
+            from: "Snoozed".into(),
+            uid: 1,
+            to: "INBOX".into(),
+            to_folder: inbox,
+            create: vec![],
+            message_id: String::new()
+        }]
     );
 }
 

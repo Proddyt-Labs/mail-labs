@@ -12,7 +12,15 @@ fn mailbox(name: &str, raw: &str, delimiter: Option<char>, flags: &[&str]) -> Ma
 }
 
 fn fetched(uid: u32, flags: &[&str]) -> Fetched {
-    Fetched { uid, flags: flags.iter().map(|f| f.to_string()).collect(), internal_date: None, body: None, gmail_id: None }
+    Fetched {
+        uid,
+        flags: flags.iter().map(|f| f.to_string()).collect(),
+        internal_date: None,
+        body: None,
+        flags_unsaid: false,
+        gmail_id: None,
+        gmail_labels: None,
+    }
 }
 
 /// A FETCH response carrying `body` as a literal, between `before` and `after`.
@@ -68,20 +76,20 @@ fn login_quotes_its_strings() {
 
 #[test]
 fn login_sends_what_quotes_cannot_carry_as_literals() {
-    let mut s = Script::new("+ go on\r\nA0001 OK welcome\r\n");
+    let mut s = Script::new("+ go on\r\nA0001 OK [CAPABILITY IMAP4rev1] welcome\r\n");
     let mut imap = Imap::resume(&mut s);
     imap.login("ada", "pässwörd").unwrap();
     assert_eq!(s.sent(), "A0001 LOGIN \"ada\" {10}\r\npässwörd\r\n");
 
     // Both as literals, each after its own go-ahead; a line break can't end the command early.
-    let mut s = Script::new("+ go on\r\n+ go on\r\nA0001 OK welcome\r\n");
+    let mut s = Script::new("+ go on\r\n+ go on\r\nA0001 OK [CAPABILITY IMAP4rev1] welcome\r\n");
     let mut imap = Imap::resume(&mut s);
     imap.login("ädä", "two\r\nA0002 LOGOUT").unwrap();
     assert_eq!(s.sent(), "A0001 LOGIN {5}\r\nädä {17}\r\ntwo\r\nA0002 LOGOUT\r\n");
 
     // A very long password too.
     let long = "x".repeat(MAX_QUOTED + 1);
-    let mut s = Script::new("+ go on\r\nA0001 OK welcome\r\n");
+    let mut s = Script::new("+ go on\r\nA0001 OK [CAPABILITY IMAP4rev1] welcome\r\n");
     Imap::resume(&mut s).login("ada", &long).unwrap();
     assert!(s.sent().starts_with("A0001 LOGIN \"ada\" {1001}\r\nxxx"));
 }
@@ -92,22 +100,49 @@ fn a_wrong_password_is_an_auth_error_that_never_shows_it() {
     let mut s = Script::new("A0001 NO [AUTHENTICATIONFAILED] no user ada with password hunter2\r\n");
     let mut imap = Imap::resume(&mut s);
     let err = imap.login("ada", "hunter2").unwrap_err();
-    assert_eq!(err, ProtoError::Auth("[AUTHENTICATIONFAILED] no user ada with password ***".into()));
+    assert_eq!(err, ProtoError::Auth(Text::verbatim_answer("[AUTHENTICATIONFAILED] no user ada with password ***", "NO", Some("LOGIN"))));
     assert!(!imap.is_authenticated());
     assert!(!format!("{err} {err:?} {imap:?}").contains("hunter2"));
 
-    // BAD is not about the password.
+    // BAD doesn't say that it is wrong, but it was shown and not taken (#2804).
     let mut s = Script::new("A0001 BAD what\r\n");
-    assert_eq!(Imap::resume(&mut s).login("ada", "hunter2"), Err(ProtoError::Rejected("what".into())));
+    let mut imap = Imap::resume(&mut s);
+    assert_eq!(imap.login("ada", "hunter2"), Err(ProtoError::NotSignedIn(Text::verbatim_answer("what", "BAD", Some("LOGIN")))));
+    assert!(imap.password_was_sent() && !imap.password_was_refused());
+    // One with no words to it says how it answered too.
+    let mut s = Script::new("A0001 NO\r\n");
+    let refused = said!("the command was refused").answered("NO", Some("LOGIN"));
+    assert_eq!(Imap::resume(&mut s).login("ada", "hunter2"), Err(ProtoError::NotSignedIn(refused)));
 
     // Refused before the literal went out: the password is never sent.
     let mut s = Script::new("A0001 NO no literals here\r\n");
-    assert!(matches!(Imap::resume(&mut s).login("ada", "pässwörd"), Err(ProtoError::Auth(_))));
+    assert!(matches!(Imap::resume(&mut s).login("ada", "pässwörd"), Err(ProtoError::NotSignedIn(_))));
     assert_eq!(s.sent(), "A0001 LOGIN \"ada\" {10}\r\n");
+
+    // Whatever ends LOGIN before the password's turn, it wasn't shown (#2804), and a no can't be about it.
+    for (user, replies, sent) in [
+        ("ada", "", false),
+        ("ada", "A0001 NO [AUTHENTICATIONFAILED] no\r\n", false),
+        ("ädä", "", false),
+        ("ädä", "+ go on\r\n", false),
+        ("ada", "+ go on\r\n", true),
+        ("ädä", "+ go on\r\n+ go on\r\n", true),
+    ] {
+        let mut s = Script::new(replies);
+        let mut imap = Imap::resume(&mut s);
+        assert!(imap.login(user, "pässwörd").is_err());
+        assert_eq!((imap.password_was_sent(), imap.password_was_refused()), (sent, false), "{user} {replies}");
+        assert_eq!(s.sent().contains("pässwörd"), sent, "{user} {replies}");
+    }
+    for user in ["ada", "ädä"] {
+        let mut s = Script::new(if user == "ada" { "" } else { "+ go on\r\n" });
+        let mut imap = Imap::resume(&mut s);
+        assert!(imap.login(user, "hunter2").is_err() && imap.password_was_sent(), "{user}");
+    }
 
     // Nothing at all is sent when it can't be.
     let mut s = Script::new("A0001 OK welcome\r\n");
-    assert!(matches!(Imap::resume(&mut s).login("ada", "nul\0"), Err(ProtoError::Auth(_))));
+    assert!(matches!(Imap::resume(&mut s).login("ada", "nul\0"), Err(ProtoError::Unsent(_))));
     assert_eq!(s.sent(), "");
 }
 
@@ -115,7 +150,7 @@ fn a_wrong_password_is_an_auth_error_that_never_shows_it() {
 fn no_password_for_a_server_that_disabled_login() {
     let mut s = Script::new("* OK [CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED] ready\r\nA0001 OK welcome\r\n");
     let mut imap = Imap::connect(&mut s).unwrap();
-    assert!(matches!(imap.login("ada", "hunter2"), Err(ProtoError::Auth(_))));
+    assert!(matches!(imap.login("ada", "hunter2"), Err(ProtoError::SignInBusy(_))));
     assert_eq!(s.sent(), "");
 }
 
@@ -145,7 +180,7 @@ fn a_token_waits_for_the_go_ahead_otherwise() {
     // A server that hasn't said what it can do, one without SASL-IR, and one that has SASL-IR
     // but didn't list the mechanism: each is asked first.
     for greeting in ["", "* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2] ready\r\n", "* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=PLAIN] ready\r\n"] {
-        let mut s = Script::new(format!("{greeting}+ \r\n* CAPABILITY IMAP4rev1 IDLE\r\nA0001 OK welcome\r\n"));
+        let mut s = Script::new(format!("{greeting}+ \r\n* CAPABILITY IMAP4rev1 IDLE\r\nA0001 OK [CAPABILITY IMAP4rev1 IDLE] welcome\r\n"));
         let mut imap = if greeting.is_empty() { Imap::resume(&mut s) } else { Imap::connect(&mut s).unwrap() };
         imap.authenticate_xoauth2("ada@example.org", TOKEN).unwrap();
         assert!(imap.is_authenticated(), "{greeting:?}");
@@ -163,7 +198,7 @@ fn a_refused_token_is_an_auth_error_that_never_shows_it() {
     let mut s = Script::new(format!("{caps}{reasons}A0001 NO [AUTHENTICATIONFAILED] no good: {TOKEN} ({payload})\r\n"));
     let mut imap = Imap::connect(&mut s).unwrap();
     let err = imap.authenticate_xoauth2("ada@example.org", TOKEN).unwrap_err();
-    assert_eq!(err, ProtoError::Auth("[AUTHENTICATIONFAILED] no good: *** (***)".into()));
+    assert_eq!(err, ProtoError::Auth(Text::verbatim_answer("[AUTHENTICATIONFAILED] no good: *** (***)", "NO", Some("AUTHENTICATE"))));
     assert!(!imap.is_authenticated());
     assert!(!format!("{err} {err:?} {imap:?}").contains(TOKEN));
     assert_eq!(s.sent(), format!("A0001 AUTHENTICATE XOAUTH2 {payload}\r\n\r\n"));
@@ -172,12 +207,18 @@ fn a_refused_token_is_an_auth_error_that_never_shows_it() {
     // The same after a go-ahead.
     let mut s = Script::new(format!("+ \r\n{reasons}A0001 NO AUTHENTICATE failed.\r\n"));
     let mut imap = Imap::resume(&mut s);
-    assert_eq!(imap.authenticate_xoauth2("ada@example.org", TOKEN), Err(ProtoError::Auth("AUTHENTICATE failed.".into())));
+    assert_eq!(
+        imap.authenticate_xoauth2("ada@example.org", TOKEN),
+        Err(ProtoError::Auth(Text::verbatim_answer("AUTHENTICATE failed.", "NO", Some("AUTHENTICATE"))))
+    );
     assert_eq!(s.sent(), format!("A0001 AUTHENTICATE XOAUTH2\r\n{payload}\r\n\r\n"));
 
     // Refused in one word, without reasons.
     let mut s = Script::new("+ \r\nA0001 NO AUTHENTICATE failed.\r\n");
-    assert_eq!(Imap::resume(&mut s).authenticate_xoauth2("ada@example.org", TOKEN), Err(ProtoError::Auth("AUTHENTICATE failed.".into())));
+    assert_eq!(
+        Imap::resume(&mut s).authenticate_xoauth2("ada@example.org", TOKEN),
+        Err(ProtoError::Auth(Text::verbatim_answer("AUTHENTICATE failed.", "NO", Some("AUTHENTICATE"))))
+    );
     assert_eq!(s.sent(), format!("A0001 AUTHENTICATE XOAUTH2\r\n{payload}\r\n"));
 
     // A token echoed in a long answer is hidden before the answer is shortened.
@@ -190,10 +231,26 @@ fn a_refused_token_is_an_auth_error_that_never_shows_it() {
 }
 
 #[test]
+fn a_token_refused_for_a_passing_outage_is_not_a_refused_sign_in() {
+    // #2426, RFC 9051 section 7.1: UNAVAILABLE says the sign-in service is down for now, not
+    // that the token is bad; tried again later like a refused session, not asked for anew.
+    let mut s = Script::new("* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=XOAUTH2] ready\r\nA0001 NO [UNAVAILABLE] try later\r\n");
+    let mut imap = Imap::connect(&mut s).unwrap();
+    assert_eq!(
+        imap.authenticate_xoauth2("ada@example.org", TOKEN),
+        Err(ProtoError::Rejected(Text::verbatim_answer("[UNAVAILABLE] try later", "NO", Some("AUTHENTICATE"))))
+    );
+    assert!(!imap.is_authenticated());
+}
+
+#[test]
 fn a_server_without_the_mechanism_never_sees_the_token() {
     for (server, expected) in [
-        ("A0001 NO [CANNOT] unsupported authentication mechanism\r\n", ProtoError::Auth("[CANNOT] unsupported authentication mechanism".into())),
-        ("A0001 BAD what\r\n", ProtoError::Rejected("what".into())),
+        (
+            "A0001 NO [CANNOT] unsupported authentication mechanism\r\n",
+            ProtoError::Auth(Text::verbatim_answer("[CANNOT] unsupported authentication mechanism", "NO", Some("AUTHENTICATE"))),
+        ),
+        ("A0001 BAD what\r\n", ProtoError::Rejected(Text::verbatim_answer("what", "BAD", Some("AUTHENTICATE")))),
         // "Signed in" without having been shown anything can't be true.
         ("A0001 OK welcome\r\n", ProtoError::Protocol(said!("the server ended the command early"))),
     ] {
@@ -230,7 +287,7 @@ fn a_token_or_name_that_cannot_be_sent_is_refused() {
     for (user, token) in
         [("ada", ""), ("ada", "tok\r\nA0002 LOGOUT"), ("ada", "tok\x01"), ("ada\x01auth=Bearer x", "tok"), ("a\0da", "tok"), ("ada\n", "tok")]
     {
-        assert!(matches!(imap.authenticate_xoauth2(user, token), Err(ProtoError::Auth(_))), "{user:?} {token:?}");
+        assert!(matches!(imap.authenticate_xoauth2(user, token), Err(ProtoError::Unsent(_))), "{user:?} {token:?}");
     }
     assert!(!imap.is_authenticated());
     assert_eq!(s.sent(), "");
@@ -282,12 +339,87 @@ fn opening_a_mailbox() {
     server += "+ go on\r\n* 3 EXISTS\r\n* OK [UIDVALIDITY 99999999999] too large to be one\r\nA0004 OK done\r\n";
     let mut s = Script::new(server);
     let mut imap = Imap::resume(&mut s);
-    assert_eq!(imap.select("Sent Items", true).unwrap(), Selected { exists: 172, uid_validity: 3_857_529_045, uid_next: 4392 });
-    assert_eq!(imap.select("INBOX", false).unwrap(), Selected { exists: 0, uid_validity: 7, uid_next: 0 });
+    let sent = Selected { exists: 172, uid_validity: 3_857_529_045, uid_next: 4392, permanent: Some(Vec::new()) };
+    assert_eq!(imap.select("Sent Items", true).unwrap(), sent);
+    assert_eq!(imap.select("INBOX", false).unwrap(), Selected { exists: 0, uid_validity: 7, uid_next: 0, ..Default::default() });
     assert_eq!(imap.select("Nowhere", true), Err(ProtoError::Rejected("[NONEXISTENT] no such mailbox".into())));
     // A name the server wrote in UTF-8 goes back as a literal.
-    assert_eq!(imap.select("Entwürfe", true).unwrap(), Selected { exists: 3, uid_validity: 0, uid_next: 0 });
+    assert_eq!(imap.select("Entwürfe", true).unwrap(), Selected { exists: 3, uid_validity: 0, uid_next: 0, ..Default::default() });
     assert_eq!(s.sent(), "A0001 EXAMINE \"Sent Items\"\r\nA0002 SELECT \"INBOX\"\r\nA0003 EXAMINE \"Nowhere\"\r\nA0004 EXAMINE {9}\r\nEntwürfe\r\n");
+}
+
+#[test]
+fn opening_a_mailbox_skips_overlong_untagged_lines() {
+    let keywords: String = (0..6_000).map(|n| format!(" $CustomTag{n:05}")).collect();
+    assert!(keywords.len() > MAX_LINE);
+    let mut server = String::new();
+    server += &format!("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft{keywords})\r\n");
+    server += &format!("* OK [PERMANENTFLAGS (\\Deleted \\Seen{keywords} \\*)] Flags permitted.\r\n");
+    server += "* 172 EXISTS\r\n* 1 RECENT\r\n";
+    server += "* OK [UIDVALIDITY 3857529045] UIDs valid\r\n* OK [UIDNEXT 4392] Predicted next UID\r\n";
+    server += "A0001 OK [READ-ONLY] EXAMINE completed\r\n";
+    // After SELECT/EXAMINE finishes, even over-long `* FLAGS` lines are refused again as usual.
+    server += &format!("* FLAGS (\\Seen{keywords})\r\nA0002 OK done\r\n");
+    let mut s = Script::whole(server);
+    let mut imap = Imap::resume(&mut s);
+    assert_eq!(imap.select("INBOX", true).unwrap(), Selected { exists: 172, uid_validity: 3_857_529_045, uid_next: 4392, ..Default::default() });
+    assert!(matches!(imap.uid_search_header("Message-ID", "x"), Err(ProtoError::Protocol(_))));
+
+    // Limit restoration also holds when SELECT/EXAMINE fails with tagged NO.
+    let mut after_no = String::from("A0001 NO no such mailbox\r\n");
+    after_no += &format!("* FLAGS (\\Seen{keywords})\r\nA0002 OK done\r\n");
+    let mut s = Script::whole(after_no);
+    let mut imap = Imap::resume(&mut s);
+    assert!(matches!(imap.select("Nowhere", true), Err(ProtoError::Rejected(_))));
+    assert!(matches!(imap.uid_search_header("Message-ID", "x"), Err(ProtoError::Protocol(_))));
+
+    // Lowercase flag lines (and status text ending in `}`, which is not a literal) are skipped too.
+    let mut lower = String::new();
+    lower += &format!("* flags (\\Seen{keywords})\r\n");
+    lower += &format!("* ok [permanentflags (\\Seen{keywords})] ok {{5}}\r\n");
+    lower += "* 5 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 9] ok\r\nA0001 OK done\r\n";
+    let mut s = Script::whole(lower);
+    assert_eq!(Imap::resume(&mut s).select("INBOX", true).unwrap(), Selected { exists: 5, uid_validity: 7, uid_next: 9, ..Default::default() });
+
+    // An over-long UIDVALIDITY (or any non-flag untagged line) is never skipped, so select cannot
+    // silently succeed with uid_validity = 0 and trigger a false FolderSync reset.
+    let mut long_uv = String::new();
+    long_uv += "* 172 EXISTS\r\n";
+    long_uv += &format!("* OK [UIDVALIDITY 3857529045]{keywords}\r\n");
+    long_uv += "* OK [UIDNEXT 4392] Predicted next UID\r\nA0001 OK done\r\n";
+    let mut s = Script::whole(long_uv);
+    assert!(matches!(Imap::resume(&mut s).select("INBOX", true), Err(ProtoError::Protocol(_))));
+
+    // An over-long FLAGS line ending in a literal marker (`{n}`) is rejected rather than skipped,
+    // so literal bytes cannot be smuggled in as a fake tagged OK completion.
+    let mut smuggle = format!("* FLAGS (\\Seen{keywords} {{16}}\r\nA0001 OK inner\r\n");
+    smuggle += ")\r\nA0001 OK real\r\n";
+    let mut s = Script::whole(smuggle);
+    assert!(matches!(Imap::resume(&mut s).select("INBOX", true), Err(ProtoError::Protocol(_))));
+
+    // A tagged response longer than MAX_LINE is never skipped.
+    let mut s = Script::whole(format!("A0001 OK{keywords}\r\n"));
+    assert!(matches!(Imap::resume(&mut s).select("INBOX", true), Err(ProtoError::Protocol(_))));
+
+    // A single untagged line past MAX_SKIPPED (4 MB) is still refused.
+    let mut huge = b"* FLAGS (".to_vec();
+    huge.extend(std::iter::repeat_n(b'x', 4 * 1024 * 1024 + 16));
+    huge.extend_from_slice(b")\r\nA0001 OK done\r\n");
+    let mut s = Script::whole(huge);
+    assert!(matches!(Imap::resume(&mut s).select("INBOX", true), Err(ProtoError::Protocol(_))));
+
+    // Skipped bytes count against MAX_COMMAND_TEXT (32 MB): 9 lines of 4 MB exceed the budget.
+    let mut line = b"* FLAGS (".to_vec();
+    line.extend(std::iter::repeat_n(b'x', 4 * 1024 * 1024 - 16));
+    line.extend_from_slice(b")\r\n");
+    let mut flood = Vec::with_capacity(line.len() * 9 + 32);
+    for _ in 0..9 {
+        flood.extend_from_slice(&line);
+    }
+    flood.extend_from_slice(b"A0001 OK done\r\n");
+    let mut s = Script::whole(flood);
+    let err = Imap::resume(&mut s).select("INBOX", true).unwrap_err();
+    assert!(matches!(err, ProtoError::Protocol(ref m) if m.to_string().contains("too much")), "{err:?}");
 }
 
 #[test]
@@ -309,7 +441,10 @@ fn flags_of_every_message_with_other_news_in_between() {
     server += "A0001 OK done\r\n";
     let mut s = Script::new(server);
     let got = Imap::resume(&mut s).uid_fetch_flags("1:*").unwrap();
-    assert_eq!(got, [fetched(2, &[]), fetched(4, &["\\Seen", "\\Answered"]), fetched(7, &["\\Seen"]), fetched(9, &[])]);
+    assert_eq!(
+        got,
+        [Fetched { flags_unsaid: true, ..fetched(2, &[]) }, fetched(4, &["\\Seen", "\\Answered"]), fetched(7, &["\\Seen"]), fetched(9, &[])]
+    );
     assert_eq!(s.sent(), "A0001 UID FETCH 1:* (UID FLAGS)\r\n");
 
     let mut s = Script::new("A0001 OK nothing there\r\n");
@@ -347,15 +482,56 @@ fn a_message_arrives_whole_whatever_is_in_it() {
     assert_eq!(
         got,
         Fetched {
+            flags_unsaid: false,
             uid: 12,
             flags: vec!["\\Seen".into(), "$Forwarded".into()],
             internal_date: Some("17-Jul-1996 02:44:25 -0700".into()),
             body: Some(body.to_vec()),
-            gmail_id: None
+            gmail_id: None,
+            gmail_labels: None
         }
     );
     assert_eq!(s.sent(), "A0001 UID FETCH 12 (UID FLAGS INTERNALDATE BODY.PEEK[])\r\n");
     assert!(s.finished());
+}
+
+#[test]
+fn body_batches_keep_only_requested_messages_and_merge_their_items() {
+    let mut s = Script::new(
+        "* 2 FETCH (BODY[] {4}\r\nmail UID 8)\r\n* 1 FETCH (UID 4 BODY[] {3}\r\nold)\r\n* 3 FETCH (UID 99 BODY[] {5}\r\nother)\r\n* 2 FETCH (UID 8 FLAGS (\\Seen))\r\nA0001 OK done\r\n",
+    );
+    let got = Imap::resume(&mut s).uid_fetch_messages(&[8, 4, 9], 12).unwrap();
+    assert_eq!(got.keys().copied().collect::<Vec<_>>(), [4, 8]);
+    assert_eq!(got[&4].body.as_deref(), Some(&b"old"[..]));
+    assert_eq!(got[&8].body.as_deref(), Some(&b"mail"[..]));
+    assert_eq!(got[&8].flags, ["\\Seen"]);
+}
+
+#[test]
+fn body_batches_obey_one_byte_budget_for_the_entire_command() {
+    for (answer, rejected) in [
+        ("* 1 FETCH (UID 4 BODY[] {3}\r\nold)\r\n* 2 FETCH (UID 8 BODY[] {4}\r\nmail)\r\nA0001 OK done\r\n", false),
+        ("* 1 FETCH (UID 4 BODY[] {3}\r\nold)\r\n* 2 FETCH (UID 8 BODY[] \"mail\")\r\nA0001 OK done\r\n", true),
+    ] {
+        let mut s = Script::new(answer);
+        let result = Imap::resume(&mut s).uid_fetch_messages(&[4, 8], 6);
+        if rejected {
+            assert!(matches!(result, Err(ProtoError::Rejected(_))));
+        } else {
+            assert!(matches!(result, Err(ProtoError::Protocol(_))));
+        }
+    }
+}
+
+#[test]
+fn body_batches_count_a_body_sent_twice_against_the_budget() {
+    let twice = "* 1 FETCH (UID 4 BODY[] \"old\")\r\n* 1 FETCH (UID 4 BODY[] \"mail\")\r\nA0001 OK done\r\n";
+    let mut s = Script::new(twice);
+    let result = Imap::resume(&mut s).uid_fetch_messages(&[4], 6);
+    assert!(matches!(result, Err(ProtoError::Rejected(_))));
+    let mut s = Script::new("* 1 FETCH (UID 4 BODY[] \"mail\")\r\nA0001 OK done\r\n");
+    let got = Imap::resume(&mut s).uid_fetch_messages(&[4], 6).unwrap();
+    assert_eq!(got[&4].body.as_deref(), Some(&b"mail"[..]));
 }
 
 #[test]
@@ -428,15 +604,22 @@ fn a_header_arrives_alone() {
     assert_eq!(
         got,
         Fetched {
+            flags_unsaid: false,
             uid: 12,
             flags: vec!["\\Seen".into()],
             internal_date: Some("17-Jul-1996 02:44:25 -0700".into()),
             body: Some(header.to_vec()),
-            gmail_id: None
+            gmail_id: None,
+            gmail_labels: None
         }
     );
     assert_eq!(s.sent(), "A0001 UID FETCH 12 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER])\r\n");
     assert!(s.finished());
+    // Flags said to be none, before the rest comes: they were said. And not said at all.
+    for (flags, unsaid) in [("* 1 FETCH (UID 3 FLAGS ())\r\n", false), ("", true)] {
+        let mut s = Script::new(format!("{flags}* 1 FETCH (UID 3 RFC822.HEADER {{2}}\r\n\r\n)\r\nA0001 OK done\r\n"));
+        assert_eq!(Imap::resume(&mut s).uid_fetch_header(3).unwrap().unwrap().flags_unsaid, unsaid);
+    }
     // Under its old name, and empty.
     let mut s = Script::new("* 1 FETCH (UID 3 RFC822.HEADER {2}\r\n\r\n)\r\nA0001 OK done\r\n");
     assert_eq!(Imap::resume(&mut s).uid_fetch_header(3).unwrap().unwrap().body, Some(b"\r\n".to_vec()));
@@ -502,6 +685,25 @@ fn responses_without_end_are_refused() {
 }
 
 #[test]
+fn what_a_mailbox_keeps_is_read() {
+    let open = |said: &str| Imap::resume(&mut Script::new(format!("{said}A0001 OK [READ-WRITE] done\r\n"))).select("INBOX", false).unwrap();
+    let any = open("* FLAGS (\\Seen work)\r\n* OK [PERMANENTFLAGS (\\Seen work \\*)] any\r\n");
+    assert!(any.keeps("Work") && any.keeps("new"));
+    let some = open("* OK [PERMANENTFLAGS (\\Seen work)] these\r\n");
+    assert!(some.keeps("Work") && !some.keeps("new"));
+    for nothing in ["* OK [PERMANENTFLAGS ()] none\r\n", "* OK [PERMANENTFLAGS] what\r\n"] {
+        assert!(!open(nothing).keeps("work"), "{nothing}");
+    }
+    // One that doesn't say keeps them all (RFC 3501, section 7.1).
+    for unsaid in ["", "* FLAGS (\\Seen)\r\n"] {
+        assert!(open(unsaid).keeps("work"), "{unsaid}");
+    }
+    let many = open(&format!("* OK [PERMANENTFLAGS ({})] many\r\n", "k ".repeat(5000)));
+    assert_eq!(many.permanent.map(|flags| flags.len()), Some(1000));
+    assert!(open(&format!("* OK [PERMANENTFLAGS ({}\\*)] many, and any\r\n", "k ".repeat(5000))).keeps("work"));
+}
+
+#[test]
 fn storing_flags() {
     let mut s = Script::new("A0001 OK done\r\nA0002 OK done\r\nA0003 NO [READ-ONLY] mailbox is read-only\r\n");
     let mut imap = Imap::resume(&mut s);
@@ -512,6 +714,12 @@ fn storing_flags() {
         s.sent(),
         "A0001 UID STORE 7 +FLAGS.SILENT (\\Seen \\Flagged)\r\nA0002 UID STORE 7 -FLAGS.SILENT ($Forwarded)\r\nA0003 UID STORE 8 +FLAGS.SILENT (\\Deleted)\r\n"
     );
+
+    // A keyword as long as servers take them, and one longer.
+    let mut s = Script::new("A0001 OK done\r\n");
+    let mut imap = Imap::resume(&mut s);
+    imap.uid_store(7, true, &[&"k".repeat(128)]).unwrap();
+    assert!(matches!(imap.uid_store(7, true, &[&"k".repeat(129)]), Err(ProtoError::Protocol(_))));
 
     // Nothing to store, or nothing to store it on: the server isn't asked.
     let mut s = Script::new("A0001 OK done\r\n");
@@ -888,6 +1096,7 @@ fn drive(server: &[u8]) {
         let _ = imap.uid_fetch_sizes("1:*");
         let _ = imap.uid_fetch_message(1);
         let _ = imap.uid_fetch_header(1);
+        let _ = imap.fetch_newest_fields(10, &["Message-ID"], 1_000);
         let _ = imap.uid_store(1, true, &["\\Seen"]);
         let _ = imap.uid_store_set("1:3,7", false, &["\\Flagged"]);
         let _ = imap.uid_move("1:3", "Archive");
@@ -1042,4 +1251,363 @@ proptest! {
         prop_assert_eq!(list.len(), 1);
         prop_assert_eq!(&list[0].raw, &name);
     }
+}
+
+#[test]
+fn the_start_of_a_message_arrives_without_setting_seen() {
+    // #653: the header and the first bytes of the text of mail older than the window.
+    let start = b"From: ada@example.org\r\nSubject: Old\r\n\r\nThe first wor";
+    let mut server = with_literal("* 5 FETCH (UID 12 FLAGS () INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" BODY[]<0> ", start, ")\r\n");
+    server.extend_from_slice(b"A0001 OK done\r\n");
+    let mut s = Script::new(server);
+    let got = Imap::resume(&mut s).uid_fetch_start(12, 16_384).unwrap().unwrap();
+    assert_eq!((got.uid, got.internal_date.as_deref(), got.body.as_deref()), (12, Some("17-Jul-1996 02:44:25 -0700"), Some(&start[..])));
+    assert_eq!(s.sent(), "A0001 UID FETCH 12 (UID FLAGS INTERNALDATE BODY.PEEK[]<0.16384>)\r\n");
+    // A short message may come whole, under the name of the whole.
+    let mut s = Script::new("* 1 FETCH (UID 3 BODY[] {2}\r\nok)\r\nA0001 OK done\r\n");
+    assert_eq!(Imap::resume(&mut s).uid_fetch_start(3, 100).unwrap().unwrap().body, Some(b"ok".to_vec()));
+    // A header alone is not what was asked for, and no answer is none.
+    let mut s = Script::new("* 1 FETCH (UID 3 BODY[HEADER] {2}\r\n\r\n)\r\nA0001 OK done\r\n");
+    assert_eq!(Imap::resume(&mut s).uid_fetch_start(3, 100), Ok(None));
+    let mut s = Script::new("A0001 OK nothing\r\n");
+    assert_eq!(Imap::resume(&mut s).uid_fetch_start(3, 100), Ok(None));
+    // A whole message is not the start of one: what a fetch of all of it is told stays its own.
+    let mut s = Script::new("* 1 FETCH (UID 3 BODY[]<0> {2}\r\nok)\r\nA0001 OK done\r\n");
+    assert_eq!(Imap::resume(&mut s).uid_fetch_message(3), Ok(None));
+}
+
+#[test]
+fn the_start_of_a_message_is_no_longer_than_was_asked_for() {
+    // A server that answers with more than the first bytes, the whole message or a longer
+    // start, has the rest cut off: what is kept is what was asked for.
+    let mut s = Script::new(
+        "* 1 FETCH (UID 3 BODY[] {10}
+0123456789)
+A0001 OK done
+",
+    );
+    assert_eq!(Imap::resume(&mut s).uid_fetch_start(3, 4).unwrap().unwrap().body, Some(b"0123".to_vec()));
+    let mut s = Script::new(
+        "* 1 FETCH (UID 3 BODY[]<0> {10}
+0123456789)
+A0001 OK done
+",
+    );
+    assert_eq!(Imap::resume(&mut s).uid_fetch_start(3, 4).unwrap().unwrap().body, Some(b"0123".to_vec()));
+    // What fits is kept whole.
+    let mut s = Script::new(
+        "* 1 FETCH (UID 3 BODY[] {4}
+0123)
+A0001 OK done
+",
+    );
+    assert_eq!(Imap::resume(&mut s).uid_fetch_start(3, 4).unwrap().unwrap().body, Some(b"0123".to_vec()));
+}
+
+/// #3391: of the newest messages, by their place in the mailbox and not by their UIDs, only the
+/// header lines asked for.
+#[test]
+fn the_newest_messages_give_the_header_lines_asked_for() {
+    let answer = "* 3 FETCH (UID 900 FLAGS () BODY[HEADER.FIELDS (\"MESSAGE-ID\" \"X-MARK\")] {25}\r\nMessage-ID: <b@x.org>\r\n\r\n)\r\n\
+        * 2 FETCH (BODY[HEADER.FIELDS (Message-ID X-Mark)] \"\" UID 7 FLAGS (\\Seen))\r\n\
+        * 1 FETCH (UID 4 FLAGS (\\Deleted))\r\n\
+        * 4 FETCH (UID 1000 FLAGS ())\r\nA0001 OK done\r\n";
+    let fetch = |exists: u32, count: u32, bytes: usize| {
+        let mut s = Script::new(answer);
+        let mut imap = Imap::resume(&mut s);
+        imap.selected = Selected { exists, uid_validity: 1, uid_next: 1_000, ..Default::default() };
+        let got = imap.fetch_newest_fields(count, &["Message-ID", "X-Mark"], bytes);
+        (got, s.sent())
+    };
+    let (got, sent) = fetch(3, 2_000, 100);
+    assert_eq!(sent, "A0001 FETCH 1:* (UID FLAGS BODY.PEEK[HEADER.FIELDS (Message-ID X-Mark)])\r\n");
+    // In UID order; one that came since the mailbox was opened isn't among them.
+    let told: Vec<(u32, bool, Option<Vec<u8>>)> = got.unwrap().into_iter().map(|m| (m.uid, m.flags == ["\\Seen"], m.body)).collect();
+    assert_eq!(told, [(4, false, None), (7, true, Some(Vec::new())), (900, false, Some(b"Message-ID: <b@x.org>\r\n\r\n".to_vec()))]);
+    // However many the mailbox has, no more than was asked for.
+    assert!(fetch(100_000, 2_000, 100).1.starts_with("A0001 FETCH 98001:* "));
+    // More of them than the answer may bring.
+    assert!(matches!(fetch(3, 2_000, 10).0, Err(ProtoError::Protocol(_))));
+    // Quoted ones count as those sent as literals do, a repeated one too (#3392 review).
+    let quoted = |answer: &str, bytes: usize| {
+        let mut s = Script::new(answer);
+        let mut imap = Imap::resume(&mut s);
+        imap.selected = Selected { exists: 3, uid_validity: 1, uid_next: 10, ..Default::default() };
+        let got = imap.fetch_newest_fields(2, &["Message-ID"], bytes);
+        got.map(|found| found.into_iter().map(|m| (m.uid, m.body.unwrap_or_default())).collect::<Vec<_>>())
+    };
+    let two = "* 3 FETCH (UID 9 BODY[HEADER.FIELDS (Message-ID)] \"abc\")\r\n\
+        * 3 FETCH (UID 9 BODY[HEADER.FIELDS (Message-ID)] \"def\")\r\nA0001 OK done\r\n";
+    assert_eq!(quoted(two, 6), Ok(vec![(9, b"def".to_vec())]));
+    assert!(matches!(quoted(two, 5), Err(ProtoError::Rejected(_))));
+    // Of three messages the newest two were asked for: another isn't taken in, wherever it says it is.
+    let more = "* 1 FETCH (UID 4 FLAGS ())\r\n* 2 FETCH (UID 5 FLAGS ())\r\n* 3 FETCH (UID 9 FLAGS ())\r\n\
+        * 4 FETCH (UID 8 FLAGS ())\r\nA0001 OK done\r\n";
+    assert_eq!(quoted(more, 6), Ok(vec![(5, Vec::new()), (9, Vec::new())]));
+    let same = "* 3 FETCH (UID 7 FLAGS ())\r\n* 3 FETCH (UID 8 FLAGS ())\r\n* 3 FETCH (UID 9 FLAGS ())\r\nA0001 OK done\r\n";
+    assert!(matches!(quoted(same, 6), Err(ProtoError::Protocol(_))));
+    // Nothing but names of header fields goes into the command.
+    for fields in [&[][..], &[""][..], &["Message-ID)] BODY[]"][..]] {
+        let mut s = Script::new("");
+        assert!(Imap::resume(&mut s).fetch_newest_fields(1, fields, 100).is_err());
+        assert_eq!(s.sent(), "");
+    }
+}
+
+/// #3392 review: messages that go while the mailbox is open leave fewer, and the newest are counted
+/// from there. An answer that tells of more than there are takes none away.
+#[test]
+fn the_newest_messages_are_counted_without_those_that_went_meanwhile() {
+    let newest = |gone: &str| {
+        let mut s = Script::new(format!(
+            "* 5 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 9] ok\r\nA0001 OK done\r\n{gone}* SEARCH\r\nA0002 OK done\r\nA0003 OK done\r\n"
+        ));
+        let mut imap = Imap::resume(&mut s);
+        assert_eq!(imap.select("INBOX", true).unwrap().exists, 5);
+        assert_eq!(imap.uid_search_header("Message-ID", "a@x.org"), Ok(Vec::new()));
+        assert_eq!(imap.fetch_newest_fields(2, &["Message-ID"], 100), Ok(Vec::new()));
+        s.sent().lines().nth(2).map(|line| line.split(' ').take(3).collect::<Vec<_>>().join(" "))
+    };
+    assert_eq!(newest("").as_deref(), Some("A0003 FETCH 4:*"));
+    assert_eq!(newest("* 1 EXPUNGE\r\n").as_deref(), Some("A0003 FETCH 3:*"));
+    assert_eq!(newest("* 1 EXPUNGE\r\n* 4 expunge\r\n* 6 EXISTS\r\n* 6 EXPUNGE\r\n").as_deref(), Some("A0003 FETCH 4:*"));
+    assert_eq!(newest("* 0 EXPUNGE\r\n* 6 EXPUNGE\r\n* 99999999999 EXPUNGE\r\n").as_deref(), Some("A0003 FETCH 4:*"));
+    // None left: there is nothing to ask for.
+    assert_eq!(newest(&"* 1 EXPUNGE\r\n".repeat(7)), None);
+}
+
+#[test]
+fn sizes_and_dates_come_together() {
+    let mut s = Script::new(
+        "* 1 FETCH (UID 4 RFC822.SIZE 120 INTERNALDATE \"01-Jul-2003 09:52:37 +0000\")\r\n* 2 FETCH (INTERNALDATE \"02-Jul-2003 09:52:37 +0000\" UID 6 RFC822.SIZE 9)\r\n* 3 FETCH (UID 7 RFC822.SIZE 5)\r\nA0001 OK done\r\n",
+    );
+    let got = Imap::resume(&mut s).uid_fetch_sizes_dates("4:7").unwrap();
+    assert_eq!(got, vec![(4, 120, Some("01-Jul-2003 09:52:37 +0000".into())), (6, 9, Some("02-Jul-2003 09:52:37 +0000".into())), (7, 5, None)]);
+    assert_eq!(s.sent(), "A0001 UID FETCH 4:7 (UID RFC822.SIZE INTERNALDATE)\r\n");
+}
+
+#[test]
+fn namespace_reads_personal_prefix_and_delimiter() {
+    let mut s = Script::new("* NAMESPACE ((\"INBOX.\" \".\")) NIL NIL\r\nA0001 OK done\r\n");
+    let mut imap = Imap::resume(&mut s);
+    imap.capabilities = Some(vec!["IMAP4REV1".into(), "NAMESPACE".into()]);
+    assert_eq!(imap.namespace().unwrap(), Some(Namespace { prefix: "INBOX.".into(), delimiter: Some('.') }));
+    assert_eq!(s.sent(), "A0001 NAMESPACE\r\n");
+
+    let mut s = Script::new("* NAMESPACE ((\"\" \"/\")) NIL NIL\r\nA0001 OK done\r\n");
+    let mut imap = Imap::resume(&mut s);
+    imap.capabilities = Some(vec!["IMAP4REV1".into(), "NAMESPACE".into()]);
+    assert_eq!(imap.namespace().unwrap(), Some(Namespace { prefix: String::new(), delimiter: Some('/') }));
+
+    let mut s = Script::new("");
+    let mut imap = Imap::resume(&mut s);
+    imap.capabilities = Some(vec!["IMAP4REV1".into()]);
+    assert_eq!(imap.namespace().unwrap(), None);
+    assert_eq!(s.sent(), "");
+}
+
+/// Dovecot's answer with other users' and public mailboxes: every group is read, extensions
+/// and odd values passed over, and a group written as nothing a list is empty.
+#[test]
+fn namespaces_reads_every_group() {
+    let answer = "* NAMESPACE ((\"\" \"/\")) ((\"shared/\" \"/\" \"X-PARAM\" (\"a\"))) ((\"Public/\" \"/\") (\"Other.\" NIL))\r\nA0001 OK done\r\n";
+    let mut s = Script::new(answer);
+    let mut imap = Imap::resume(&mut s);
+    imap.capabilities = Some(vec!["IMAP4REV1".into(), "NAMESPACE".into()]);
+    let ns = imap.namespaces().unwrap();
+    let one = |prefix: &str, delimiter| Namespace { prefix: prefix.into(), delimiter };
+    assert_eq!(ns.personal, [one("", Some('/'))]);
+    assert_eq!(ns.other_users, [one("shared/", Some('/'))]);
+    assert_eq!(ns.shared, [one("Public/", Some('/')), one("Other.", None)]);
+
+    // Groups cut short, or garbage in them: what can be read is, and nothing panics.
+    for (answer, other) in [
+        ("* NAMESPACE NIL\r\nA0001 OK done\r\n", 0),
+        ("* NAMESPACE ((\"\" \"/\")) (\"x\" ()) NIL\r\nA0001 OK done\r\n", 0),
+        ("* NAMESPACE NIL ((\"shared/\" \"/\") 7 ((1))) NIL\r\nA0001 OK done\r\n", 1),
+    ] {
+        let mut s = Script::new(answer);
+        let mut imap = Imap::resume(&mut s);
+        imap.capabilities = Some(vec!["IMAP4REV1".into(), "NAMESPACE".into()]);
+        assert_eq!(imap.namespaces().unwrap().other_users.len(), other, "{answer}");
+    }
+    // #2208: what was left out is said, so that no folder is taken for the account's own on a
+    // part of the answer; NIL groups leave nothing out.
+    for (answer, cut) in [
+        ("* NAMESPACE ((\"\" \"/\")) NIL NIL\r\nA0001 OK done\r\n", false),
+        ("* NAMESPACE ((\"\" \"/\")) NIL ((\"shared/\"))\r\nA0001 OK done\r\n", true),
+        ("* NAMESPACE ((\"\" \"/\")) \"x\" NIL\r\nA0001 OK done\r\n", true),
+        ("* NAMESPACE ((\"\" \"/\")) NIL\r\nA0001 OK done\r\n", true),
+    ] {
+        let mut s = Script::new(answer);
+        let mut imap = Imap::resume(&mut s);
+        imap.capabilities = Some(vec!["IMAP4REV1".into(), "NAMESPACE".into()]);
+        assert_eq!(imap.namespaces().unwrap().incomplete, cut, "{answer}");
+    }
+
+    // Many namespaces: no more than are kept.
+    let many: String = (0..100).map(|n| format!("(\"u{n}/\" \"/\")")).collect();
+    let mut s = Script::new(format!("* NAMESPACE NIL ({many}) NIL\r\nA0001 OK done\r\n"));
+    let mut imap = Imap::resume(&mut s);
+    imap.capabilities = Some(vec!["IMAP4REV1".into(), "NAMESPACE".into()]);
+    let ns = imap.namespaces().unwrap();
+    assert_eq!((ns.other_users.len(), ns.incomplete), (MAX_NAMESPACES, true));
+}
+
+/// #1147: a token sign-in is followed by the `ID` command where the server offers it, as for a
+/// password (Coremail refuses every mailbox until a client has said which it is).
+#[test]
+fn a_token_sign_in_is_followed_by_the_id_command_where_it_is_offered() {
+    let mut s = Script::new(
+        "* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=XOAUTH2 ID] ready\r\nA0001 OK [CAPABILITY IMAP4rev1 IDLE ID] welcome\r\nA0002 OK ID done\r\n",
+    );
+    let mut imap = Imap::connect(&mut s).unwrap();
+    imap.authenticate_xoauth2("ada@example.org", TOKEN).unwrap();
+    assert!(imap.is_authenticated());
+    assert_eq!(s.sent(), format!("A0001 AUTHENTICATE XOAUTH2 {}\r\nA0002 ID (\"name\" \"MailCraft\")\r\n", bearer()),);
+    assert!(s.finished());
+}
+
+/// #1147: after STARTTLS `resume` clears the capabilities, so they are asked for before `ID` goes
+/// out: a token sign-in over STARTTLS is followed by `ID` there too.
+#[test]
+fn a_token_sign_in_after_starttls_asks_what_the_server_can_do_before_id() {
+    let mut s = Script::new("+ \r\nA0001 OK welcome\r\n* CAPABILITY IMAP4rev1 ID\r\nA0002 OK done\r\nA0003 OK ID done\r\n");
+    let mut imap = Imap::resume(&mut s);
+    imap.authenticate_xoauth2("ada@example.org", TOKEN).unwrap();
+    assert!(imap.is_authenticated());
+    assert_eq!(s.sent(), format!("A0001 AUTHENTICATE XOAUTH2\r\n{}\r\nA0002 CAPABILITY\r\nA0003 ID (\"name\" \"MailCraft\")\r\n", bearer()),);
+    assert!(s.finished());
+
+    // Asked, and it doesn't offer `ID`: nothing more goes out.
+    let mut s = Script::new("+ \r\nA0001 OK welcome\r\n* CAPABILITY IMAP4rev1 IDLE\r\nA0002 OK done\r\n");
+    let mut imap = Imap::resume(&mut s);
+    imap.authenticate_xoauth2("ada@example.org", TOKEN).unwrap();
+    assert_eq!(s.sent(), format!("A0001 AUTHENTICATE XOAUTH2\r\n{}\r\nA0002 CAPABILITY\r\n", bearer()));
+    assert!(s.finished());
+}
+
+/// A mailbox named twice with different flags is one, where it first came, that can be opened
+/// when either naming says so (#1863: Dovecot names another's Inbox twice); named closed both
+/// times, it stays closed.
+#[test]
+fn a_mailbox_named_twice_has_the_flags_of_both() {
+    let mut server = String::new();
+    server += "* LIST (\\Noselect \\HasNoChildren) \"/\" shared/erin/INBOX\r\n";
+    server += "* LIST (\\Noselect) \"/\" shared\r\n";
+    server += "* LIST (\\HasChildren \\Sent) \"/\" shared/erin/INBOX\r\n";
+    server += "* LIST (\\NonExistent \\hasnochildren) \"/\" shared/erin/INBOX\r\n";
+    server += "* LIST (\\Noselect \\HasChildren) \"/\" shared\r\n";
+    server += "A0001 OK done\r\n";
+    let mut s = Script::new(server);
+    let list = Imap::resume(&mut s).list().unwrap();
+    assert_eq!(
+        list,
+        [
+            mailbox("shared/erin/INBOX", "shared/erin/INBOX", Some('/'), &["\\HasChildren", "\\Sent"]),
+            mailbox("shared", "shared", Some('/'), &["\\Noselect", "\\HasChildren"]),
+        ]
+    );
+    // Never more than MAX_FLAGS, whatever is added.
+    let mut flags: Vec<String> = (0..MAX_FLAGS).map(|n| format!("$f{n}")).collect();
+    merge_flags(&mut flags, vec!["$more".into(), "\\Noselect".into()]);
+    assert_eq!(flags.len(), MAX_FLAGS);
+    // At the cap, `\HasChildren` of the second naming still takes the place of `\HasNoChildren`.
+    let mut full: Vec<String> = (1..MAX_FLAGS).map(|n| format!("$f{n}")).collect();
+    full.insert(0, "\\HasNoChildren".into());
+    merge_flags(&mut full, vec!["\\haschildren".into()]);
+    assert_eq!(full.len(), MAX_FLAGS);
+    assert!(full.iter().any(|f| f == "\\haschildren") && !full.iter().any(|f| f.eq_ignore_ascii_case("\\HasNoChildren")), "{full:?}");
+}
+
+/// #1700: a server that offers SPECIAL-USE is asked for its flags (RFC 6154 lets a plain LIST leave
+/// them out); one that refuses the question is listed plainly.
+#[test]
+fn a_special_use_server_is_asked_for_its_flags() {
+    let mut s = Script::new(
+        "* OK ready\r\n* CAPABILITY IMAP4rev1 SPECIAL-USE\r\nA0001 OK done\r\n* LIST (\\HasNoChildren \\Sent) \"/\" Gesendet\r\nA0002 OK done\r\n",
+    );
+    let mut imap = Imap::connect(&mut s).unwrap();
+    imap.capabilities().unwrap();
+    assert_eq!(imap.list().unwrap(), [mailbox("Gesendet", "Gesendet", Some('/'), &["\\HasNoChildren", "\\Sent"])]);
+    assert_eq!(s.sent(), "A0001 CAPABILITY\r\nA0002 LIST \"\" \"*\" RETURN (SPECIAL-USE)\r\n");
+
+    let mut s = Script::new(
+        "* OK ready\r\n* CAPABILITY IMAP4rev1 SPECIAL-USE\r\nA0001 OK done\r\nA0002 BAD what\r\n* LIST (\\HasNoChildren) \"/\" Sent\r\nA0003 OK done\r\n",
+    );
+    let mut imap = Imap::connect(&mut s).unwrap();
+    imap.capabilities().unwrap();
+    assert_eq!(imap.list().unwrap(), [mailbox("Sent", "Sent", Some('/'), &["\\HasNoChildren"])]);
+    assert_eq!(s.sent(), "A0001 CAPABILITY\r\nA0002 LIST \"\" \"*\" RETURN (SPECIAL-USE)\r\nA0003 LIST \"\" \"*\"\r\n");
+
+    // A server that doesn't offer it is listed as before.
+    let mut s = Script::new("* OK ready\r\n* CAPABILITY IMAP4rev1\r\nA0001 OK done\r\nA0002 OK done\r\n");
+    let mut imap = Imap::connect(&mut s).unwrap();
+    imap.capabilities().unwrap();
+    imap.list().unwrap();
+    assert_eq!(s.sent(), "A0001 CAPABILITY\r\nA0002 LIST \"\" \"*\"\r\n");
+}
+
+/// A sign-in the server let go of part-way is known by its code or its BYE, never by words: a
+/// refusal that only says them, or a BYE that doesn't, is what it was (#1556 review).
+#[test]
+fn a_sign_in_let_go_of_is_known_by_the_code_or_the_bye() {
+    let signed_in = "A0001 OK [CAPABILITY IMAP4rev1] welcome\r\n";
+    let ended = |answer: &str| {
+        let mut s = Script::new(format!("{signed_in}{answer}"));
+        let mut imap = Imap::resume(&mut s);
+        imap.login("ada", "hunter2").unwrap();
+        imap.list().unwrap_err()
+    };
+    assert!(matches!(ended("A0002 NO [AUTHENTICATIONFAILED] token expired\r\n"), ProtoError::SignInEnded(_)));
+    assert!(matches!(ended("* BYE Session invalidated - AccessTokenExpired\r\n"), ProtoError::SignInEnded(_)));
+    assert!(matches!(ended("A0002 NO [TRYCREATE] [AUTHENTICATIONFAILED] AccessTokenExpired\r\n"), ProtoError::Rejected(_)));
+    assert!(matches!(ended("* BYE [AUTHENTICATIONFAILED] shutting down\r\n"), ProtoError::Io(_)));
+    // Before a sign-in, the same code is no sign-in let go of.
+    let mut s = Script::new("A0001 NO [AUTHENTICATIONFAILED] who are you\r\n");
+    assert!(matches!(Imap::resume(&mut s).list().unwrap_err(), ProtoError::Rejected(_)));
+}
+
+/// What keeps a sign-in from going out is ours, not the server's verdict (#1556 review).
+#[test]
+fn a_sign_in_that_never_went_out_is_unsent() {
+    let mut s = Script::new("* OK [CAPABILITY IMAP4rev1 LOGINDISABLED] ready\r\n");
+    let mut imap = Imap::connect(&mut s).unwrap();
+    // (A server that takes no password at present says so itself: another kind of no.)
+    assert!(matches!(imap.login("ada", "hunter2"), Err(ProtoError::SignInBusy(_))));
+    assert!(matches!(imap.login("ada\0", "hunter2"), Err(ProtoError::Unsent(_))));
+    assert!(matches!(imap.authenticate_xoauth2("ada", ""), Err(ProtoError::Unsent(_))));
+    assert!(!s.sent().contains("LOGIN"));
+}
+
+/// #2089: GETQUOTAROOT's storage, in bytes; of several roots the fullest; nothing from a server
+/// that doesn't offer it, limits no storage or writes garbage.
+#[test]
+fn inbox_quota_reads_the_storage_limit() {
+    let kb = |used: u64, limit: u64| Some(StorageQuota { used: used * 1024, limit: limit * 1024 });
+    for (answer, quota) in [
+        ("* QUOTAROOT INBOX \"\"\r\n* QUOTA \"\" (STORAGE 10 512)\r\n", kb(10, 512)),
+        ("* QUOTAROOT INBOX a b\r\n* QUOTA a (STORAGE 90 100)\r\n* QUOTA b (MESSAGE 5 9 storage 10 20)\r\n", kb(90, 100)),
+        ("* QUOTAROOT INBOX a b\r\n* QUOTA a (STORAGE 10 100)\r\n* QUOTA b (STORAGE 19 20)\r\n", kb(19, 20)),
+        ("* QUOTAROOT INBOX\r\n", None),
+        ("* QUOTA \"\" (MESSAGE 5 9)\r\n* QUOTA \"\" ()\r\n* QUOTA \"\" (STORAGE 5 0)\r\n", None),
+        ("* QUOTA \"\" (STORAGE -1 x)\r\n* QUOTA \"\" (STORAGE 5)\r\n* QUOTA\r\n* QUOTA a 7\r\n", None),
+    ] {
+        let mut s = Script::new(format!("{answer}A0001 OK done\r\n"));
+        let mut imap = Imap::resume(&mut s);
+        imap.capabilities = Some(vec!["IMAP4REV1".into(), "QUOTA".into()]);
+        assert_eq!(imap.inbox_quota().unwrap(), quota, "{answer}");
+        assert_eq!(s.sent(), "A0001 GETQUOTAROOT INBOX\r\n");
+    }
+    // A number past what fits is as much as there is, never a panic.
+    let mut s = Script::new(format!("* QUOTA \"\" (STORAGE {0} {0})\r\nA0001 OK done\r\n", u64::MAX));
+    let mut imap = Imap::resume(&mut s);
+    imap.capabilities = Some(vec!["QUOTA".into()]);
+    assert_eq!(imap.inbox_quota().unwrap(), Some(StorageQuota { used: u64::MAX, limit: u64::MAX }));
+
+    let mut s = Script::new("");
+    let mut imap = Imap::resume(&mut s);
+    imap.capabilities = Some(vec!["IMAP4REV1".into()]);
+    assert_eq!(imap.inbox_quota().unwrap(), None);
+    assert_eq!(s.sent(), "");
 }

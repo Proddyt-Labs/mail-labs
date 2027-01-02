@@ -16,7 +16,7 @@ use serde_json::json;
 use super::*;
 use crate::{SecretStore, Services, StoreTrouble};
 
-const PASSWORD_KEY: &str = "password:avery@mail.example|imap=imap.mail.example:993|smtp=smtp.mail.example:465";
+const PASSWORD_KEY: &str = "password:avery@mail.example|imap=imap.mail.example:993|smtp=smtp.mail.example:465|user=avery@mail.example";
 
 /// A credential store that can be locked (`get` waits for the owner, as a keychain's prompt does)
 /// or refuse, and that notes who asked.
@@ -64,6 +64,10 @@ impl SecretStore for Locked {
         }
         (key == PASSWORD_KEY).then(|| self.kept.lock().unwrap().clone()).flatten()
     }
+    fn read(&self, key: &str) -> Result<Option<String>, mailcraft_host::SecretError> {
+        let got = self.get(key);
+        if self.refuses.load(Ordering::SeqCst) { Err(mailcraft_host::SecretError::Refused) } else { Ok(got) }
+    }
     fn set(&self, _: &str, _: &str) -> Result<(), mailcraft_host::SecretError> {
         Ok(())
     }
@@ -93,7 +97,7 @@ fn window(store: &Locked) -> (MailApp, Id, Id, Seen) {
     let seen = Seen::default();
     let note = seen.clone();
     a.services.sync = Some(Box::new(move |req: SyncRequest| {
-        note.lock().unwrap().push(req.password.clone());
+        note.lock().unwrap().push(req.password.to_string());
         let (tx, rx) = mpsc::channel();
         tx.send(SyncResult { account: req.account.id, ..Default::default() }).unwrap();
         rx
@@ -134,7 +138,7 @@ fn a_store_waiting_for_its_unlock_never_stops_the_window() {
     let (store, answer) = Locked::new();
     store.blocks.store(true, Ordering::SeqCst);
     let (mut a, imap, microsoft, seen) = window(&store);
-    a.auto_sync = true;
+    a.session.driver.set_auto_sync(true);
     let started = std::time::Instant::now();
     frames(&mut a, imap, microsoft, 300);
     // A window that waited on the store would wait until the end of the test; a slow test machine
@@ -153,7 +157,7 @@ fn a_store_waiting_for_its_unlock_never_stops_the_window() {
     assert!(a.can_sync_quietly(imap));
     let (by_window, all) = store.asks();
     assert_eq!(by_window, 0);
-    assert_eq!(all, 4, "one background read: a password and a refresh token for each of the two accounts");
+    assert_eq!(all, 5, "one background read: a password and a refresh token for each of the two accounts, and the old name of the one not found");
 }
 
 #[test]
@@ -161,7 +165,7 @@ fn a_refusal_is_not_asked_again_until_the_owner_acts() {
     let (store, _answer) = Locked::new();
     store.refuses.store(true, Ordering::SeqCst);
     let (mut a, imap, microsoft, seen) = window(&store);
-    a.auto_sync = true;
+    a.session.driver.set_auto_sync(true);
     frames(&mut a, imap, microsoft, 50);
     settle(&mut a);
     frames(&mut a, imap, microsoft, 300);
@@ -200,4 +204,21 @@ fn a_secret_written_this_session_is_answered_from_memory() {
     assert!(a.can_sync_quietly(imap));
     frames(&mut a, imap, microsoft, 5);
     assert_eq!(store.asks(), (0, 4));
+}
+
+/// #1468: the round that starts with the window must not be spent before the store has answered:
+/// it would leave the account out ("would have to ask") and the next round is minutes away.
+#[test]
+fn the_first_round_waits_for_the_store_and_then_fetches() {
+    let (store, answer) = Locked::new();
+    store.blocks.store(true, Ordering::SeqCst);
+    let (mut a, imap, microsoft, seen) = window(&store);
+    a.session.driver.set_auto_sync(true);
+    frames(&mut a, imap, microsoft, 50);
+    assert!(seen.lock().unwrap().is_empty());
+    store.blocks.store(false, Ordering::SeqCst);
+    drop(answer);
+    settle(&mut a);
+    frames(&mut a, imap, microsoft, 50);
+    assert_eq!(seen.lock().unwrap().as_slice(), ["pw"], "fetched by itself once the password was at hand");
 }

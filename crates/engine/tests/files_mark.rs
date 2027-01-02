@@ -15,7 +15,7 @@ const SENDER_WRITERS: &[(&str, &str)] = &[
     // Save All Attachments.
     ("crates/engine/src/cmd/save_all.rs", "mark::write_new_from_mail("),
     // `mailcraft-cli mcp --files DIR`: what an agent saves.
-    ("crates/mcp/src/files.rs", "mark::write_new_from_mail("),
+    ("crates/mcp/src/files.rs", "mark::write_new_within("),
     // `ui.saveWindowMessage`: Save As of a message file opened in a window.
     ("crates/ui-egui/src/windows.rs", "mark::write_from_mail("),
     // An attachment written for the program that opens it: read-only, for this user only.
@@ -27,13 +27,20 @@ const SENDER_WRITERS: &[(&str, &str)] = &[
 /// The files that write files that are not a sender's bytes, and what they write.
 const OTHER_WRITERS: &[(&str, &str)] = &[
     ("crates/engine/src/mark.rs", "the mark itself, and the writers of the sender's bytes"),
+    ("crates/engine/src/mailbox_lock.rs", "the lock beside a mailbox"),
     ("crates/engine/src/store.rs", "the mailbox file and its content folder"),
+    ("crates/engine/src/store_convert.rs", "the mailbox file, encrypted or decrypted"),
+    ("crates/engine/src/store_own.rs", "hashes of each mailbox's last saves, in the settings folder"),
     ("crates/engine/src/store_stream.rs", "the mailbox file's time"),
+    ("crates/engine/src/store_pack.rs", "the packs of header blocks in the mailbox's content folder"),
     ("crates/engine/src/store_before.rs", "its tests"),
     ("crates/engine/src/words.rs", "the search index"),
+    ("crates/engine/src/dav_raw.rs", "a calendar server's documents, kept beside the mailbox and never handed out"),
     ("crates/engine/src/io.rs", "reads a file named from outside"),
+    ("crates/engine/src/within.rs", "a sender's bytes in one folder, for `mark::write_new_within`, which marks them"),
     ("crates/engine/src/import_pst.rs", "the import's own report"),
     ("crates/net/src/update_download.rs", "a new version of the program, checked by its signature"),
+    ("crates/ui-egui/src/control.rs", "a picture of the window, asked for without a place for it"),
     ("crates/ui-egui/src/theme.rs", "its tests"),
     ("apps/mailcraft/src/control_server.rs", "the control channel's key"),
     ("apps/mailcraft/src/desktop_icons.rs", "the desktop's entry for the program"),
@@ -48,7 +55,7 @@ const OTHER_WRITERS: &[(&str, &str)] = &[
 ];
 
 /// What writes a file.
-const WRITES: &[&str] = &["fs::write(", "File::create(", "OpenOptions", "AtomicFile::create("];
+const WRITES: &[&str] = &["fs::write(", "File::create(", "OpenOptions", "AtomicFile::create(", "open_own("];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -98,6 +105,13 @@ fn every_file_of_the_program_that_writes_files_is_listed() {
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let name = relative(&path);
+        // The Windows shortcut reader uses the trait only to open a read-only handle
+        // without following a reparse point. All other uses still go through the check.
+        let text = if name == "apps/mailcraft/src/recent_attachments.rs" {
+            text.replacen("use std::os::windows::fs::{MetadataExt, OpenOptionsExt};", "", 1)
+        } else {
+            text
+        };
         if WRITES.iter().any(|w| text.contains(w)) && !listed(&name) {
             unlisted.push(name);
         }

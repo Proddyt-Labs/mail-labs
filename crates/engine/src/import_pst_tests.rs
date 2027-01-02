@@ -283,8 +283,32 @@ fn the_headers_it_was_sent_with_come_first() {
     assert_eq!(m.message_id, "hdr-1@example.org");
     assert_eq!(m.date, DELIVERED_AT - 600);
     assert_eq!(m.received, DELIVERED_AT);
-    assert!(m.headers.iter().any(|(k, v)| k == "X-Mailer" && v == "Test"));
-    assert!(m.headers.iter().any(|(k, _)| k == "Received"));
+    assert!(m.all_headers().iter().any(|(k, v)| k == "X-Mailer" && v == "Test"));
+    assert!(m.all_headers().iter().any(|(k, _)| k == "Received"));
+}
+
+/// Headers longer than what is read of them (#566): the lines past the limit are lost, so the
+/// header as it came is said to be cut, and a rule with words in the header can't tell of the
+/// message ("except if the header contains X-Keep" leaves it alone).
+#[test]
+fn headers_past_the_limit_leave_a_header_rule_unable_to_tell() {
+    let mut m = note("Long header");
+    // Within the limit as the file keeps them (UTF-16), past it as text (UTF-8); in Exchange's
+    // stamps, which are kept cut short with no other mark, so only the limit leaves X-Keep out.
+    let pad = "日".repeat(11_000);
+    let stamp = |name: &str| (0..16).map(|_| format!("{name}: {pad}\r\n")).collect::<String>();
+    let lines = stamp(mailcraft_mime::AUTH_AS) + &stamp(mailcraft_mime::DIRECTIONALITY);
+    m.extra = vec![(0x007D, w::unicode(&format!("Subject: Long header\r\n{lines}X-Keep: yes\r\n")))];
+    let mut s = session();
+    s.run("rules.add", &json!({"name": "Keep", "conditions": [{"type": "headerContains", "value": "x-keep"}], "actions": [{"type": "markRead"}]}))
+        .unwrap();
+    s.mailbox.rules[0].account = 0;
+    let answer = import(&mut s, &w::build(&folder_list(vec![folder("Inbox", "IPF.Note", vec![m], vec![])])), json!({})).unwrap();
+    assert!(answer["notes"].to_string().contains("longer than the limit"), "{answer}");
+    let m = messages_in(&s, &["old-mail", "Inbox"])[0];
+    assert!(m.read_header.contains("Subject: Long header") && m.header_block.is_loaded() && !m.headers_cut, "{}", m.read_header);
+    assert!(m.read_header_cut);
+    assert!(mailcraft_model::Condition::HeaderContains(vec!["x-keep".into()]).unread_in(m));
 }
 
 #[test]
@@ -516,6 +540,7 @@ fn the_report_is_written_beside_the_mailbox() {
     assert!(text.contains("Found 8 items: 8 brought in, 0 already here, 0 left out."), "{text}");
     assert!(text.contains("Inbox/Projects: 1 / 1 / 0 / 0"), "{text}");
     assert!(text.contains("Search Root"), "{text}");
+    assert_eq!(text.lines().last(), Some("Mailbox file: mail.mailcraft"));
 }
 
 #[test]
@@ -1050,6 +1075,116 @@ fn a_contact_keeps_every_field_the_model_has() {
     assert!(!mailcraft_vcard::write(&[&c]).contains(&c.imported));
 }
 
+/// The attachment Outlook keeps a contact's picture in ([MS-OXOCNTC] 2.2.1.8): marked by
+/// PidTagAttachmentContactPhoto.
+fn contact_photo(data: &[u8]) -> AttachSpec {
+    AttachSpec::Props(vec![(0x3705, w::int32(1)), (0x3707, w::unicode("ContactPicture.jpg")), (0x7FFF, w::boolean(true)), (0x3701, w::binary(data))])
+}
+
+#[test]
+fn a_contacts_picture_comes_in_and_a_damaged_one_is_named() {
+    const JPEG: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0";
+    let mut pictured = ada();
+    // An ordinary attachment first: only the one marked is the picture.
+    pictured.attachments =
+        vec![AttachSpec::File { name: "cv.png".into(), mime: "image/png".into(), data: b"\x89PNG\r\n\x1a\n".to_vec() }, contact_photo(JPEG)];
+    let mut damaged = contact_item("Bo Quill", vec![(0x3001, w::unicode("Bo Quill"))]);
+    damaged.attachments = vec![contact_photo(b"<svg onload=alert(1)>")];
+    let mut s = session();
+    let answer = import(&mut s, &people_file(vec![pictured, damaged]), json!({})).unwrap();
+    assert_eq!(answer["added"], 2);
+    let named = |name: &str| s.mailbox.contacts.values().find(|c| c.name() == name).unwrap().as_ref().clone();
+    let ada = named("Ada Fernsby");
+    assert_eq!(ada.picture.as_ref().map(|p| (p.mime.as_str(), p.data.as_slice())), Some(("image/jpeg", JPEG)));
+    assert!(named("Bo Quill").picture.is_none());
+    let why = texts(&answer, "notes", "why").join("|");
+    assert!(why.contains("its picture is not a PNG, JPEG or GIF") && !why.contains("picture,") && !why.ends_with("picture"), "{why}");
+    // An agent is told there is one, not handed it.
+    let shown = s.run("people.get", &json!({"id": ada.id})).unwrap();
+    assert_eq!(shown["picture"], json!({"type": "image/jpeg", "bytes": JPEG.len()}));
+    // Exported, the card carries it.
+    assert!(mailcraft_vcard::write(&[&ada]).contains("PHOTO;ENCODING=b;TYPE=JPEG:"));
+}
+
+#[test]
+fn contacts_pictures_count_against_the_memory_an_import_may_hold() {
+    // Three pictures of two fifths of what an import keeps of pictures each: two fit.
+    let mut picture = b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0".to_vec();
+    picture.resize(usize::try_from(crate::import_pst::PICTURE_BUDGET * 2 / 5).unwrap(), 0);
+    let pictured = |name: &str| {
+        let mut c = contact_item(name, vec![(0x3001, w::unicode(name))]);
+        c.attachments = vec![contact_photo(&picture)];
+        c
+    };
+    let one = mailcraft_model::Contact {
+        picture: Some(mailcraft_model::ContactPicture { mime: "image/jpeg".into(), data: std::sync::Arc::new(picture.clone()) }),
+        ..Default::default()
+    };
+    assert!(crate::import_pst::item::held_contact(&one) > picture.len() as u64, "a batch counts the picture too");
+    // Past the budget a picture is left out, said in the report, and the import goes on: a
+    // picture is never written beside the mailbox, so a mailbox file makes no difference.
+    let dir = crate::import_pst_memory_tests::Temp::new("pictures");
+    for mut s in [session(), crate::import_pst_memory_tests::kept_session(&dir)] {
+        let three = people_file(vec![pictured("Ada One"), pictured("Bo Two"), pictured("Cy Three")]);
+        // A dry run says the same of them.
+        let said = |answer: &Json| {
+            answer["notes"].as_array().unwrap().iter().filter(|n| n["why"].as_str().unwrap().contains("left out")).cloned().collect::<Vec<_>>()
+        };
+        let dry = import(&mut s, &three, json!({"dryRun": true})).unwrap();
+        assert_eq!(dry["contacts"], 3);
+        assert!(s.mailbox.contacts.values().all(|c| c.picture.is_none()));
+        let answer = import(&mut s, &three, json!({})).unwrap();
+        assert_eq!((said(&dry), said(&dry).len()), (said(&answer), 1));
+        assert_eq!(answer["contacts"], 3);
+        let pictured_names = |s: &Session| {
+            let mut names: Vec<String> = s.mailbox.contacts.values().filter(|c| c.picture.is_some()).map(|c| c.name().to_string()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(pictured_names(&s), ["Ada One", "Bo Two"]);
+        assert!(s.mailbox.contacts.values().any(|c| c.name() == "Cy Three" && c.picture.is_none()));
+        let notes: Vec<(String, String)> = answer["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["what"].as_str().unwrap().to_string(), n["why"].as_str().unwrap().to_string()))
+            .collect();
+        assert!(notes.iter().any(|(what, why)| what == "contact \"Cy Three\"" && why.contains("its picture is left out")), "{notes:?}");
+        assert!(!notes.iter().any(|(what, _)| what.contains("Ada One") || what.contains("Bo Two")), "{notes:?}");
+    }
+}
+
+#[test]
+fn contacts_pictures_never_take_the_memory_a_later_message_needs() {
+    use crate::import_pst::{MEMORY_BUDGET, PICTURE_BUDGET};
+    // Pictures that fill what an import keeps of them, then mail that fills nearly all the
+    // memory an import may hold without a mailbox file: everything comes in.
+    let mut picture = b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0".to_vec();
+    picture.resize(usize::try_from(PICTURE_BUDGET / 2).unwrap(), 0);
+    let pictured = |name: &str| {
+        let mut c = contact_item(name, vec![(0x3001, w::unicode(name))]);
+        c.attachments = vec![contact_photo(&picture)];
+        c
+    };
+    let each = usize::try_from(MEMORY_BUDGET * 3 / 10).unwrap();
+    let letters: Vec<MessageSpec> = (0..3)
+        .map(|i| {
+            crate::import_pst_memory_tests::mail(
+                &format!("Letter {i}"),
+                vec![(format!("file{i}.bin"), crate::import_pst_memory_tests::noise(i + 1, each))],
+            )
+        })
+        .collect();
+    let file = w::build(&contacts_file(vec![
+        folder("Contacts", "IPF.Contact", vec![pictured("Ada One"), pictured("Bo Two")], vec![]),
+        folder("Inbox", "IPF.Note", letters, vec![]),
+    ]));
+    let mut s = session();
+    let answer = import(&mut s, &file, json!({})).unwrap();
+    assert_eq!((answer["contacts"].as_u64(), answer["messages"].as_u64()), (Some(2), Some(3)), "{answer}");
+    assert_eq!(s.mailbox.contacts.values().filter(|c| c.picture.is_some()).count(), 2);
+}
+
 #[test]
 fn imported_contacts_are_marked_found_and_keep_the_mark() {
     let mut s = session();
@@ -1182,6 +1317,17 @@ fn subclasses_and_contacts_among_mail_come_in_and_the_rest_is_still_counted() {
     assert_eq!(answer["leftOut"], 0);
     assert_eq!(s.mailbox.contacts.len(), 2);
     assert_eq!(answer["tasks"], 1);
+}
+
+#[test]
+fn a_contacts_category_in_other_letters_of_any_alphabet_comes_in_once() {
+    // As every list of categories compares names (#790): not by A to Z alone.
+    let keywords = multi_unicode(&["Ärger", "ärger", "ÄRGER", "Проект", "проект"]);
+    let pat = contact_item("Pat", vec![(0x3001, w::unicode("Pat")), (CONTACT_KEYWORDS, keywords)]);
+    let mut s = session();
+    import(&mut s, &people_file(vec![pat]), json!({"places": {"contacts": "here"}})).unwrap();
+    let pat = s.mailbox.contacts.values().find(|c| c.name() == "Pat").unwrap();
+    assert_eq!(pat.categories, ["Ärger", "Проект"]);
 }
 
 #[test]
@@ -2083,4 +2229,27 @@ fn a_streamed_list_with_long_notes_shares_the_room_with_its_members() {
     import(&mut s, &people_file(vec![list]), json!({})).unwrap();
     let c = s.mailbox.contacts.values().next().unwrap();
     assert!(c.notes.ends_with("Member 9 <m9@example.org>"), "{}", &c.notes[c.notes.len() - 200..]);
+}
+
+/// A file's list that has a name twice in other letters keeps it once, in any alphabet (#788).
+#[test]
+fn the_files_list_keeps_a_name_in_other_letters_once() {
+    let xml = r#"<categories><category name="Ärger" color="1"/><category name="ärger" color="2"/><category name="Red"/><category name="red"/></categories>"#;
+    let names: Vec<String> = categories(xml).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["Ärger", "Red"]);
+}
+
+#[test]
+fn objects_that_say_they_are_empty_are_charged_what_they_hold() {
+    // Two objects that say 0 bytes, each with a stream of about 138 MB (written in a few bytes: one
+    // block named over and over, which the reader then refuses to read): the second is past what
+    // one item may bring, so it is left out by its size and not read at all.
+    let stream = || w::Data::Repeated { piece: vec![7; 8176], times: 130, levels: 2 };
+    let mut m = note("Objects");
+    m.attachments = vec![AttachSpec::OleSaying(stream(), 0), AttachSpec::OleSaying(stream(), 0)];
+    let mut s = session();
+    let answer = import(&mut s, &w::build(&folder_list(vec![folder("Inbox", "IPF.Note", vec![m], vec![])])), json!({})).unwrap();
+    let notes: Vec<&str> = answer["notes"].as_array().unwrap().iter().map(|n| n["why"].as_str().unwrap()).collect();
+    assert_eq!(notes.iter().filter(|n| n.contains("larger than what one item may bring")).count(), 1, "{notes:?}");
+    assert!(messages_in(&s, &["old-mail", "Inbox"])[0].attachments.is_empty());
 }

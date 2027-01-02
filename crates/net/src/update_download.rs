@@ -272,13 +272,17 @@ pub(crate) fn download_with(release: &Release, name: &str, dir: &Path, keys: &[[
     Ok(Downloaded { path: done, sha256: digest })
 }
 
-/// Delete every file in `dir` but `keep`: what is left of an older version's download.
+/// Delete every file of a release in `dir` but `keep`: what is left of an older version's download.
+/// Only in a folder of its own, and only files named as a release's are (`mailcraft-…`).
 fn tidy(dir: &Path, keep: &[&Path]) {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten().take(1_000) {
         let path = entry.path();
-        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
-        if is_file && !keep.contains(&path.as_path()) {
+        let ours = entry.file_type().is_ok_and(|t| t.is_file()) && entry.file_name().to_str().is_some_and(|n| n.starts_with("mailcraft-"));
+        if ours && !keep.contains(&path.as_path()) {
             let _ = fs::remove_file(&path);
         }
     }
@@ -371,6 +375,10 @@ fn range_carries_on(content_range: Option<&str>, from: u64) -> bool {
 /// The large file into `part`: carried on from what is there, or from the start.
 fn large(asset: &Asset, part: &Path, reach: &Reach<'_>) -> Result<(), DownloadError> {
     let cap = asset.size.min(MAX_DOWNLOAD);
+    // Whatever isn't a plain file there isn't what an earlier download left, and is never written through.
+    if fs::symlink_metadata(part).is_ok_and(|m| !m.file_type().is_file()) {
+        let _ = fs::remove_file(part).or_else(|_| fs::remove_dir(part));
+    }
     let mut have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     if have > cap {
         let _ = fs::remove_file(part);
@@ -411,6 +419,10 @@ fn large(asset: &Asset, part: &Path, reach: &Reach<'_>) -> Result<(), DownloadEr
     }
     Err(failed("GitHub didn't send the file"))
 }
+
+#[cfg(test)]
+#[path = "update_download_tidy_tests.rs"]
+mod tidy_tests;
 
 #[cfg(test)]
 mod tests {
@@ -554,6 +566,29 @@ mod tests {
         let mut stand = Stand { signature: signature(pair, &sums), sums, file: file.to_vec(), cut_at: None, no_ranges: false, redirect: None };
         adjust(&mut stand);
         serve(stand)
+    }
+
+    /// Only a plain file is carried on from, or written into.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_no_plain_file_in_the_downloads_place_goes_first() {
+        let pair = key();
+        let file = b"the new version".repeat(1000);
+        for there in [true, false] {
+            let r = signed(&pair, &file, |_| {});
+            let dir = scratch(&format!("linked-{there}"));
+            fs::create_dir_all(&dir).unwrap();
+            let theirs = dir.with_extension("theirs");
+            let _ = fs::remove_file(&theirs);
+            if there {
+                fs::write(&theirs, b"theirs").unwrap();
+            }
+            std::os::unix::fs::symlink(&theirs, dir.join(format!("{NAME}{PART}"))).unwrap();
+            let got = download_with(&release(&r.server, file.len() as u64), NAME, &dir, &[public(&pair)], &reach()).unwrap();
+            assert!(fs::read(&got.path).unwrap() == file && fs::symlink_metadata(&got.path).unwrap().is_file());
+            assert_eq!(fs::read(&theirs).ok(), there.then(|| b"theirs".to_vec()));
+            let _ = (fs::remove_dir_all(&dir), fs::remove_file(&theirs));
+        }
     }
 
     #[test]

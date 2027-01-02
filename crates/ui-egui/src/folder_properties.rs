@@ -230,7 +230,7 @@ impl FolderProperties {
     pub fn show(&mut self, ui: &mut Ui, enter: bool) -> bool {
         let t = Tokens::get(ui.ctx());
         // On a second line when the tabs' names don't fit on one.
-        ui.horizontal_wrapped(|ui| {
+        crate::rtl::line_wrapped(ui, |ui| {
             for tab in Tab::ALL {
                 if ui.selectable_label(self.tab == tab, tab.label()).clicked() {
                     self.tab = tab;
@@ -266,17 +266,31 @@ impl FolderProperties {
             Some((tl!("Messages"), g.messages.to_string())),
             Some((tl!("Unread"), g.unread.to_string())),
         ];
-        egui::Grid::new("folder_properties_general").num_columns(2).spacing(vec2(GAP, 6.0)).show(ui, |ui| {
+        if crate::rtl::is_rtl() {
+            // Hebrew: each line from the right, the label first and the value left of it.
             for (label, value) in lines.into_iter().flatten() {
-                cell(ui, LABEL_W, false, |ui| ui.label(RichText::new(label).color(t.text_dim)));
-                cell(ui, VALUE_W, false, |ui| ui.add(egui::Label::new(RichText::new(value).color(t.text)).truncate()));
-                ui.end_row();
+                crate::rtl::line(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    cell(ui, LABEL_W, true, |ui| ui.label(RichText::new(label).color(t.text_dim)));
+                    cell(ui, VALUE_W, true, |ui| ui.add(egui::Label::new(RichText::new(value).color(t.text)).truncate()));
+                });
+                ui.add_space(6.0);
+            }
+        } else {
+            egui::Grid::new("folder_properties_general").num_columns(2).spacing(vec2(GAP, 6.0)).show(ui, |ui| {
+                for (label, value) in lines.into_iter().flatten() {
+                    cell(ui, LABEL_W, false, |ui| ui.label(RichText::new(label).color(t.text_dim)));
+                    cell(ui, VALUE_W, false, |ui| ui.add(egui::Label::new(RichText::new(value).color(t.text)).truncate()));
+                    ui.end_row();
+                }
+            });
+        }
+        ui.add_space(8.0);
+        crate::rtl::line(ui, |ui| {
+            if ui.button(tl!("Folder Size…")).on_hover_text(tl!("How many messages each folder holds and the space they take")).clicked() {
+                self.size_open = true;
             }
         });
-        ui.add_space(8.0);
-        if ui.button(tl!("Folder Size…")).on_hover_text(tl!("How many messages each folder holds and the space they take")).clicked() {
-            self.size_open = true;
-        }
     }
 
     /// Folder Size, over the tabs; `escape` and `enter` (pressed this frame) close it as its

@@ -16,7 +16,7 @@ mod windows;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
-use crate::{DAY, DateTime, HOUR, MINUTE, Timestamp};
+use crate::{DateTime, HOUR, MINUTE, Timestamp};
 
 /// Longest name of a zone that is looked up, in bytes.
 pub const MAX_ZONE_NAME: usize = 128;
@@ -404,17 +404,6 @@ impl Zone {
         offset_text(self.offset_seconds_at(instant))
     }
 
-    /// Whether the two zones have the same clock around an instant: the same offset then and
-    /// through the year after it. (`Europe/Berlin` and `Europe/Paris` are different zones with
-    /// the same clock.)
-    pub fn same_clock(self, other: Zone, instant: Timestamp) -> bool {
-        self == other
-            || (0..12).all(|month| {
-                let at = instant.saturating_add(month * 31 * DAY);
-                self.offset_seconds_at(at) == other.offset_seconds_at(at)
-            })
-    }
-
     /// The changes of the zone's offset from `from` up to `to`, in order (daylight saving
     /// beginning and ending, and the rare change of a zone's own time). At most a few hundred.
     pub fn transitions(self, from: Timestamp, to: Timestamp) -> Vec<Transition> {
@@ -510,7 +499,7 @@ fn offset_text(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Date;
+    use crate::{DAY, Date};
 
     fn zone(name: &str) -> Zone {
         Zone::named(name).unwrap_or_else(|| panic!("no zone named {name}"))
@@ -729,11 +718,6 @@ mod tests {
         assert_eq!(Zone::LOCAL.id(), "");
         assert_eq!(zone("America/New_York").offset_label(utc(2026, 7, 1, 0, 0)), "UTC-04:00");
         assert_eq!(Zone::UTC.offset_label(0), "UTC");
-        // Two zones with one clock, and two without.
-        let now = utc(2026, 10, 12, 0, 0);
-        assert!(zone("Europe/Berlin").same_clock(zone("Europe/Paris"), now));
-        assert!(!zone("Europe/Berlin").same_clock(zone("Europe/London"), now));
-        assert!(!zone("America/Phoenix").same_clock(zone("America/Denver"), now));
     }
 
     #[test]

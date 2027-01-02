@@ -15,8 +15,8 @@ use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 use super::*;
-use crate::cert::CertificateFault;
 use crate::cert::cert_tests::make;
+use crate::cert::{CertificateFault, CertificateProblem};
 use crate::fake::FakeHttp;
 use crate::tls_test_support::{Authority, trusting};
 
@@ -36,38 +36,39 @@ struct Server {
 
 impl Server {
     fn start(config: Arc<ServerConfig>) -> Server {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (port, listeners) = crate::fake::listen_as_localhost();
         let (requests, last) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(String::new())));
-        let (count, seen) = (requests.clone(), last.clone());
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let Ok(connection) = rustls::ServerConnection::new(config.clone()) else { continue };
-                let mut tls = rustls::StreamOwned::new(connection, stream);
-                let mut request = Vec::new();
-                let mut buf = [0u8; 4096];
-                let mut head_end = None;
-                while head_end.is_none() {
-                    match tls.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            request.extend_from_slice(&buf[..n]);
-                            head_end = request.windows(4).position(|w| w == b"\r\n\r\n");
+        for listener in listeners {
+            let (config, count, seen) = (config.clone(), requests.clone(), last.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Ok(connection) = rustls::ServerConnection::new(config.clone()) else { continue };
+                    let mut tls = rustls::StreamOwned::new(connection, stream);
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut head_end = None;
+                    while head_end.is_none() {
+                        match tls.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                request.extend_from_slice(&buf[..n]);
+                                head_end = request.windows(4).position(|w| w == b"\r\n\r\n");
+                            }
                         }
                     }
+                    if head_end.is_none() {
+                        continue;
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                    *seen.lock().unwrap() = String::from_utf8_lossy(&request).into_owned();
+                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+                    let _ = tls.flush();
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
                 }
-                if head_end.is_none() {
-                    continue;
-                }
-                count.fetch_add(1, Ordering::SeqCst);
-                *seen.lock().unwrap() = String::from_utf8_lossy(&request).into_owned();
-                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
-                let _ = tls.flush();
-                tls.conn.send_close_notify();
-                let _ = tls.flush();
-            }
-        });
+            });
+        }
         Server { port, requests, last }
     }
 
@@ -90,7 +91,8 @@ fn self_signed(names: &[&str], from: i32, to: i32) -> (Arc<ServerConfig>, Vec<u8
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.not_before = rcgen::date_time_ymd(from, 1, 1);
     params.not_after = rcgen::date_time_ymd(to, 1, 1);
-    let key = KeyPair::generate().unwrap();
+    // P-256 named: rcgen 0.14.12 made P-384 the default, and the binding test expects SHA-256.
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     let der = cert.der().to_vec();
     let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -151,9 +153,16 @@ fn exactly_the_chosen_certificate_is_accepted() {
     let fingerprint = cert::fingerprint(&der);
     let answer = get(&server.url(), &fingerprint).unwrap();
     assert_eq!((answer.status, answer.body.as_slice()), (200, &b"hello"[..]));
+    // It says which one it was shown, as a connection that is held does, with the head of the answer.
+    let mut heard = Vec::new();
+    let url = server.url();
+    let ask = Request { method: "GET", url: &url, fields: &[], body: &[], max_response: 1024, trusted: &fingerprint };
+    send_told(&ask, PATIENCE, &mut |status, hash| heard.push((status, hash))).unwrap();
+    assert!(cert::end_point_hash(&der).is_some());
+    assert_eq!(heard, [(200, cert::end_point_hash(&der))]);
     // In any case, with spaces around it.
     assert_eq!(get(&server.url(), &format!(" {} ", fingerprint.to_uppercase())).unwrap().status, 200);
-    assert_eq!(server.asked(), 2);
+    assert_eq!(server.asked(), 3);
     // The request went as written (the credential reaches a server that has the chosen certificate).
     let seen = server.last.lock().unwrap().clone();
     assert!(
@@ -225,6 +234,21 @@ fn the_fingerprint_must_be_one_and_nothing_is_sent_when_it_is_not() {
 }
 
 #[test]
+fn a_server_is_one_however_its_address_is_written() {
+    let server = |url: &str| server_and_path(url).map(|(server, _)| server);
+    let one = server("https://mail.example.org/EWS/Exchange.asmx");
+    assert!(one.is_some());
+    assert_eq!(server("https://MAIL.example.org:443/other"), one);
+    for other in ["https://mail.example.org:444/", "https://mail.example.com/", "https://localhost/", "http://localhost/", "http://localhost:443/"] {
+        assert!(server(other).is_some() && server(other) != one, "{other}");
+    }
+    assert_ne!(server("https://localhost:80/"), server("http://localhost/"));
+    assert_eq!(server("http://[::1]:80/x"), server("http://[::1]/y"));
+    assert_eq!(server_and_path("https://mail.example.org").unwrap().1, "/");
+    assert_eq!(server_and_path("http://mail.example.org/x"), None);
+}
+
+#[test]
 fn only_https_or_this_machine() {
     for url in ["http://mail.example.org/x", "ftp://mail.example.org/x", "https://user:pw@mail.example.org/x", "mail.example.org", ""] {
         assert!(matches!(get(url, ""), Err(NetError::Config(_))), "{url}");
@@ -236,7 +260,6 @@ fn what_is_not_a_tls_server_is_a_connection_failure_not_a_certificate_question()
     let plain = FakeHttp::answering(b"HTTP/1.1 200 OK\r\n\r\n".to_vec());
     let error = get(&format!("https://localhost:{}/x", plain.port), "").unwrap_err();
     assert!(matches!(error, NetError::Tls { .. } | NetError::Connect { .. } | NetError::Proto(_)), "{error:?}");
-    assert!(certificate_problem(&error).is_none());
 }
 
 #[test]
@@ -327,3 +350,210 @@ fn a_certificate_that_is_not_for_servers_is_refused_even_when_pinned() {
 
 #[path = "https_held_tests.rs"]
 mod held;
+
+#[path = "https_stop_tests.rs"]
+mod stop;
+
+#[test]
+fn a_calendar_server_s_dav_and_etag_headers_come_back_as_classes() {
+    let answer =
+        b"HTTP/1.1 401 Unauthorized\r\nDAV: 1, 2, calendar-access\r\ndav: addressbook\r\nETag: \"abc\"\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let server = FakeHttp::answering(answer);
+    let response = get(&server.url("/x"), "").unwrap();
+    assert_eq!(response.status, 401);
+    assert_eq!(response.dav, ["1", "2", "calendar-access", "addressbook"]);
+    assert_eq!(response.etag.as_deref(), Some("\"abc\""));
+    let none = FakeHttp::answering(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec());
+    let response = get(&none.url("/x"), "").unwrap();
+    assert!(response.dav.is_empty() && response.etag.is_none());
+    // An ETag too long is dropped, not cut.
+    let long = format!("HTTP/1.1 200 OK\r\nETag: {}\r\nContent-Length: 0\r\n\r\n", "x".repeat(2_000));
+    let server = FakeHttp::answering(long.into_bytes());
+    assert_eq!(get(&server.url("/x"), "").unwrap().etag, None);
+    // So is one that is not text: no repaired ETag is kept.
+    let mut raw = b"HTTP/1.1 200 OK\r\nETag: \"a\xff\xfeb\"\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let server = FakeHttp::answering(std::mem::take(&mut raw));
+    assert_eq!(get(&server.url("/x"), "").unwrap().etag, None);
+}
+
+#[test]
+fn one_long_dav_header_keeps_all_its_classes_and_the_cap_is_on_the_classes() {
+    // Nextcloud's: one header of many classes, `addressbook` far along it, over 256 characters.
+    let classes: Vec<String> = (0..30).map(|n| format!("extension-{n:02}")).chain(["calendar-access".to_owned(), "addressbook".to_owned()]).collect();
+    let header = classes.join(", ");
+    assert!(header.len() > 256);
+    let server = FakeHttp::answering(format!("HTTP/1.1 207 Multi-Status\r\nDAV: {header}\r\nContent-Length: 0\r\n\r\n").into_bytes());
+    let response = get(&server.url("/x"), "").unwrap();
+    assert_eq!(response.dav, classes);
+    // At most 64 classes whatever the headers, and a class that is too long is dropped whole.
+    let many = format!("HTTP/1.1 200 OK\r\n{}DAV: {}, ok\r\nContent-Length: 0\r\n\r\n", "DAV: 1, 2, 3\r\n".repeat(40), "y".repeat(300));
+    let server = FakeHttp::answering(many.into_bytes());
+    let response = get(&server.url("/x"), "").unwrap();
+    assert_eq!(response.dav.len(), 64);
+    assert!(response.dav.iter().all(|class| class.len() <= 256));
+    let long = format!("HTTP/1.1 200 OK\r\nDAV: {}, ok, addressbook\r\nContent-Length: 0\r\n\r\n", "y".repeat(300));
+    let server = FakeHttp::answering(long.into_bytes());
+    assert_eq!(get(&server.url("/x"), "").unwrap().dav, ["ok", "addressbook"]);
+}
+
+#[test]
+fn a_calendar_server_s_certificate_is_pinned_before_anything_is_sent() {
+    let (config, der) = self_signed(&["localhost"], year() - 1, year() + 1);
+    let server = Server::start(config);
+    let propfind = |connection: &mut Connection| {
+        let fields = [("Depth", "0"), ("Content-Type", "application/xml"), ("Authorization", "Basic c2VjcmV0OnNlY3JldA==")];
+        connection.send(&Request { method: "PROPFIND", url: &server.url(), fields: &fields, body: b"<propfind/>", max_response: 4096, trusted: "" })
+    };
+    // Not trusted, and not chosen: the handshake stops at the certificate and nothing, the
+    // password included, has gone.
+    let error = Connection::open(&server.url(), "").unwrap_err();
+    assert!(matches!(&error, NetError::Certificate(problem) if matches!(**problem, CertificateProblem::NotTrusted(_))), "{error:?}");
+    assert_eq!(server.asked(), 0);
+    // Chosen: the request goes as written, with the method of a calendar server.
+    let mut connection = Connection::open(&server.url(), &cert::fingerprint(&der)).unwrap();
+    assert_eq!(propfind(&mut connection).unwrap().status, 200);
+    let seen = server.last.lock().unwrap().clone();
+    assert!(seen.starts_with("PROPFIND /autodiscover/autodiscover.xml HTTP/1.1\r\n") && seen.contains("Depth: 0\r\n"), "{seen}");
+    // Another certificate than the chosen one asks again, before anything is sent.
+    let (other, _) = self_signed(&["localhost"], year() - 1, year() + 1);
+    let elsewhere = Server::start(other);
+    let error = Connection::open(&elsewhere.url(), &cert::fingerprint(&der)).unwrap_err();
+    assert!(matches!(&error, NetError::Certificate(problem) if matches!(**problem, CertificateProblem::Changed(_))), "{error:?}");
+    assert_eq!(elsewhere.asked(), 0);
+}
+
+#[test]
+fn a_comma_inside_a_coded_url_does_not_split_a_dav_class() {
+    let server =
+        FakeHttp::answering(b"HTTP/1.1 207 Multi-Status\r\nDAV: 1, <http://example.org/a,b>, addressbook, , \r\nContent-Length: 0\r\n\r\n".to_vec());
+    let response = get(&server.url("/x"), "").unwrap();
+    assert_eq!(response.dav, ["1", "<http://example.org/a,b>", "addressbook"]);
+}
+
+/// A TLS server on this machine that answers the first request with the head of an event stream and
+/// then sends one TLS record of `size` octets a byte every `pace`: its port.
+fn dribbling(config: Arc<ServerConfig>, size: usize, pace: Duration) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Some(Ok(stream)) = listener.incoming().next() else { return };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), stream);
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            match tls.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+        }
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        if tls.write_all(head).and_then(|()| tls.flush()).is_err() {
+            return;
+        }
+        // One record, sealed whole, and sent a byte at a time.
+        tls.conn.writer().write_all(&vec![b':'; size]).unwrap();
+        let mut record = Vec::new();
+        while tls.conn.wants_write() {
+            tls.conn.write_tls(&mut record).unwrap();
+        }
+        for byte in record {
+            if tls.sock.write_all(&[byte]).is_err() {
+                return;
+            }
+            std::thread::sleep(pace);
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    });
+    port
+}
+
+#[test]
+fn a_tls_record_sent_a_byte_at_a_time_holds_off_neither_a_stop_nor_the_silence() {
+    let (config, der) = self_signed(&["localhost"], year() - 1, year() + 1);
+    let trusted = cert::fingerprint(&der);
+    // A record of 400 octets at a byte every 50 ms: over 20 seconds before anything is whole.
+    let port = dribbling(config.clone(), 400, Duration::from_millis(50));
+    let url = format!("https://localhost:{port}/events");
+    let request = Request { method: "GET", url: &url, fields: &[], body: &[], max_response: 0, trusted: &trusted };
+    let (head, mut body) = listen(&request, Duration::from_secs(5), &|| false).unwrap();
+    assert_eq!(head.status, 200);
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let setter = flag.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        setter.store(true, Ordering::Relaxed);
+    });
+    let began = std::time::Instant::now();
+    let error = body.next(Duration::from_secs(60), &|| flag.load(Ordering::Relaxed)).unwrap_err();
+    assert!(is_stopped(&error), "{error}");
+    assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+
+    // Bytes that never make a whole record are silence.
+    let port = dribbling(config, 400, Duration::from_millis(50));
+    let url = format!("https://localhost:{port}/events");
+    let request = Request { method: "GET", url: &url, fields: &[], body: &[], max_response: 0, trusted: &trusted };
+    let (_, mut body) = listen(&request, Duration::from_secs(5), &|| false).unwrap();
+    let began = std::time::Instant::now();
+    let error = body.next(Duration::from_secs(1), &|| false).unwrap_err();
+    assert!(is_silent(&error), "{error}");
+    assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+}
+
+#[test]
+fn a_tls_stream_in_fragments_comes_whole() {
+    let (config, der) = self_signed(&["localhost"], year() - 1, year() + 1);
+    let trusted = cert::fingerprint(&der);
+    // The same record at a byte every millisecond: whole in well under the time given.
+    let port = dribbling(config, 300, Duration::from_millis(1));
+    let url = format!("https://localhost:{port}/events");
+    let request = Request { method: "GET", url: &url, fields: &[], body: &[], max_response: 0, trusted: &trusted };
+    let (_, mut body) = listen(&request, Duration::from_secs(5), &|| false).unwrap();
+    let mut all = Vec::new();
+    while all.len() < 300 {
+        match body.next(Duration::from_secs(5), &|| false).unwrap() {
+            Some(piece) => all.extend_from_slice(&piece),
+            None => break,
+        }
+    }
+    assert_eq!(all, vec![b':'; 300]);
+}
+
+/// A TLS server on this machine that says nothing for `pause` once it has the connection, and only
+/// then shakes hands and answers the first request with the head of an event stream: its port.
+fn hesitant(config: Arc<ServerConfig>, pause: Duration) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Some(Ok(stream)) = listener.incoming().next() else { return };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        std::thread::sleep(pause);
+        let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), stream);
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            match tls.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+        }
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let _ = tls.write_all(head).and_then(|()| tls.flush());
+        // Held open until the client is done with it.
+        let _ = tls.read(&mut buf);
+    });
+    port
+}
+
+/// #3478: a handshake that can be stopped waits a moment at a time (250 ms), and a wait that runs
+/// out is not the end of it.
+#[test]
+fn a_handshake_that_pauses_for_longer_than_one_wait_still_succeeds() {
+    let (config, der) = self_signed(&["localhost"], year() - 1, year() + 1);
+    let trusted = cert::fingerprint(&der);
+    let port = hesitant(config, Duration::from_millis(800));
+    let url = format!("https://localhost:{port}/events");
+    let request = Request { method: "GET", url: &url, fields: &[], body: &[], max_response: 0, trusted: &trusted };
+    let (head, _body) = listen(&request, Duration::from_secs(10), &|| false).unwrap();
+    assert_eq!(head.status, 200);
+}

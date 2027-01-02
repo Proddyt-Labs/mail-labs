@@ -126,21 +126,32 @@ fn task_upload_of(mailbox: &Mailbox, account: Id) -> Result<Vec<TaskOp>, CmdErro
     }
     let google = keeps_google_tasks(mailbox, account);
     let mut ops: Vec<TaskOp> = Vec::new();
+<<<<<<< HEAD
     for gone in mailbox.task_gone.iter().filter(|gone| gone.account == account) {
         ops.push(TaskOp { kind: TaskOpKind::Delete, task: 0, id: gone.id.clone(), list: gone.list.clone(), ..Default::default() });
+=======
+    for gone in mailbox.task_gone.iter().filter(|gone| gone.account == account && !gone.held) {
+        ops.push(TaskOp { kind: TaskOpKind::Delete, task: 0, id: gone.id.clone(), list: gone.list.clone(), patch: Default::default() });
+>>>>>>> upstream/main
     }
-    for task in mailbox.tasks.values().filter(|t| t.origin.account == account && !t.origin.id.is_empty() && !t.local_only) {
+    // (What came with a mailbox file waits for the owner's say-so.)
+    let held = |t: &Task| mailbox.from_file.tasks.contains(&t.id);
+    for task in mailbox.tasks.values().filter(|t| t.origin.account == account && !t.origin.id.is_empty() && !t.local_only && !held(t)) {
         if let Some(patch) = task.patch() {
             // (Google Tasks writes the categories into the title: it is told the whole to-do too.)
             let whole = google.then(|| task.fields());
             ops.push(TaskOp { kind: TaskOpKind::Update, task: task.id, id: task.origin.id.clone(), list: task.list.clone(), patch, whole });
         }
     }
+<<<<<<< HEAD
     // (Google Tasks, the owner's personal account: only what is its own or the owner's local
     // to-dos goes there, never what came from another account; `google_may_take`.)
     let waiting = |t: &&std::sync::Arc<Task>| {
         !t.local_only && t.origin.id.is_empty() && t.origin.account == account && (!google || google_may_take(mailbox, t, account))
     };
+=======
+    let waiting = |t: &&std::sync::Arc<Task>| !t.local_only && t.origin.id.is_empty() && t.origin.account == account && !held(t);
+>>>>>>> upstream/main
     for task in mailbox.tasks.values().filter(waiting).take(MAX_TASK_CREATES) {
         let whole = google.then(|| task.fields());
         ops.push(TaskOp { kind: TaskOpKind::Create, task: task.id, id: String::new(), list: String::new(), patch: task.fields().whole(), whole });
@@ -222,10 +233,12 @@ pub fn merge_tasks(mailbox: &mut Mailbox, download: &TasksDownload) -> Result<Me
             }
             None => {
                 // A to-do made here whose answer was lost (the server made it, the word didn't
-                // come) is the same one: taken in, not made twice.
+                // come) is the same one: taken in, not made twice. (Not one a mailbox file says is
+                // kept here alone: what it has besides would go up.)
                 let twin = mailbox
                     .tasks
                     .values()
+                    .filter(|t| !(t.local_only && mailbox.came_with_file(t.id)))
                     .find(|t| t.origin.id.is_empty() && t.origin.account == account && same_todo(&t.fields(), &there))
                     .map(|t| t.id);
                 if let Some(twin) = twin
@@ -284,6 +297,12 @@ fn note_shared_lists(mailbox: &mut Mailbox, account: Id, download: &TasksDownloa
     lists.iter_mut().for_each(RemoteTaskList::tidy);
     let had = mailbox.shared_task_lists.remove(&account).unwrap_or_default();
     let mut shared: BTreeSet<String> = lists.iter().filter(|l| l.shared && !l.id.is_empty()).map(|l| l.id.clone()).collect();
+    // (More lists than are read at once: one left out that a to-do is in isn't known as the
+    // account's own.)
+    if download.lists.len() > MAX_TASK_LISTS {
+        let unheard = mailbox.tasks.values().filter(|t| t.origin.account == account && !t.list.is_empty());
+        shared.extend(unheard.map(|t| t.list.clone()).filter(|id| !lists.iter().any(|l| l.id == *id)));
+    }
     if !download.complete {
         let in_use: HashSet<&str> = mailbox.tasks.values().filter(|t| t.origin.account == account).map(|t| t.list.as_str()).collect();
         let (used, unused): (Vec<String>, Vec<String>) =
@@ -335,7 +354,7 @@ pub fn apply_task_outcomes(mailbox: &mut Mailbox, uploaded: &TasksUploaded) -> R
                     merged.added += 1;
                 } else if mailbox.task_gone.len() < mailcraft_model::MAX_TASK_GONE {
                     // Deleted here while it was being made: the server is told to delete it.
-                    mailbox.task_gone.push(mailcraft_model::TaskGone { account, id: outcome.id.clone(), list: outcome.list.clone() });
+                    mailbox.task_gone.push(mailcraft_model::TaskGone { account, id: outcome.id.clone(), list: outcome.list.clone(), held: false });
                 }
             }
             (TaskOpKind::Update, TaskResult::Done) => {

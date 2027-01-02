@@ -6,7 +6,8 @@
 //! of a term excludes what it matches. Keywords: `from`, `to`, `cc`, `subject`, `body`,
 //! `category`, `attachment` (file name), `has:attachment`, `is:unread|read|flagged|important`,
 //! `gmail:primary|social|promotions|updates|forums` (Gmail's inbox categories, #911: not the
-//! owner's own, which are `category:`),
+//! owner's own, which are `category:`), `label:` (a Gmail account's labels of a message, #1153:
+//! anywhere in the label's path, Gmail's own by their name without the backslash, `label:important`),
 //! `importance:high|normal|low`, `before:`, `after:`, `on:` (dates, `YYYY-MM-DD` or `M/D/YYYY`),
 //! and `received:` with a day, a range of days as Outlook writes one (`received:10/1/2026..10/22/2026`,
 //! both days in it, #329), or one side of one (`received:>=2026-10-01`, `<=`, and `>` and `<`, the
@@ -29,8 +30,9 @@
 
 use std::ops::{Bound, Range, RangeBounds};
 
-use mailcraft_time::{Date, DateTime, Timestamp, Weekday};
+use mailcraft_time::{Date, DateTime, Timestamp, Weekday, Zone};
 
+use crate::shown::ShownBudget;
 use crate::words::{self, ATTACHMENT, BODY, CC, FROM, SUBJECT, TO};
 use crate::{Address, Category, FlagStatus, Importance, Message, Rgb, contains_ci};
 
@@ -40,6 +42,34 @@ pub use advanced::{Advanced, Field, Reading};
 /// Longest query read and most terms kept (the rest is ignored).
 const MAX_QUERY: usize = 2_000;
 const MAX_TERMS: usize = 64;
+
+/// What a search still needs of a message's body, once the rest of the message is looked at
+/// ([`Query::matches_within`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Need {
+    /// Whether the message has attachments.
+    pub files: bool,
+    /// The text the reading pane shows of it.
+    pub text: bool,
+}
+
+/// What a search read of a message's body ([`Read::within`]); `None`: not read, or not asked for.
+#[derive(Clone, Debug, Default)]
+pub struct Read<'m> {
+    /// Whether the message has attachments, when its HTML had to be read to tell.
+    pub files: Option<bool>,
+    /// The text the reading pane shows of it.
+    pub text: Option<std::borrow::Cow<'m, str>>,
+}
+
+impl<'m> Read<'m> {
+    /// What `need` asks of `m`'s body, worked out within `budget` (`Message::has_attachments_within`,
+    /// `Message::shown_within`).
+    pub fn within(m: &'m Message, need: Need, budget: &mut ShownBudget<'_>) -> Read<'m> {
+        let files = if need.files { m.has_attachments_within(budget) } else { None };
+        Read { files, text: if need.text { m.shown_within(budget).map(|shown| shown.text) } else { None } }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
@@ -62,6 +92,8 @@ enum Kind {
     Category(String),
     /// One of Gmail's inbox categories (#911).
     Gmail(crate::GmailCategory),
+    /// Text in one of Gmail's labels of a message (#1153).
+    Label(String),
     HasAttachment,
     Unread,
     Read,
@@ -321,6 +353,7 @@ fn keyword_kind(body: &str) -> Option<Kind> {
         "body" => words_in(BODY, &v),
         "category" | "categories" => Kind::Category(v),
         "gmail" => Kind::Gmail(crate::GmailCategory::parse(&v)?),
+        "label" | "labels" => Kind::Label(v),
         "attachment" | "attachments" => words_in(ATTACHMENT, &v),
         "has" | "hasattachment" | "hasattachments" => match v.to_ascii_lowercase().as_str() {
             "attachment" | "attachments" | "yes" | "true" => Kind::HasAttachment,
@@ -418,8 +451,24 @@ const MAX_SUGGESTED_NAME: usize = 256;
 
 /// The keywords offered while the start of one is typed: each once, without the other names it
 /// may be written by (`categories:`).
-const OFFERED: &[&str] =
-    &["from", "to", "cc", "subject", "body", "category", "gmail", "attachment", "has", "is", "importance", "before", "after", "on", "received"];
+const OFFERED: &[&str] = &[
+    "from",
+    "to",
+    "cc",
+    "subject",
+    "body",
+    "category",
+    "gmail",
+    "label",
+    "attachment",
+    "has",
+    "is",
+    "importance",
+    "before",
+    "after",
+    "on",
+    "received",
+];
 
 /// What `is:` and `has:` take.
 const IS_VALUES: &[&str] = &["unread", "read", "flagged", "important"];
@@ -613,10 +662,12 @@ fn shown_name(name: &str) -> String {
     mailcraft_names::shown(name, MAX_SUGGESTED_NAME)
 }
 
-/// Whether a server's search takes `word` as it is: letters, digits and `@._-'+`, which keep an
+/// Whether a server's search takes `word` as it is: letters with their accents, digits and `@._-'+`, which keep an
 /// address whole ([`raw_words`]), and no longer than a word that goes to a server.
 fn server_takes(word: &str) -> bool {
-    !word.is_empty() && word.chars().count() <= MAX_SERVER_WORD && word.chars().all(|c| c.is_alphanumeric() || SERVER_WORD.contains(c))
+    !word.is_empty()
+        && word.chars().count() <= MAX_SERVER_WORD
+        && word.chars().all(|c| c.is_alphanumeric() || SERVER_WORD.contains(c) || words::is_mark(c))
 }
 
 /// What a word for a server's search may have besides letters and digits (`+` only inside an
@@ -629,13 +680,17 @@ const MAX_SERVER_WORD: usize = 64;
 /// Most terms that go to a server; the rest are checked here.
 const MAX_SERVER_TERMS: usize = 16;
 
-/// The words of `text` as a server's search is to be given them: runs of letters, digits and
-/// `@._-'` (so that an address stays whole), each trimmed of what isn't a letter or a digit at
-/// its ends, in the case and with the accents they were typed in. A `+` parts words, except in a
-/// whole address (`ada+news@example.org`, #301), which is one word.
+/// The words of `text` as a server's search is to be given them: runs of letters, digits,
+/// combining marks and `@._-'` (so that an address stays whole), each trimmed of what isn't a letter
+/// or a digit at its start, nor a mark at its end, in the case and with the accents they were typed in. A `+` parts words, except in a
+/// whole address (`ada+news@example.org`, #301), which is one word. An accent written as a
+/// character of its own ([`words::is_mark`]) is part of its word (#3540).
 fn raw_words(text: &str) -> Vec<String> {
-    let trim = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
-    text.split(|c: char| !(c.is_alphanumeric() || SERVER_WORD.contains(c)))
+    let trim = |w: &str| {
+        let w = w.trim_start_matches(|c: char| !c.is_alphanumeric());
+        w.trim_end_matches(|c: char| !(c.is_alphanumeric() || words::is_mark(c))).to_string()
+    };
+    text.split(|c: char| !(c.is_alphanumeric() || SERVER_WORD.contains(c) || words::is_mark(c)))
         .map(trim)
         .flat_map(|run| match is_address(&run) {
             true => vec![run],
@@ -753,6 +808,8 @@ pub(crate) const KEYWORDS: &[&str] = &[
     "category",
     "categories",
     "gmail",
+    "label",
+    "labels",
     "attachment",
     "attachments",
     "has",
@@ -881,6 +938,21 @@ impl Query {
         }
     }
 
+    /// The runs of words to tint in a part of a message (`field`, one of [`words`]'s bits) to show
+    /// why it matched (#2086): each words term that looks there, as it is folded, and not one
+    /// that says what a message must not have (`-word`). A whole address (`from:ada@example.org`)
+    /// isn't one: it is compared whole, not found in text.
+    pub fn found_words(&self, field: u8) -> Vec<&[String]> {
+        self.terms
+            .iter()
+            .filter(|t| !t.negate)
+            .filter_map(|t| match &t.kind {
+                Kind::Words { fields, words, .. } if fields & field != 0 && !words.is_empty() => Some(words.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether term `i` is a whole address (`from:ada@example.org`): its words only narrow the
     /// messages, and the address itself is looked at on each.
     pub fn is_address_term(&self, i: usize) -> bool {
@@ -974,41 +1046,123 @@ impl Query {
         self.matches_with(m, offset, |_| None)
     }
 
+    /// The half-open UTC bounds for a single positive, resolved received-date term.
+    pub fn received_period(&self, zone: Zone) -> Option<(Option<Timestamp>, Option<Timestamp>)> {
+        let [Term { kind: Kind::Received(first, last), negate: false }] = self.terms.as_slice() else { return None };
+        if zone.is_local() {
+            return None;
+        }
+        let next = |day: Date| {
+            let after = day.add_days(1);
+            (after > day).then_some(after)
+        };
+        let boundary = |day: Date| {
+            let at = zone.instant(DateTime::at_midnight(day));
+            let local = |t| DateTime::from_timestamp(t, zone.offset_at(t)).date;
+            // Some historical rollbacks cross midnight twice. A single UTC boundary
+            // cannot describe which side of that local date those instants belong to.
+            let crosses_back =
+                zone.transitions(at - 172_800, at + 172_800).iter().any(|change| local(change.at - 1) >= day && local(change.at) < day);
+            (local(at) == day && local(at - 1) < day && !crosses_back).then_some(at)
+        };
+        let from = match *first {
+            Bound::Included(day) => Some(boundary(day)?),
+            Bound::Excluded(day) => Some(boundary(next(day)?)?),
+            Bound::Unbounded => None,
+        };
+        let until = match *last {
+            Bound::Included(day) => Some(boundary(next(day)?)?),
+            Bound::Excluded(day) => Some(boundary(day)?),
+            Bound::Unbounded => None,
+        };
+        if matches!((from, until), (Some(a), Some(b)) if a >= b) {
+            return None;
+        }
+        Some((from, until))
+    }
+
     /// [`Query::matches_in`], with what `known` says of a term (whether `m` has what term `i` asks
     /// for, before its `-`; a word index's answer) in place of looking at `m`; `None`: look.
     pub fn matches_with(&self, m: &Message, offset: impl Fn(Timestamp) -> i32, known: impl Fn(usize) -> Option<bool>) -> bool {
+        self.matches_within(m, offset, known, |need| Read::within(m, need, &mut ShownBudget::of(u64::MAX))).unwrap_or(false)
+    }
+
+    /// [`Query::matches_with`], what the body of `m` says given by `body` (asked for only when the
+    /// rest of `m` doesn't settle it, and only for what is still needed); what [`Read`] is without
+    /// wasn't read (it costs more than a search may spend, [`Read::within`]). `None`: whether `m`
+    /// matches turns on that.
+    pub fn matches_within<'m>(
+        &self,
+        m: &'m Message,
+        offset: impl Fn(Timestamp) -> i32,
+        known: impl Fn(usize) -> Option<bool>,
+        body: impl FnOnce(Need) -> Read<'m>,
+    ) -> Option<bool> {
+        let need = match self.decide(m, &offset, &known, &Read::default()) {
+            Ok(hit) => return Some(hit),
+            Err(need) => need,
+        };
+        self.decide(m, &offset, &known, &body(need)).ok()
+    }
+
+    /// Whether `m` matches every term, `read` being what was read of its body (a term that turns on
+    /// what wasn't is not known, and neither is the answer, unless another term fails: `Err`, what
+    /// those terms need).
+    fn decide(&self, m: &Message, offset: &impl Fn(Timestamp) -> i32, known: &impl Fn(usize) -> Option<bool>, read: &Read<'_>) -> Result<bool, Need> {
         let local = |at: Timestamp| DateTime::from_timestamp(at, offset(at)).date;
         let day = || local(m.date);
         // When it came in; a message that doesn't say is taken to have come in when it was sent.
         let received = || local(if m.received != 0 { m.received } else { m.date });
         // A date that needs the day the search is made on finds nothing without it, `-` or not.
         if self.needs_day() {
-            return false;
+            return Ok(false);
         }
-        self.terms.iter().enumerate().all(|(i, t)| {
-            let hit = known(i).unwrap_or_else(|| match &t.kind {
-                Kind::Words { fields, words, .. } => {
-                    words::texts(m, &m.body.text, |field, text| field & fields != 0 && words::starts_in(text, words))
-                }
-                Kind::Address { fields, address, .. } => {
-                    let is = |a: &crate::Address| address_key(&a.email) == *address;
-                    (fields & FROM != 0 && is(&m.from)) || (fields & TO != 0 && m.to.iter().any(is)) || (fields & CC != 0 && m.cc.iter().any(is))
-                }
-                Kind::Category(x) => m.categories.iter().any(|c| contains_ci(c, x)),
-                Kind::Gmail(c) => m.gmail_category == Some(*c),
-                Kind::HasAttachment => m.has_attachments(),
-                Kind::Unread => !m.read,
-                Kind::Read => m.read,
-                Kind::Flagged => m.flag == FlagStatus::Flagged,
-                Kind::Importance(i) => m.importance == *i,
-                Kind::Before(d) => day() < *d,
-                Kind::After(d) => day() > *d,
-                Kind::On(d) => day() == *d,
-                Kind::Received(first, last) => (*first, *last).contains(&received()),
-                Kind::Dated(_) | Kind::Never => false,
-            });
-            hit != t.negate
-        })
+        let mut need = Need::default();
+        for (i, t) in self.terms.iter().enumerate() {
+            let hit = match known(i) {
+                Some(hit) => Some(hit),
+                None => match &t.kind {
+                    Kind::Words { fields, words, .. } => {
+                        // Every other part first: the body's text is read only when they don't have it.
+                        let elsewhere = words::texts(m, "", |field, text| field & fields != 0 && words::starts_in(text, words));
+                        if elsewhere || fields & BODY == 0 { Some(elsewhere) } else { read.text.as_deref().map(|text| words::starts_in(text, words)) }
+                    }
+                    // (Neither with files nor without, when its server can't say, #1520.)
+                    Kind::HasAttachment if m.parts_sealed => return Ok(false),
+                    Kind::HasAttachment => read.files.or_else(|| m.has_attachments_within(&mut ShownBudget::none())),
+                    other => Some(match other {
+                        Kind::Address { fields, address, .. } => {
+                            let is = |a: &crate::Address| address_key(&a.email) == *address;
+                            (fields & FROM != 0 && is(&m.from))
+                                || (fields & TO != 0 && m.to.iter().any(is))
+                                || (fields & CC != 0 && m.cc.iter().any(is))
+                        }
+                        Kind::Category(x) => m.categories.iter().any(|c| contains_ci(c, x)),
+                        Kind::Gmail(c) => m.gmail_category == Some(*c),
+                        Kind::Label(x) => {
+                            let x = x.trim_matches(|c: char| c == '"' || c.is_whitespace());
+                            !x.is_empty() && m.gmail_labels.iter().any(|l| contains_ci(crate::gmail::label_name(l), x))
+                        }
+                        Kind::Unread => !m.read,
+                        Kind::Read => m.read,
+                        Kind::Flagged => m.flag == FlagStatus::Flagged,
+                        Kind::Importance(i) => m.importance == *i,
+                        Kind::Before(d) => day() < *d,
+                        Kind::After(d) => day() > *d,
+                        Kind::On(d) => day() == *d,
+                        Kind::Received(first, last) => (*first, *last).contains(&received()),
+                        Kind::Words { .. } | Kind::HasAttachment | Kind::Dated(_) | Kind::Never => false,
+                    }),
+                },
+            };
+            match hit {
+                Some(hit) if hit == t.negate => return Ok(false),
+                Some(_) => {}
+                None if t.kind == Kind::HasAttachment => need.files = true,
+                None => need.text = true,
+            }
+        }
+        if need == Need::default() { Ok(true) } else { Err(need) }
     }
 }
 

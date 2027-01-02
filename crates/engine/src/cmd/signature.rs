@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"name": string, "details": {"name"?, "title"?, "organisation"?, "phone"?, "mobile"?, "email"?, "website"?, "address"?: string}, "restart"?: bool (lay it out again after it was edited by hand)} — lays the signature out from the details (the logo is its first picture); after a hand edit only keeps them, unless restart"#,
         ),
         CommandSpec::new("signature.html", "HTML Signature", "File › Signatures", html).params(
-            r#"{"name"?: string (default: the open one), "html": string (the signature's own HTML, at most 64 KB; sent as written once cleaned of what runs or tracks; pictures only from their web address) | null (rich text again, of what the HTML made)} — makes it an HTML signature, or a rich one again"#,
+            r#"{"name"?: string (default: the open one), "html": string (the signature's own HTML, at most 64 KB; sent as written once cleaned of what runs or tracks; pictures only from their web address or written in as data:, never from a file: one that names a file is refused, by signature.save when the signature is open) | null (rich text again, of what the HTML made)} — makes it an HTML signature, or a rich one again"#,
         ),
         CommandSpec::new("signature.open", "Edit Signature", "File › Signatures", open)
             .pure()
@@ -77,12 +77,26 @@ fn named<'a>(s: &'a mut Session, v: &Value) -> Result<&'a mut Signature, CmdErro
     s.mailbox.signatures.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&name)).ok_or_else(|| failed!("no signature named \"{name}\"", name))
 }
 
+/// The highest picture id `sig` holds: an edit of it gives out only higher ones.
+fn last_picture(sig: &mailcraft_model::signature::Signature) -> u32 {
+    sig.pictures().iter().map(|p| p.id).max().unwrap_or(0)
+}
+
 /// The open signature's text is what `set` gave the signature of that name.
 fn reopen(s: &mut Session, name: &str) {
     if let Some(e) = s.signature_edit.as_mut().filter(|e| e.signature.name.eq_ignore_ascii_case(name))
         && let Some(sig) = s.mailbox.signature(name)
     {
-        *e = SignatureEdit { signature: sig.clone(), body: RichBody::new(sig.body().clone()), dirty: false };
+        *e = SignatureEdit { signature: sig.clone(), body: RichBody::new(sig.body().clone()), dirty: false, picture_seq: last_picture(sig) };
+    }
+}
+
+/// The open signature, while it is `name` and has no changes, shows what `name` holds now: a
+/// signature changed by something other than its editor (an Exchange server's, #484) is not
+/// saved back over with what it was. One with changes is the owner's, to save or to discard.
+pub(crate) fn follow_unedited(s: &mut Session, name: &str) {
+    if s.signature_edit.as_ref().is_some_and(|e| !e.dirty) {
+        reopen(s, name);
     }
 }
 
@@ -127,20 +141,43 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if s.signature_edit.as_ref().is_some_and(|e| e.signature.name == sig.name) {
         return done();
     }
-    s.signature_edit = Some(SignatureEdit { body: RichBody::new(sig.body().clone()), signature: sig, dirty: false });
+    s.signature_edit = Some(SignatureEdit { body: RichBody::new(sig.body().clone()), picture_seq: last_picture(&sig), signature: sig, dirty: false });
     done()
 }
 
 /// The open signature with the text it has now (pictures it no longer holds let go).
-fn edited(e: &SignatureEdit) -> Result<Signature, CmdError> {
+pub(super) fn edited(e: &SignatureEdit) -> Result<Signature, CmdError> {
     let mut sig = e.signature.clone();
     sig.set_body(e.body.text().clone()).map_err(|err| fail(err.to_string()))?;
     Ok(sig)
 }
 
+/// Why an HTML signature can't be saved as `html`: it shows a picture from a file on this computer,
+/// which is left out of every message (#1652). One saved before this was refused still goes out,
+/// without the picture; so does a signature file, whose page in the window says this instead.
+pub fn file_picture(html: &str) -> Option<mailcraft_i18n::Text> {
+    /// Most characters of the address that are said.
+    const SHOWN: usize = 80;
+    let src = mailcraft_html::signature_file_picture(html)?;
+    let mut said: String = src.trim().chars().filter(|c| !c.is_control() && !mailcraft_html::is_format(*c)).take(SHOWN + 1).collect();
+    if let Some((cut, _)) = said.char_indices().nth(SHOWN) {
+        said.truncate(cut);
+        said.push('…');
+    }
+    Some(said!(
+        "the picture \"{picture}\" is a file on this computer and can't go with the signature: give its address on the web, or embed it as Base64",
+        picture = said
+    ))
+}
+
+fn no_file_picture(html: Option<&str>) -> Result<(), CmdError> {
+    html.and_then(file_picture).map_or(Ok(()), |why| Err(CmdError::Said(why)))
+}
+
 fn save(s: &mut Session, _: &Value) -> CmdResult {
     let e = s.signature_edit.as_ref().ok_or_else(|| fail("no signature is open"))?;
     let sig = edited(e)?;
+    no_file_picture(sig.html())?;
     let name = sig.name.clone();
     // (Removing or renaming the open signature closes or follows it, so it is there.)
     let kept =
@@ -162,7 +199,13 @@ fn close(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn set(s: &mut Session, v: &Value) -> CmdResult {
-    let name = clean_name(p::req_str(v, "name")?).ok_or_else(|| bad("`name` is empty"))?;
+    let given = p::req_str(v, "name")?;
+    // (One saved by an earlier version under a name the cleaning would change now, or leave
+    // nothing of, is found by the name as it is written, and keeps it, #454.)
+    let name = match s.mailbox.signature(given) {
+        Some(had) => had.name.clone(),
+        None => clean_name(given).ok_or_else(|| bad("`name` is empty"))?,
+    };
     let body = match (v.get("body"), p::str(v, "html"), p::str(v, "text")) {
         (Some(body), _, _) => serde_json::from_value::<RichText>(body.clone()).map_err(|e| bad(format!("`body` is not rich text: {e}")))?,
         (None, Some(html), _) => {
@@ -198,7 +241,7 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// The account a command names, or the default one: one whose signatures can be chosen here.
-fn account_of(s: &Session, v: &Value) -> Result<Id, CmdError> {
+pub(crate) fn account_of(s: &Session, v: &Value) -> Result<Id, CmdError> {
     let id = match p::id(v, "account") {
         Some(id) if s.mailbox.account(id).is_some() => id,
         Some(id) => return Err(failed!("no account with id {id}", id)),
@@ -229,6 +272,14 @@ fn remove(s: &mut Session, v: &Value) -> CmdResult {
             a.signature.clear();
         }
         a.reply_signature = Some(if reply.eq_ignore_ascii_case(&name) { String::new() } else { reply });
+        // A sender address that had it starts with the account's (#797).
+        for x in a.sender_addresses.iter_mut().filter(|x| x.signature.eq_ignore_ascii_case(&name)) {
+            x.signature.clear();
+        }
+        // The signature an Exchange server gave is no longer here: the server's next change is a new one (#484).
+        if let Some(server) = a.ews.as_mut().filter(|server| server.signature_name.eq_ignore_ascii_case(&name)) {
+            server.signature_name.clear();
+        }
     }
     done()
 }
@@ -252,6 +303,13 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
             a.signature = to.clone();
         }
         a.reply_signature = Some(if reply.eq_ignore_ascii_case(&from) { to.clone() } else { reply });
+        for x in a.sender_addresses.iter_mut().filter(|x| x.signature.eq_ignore_ascii_case(&from)) {
+            x.signature = to.clone();
+        }
+        // The signature an Exchange server gave is still it, by its new name (#484).
+        if let Some(server) = a.ews.as_mut().filter(|server| server.signature_name.eq_ignore_ascii_case(&from)) {
+            server.signature_name.clone_from(&to);
+        }
     }
     Ok(json!({"name": to}))
 }
@@ -294,7 +352,8 @@ fn picture_add(s: &mut Session, v: &Value) -> CmdResult {
         // ponytail: the open one's pictures are first made what its text holds now, so a picture
         // deleted and then brought back by undo is gone; add it again.
         let mut sig = edited(e)?;
-        let id = sig.add_picture(file, bytes, alt, None).map_err(|err| fail(err.to_string()))?;
+        let id = sig.add_picture_after(e.picture_seq, file, bytes, alt, None).map_err(|err| fail(err.to_string()))?;
+        e.picture_seq = id;
         if let Some(at) = at {
             e.body.select(at, at).map_err(|err| fail(err.to_string()))?;
         }
@@ -361,6 +420,12 @@ pub(crate) fn picture_places(text: &RichText, id: u32) -> Vec<usize> {
     places
 }
 
+/// An HTML signature's editable copy, or its pictures' descriptions when it has no words.
+pub(super) fn html_stand_in(html: &str) -> RichText {
+    let rich = mailcraft_mime_model::rich::from_html(html);
+    if mailcraft_mime_model::rich::stands_for(&rich, html) { rich } else { RichText::from_plain(mailcraft_html::to_text(html).trim()) }
+}
+
 fn html(s: &mut Session, v: &Value) -> CmdResult {
     let html = match v.get("html") {
         Some(Value::Null) => None,
@@ -368,16 +433,15 @@ fn html(s: &mut Session, v: &Value) -> CmdResult {
         _ => return Err(bad("`html` is the signature's HTML, or null")),
     };
     let open = names_open(s, v);
+    // (The open one is being written, `src="h` and all: `signature.save` looks at it.)
+    if !open {
+        no_file_picture(html.as_deref())?;
+    }
     // Changed whole or not at all.
     let sig = named(s, v)?;
     let mut changed = sig.clone();
     changed.set_html(html.clone()).map_err(|e| fail(e.to_string()))?;
-    // What a message being written shows of it: its words and look as rich text, or for HTML
-    // with no words (a logo alone) its pictures' descriptions.
-    let stand_in = html.as_deref().map(|h| {
-        let rich = mailcraft_mime_model::rich::from_html(h);
-        if rich.to_plain().trim().is_empty() { RichText::from_plain(mailcraft_html::to_text(h).trim()) } else { rich }
-    });
+    let stand_in = html.as_deref().map(html_stand_in);
     if let Some(text) = &stand_in {
         // New words let the HTML go, so it is set again (checked above, while the pictures were there).
         changed.set_body(text.clone()).map_err(|e| fail(e.to_string()))?;

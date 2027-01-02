@@ -33,9 +33,9 @@ impl std::fmt::Display for InvalidDocument {
 }
 impl std::error::Error for InvalidDocument {}
 
-struct Line {
-    text: String,
-    span: Range<usize>,
+pub(crate) struct Line {
+    pub(crate) text: String,
+    pub(crate) span: Range<usize>,
 }
 struct Property {
     key: String,
@@ -50,7 +50,7 @@ struct Document {
     nested: Vec<String>,
 }
 
-fn lines(text: &str) -> Result<Vec<Line>, InvalidDocument> {
+pub(crate) fn lines(text: &str) -> Result<Vec<Line>, InvalidDocument> {
     if text.len() > MAX_BYTES || text.contains('\0') {
         return Err(InvalidDocument);
     }
@@ -83,7 +83,7 @@ fn lines(text: &str) -> Result<Vec<Line>, InvalidDocument> {
 }
 
 // A colon inside a quoted parameter is not the property's value delimiter.
-fn parts(line: &str) -> Result<(&str, &str), InvalidDocument> {
+pub(crate) fn parts(line: &str) -> Result<(&str, &str), InvalidDocument> {
     let mut quoted = false;
     for (i, c) in line.char_indices() {
         if c == '"' {

@@ -1,10 +1,56 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use mailcraft_model::rich::{Font, Format, ListKind, MAX_LEVEL, MAX_SIZE, MIN_SIZE, Paragraph, RichText, Run, Style, safe_color, safe_link};
+use mailcraft_model::rich::{
+    Align, Built, Font, Format, ListKind, MAX_LEVEL, MAX_SIZE, MIN_SIZE, Paragraph, RichText, Run, Style, safe_color, safe_link,
+};
 use mailcraft_model::signature::{Layout, MAX_WIDTH, Signature};
 use proptest::prelude::*;
 
 use super::*;
+
+#[test]
+fn html_signature_parts_keep_only_visible_raster_images_and_strip_active_content() {
+    let png = "data:image/png;base64,iVBORw0KGgo=";
+    let html = format!(
+        "<script>alert(1)</script><p style=\"color:#35559A\">Avery</p>\
+         <img src=\"{png}\" width=\"179\" height=\"38\" onerror=\"alert(2)\">\
+         <img src=\"{png}\" hidden><img src=\"{png}\" width=\"1\">\
+         <img src=\"data:image/svg+xml;base64,PHN2Zy8+\">\
+         <img src=\"data:image/png;base64,bm90IGEgcGljdHVyZQ==\">\
+         <img src=\"file:///signature.png\"><img src=\"signature.png\">"
+    );
+    let (html, pictures) = html_signature_parts(&html, &|n| format!("sig-{n}.html@example.invalid"));
+    assert_eq!(pictures.len(), 1);
+    assert!(pictures[0].inline);
+    assert_eq!(pictures[0].data.as_slice(), b"\x89PNG\r\n\x1a\n");
+    assert_eq!(pictures[0].mime, "image/png");
+    assert!(html.contains("src=\"cid:sig-1.html@example.invalid\""));
+    assert!(html.contains("color:#35559A") && html.contains("width=\"179\"") && html.contains("height=\"38\""));
+    for gone in ["data:", "script", "alert", "onerror", "file:", "signature.png"] {
+        assert!(!html.contains(gone), "{gone} in {html}");
+    }
+}
+
+#[test]
+fn html_signature_parts_drop_orphaned_pictures_and_obey_the_image_count_limit() {
+    let image = "<img src=\"data:image/png;base64,iVBORw0KGgo=\">";
+    let (html, pictures) = html_signature_parts(&format!("{image}<body><p>Avery</p></body>"), &|n| format!("p{n}"));
+    assert!(pictures.is_empty(), "a picture discarded before body must not be attached: {html}");
+    let (html, pictures) = html_signature_parts(&image.repeat(mailcraft_html::MAX_DATA_PICTURES + 1), &|n| format!("p{n}"));
+    assert_eq!(pictures.len(), mailcraft_html::MAX_DATA_PICTURES);
+    assert_eq!(html.matches("src=\"cid:").count(), pictures.len());
+}
+
+#[test]
+fn html_signature_parts_detect_the_attachment_type_from_its_bytes() {
+    // The address says PNG, but the bytes are a JPEG or WebP: the MIME part must say so.
+    for (data, mime, extension) in [("/9j/4AAA", "image/jpeg", "jpg"), ("UklGRgAAAABXRUJQVlA4IA==", "image/webp", "webp")] {
+        let (html, pictures) = html_signature_parts(&format!("<img src=\"data:image/png;base64,{data}\">"), &|_| "p1".into());
+        assert_eq!(pictures.len(), 1, "{html}");
+        assert_eq!(pictures[0].mime, mime);
+        assert!(pictures[0].name.ends_with(extension));
+    }
+}
 
 /// Every tag in `html` is one the set writes, with only the attributes it writes, and no `<`
 /// stands alone in text. The whole check of "nothing outside the set".
@@ -17,8 +63,11 @@ fn assert_in_set(html: &str) {
         let ok = matches!(
             tag,
             "<div>"
+                | "<div style=\"text-align:center\">"
+                | "<div style=\"text-align:right\">"
                 | "</div>"
                 | "<br>"
+                | "<hr>"
                 | "<li>"
                 | "</li>"
                 | "</ul>"
@@ -32,6 +81,7 @@ fn assert_in_set(html: &str) {
                 | "</span>"
                 | "</a>"
         ) || tag == "<ul style=\"margin-top:0;margin-bottom:0\">"
+            || tag == "<div style=\"margin-left:40px\">"
             || tag == "<ol style=\"margin-top:0;margin-bottom:0\">"
             || tag
                 .strip_prefix("<span style=\"font-size:")
@@ -43,10 +93,12 @@ fn assert_in_set(html: &str) {
                 .and_then(|t| t.strip_suffix("\">"))
                 .is_some_and(|url| !url.contains(['"', '<', '>']) && safe_link(&mailcraft_html::unescape(url)).is_some())
             || tag.strip_prefix("<span style=\"color:").and_then(|t| t.strip_suffix("\">")).is_some_and(|c| safe_color(c).as_deref() == Some(c))
-            || tag
-                .strip_prefix("<span style=\"font-family:")
-                .and_then(|t| t.strip_suffix("\">"))
-                .is_some_and(|f| Font::ALL.iter().any(|font| font.css() == f))
+            || tag.strip_prefix("<span style=\"font-family:").and_then(|t| t.strip_suffix("\">")).is_some_and(|f| {
+                // A `font-family` as it comes out of a `Font`: the six's own lists, or the
+                // families named here quoted where they need it, lower case, escaped.
+                let un = mailcraft_html::unescape(f);
+                Built::ALL.iter().any(|font| font.css() == un) || Font::parse(&un).is_some_and(|font| font.css() == un)
+            })
             || is_cid_img(tag)
             || SIGNATURE_TABLE.contains(&tag);
         assert!(ok, "{tag:?} is outside the set in {html:?}");
@@ -98,6 +150,14 @@ fn styled(text: &str, style: Style) -> Run {
     Run::new(text, style)
 }
 
+fn aligned(text: &str, align: Align) -> Paragraph {
+    Paragraph::new(vec![Run::plain(text)], ListKind::None).aligned(align)
+}
+
+fn aligns(t: &RichText) -> Vec<Align> {
+    t.paragraphs().iter().map(|p| p.align).collect()
+}
+
 #[test]
 fn the_set_is_written_as_html() {
     let t = RichText::from_paragraphs(vec![
@@ -110,6 +170,7 @@ fn the_set_is_written_as_html() {
             vec![styled("the <site> & \"more\"", Style { link: Some("https://example.org/?a=1&b=\"2\"".into()), ..Style::default() })],
             ListKind::None,
         ),
+        aligned("in the middle", Align::Center),
     ]);
     let html = to_html(&t);
     assert_eq!(
@@ -117,7 +178,8 @@ fn the_set_is_written_as_html() {
         "<div>Hi <b>Ada</b>,</div>\r\n<div><br></div>\r\n\
          <ul style=\"margin-top:0;margin-bottom:0\"><li><i><u>one</u></i></li>\r\n<li>two</li>\r\n</ul>\
          <ol style=\"margin-top:0;margin-bottom:0\"><li><span style=\"font-size:18pt\">big</span></li>\r\n</ol>\
-         <div><a href=\"https://example.org/?a=1&amp;b=&quot;2&quot;\">the &lt;site&gt; &amp; &quot;more&quot;</a></div>\r\n"
+         <div><a href=\"https://example.org/?a=1&amp;b=&quot;2&quot;\">the &lt;site&gt; &amp; &quot;more&quot;</a></div>\r\n\
+         <div style=\"text-align:center\">in the middle</div>\r\n"
     );
     assert_in_set(&html);
     assert_eq!(from_html(&html), t);
@@ -135,13 +197,13 @@ fn white_space_is_kept_as_typed() {
 #[test]
 fn a_document_has_the_text_and_what_goes_below() {
     let t = RichText::from_plain("\n\nThanks!\n\n");
-    let doc = to_html_document(&t, Some("<div id=\"x\">quoted</div>"));
+    let doc = document(&to_html(&t), Some("<div id=\"x\">quoted</div>"));
     assert!(doc.starts_with("<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>\r\n<div><br></div>"));
     assert!(doc.ends_with("<div id=\"x\">quoted</div>\r\n</body></html>\r\n"));
     // Blank lines at the edges come back too.
-    let own = to_html_document(&t, None);
+    let own = document(&to_html(&t), None);
     assert_eq!(from_html(&own), t);
-    assert_eq!(from_html(&to_html_document(&RichText::from_plain("\n\n"), None)).text(), "\n\n");
+    assert_eq!(from_html(&document(&to_html(&RichText::from_plain("\n\n")), None)).text(), "\n\n");
     assert_eq!(from_html(""), RichText::new());
 }
 
@@ -157,15 +219,113 @@ fn pasted_html_is_reduced_to_the_set() {
         </body></html>"#;
     let t = from_html(pasted);
     assert_clean(&t);
-    assert_eq!(t.text(), "Title\n\nBig struck code strong em\n\nfirst\nbad link cid ok\n\ncell 1\nin a cell\n\nline\nbreak");
+    assert_eq!(t.text(), "Title\n\nBig struck code strong em\n\u{fffc}\n\nfirst\nbad link cid ok\n\ncell 1\nin a cell\n\nline\nbreak");
     let p = t.paragraphs();
     assert!(p[2].runs.iter().all(|r| r.style.size == Some(24)), "40px is shown at the most, 32px: 24pt");
     assert!(p[2].runs.iter().any(|r| r.style.bold && r.text == "strong"));
-    assert_eq!(p[4].list, ListKind::Numbered);
-    assert_eq!(p[5].runs.iter().filter_map(|r| r.style.link.as_deref()).collect::<Vec<_>>(), ["mailto:ada@example.org"]);
-    assert_eq!(p[8].list, ListKind::Bullet);
-    assert_eq!(p[10].list, ListKind::None);
+    assert_eq!(p[2].align, Align::Center);
+    assert!(p[3].runs[0].rule, "the line stays one");
+    assert_eq!(p[5].list, ListKind::Numbered);
+    assert_eq!(p[6].runs.iter().filter_map(|r| r.style.link.as_deref()).collect::<Vec<_>>(), ["mailto:ada@example.org"]);
+    assert_eq!(p[9].list, ListKind::Bullet);
+    assert_eq!(p[11].list, ListKind::None);
     assert_in_set(&to_html(&t));
+}
+
+#[test]
+fn alignment_is_read_from_a_style_or_an_align_attribute_and_justify_start_and_end_reduce_to_left_left_and_right() {
+    let t = from_html(
+        r#"<div style="text-align:center">a</div><div align="right">b</div><div style="text-align:justify">c</div>
+        <div style="text-align:start">d</div><div style="text-align:end">e</div><div align=center>f</div><div>g</div>"#,
+    );
+    assert_eq!(t.text(), "a\nb\nc\nd\ne\nf\ng");
+    assert_eq!(aligns(&t), [Align::Center, Align::Right, Align::Left, Align::Left, Align::Right, Align::Center, Align::Left]);
+    assert_in_set(&to_html(&t));
+}
+
+#[test]
+fn a_center_wrapper_or_a_centred_cell_aligns_the_paragraphs_inside_it_but_not_its_list_items() {
+    let t = from_html(
+        r#"<center><div>a</div><ul><li>b<ul><li>c</li></ul></li></ul></center>
+        <table><tr><td align="center">d</td><td align="right"><div>e</div><ol><li>f</li></ol></td></tr></table>"#,
+    );
+    let read: Vec<(String, ListKind, Align)> = t.paragraphs().iter().filter(|p| !p.is_empty()).map(|p| (p.text(), p.list, p.align)).collect();
+    assert_eq!(
+        read,
+        [
+            ("a".to_string(), ListKind::None, Align::Center),
+            ("b".to_string(), ListKind::Bullet, Align::Left),
+            ("c".to_string(), ListKind::Bullet, Align::Left),
+            ("d".to_string(), ListKind::None, Align::Center),
+            ("e".to_string(), ListKind::None, Align::Right),
+            ("f".to_string(), ListKind::Numbered, Align::Left),
+        ]
+    );
+    // Written again, no list item is styled.
+    let html = to_html(&t);
+    assert!(!html.contains("<li style"), "{html}");
+    assert_in_set(&html);
+}
+
+#[test]
+fn the_further_paragraphs_of_a_list_item_in_a_centred_wrapper_are_left_too() {
+    // A paragraph inside an item, and the text after a list inside one, are part of that item.
+    let t = from_html(
+        r#"<center><ul><li>first<div>second</div></li></ul></center>
+        <div align="right"><ol><li>a<ul><li>b</li></ul>c</li></ol></div>"#,
+    );
+    let read: Vec<(String, ListKind, Align)> = t.paragraphs().iter().filter(|p| !p.is_empty()).map(|p| (p.text(), p.list, p.align)).collect();
+    assert_eq!(
+        read,
+        [
+            ("first".to_string(), ListKind::Bullet, Align::Left),
+            ("second".to_string(), ListKind::None, Align::Left),
+            ("a".to_string(), ListKind::Numbered, Align::Left),
+            ("b".to_string(), ListKind::Bullet, Align::Left),
+            ("c".to_string(), ListKind::None, Align::Left),
+        ]
+    );
+    // Written again, nothing is aligned.
+    let html = to_html(&t);
+    assert!(!html.contains("text-align"), "{html}");
+    assert_in_set(&html);
+}
+
+#[test]
+fn a_heading_or_preformatted_text_inside_a_list_item_in_a_centred_wrapper_is_left_too() {
+    // They look like a heading and preformatted text, but they are part of the item all the same,
+    // and so is a paragraph in a table inside one.
+    let t = from_html(
+        r#"<center><ul><li>first<pre>second</pre></li><li>third<h2>fourth</h2></li>
+        <li>fifth<table><tr><td>sixth</td><td>seventh</td></tr></table></li></ul></center>"#,
+    );
+    let read: Vec<(String, Align)> = t.paragraphs().iter().filter(|p| !p.is_empty()).map(|p| (p.text(), p.align)).collect();
+    let left = |s: &str| (s.to_string(), Align::Left);
+    assert_eq!(read, [left("first"), left("second"), left("third"), left("fourth"), left("fifth"), left("sixth"), left("seventh")]);
+    // Written again, nothing is aligned.
+    let html = to_html(&t);
+    assert!(!html.contains("text-align"), "{html}");
+    assert_in_set(&html);
+}
+
+#[test]
+fn an_empty_paragraph_is_written_bare_whatever_its_alignment_so_a_blank_lines_alignment_is_not_kept_by_a_draft() {
+    let t = RichText::from_paragraphs(vec![
+        aligned("", Align::Center),
+        aligned("Avery", Align::Center),
+        aligned("", Align::Right),
+        aligned("Lumen", Align::Right),
+        aligned("", Align::Center),
+    ]);
+    let html = to_html(&t);
+    assert_eq!(
+        html,
+        "<div><br></div>\r\n<div style=\"text-align:center\">Avery</div>\r\n<div><br></div>\r\n<div style=\"text-align:right\">Lumen</div>\r\n<div><br></div>\r\n"
+    );
+    // The blank lines come back, left; the lines with text as they were.
+    let back = from_html(&document(&to_html(&t), None));
+    assert_eq!(back.text(), "\nAvery\n\nLumen\n");
+    assert_eq!(aligns(&back), [Align::Left, Align::Center, Align::Left, Align::Right, Align::Left]);
 }
 
 #[test]
@@ -194,7 +354,7 @@ fn nested_lists_are_lists_in_items_and_come_back_at_their_levels() {
     let ul = "<ul style=\"margin-top:0;margin-bottom:0\">";
     assert_eq!(html, format!("{ol}<li>a\r\n{ul}<li>a1\r\n{ul}{ul}<li>deep</li>\r\n</ul></ul></li></ul></li><li>b</li>\r\n</ol><div>end</div>\r\n"));
     assert_in_set(&html);
-    assert_eq!(from_html(&to_html_document(&t, None)), t);
+    assert_eq!(from_html(&document(&to_html(&t), None)), t);
     // What Outlook, Word and the web's editors paste: lists in items, a level per list, as deep
     // as the model goes.
     let pasted = from_html(
@@ -202,6 +362,46 @@ fn nested_lists_are_lists_in_items_and_come_back_at_their_levels() {
     );
     let levels: Vec<(ListKind, u8)> = pasted.paragraphs().iter().map(|p| (p.list, p.level)).collect();
     assert_eq!(levels, [(ListKind::Bullet, 0), (ListKind::Bullet, 1), (ListKind::Numbered, 2), (ListKind::Bullet, MAX_LEVEL)]);
+}
+
+/// An indented ordinary paragraph is written with a left margin of 40 pixels a level, as Outlook
+/// on the web and Gmail write Increase Indent, and comes back at its level (#1658). A little
+/// padding round pasted text isn't an indent; Outlook's half inch a level is.
+#[test]
+fn an_indented_paragraph_is_a_left_margin_and_comes_back_at_its_level() {
+    let para = |text: &str, level| Paragraph::new(vec![Run::plain(text)], ListKind::None).at_level(level);
+    let t = RichText::from_paragraphs(vec![para("in", 1), para("further", 2), para("deepest", MAX_LEVEL), para("back", 0)]);
+    let html = to_html(&t);
+    let step = "<div style=\"margin-left:40px\">";
+    assert!(html.starts_with(&format!("{step}<div>in</div></div>\r\n{step}{step}<div>further</div></div></div>\r\n")), "{html}");
+    assert!(html.ends_with("<div>back</div>\r\n"), "{html}");
+    assert_in_set(&html);
+    assert_eq!(from_html(&document(&to_html(&t), None)), t);
+    let levels = |html: &str| from_html(html).paragraphs().iter().map(|p| p.level).collect::<Vec<_>>();
+    assert_eq!(levels("<div style=\"padding-left:12px\">a</div><div style=\"margin-left:.5in\">b</div>"), [0, 1]);
+}
+
+/// An indented paragraph that is centred or right is written in its margins with `text-align`
+/// on its own `<div>`, and comes back with both (#580, #1658).
+#[test]
+fn an_indented_aligned_paragraph_keeps_its_indent_and_its_alignment() {
+    let t = RichText::from_paragraphs(vec![
+        aligned("in", Align::Center).at_level(1),
+        aligned("further", Align::Right).at_level(2),
+        aligned("back", Align::Left),
+    ]);
+    let html = to_html(&t);
+    let step = "<div style=\"margin-left:40px\">";
+    assert!(
+        html.starts_with(&format!(
+            "{step}<div style=\"text-align:center\">in</div></div>\r\n{step}{step}<div style=\"text-align:right\">further</div></div></div>\r\n"
+        )),
+        "{html}"
+    );
+    assert_in_set(&html);
+    assert_eq!(from_html(&document(&to_html(&t), None)), t);
+    let back = from_html("<div style=\"margin-left:40px\"><div style=\"margin-left:40px;text-align:right\">a</div></div>");
+    assert_eq!(back.paragraphs().iter().map(|p| (p.level, p.align)).collect::<Vec<_>>(), [(2, Align::Right)]);
 }
 
 fn arb_style() -> impl Strategy<Value = Style> {
@@ -222,22 +422,23 @@ fn arb_style() -> impl Strategy<Value = Style> {
             (
                 Just(s),
                 proptest::option::of(prop_oneof![Just("#1f6feb".to_string()), Just("red".to_string()), "\\PC{0,8}"]),
-                proptest::option::of(0usize..5),
+                proptest::option::of(prop_oneof![Just("Fira Code".to_string()), Just("Noto Sans".to_string()), Just("Trebuchet MS".to_string())]),
             )
-                .prop_map(|(s, color, font)| Style { color, font: font.and_then(|f| Font::ALL.get(f).copied()), ..s })
+                .prop_map(|(s, color, font)| Style { color, font: font.as_deref().and_then(Font::parse), ..s })
         })
 }
 
 fn arb_text() -> impl Strategy<Value = RichText> {
-    proptest::collection::vec((proptest::collection::vec(("\\PC{0,12}", arb_style()), 0..4), 0u8..3, any::<u8>()), 1..8).prop_map(|ps| {
+    proptest::collection::vec((proptest::collection::vec(("\\PC{0,12}", arb_style()), 0..4), 0u8..3, any::<u8>(), 0usize..3), 1..8).prop_map(|ps| {
         RichText::from_paragraphs(
             ps.into_iter()
-                .map(|(runs, list, level)| {
+                .map(|(runs, list, level, align)| {
                     Paragraph::new(
                         runs.into_iter().map(|(t, s)| Run::new(t, s)).collect(),
                         [ListKind::None, ListKind::Bullet, ListKind::Numbered][list as usize],
                     )
                     .at_level(level)
+                    .aligned([Align::Left, Align::Center, Align::Right][align])
                 })
                 .collect(),
         )
@@ -245,7 +446,8 @@ fn arb_text() -> impl Strategy<Value = RichText> {
 }
 
 /// Documents the HTML form can carry exactly: words separated by one space, sizes up to 24pt,
-/// list items with text.
+/// list items with text, and paragraphs with text indented and aligned any way (a blank line is
+/// at the margin and left).
 fn arb_exact() -> impl Strategy<Value = RichText> {
     let style = (
         any::<bool>(),
@@ -256,11 +458,18 @@ fn arb_exact() -> impl Strategy<Value = RichText> {
     )
         .prop_map(|(bold, italic, underline, size, link)| Style { bold, italic, underline, size, link, ..Style::default() })
         .prop_flat_map(|s| (Just(s), proptest::option::of(Just("#1f6feb".to_string()))).prop_map(|(s, color)| Style { color, ..s }));
-    let paragraph = (proptest::collection::vec(("[a-zA-Z0-9&<>\"'é]{1,6}", style), 0..4), 0u8..3, 0..=MAX_LEVEL).prop_map(|(runs, list, level)| {
-        let runs: Vec<Run> = runs.into_iter().enumerate().map(|(i, (t, s))| Run::new(if i == 0 { t } else { format!(" {t}") }, s)).collect();
-        let list = if runs.is_empty() { ListKind::None } else { [ListKind::None, ListKind::Bullet, ListKind::Numbered][list as usize] };
-        Paragraph::new(runs, list).at_level(level)
-    });
+    let paragraph = (proptest::collection::vec(("[a-zA-Z0-9&<>\"'é]{1,6}", style), 0..4), 0u8..3, 0..=MAX_LEVEL, 0usize..3).prop_map(
+        |(runs, list, level, align)| {
+            let runs: Vec<Run> = runs.into_iter().enumerate().map(|(i, (t, s))| Run::new(if i == 0 { t } else { format!(" {t}") }, s)).collect();
+            // A blank line is a blank line in HTML: no list, no indent (#1658) and left.
+            let (list, level, align) = if runs.is_empty() {
+                (ListKind::None, 0, Align::Left)
+            } else {
+                ([ListKind::None, ListKind::Bullet, ListKind::Numbered][list as usize], level, [Align::Left, Align::Center, Align::Right][align])
+            };
+            Paragraph::new(runs, list).at_level(level).aligned(align)
+        },
+    );
     proptest::collection::vec(paragraph, 1..8).prop_map(|ps| RichText::from_paragraphs(at_most_three_blank_lines(ps)))
 }
 
@@ -291,7 +500,7 @@ proptest! {
         let t = from_html(&html);
         assert_clean(&t);
         assert_in_set(&to_html(&t));
-        assert_in_set(&to_html_document(&t, None).replace("<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>", "").replace("</body></html>", ""));
+        assert_in_set(&document(&to_html(&t), None).replace("<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body>", "").replace("</body></html>", ""));
     }
 
     /// Bytes that aren't HTML at all, too.
@@ -311,7 +520,7 @@ proptest! {
     /// What is written comes back as it was.
     #[test]
     fn the_set_survives_the_trip(t in arb_exact()) {
-        prop_assert_eq!(from_html(&to_html_document(&t, None)), t);
+        prop_assert_eq!(from_html(&document(&to_html(&t), None)), t);
     }
 
     /// However hostile the text and the subject, a message written from them has no header
@@ -322,7 +531,7 @@ proptest! {
             subject,
             from: mailcraft_model::Address::new("Ada", "ada@example.org"),
             to: vec![mailcraft_model::Address::new("Bob\r\nBcc: x@example.org", "bob@example.org")],
-            body: mailcraft_model::Body { text: t.to_plain(), html: Some(to_html_document(&t, None)) },
+            body: mailcraft_model::Body { text: t.to_plain(), html: Some(document(&to_html(&t), None)) },
             ..Default::default()
         };
         let bytes = crate::write(&m, &crate::WriteOptions::default());
@@ -341,7 +550,7 @@ proptest! {
         }
         // And the body comes back as it was sent.
         let back = crate::parse(&bytes);
-        prop_assert_eq!(back.body.html.as_deref().map(from_html), Some(from_html(&to_html_document(&t, None))));
+        prop_assert_eq!(back.body.html.as_deref().map(from_html), Some(from_html(&document(&to_html(&t), None))));
     }
 }
 
@@ -354,7 +563,8 @@ fn logo_signature(layout: Layout) -> Signature {
     let mut sig = Signature::plain_text("Work", "Avery Quinn\nLumen Studio");
     let mut body = sig.body().clone();
     body.format(0, 11, &Format::Color(Some("#1f6feb".into()))).unwrap();
-    body.format(0, 11, &Format::Font(Some(Font::Georgia))).unwrap();
+    body.format(0, 11, &Format::Font(Some(Built::Georgia.font()))).unwrap();
+    body.set_align(12, 12, Align::Right).unwrap();
     sig.set_body(body).unwrap();
     let id = sig.add_picture("lumen-logo.png", png(), Some("Lumen \"Studio\" <logo>"), Some(0)).unwrap();
     sig.set_picture(id, Some(Some(120)), None).unwrap();
@@ -373,6 +583,7 @@ fn a_signature_is_written_with_its_colours_fonts_and_pictures() {
         "{inline}"
     );
     assert!(inline.contains("<span style=\"color:#1f6feb\"><span style=\"font-family:Georgia, serif\">Avery Quinn</span></span>"), "{inline}");
+    assert!(inline.contains("<div style=\"text-align:right\">Lumen Studio</div>\r\n"), "{inline}");
     assert_in_set(&inline);
     let left = signature_html(&logo_signature(Layout::PictureLeft), &cid);
     assert!(
@@ -382,6 +593,8 @@ fn a_signature_is_written_with_its_colours_fonts_and_pictures() {
         "{left}"
     );
     assert_eq!(left.matches("<img").count(), 1);
+    // A line aligned right is so inside the text's cell.
+    assert!(left.contains("<div style=\"text-align:right\">Lumen Studio</div>\r\n</td>"), "{left}");
     assert_in_set(&left);
     let above = signature_html(&logo_signature(Layout::PictureAbove), &cid);
     assert!(above.starts_with("<div><img") && !above.contains("<table"), "{above}");
@@ -390,6 +603,37 @@ fn a_signature_is_written_with_its_colours_fonts_and_pictures() {
     let back = from_html(&left);
     assert_eq!(back.text(), "Avery Quinn\nLumen Studio");
     assert_eq!(back.style_at(3).color.as_deref(), Some("#1f6feb"));
+    assert_eq!(aligns(&back), [Align::Left, Align::Right]);
+}
+
+#[test]
+fn a_picture_above_the_signature_is_aligned_as_its_paragraph_was() {
+    let cid = |p: &mailcraft_model::signature::Picture| format!("sig-{}@mailcraft.invalid", p.id);
+    let mut sig = logo_signature(Layout::PictureAbove);
+    let mut body = sig.body().clone();
+    body.set_align(0, 0, Align::Center).unwrap();
+    sig.set_body(body).unwrap();
+    let above = signature_html(&sig, &cid);
+    assert!(above.starts_with("<div style=\"text-align:center\"><img src=\"cid:sig-1@mailcraft.invalid\""), "{above}");
+    assert!(above.contains("</div>\r\n<div style=\"text-align:center\"><span style=\"color:#1f6feb\">"), "{above}");
+    assert_in_set(&above);
+}
+
+#[test]
+fn a_logo_standing_twice_goes_out_beside_the_text_and_once_in_it() {
+    let logo =
+        Picture { id: 1, name: "logo.png".into(), mime: "image/png".into(), data: std::sync::Arc::new(png()), width: None, alt: "Lumen".into() };
+    let body = RichText::from_paragraphs(vec![
+        Paragraph::new(vec![Run::picture(1, Style::default()), Run::plain("Avery Quinn")], ListKind::None),
+        Paragraph::new(vec![Run::plain("Lumen Studio"), Run::picture(1, Style::default())], ListKind::None),
+    ]);
+    let sig = Signature::assemble("Work", body, &[logo], Layout::PictureLeft);
+    let left = signature_html(&sig, &|p| format!("sig-{}@mailcraft.invalid", p.id));
+    // Once on the left, and once where it stood the second time; the first time it is the lead.
+    assert_eq!(left.matches("<img").count(), 2, "{left}");
+    assert!(left.contains("<div>Lumen Studio<img src=\"cid:sig-1@mailcraft.invalid\""), "{left}");
+    assert!(left.contains("<div>Avery Quinn</div>"), "{left}");
+    assert_in_set(&left);
 }
 
 proptest! {
@@ -441,6 +685,19 @@ fn pictures_of_a_draft_come_back_in_their_places() {
 }
 
 #[test]
+fn a_cid_src_is_read_with_its_character_references_decoded() {
+    let html = "<img src=\"cid:a&amp;b\" alt=\"A &amp; B\">";
+    let mut seen = None;
+    let _ = from_quote_with_pictures(html, &mut |img| {
+        seen = Some(img.clone());
+        None
+    });
+    let img = seen.expect("the cid picture");
+    assert_eq!(img.cid, "a&b");
+    assert_eq!(img.alt, "A & B");
+}
+
+#[test]
 fn only_pictures_claimed_and_never_a_stray_object_character() {
     let html = format!(
         "<div>a{}b<img src=\"https://x.example/p.png\">c<IMG SRC='CID:q@x' width=5>d<imgx src=\"cid:q@x\"></div>",
@@ -469,4 +726,364 @@ fn only_the_owners_own_draft_keeps_a_link_a_reader_would_not_follow() {
     let links = |t: &RichText| t.paragraphs().iter().flat_map(|p| p.runs.iter()).filter_map(|r| r.style.link.clone()).collect::<Vec<_>>();
     assert!(links(&super::from_html(html)).is_empty());
     assert_eq!(links(&super::from_html_with_pictures(html, &mut |_| None)), vec!["ms-settings:network-vpn".to_string()]);
+}
+
+#[test]
+fn a_family_installed_here_is_written_and_comes_back_through_a_paste() {
+    // #1493: the composer offers what is installed on this computer, so a message carries a family
+    // of its own; a paste keeps the first name of the list it came from.
+    let style = Style { font: Font::parse("Fira Code, monospace"), ..Style::default() };
+    let t = RichText::from_paragraphs(vec![Paragraph::new(vec![styled("code", style)], ListKind::None)]);
+    let html = to_html(&t);
+    assert!(html.contains("<span style=\"font-family:&#39;fira code&#39;, monospace\">code</span>"), "{html}");
+    assert_eq!(from_html(&html), t);
+    // A list that names a family keeps the family and what the list asks for after it; a list that
+    // asks only for a kind of font keeps what MailCraft has for that kind — `monospace` is the one
+    // fixed-width font of the set, so pasted text art keeps its columns (#969).
+    let serif = Style { font: Font::parse("Noto Serif, serif"), ..Style::default() };
+    assert_eq!(
+        from_html("<div><span style=\"font-family:'Noto Serif', serif\">x</span></div>"),
+        RichText::from_paragraphs(vec![Paragraph::new(vec![styled("x", serif)], ListKind::None)])
+    );
+    let mono = Style { font: Font::from_css("monospace"), ..Style::default() };
+    assert_eq!(
+        from_html("<div><span style=\"font-family:monospace\">x</span></div>"),
+        RichText::from_paragraphs(vec![Paragraph::new(vec![styled("x", mono)], ListKind::None)])
+    );
+    // And one that asks only for a kind with no font of its own keeps nothing.
+    let plain = RichText::from_paragraphs(vec![Paragraph::new(vec![styled("x", Style::default())], ListKind::None)]);
+    assert_eq!(from_html("<div><span style=\"font-family:cursive\">x</span></div>"), plain);
+}
+
+#[test]
+fn text_art_in_the_fixed_width_font_keeps_its_shape_and_its_font() {
+    // #969: a signature drawn with spaces in Courier New comes back as it was written.
+    let courier = Style { font: Font::parse("Courier New"), ..Style::default() };
+    let t = RichText::from_paragraphs(vec![
+        Paragraph::new(vec![styled("+------+", courier.clone())], ListKind::None),
+        Paragraph::new(vec![styled("|  Hi  |", courier.clone())], ListKind::None),
+        Paragraph::new(vec![styled("+------+", courier)], ListKind::None),
+    ]);
+    let html = to_html(&t);
+    assert!(html.contains("<span style=\"font-family:&#39;Courier New&#39;, Courier, monospace\">| &nbsp;Hi &nbsp;|</span>"), "{html}");
+    assert_in_set(&html);
+    assert_eq!(from_html(&html), t);
+}
+
+#[test]
+fn a_cid_written_into_pasted_html_never_stands_for_a_picture() {
+    let html = "<p>a<img src=\"CID:pasted-0\" alt=\"x\">b<img src=\"data:image/png;base64,AAAA\">c</p>";
+    let (out, found) = data_pictures_as_cid(html);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].cid, "pasted-0");
+    assert_eq!(out.to_ascii_lowercase().matches("cid:pasted-").count(), 1, "{out}");
+    assert!(!out.contains("CID:") && out.contains("<p>a<img src=\"cid:not-pasted\" alt=\"x\">b<img src=\"cid:pasted-0\""), "{out}");
+}
+
+#[test]
+fn a_long_description_is_cut_and_its_picture_still_found() {
+    let alt = "é".repeat(70 * 1024);
+    let html = format!("<img src=\"data:image/png;base64,AAAA\" alt=\"{alt}\">");
+    let (out, found) = data_pictures_as_cid(&html);
+    assert_eq!(found.len(), 1);
+    let mut claimed = 0;
+    let _ = from_html_with_pasted_pictures(&out, false, &mut |img| {
+        claimed += 1;
+        assert_eq!(img.cid, "pasted-0");
+        assert_eq!(img.alt.chars().count(), mailcraft_model::signature::MAX_ALT);
+        Some(1)
+    });
+    assert_eq!(claimed, 1, "the tag was read for its picture");
+}
+
+#[test]
+fn a_quote_is_taken_whole_or_not_at_all() {
+    let whole = from_quote_with_pictures("<p>Hello <b>there</b></p>", &mut |_| None).expect("a short original");
+    assert!(whole.text().contains("Hello there"), "{}", whole.text());
+
+    // One block past the cap, and the tail past it: the read stops, so this is not whole.
+    let mut blocks = "<p>x</p>".repeat(mailcraft_html::MAX_BLOCKS);
+    blocks.push_str("<p>NOT-WHOLE</p>");
+    assert!(from_quote_with_pictures(&blocks, &mut |_| None).is_none(), "past the block cap");
+
+    // Longer than what the read looks at. Checked before the read, so it stays cheap.
+    let long = "a".repeat(mailcraft_html::MAX_INPUT + 1);
+    assert!(from_quote_with_pictures(&long, &mut |_| None).is_none(), "past the input cap");
+
+    let chars = format!("<p>{}</p>", "a".repeat(mailcraft_model::rich::MAX_CHARS + 1));
+    assert!(from_quote_with_pictures(&chars, &mut |_| None).is_none(), "past the character cap");
+
+    let lines = format!("<pre>{}</pre>", "x\n".repeat(mailcraft_model::rich::MAX_PARAGRAPHS + 1));
+    assert!(from_quote_with_pictures(&lines, &mut |_| None).is_none(), "past the paragraph cap");
+
+    // Each line of the link is charged the address again, past the copy allowance. The address
+    // stays under the link cap, or it would be left off for that and not for the allowance.
+    let href = format!("https://example.com/{}", "a".repeat(2_000));
+    let linked = format!("<pre><a href=\"{href}\">{}</a></pre>", "x\n".repeat(80));
+    assert!(from_quote_with_pictures(&linked, &mut |_| None).is_none(), "a link the copy allowance cannot keep");
+
+    // Further rows are not a loss: their text stays, in the last cell.
+    let rows: String = (0..mailcraft_html::MAX_TABLE_ROWS + 5).map(|i| format!("<tr><td>r{i}</td></tr>")).collect();
+    let last = mailcraft_html::MAX_TABLE_ROWS + 4;
+    let table = from_quote_with_pictures(&format!("<table>{rows}</table>"), &mut |_| None).expect("further rows stay in the last cell");
+    assert!(table.text().contains(&format!("r{last}")), "{}", table.text());
+}
+
+#[test]
+fn characters_rich_text_cleans_do_not_make_a_short_original_too_large() {
+    // `clean_line` drops a control other than a tab, and an object character; `lines` turns `\r`
+    // into a paragraph break. Neither is a cap, so a short original that holds them is taken whole.
+    let html = format!("<p>Keep\rthis\tline\u{0001}\u{0007}{OBJECT}please</p>");
+    let rich = from_quote_with_pictures(&html, &mut |_| None).expect("cleaning is not a cap");
+    let text = rich.text();
+    assert!(text.contains("Keep") && text.contains("please"), "{text}");
+    // The same characters still in a run, which is where a comparison with the cleaned text would
+    // disagree (`\r` becomes a break, the others go).
+    let run = Run::new(format!("Keep\rthis\tline\u{0001}\u{0007}{OBJECT}please"), Style::default());
+    assert!(paragraphs_fit(&[Paragraph::new(vec![run], ListKind::None)]));
+}
+
+/// Superscript and subscript that are pasted, or in a draft, go out as they came in.
+#[test]
+fn superscript_and_subscript_survive_the_round_trip() {
+    use mailcraft_model::rich::Raised;
+    let text =
+        from_html("<p>the 5<sup>th</sup>, H<sub>2</sub>O, <a href=\"https://example.org\">x<span style=\"vertical-align:super\">1</span></a></p>");
+    assert_eq!(text.to_plain().lines().next().unwrap().split(',').next(), Some("the 5th"));
+    let raised: Vec<(&str, Option<Raised>)> = text.paragraphs()[0].runs.iter().map(|r| (r.text.as_str(), r.style.raised)).collect();
+    assert_eq!(
+        raised,
+        [
+            ("the 5", None),
+            ("th", Some(Raised::Super)),
+            (", H", None),
+            ("2", Some(Raised::Sub)),
+            ("O, ", None),
+            ("x", None),
+            ("1", Some(Raised::Super))
+        ]
+    );
+    let html = to_html(&text);
+    assert!(html.contains("the 5<sup><span style=\"font-size:8pt\">th</span></sup>") && html.contains("<sub>"), "{html}");
+    let back = from_html_with_pictures(&html, &mut |_| None);
+    assert_eq!(back, text, "a draft reopens as it was");
+    // A heading is bold text of the ordinary size here: what is raised in it is smaller than that.
+    let heading = from_html("<h1>The 5<sup>th</sup></h1><p>a <span style=\"font-size:32px\">5<sup>th</sup></span></p>");
+    let sizes: Vec<Option<u8>> =
+        heading.paragraphs().iter().flat_map(|p| &p.runs).filter(|r| r.style.raised.is_some()).map(|r| r.style.size).collect();
+    assert_eq!(sizes, [Some(8), Some(17)]);
+    // In a table's cell too.
+    let table = from_html_for_compose("<table border=1><tr><td>m<sup>2</sup></td><td>b</td></tr></table>");
+    assert!(to_html(&table).contains("m<sup>"), "{}", to_html(&table));
+}
+
+/// A superscript of a size of its own keeps it, pasted and when its draft is opened again.
+#[test]
+fn a_superscript_keeps_the_size_it_was_given() {
+    use mailcraft_model::rich::Raised;
+    let sizes = |text: &RichText| -> Vec<Option<u8>> {
+        text.paragraphs().iter().flat_map(|p| &p.runs).filter(|r| r.style.raised.is_some()).map(|r| r.style.size).collect()
+    };
+    assert_eq!(sizes(&from_html("<p>x<sup style=\"font-size:24px\">n</sup></p>")), [Some(18)]);
+    assert_eq!(sizes(&from_html("<h1>x<sup style=\"font-size:24px\">n</sup></h1>")), [Some(18)]);
+    let large = Style { raised: Some(Raised::Super), size: Some(18), ..Style::default() };
+    let own = Style { raised: Some(Raised::Sub), ..Style::default() };
+    let runs = vec![Run::new("x", Style::default()), Run::new("n", large), Run::new("y", Style::default()), Run::new("2", own)];
+    let text = RichText::from_paragraphs(vec![Paragraph::new(runs, ListKind::None)]);
+    assert_eq!(from_html_with_pictures(&to_html(&text), &mut |_| None), text, "{}", to_html(&text));
+}
+
+#[test]
+fn a_horizontal_line_stays_a_line_and_one_in_a_kept_table_leaves_no_character_behind() {
+    let html = r#"<div>a</div><hr><div style="border-bottom:2px solid red">b</div><div>c</div>"#;
+    let t = from_html(html);
+    let lines = |t: &RichText| t.paragraphs().iter().flat_map(|p| &p.runs).filter(|r| r.rule).count();
+    assert_eq!(lines(&t), 2);
+    assert_eq!(from_html(&to_html(&t)), t, "it comes back as it went");
+    assert_eq!(t.to_plain().matches("----------").count(), 2);
+    assert_eq!(serde_json::from_str::<RichText>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+    // Words beside a line stay beside it, in their order.
+    let beside = RichText::from_paragraphs(vec![Paragraph::new(vec![Run::plain("x"), Run::rule(), Run::plain("y")], ListKind::None)]);
+    assert_eq!(beside.to_plain(), "x\n----------\ny");
+    assert_eq!(from_html(&to_html(&beside)).to_plain().split_whitespace().collect::<Vec<_>>(), ["x", "----------", "y"]);
+    // A kept table's cells hold text alone.
+    let table = from_html_for_compose("<table border=1><tr><td>a<hr>b</td><td>c</td></tr></table>");
+    let run = &table.paragraphs()[0].runs[0];
+    assert!(run.table.as_ref().is_some_and(|t| !t.plain().contains(mailcraft_model::rich::OBJECT)), "{run:?}");
+}
+
+#[test]
+fn a_line_in_a_numbered_item_leaves_the_numbers_going() {
+    for html in [
+        "<ol><li>One<hr></li><li>Two</li></ol>",
+        "<ol><li><div style='border-bottom:1px solid #ccc'>One</div></li><li>Two</li></ol>",
+        "<ol><li style='border-bottom:1px solid #ccc'>One</li><li>Two</li></ol>",
+        "<ol><li>One</li><li><div style='border-top:1px solid #ccc'>Two</div></li></ol>",
+    ] {
+        let t = from_html(html);
+        assert!(t.to_plain().replace("----------\n", "").contains("2. Two"), "{html}: {:?}", t.to_plain());
+        assert_eq!(from_html(&to_html(&t)), t, "{html}");
+    }
+}
+
+#[test]
+fn a_line_at_the_start_of_an_item_is_that_items() {
+    let items = |html: &str| {
+        let t = from_html(html);
+        assert_eq!(from_html(&to_html(&t)), t, "{html}");
+        t.paragraphs().iter().map(|p| (p.list, p.text().replace('\u{fffc}', "-"))).collect::<Vec<_>>()
+    };
+    let (n, b) = (ListKind::Numbered, ListKind::Bullet);
+    let of = |list: &[(ListKind, &str)]| list.iter().map(|(k, t)| (*k, t.to_string())).collect::<Vec<_>>();
+    assert_eq!(items("<ol><li>One</li><li><hr>Two</li><li>Three</li></ol>"), of(&[(n, "One"), (n, "-Two"), (n, "Three")]));
+    assert_eq!(items("<ol><li><hr><hr>One<hr></li><li>Two</li></ol>"), of(&[(n, "--One-"), (n, "Two")]));
+    assert_eq!(items("<ol><li>One</li><li><div style='border-top:1px solid #ccc'>Two</div></li></ol>"), of(&[(n, "One"), (n, "-Two")]));
+    // An item of a line alone keeps its number.
+    assert_eq!(items("<ol><li>One</li><li><hr></li><li>Three</li></ol>"), of(&[(n, "One"), (n, "-"), (n, "Three")]));
+    assert_eq!(items("<ul><li>One</li><li><hr>Two<ul><li><hr>In</li></ul></li></ul>"), of(&[(b, "One"), (b, "-Two"), (b, "-In")]));
+    // So does a bullet, and the first of a list after another list.
+    assert_eq!(items("<ul><li><hr></li><li><hr></li><li>Two</li></ul>"), of(&[(b, "-"), (b, "-"), (b, "Two")]));
+    assert_eq!(items("<ol><li><hr></li></ol><ol><li>Two</li></ol>"), of(&[(n, "-"), (ListKind::None, ""), (n, "Two")]));
+    // With text on both sides the item stays one, with the blank line it has.
+    assert_eq!(items("<ol><li>Intro<hr>Two<hr>End</li><li>Three</li></ol>"), of(&[(n, "Intro-Two-End"), (n, "Three")]));
+    assert_eq!(items("<ol><li><hr><br>Two</li><li>Three</li></ol>"), of(&[(n, "-\u{2028}Two"), (n, "Three")]));
+    // A blank line below it at the end of an item is the item's.
+    assert_eq!(from_html("<ol><li>One<hr><br></li><li>Two</li><li><hr><br></li><li><hr>Four</li></ol>").to_plain().matches(". ").count(), 4);
+    assert!(from_html("<ol><li>One<hr><br><ul><li>In</li></ul></li><li>Two</li></ol>").to_plain().contains("2. Two"));
+    // The blank lines before a line stay too.
+    let blank = to_html(&from_html_with_pictures("<ol><li>One<br><br><hr>Two</li><li><hr><br><hr>x</li></ol>", &mut |_| None));
+    assert!(blank.contains("One<br><br><hr>Two") && blank.contains("<hr><br><hr>x"), "{blank}");
+    assert_eq!(to_html(&from_html_with_pictures(&blank, &mut |_| None)), blank);
+    // An item of several lines, each an item where a break starts one, goes on as a list.
+    let several = items("<ol><li>a<br>b<hr>c<br>d</li><li>e</li></ol>");
+    assert_eq!(several, of(&[(n, "a"), (n, "b-c"), (n, "d"), (n, "e")]));
+    // A line isn't put in the item before its own, and one after an inner list keeps the outer numbers going.
+    // In a box the item starts with, it brings the item's number, once.
+    let boxed = |inner: &str| items(&format!("<ol><li>One</li><li><div style='background:#ffc'>{inner}</li><li>Three</li></ol>"));
+    assert_eq!(boxed("<hr></div>"), of(&[(n, "One"), (n, "-"), (n, "Three")]));
+    assert_eq!(boxed("<hr>Two</div>"), of(&[(n, "One"), (n, "-Two"), (n, "Three")]));
+    assert_eq!(boxed("<hr></div>Two"), of(&[(n, "One"), (n, "-Two"), (n, "Three")]));
+    let nested = "<ol><li>One</li><li><div style='background:#ffc'><div style='background:#cff'><hr>a</div></div>b</li><li>Three</li></ol>";
+    assert_eq!(from_html(nested).to_plain(), "1. One\n2. ----------\na\nb\n3. Three");
+    // A list inside the box has markers of its own.
+    let inner = boxed("<ul><li>In<hr></li></ul></div>");
+    assert!(inner.contains(&(b, "In-".to_string())), "{inner:?}");
+    let outer = from_html("<ol><li>One<ul><li>In</li></ul><hr></li><li>Two</li></ol>").to_plain();
+    assert!(outer.contains("2. Two"), "{outer}");
+    // Text of the outer item after an inner list isn't the inner one's.
+    assert_eq!(items("<ul><li>One<ul><li>In</li></ul>Out</li></ul>").len(), 3);
+    // Between two lists it is nobody's.
+    assert_eq!(items("<ol><li>One</li></ol><hr><p>After</p>").iter().filter(|(k, _)| *k == n).count(), 1);
+}
+
+#[test]
+fn a_line_in_a_box_inside_an_item_leaves_the_numbers_going() {
+    for html in [
+        "<ol><li>One<div style='background:#ffc'><hr></div></li><li>Two</li></ol>",
+        "<ol><li>One<div style='background:#ffc'><hr>more</div></li><li>Two</li></ol>",
+    ] {
+        let t = from_html(html);
+        assert!(t.has_rules() && t.to_plain().contains("2. Two"), "{html}: {:?}", t.to_plain());
+        assert_eq!(from_html(&to_html(&t)), t, "{html}");
+    }
+}
+
+#[test]
+fn a_line_counts_when_an_original_is_near_the_size_limit() {
+    let fits = |n: usize| {
+        let text = Run::new("x".repeat(mailcraft_model::rich::MAX_CHARS - n), Style::default());
+        paragraphs_fit(&[Paragraph::new(vec![text, Run::rule()], ListKind::None)])
+    };
+    assert!(fits(3) && !fits(2));
+}
+
+#[test]
+fn a_line_between_two_items_leaves_the_numbers_going() {
+    let word = |n: u32, look: &str, t: &str| {
+        format!("<p class=MsoListParagraph style='mso-list:l0 level1 lfo1{look}'><span style='mso-list:Ignore'>{n}.</span>{t}</p>")
+    };
+    for html in [
+        "<ol><li>One</li><hr><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><hr><hr><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><ul><li>a</li></ul><hr><ul><li>b</li></ul><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><ol><li>a</li></ol><hr><ol><li>b</li></ol><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><div style='background:#ffc'><hr><br><hr></div><li>Two</li></ol>".to_string(),
+        "<ol type=a><li>One</li><hr><li>Two</li></ol>".to_string(),
+        "<ol type=I><li>One</li><hr><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><br><hr><li>Two</li></ol>".to_string(),
+        "<ol><li>One</li><br><hr><br><hr><br><li>Two</li></ol>".to_string(),
+        format!("{}<hr>{}", word(1, "", "One"), word(2, "", "Two")),
+        format!("{}{}", word(1, ";border-bottom:solid windowtext 1.0pt", "One"), word(2, "", "Two")),
+    ] {
+        let t = from_html(&html);
+        assert!(t.has_rules() && t.to_plain().contains("2. Two"), "{html}: {:?}", t.to_plain());
+        let pictures = |html: &str| from_html_with_pictures(html, &mut |_| None);
+        assert_eq!(pictures(&to_html(&t)), t, "{html}");
+    }
+    // Between two lists it is a paragraph of its own.
+    for kind in ["1", "a", "I"] {
+        let apart = from_html(&format!("<ol type={kind}><li>One</li></ol><hr><ol type={kind}><li>Two</li></ol>")).to_plain();
+        assert!(apart.contains("1. Two"), "{apart}");
+    }
+    // So it is with markers of other alphabets, and with lists that are indented.
+    let other = "<p style='mso-list:l0 level1 lfo1'><span style='mso-list:Ignore'>\u{430})</span>One</p><hr>";
+    let indented = "<ol><ol><li>One</li></ol></ol><div><br></div><hr><div><br></div>";
+    for html in [other, indented] {
+        let apart = from_html(&html.repeat(2)).to_plain();
+        assert!(!apart.contains("2. One"), "{apart}");
+    }
+    // `i.` after `h.` is the ninth letter, and the first of a list below another.
+    let letters = "<li>x</li>".repeat(8);
+    let below = from_html(&format!("<ol type=a>{letters}</ol><p>x</p><ol><li>One</li></ol><hr><ol type=i><li>Two</li></ol>")).to_plain();
+    assert!(below.contains("1. Two"), "{below}");
+    let ninth = from_html(&format!("<ol type=a>{}<hr><li>Nine</li></ol>", "<li>x</li>".repeat(8))).to_plain();
+    assert!(ninth.contains("9. Nine"), "{ninth}");
+    let blank = from_html_with_pictures("<ol><li>One</li><br><hr><li>Two</li></ol>", &mut |_| None);
+    assert_eq!(blank.to_plain(), "1. One\n\n----------\n2. Two");
+    // The plain part has the blank lines the HTML has.
+    let spaced = from_html_with_pictures("<ol><li>One<br><br><hr><br>Two</li></ol>", &mut |_| None);
+    assert_eq!(spaced.to_plain(), "1. One\n\n----------\n\nTwo");
+}
+
+#[test]
+fn word_paragraphs_in_one_item_stay_items_of_their_own() {
+    let word = |n: u32, t: &str| format!("<p style='mso-list:l0 level1 lfo1;margin:0'><span style='mso-list:Ignore'>{n}.</span>{t}</p>");
+    let read = |inner: &str| {
+        let t = from_html(&format!("<ol><li>{inner}</li></ol>"));
+        assert_eq!(from_html(&to_html(&t)), t, "{inner}");
+        t.to_plain()
+    };
+    let (one, two) = (word(1, "One"), word(2, "Two"));
+    assert_eq!(read(&format!("{one}{two}")), "1. One\n2. Two");
+    assert_eq!(read(&format!("{one}<hr>{two}")), "1. One\n----------\n2. Two");
+    // With the room paragraphs have, they are apart as they are without the `<li>`, line or none.
+    let roomy = |t: &str| t.replace(";margin:0", "");
+    assert_eq!(read(&roomy(&format!("{one}{two}"))), from_html(&roomy(&format!("{one}{two}"))).to_plain());
+    let ruled = read(&roomy(&format!("{one}<hr>{two}")));
+    assert!(ruled.starts_with("1. One\n") && ruled.contains("----------") && ruled.ends_with("\n2. Two"), "{ruled}");
+    // A line before both is the first one's, and takes its number once.
+    assert_eq!(read(&format!("<hr>{one}{two}")), "1. ----------\nOne\n2. Two");
+    assert_eq!(read(&format!("<div style='background:#ffc'><hr></div>{one}<hr>{two}")), "1. ----------\nOne\n----------\n2. Two");
+}
+
+#[test]
+fn an_indented_line_keeps_its_indent() {
+    let t = from_html("<p>a</p><div style='margin-left:48px'><hr></div><p>b</p>");
+    let levels = |t: &RichText| t.paragraphs().iter().filter(|p| p.runs.iter().any(|r| r.rule)).map(|p| p.level).collect::<Vec<_>>();
+    assert_eq!(levels(&t), [1]);
+    assert_eq!(from_html(&to_html(&t)), t);
+    // One at the margin, or between the items of a list, has none.
+    assert_eq!(levels(&from_html("<p>a</p><hr><ol><li>One</li><hr><li>Two</li></ol>")), [0, 0]);
+}
+
+/// Every size the composer offers is there again when a draft is opened; text pasted from
+/// elsewhere keeps its smaller limit (#3532).
+#[test]
+fn a_draft_keeps_its_large_text() {
+    for size in [8, 24, 26, 28, MAX_SIZE] {
+        let html = format!("<p><span style=\"font-size:{size}pt\">Hello</span></p>");
+        let sized = |text: &RichText| text.paragraphs()[0].runs[0].style.size;
+        assert_eq!(sized(&from_html_with_pictures(&html, &mut |_| None)), Some(size));
+        assert_eq!(sized(&from_html(&html)), Some(size.min(24)));
+    }
 }

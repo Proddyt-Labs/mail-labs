@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Recurrence rules (RFC 5545 §3.3.10), as far as the model holds them.
 
+use mailcraft_model::zoned::instant_at;
 use mailcraft_model::{Freq, Recurrence};
-use mailcraft_time::{DateTime, Timestamp, Weekday};
+use mailcraft_time::{Date, DateTime, Timestamp, Weekday};
 
 use crate::lines::prefix;
 use crate::values::{When, format_date, valid_time};
@@ -11,80 +12,325 @@ use crate::values::{When, format_date, valid_time};
 /// Longest rule read, in bytes, and most parts (and most `BYDAY` days) of one rule.
 const MAX_RULE: usize = 4096;
 const MAX_PARTS: usize = 64;
+/// Most days, weeks, months or years between two occurrences that the model counts.
+const MAX_INTERVAL: u32 = 1000;
+/// Most occurrences counted, and most months or years looked through, for the last day of a rule
+/// that is kept in part.
+const MAX_COUNTED: u32 = 500;
 
-/// `FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE` as a [`Recurrence`]; `None` for a rule the model can't hold
-/// (`SECONDLY`, `MINUTELY`, `HOURLY`, junk).
+/// `FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE` as a [`Recurrence`]; `None` for a rule whose days the model
+/// can't hold (`HOURLY`, the last working day of a month, the 1st and the 15th, junk): another rule
+/// near it would put the event on days that aren't its own.
 ///
 /// `UNTIL` gives its date, whether it is written as a date or a date-time. `BYDAY=2TU`, `BYDAY=-1FR`
-/// and `BYDAY=TU;BYSETPOS=2` give `nth`. Parts that only restate the start (`BYMONTH`,
-/// `BYMONTHDAY`, `WKST`) and parts the model has no place for are ignored.
+/// and `BYDAY=TU;BYSETPOS=2` give `nth`. Without the start, parts that can restate it (`BYMONTH`,
+/// a day in `BYMONTHDAY`) are taken to do so.
 pub fn parse_rrule(rule: &str) -> Option<Recurrence> {
-    parse_with(rule, None)
+    parse_with(rule, None, None)
 }
 
-/// [`parse_rrule`] for a rule read from a file: with `offset_at`, a UTC `UNTIL` gives its local day.
-pub(crate) fn parse_with(rule: &str, offset_at: Option<&dyn Fn(Timestamp) -> i32>) -> Option<Recurrence> {
+/// [`parse_rrule`] for the rule of an event whose first start is `start` by the series' own clock
+/// (and whether it is a whole day): what the rule leaves to the start, or says otherwise than it,
+/// counts. With `offset_at`, a UTC `UNTIL` is a time by that clock. Of the 1st and the 15th, the one
+/// that the series starts on is kept, and marked as a part ([`Recurrence::partly`]).
+pub(crate) fn parse_with(rule: &str, start: Option<(DateTime, bool)>, offset_at: Option<&dyn Fn(Timestamp) -> i32>) -> Option<Recurrence> {
     let rule = prefix(rule.trim(), MAX_RULE);
     let rule = match rule.get(..6) {
         Some(name) if name.eq_ignore_ascii_case("RRULE:") => rule.get(6..).unwrap_or(""),
         _ => rule,
     };
+    let mut out = Recurrence::default();
     let mut freq = None;
-    let mut interval = 1u32;
-    let (mut count, mut until, mut set_pos) = (None, None, None);
-    let mut days: Vec<(Option<i32>, Weekday)> = Vec::new();
-    // Parts that pick days in a way the model can't: with them, a bare BYDAY means something else.
-    let mut limited = false;
+    let mut until = None;
+    let mut picks = Picks::default();
     for part in rule.split(';').take(MAX_PARTS) {
         let Some((key, value)) = part.split_once('=') else { continue };
         let value = value.trim();
+        let clock = |own: fn(DateTime) -> u8| {
+            let said = numbers(value);
+            match start {
+                // (A whole day has no time.)
+                Some((_, true)) => true,
+                Some((at, _)) => said.iter().all(|said| *said == i32::from(own(at))),
+                None => said.len() <= 1,
+            }
+        };
         match key.trim().to_ascii_uppercase().as_str() {
             "FREQ" => freq = Some(Freq::parse(value)?),
-            "INTERVAL" => interval = value.parse().ok().filter(|n| *n > 0).unwrap_or(1),
-            "COUNT" => count = value.parse::<u32>().ok(),
-            "UNTIL" => {
-                until = When::parse(value).map(|w| match offset_at {
-                    Some(offset_at) => w.local(offset_at).date,
-                    None => w.wall().date,
-                })
-            }
-            "BYDAY" => days = value.split(',').take(MAX_PARTS).filter_map(by_day).collect(),
-            "BYSETPOS" => set_pos = value.parse::<i32>().ok(),
-            "BYMONTH" | "BYMONTHDAY" | "BYYEARDAY" | "BYWEEKNO" => limited = true,
+            "INTERVAL" => out.interval = value.parse().unwrap_or(1),
+            "COUNT" => out.count = value.parse::<u32>().ok(),
+            "UNTIL" => until = When::parse(value),
+            "BYDAY" => picks.days = value.split(',').take(MAX_PARTS).filter_map(by_day).collect(),
+            "BYSETPOS" => picks.positions = numbers(value),
+            "BYMONTHDAY" => picks.month_days = numbers(value),
+            // (Every month is no choice of months.)
+            "BYMONTH" => picks.months = Some(numbers(value)).filter(|said| !(1..=12).all(|month| said.contains(&month))).unwrap_or_default(),
+            "BYYEARDAY" | "BYWEEKNO" if !numbers(value).is_empty() => return None,
+            // (Several times a day, or another time than the start's.)
+            "BYHOUR" if !clock(|at| at.hour) => return None,
+            "BYMINUTE" if !clock(|at| at.minute) => return None,
+            "BYSECOND" if !clock(|at| at.second) => return None,
+            "WKST" => out.week_start = Weekday::from_ical(value).unwrap_or_default(),
             _ => {}
         }
     }
-    let mut freq = freq?;
-    let by_month = matches!(freq, Freq::Monthly | Freq::Yearly);
-    // `1MO,3MO` isn't one position: the first one is kept.
-    let ordinal = days.iter().find_map(|(ordinal, _)| *ordinal);
-    if by_month && ordinal.is_some() {
-        days.retain(|(o, _)| *o == ordinal);
+    out.freq = freq?;
+    out.interval = out.interval.max(1);
+    let first = start.map(|(at, _)| at.date);
+    if first.is_some() && out.interval > MAX_INTERVAL {
+        return None;
     }
-    let mut by_day: Vec<Weekday> = Vec::new();
-    for (_, day) in &days {
-        if !by_day.contains(day) {
-            by_day.push(*day);
+    out.until = until.map(|until| last_day(until, start, offset_at));
+    let mut whole = out.clone();
+    let last_days = match picks.put_in(&mut whole, first) {
+        Some(last_days) => {
+            out = whole;
+            last_days
         }
+        None => picks.put_part_in(&mut out, first?)?,
+    };
+    // (The first day of the week only where it decides which weeks are left out.)
+    if out.freq != Freq::Weekly || out.same_weeks(first, Weekday::Mon) {
+        out.week_start = Weekday::Mon;
     }
-    let mut nth = None;
-    if by_month {
-        nth = match (ordinal, set_pos) {
-            (Some(ordinal), _) => position(ordinal),
-            // A position in a set of several weekdays ("the last working day") isn't a weekday's position.
-            (None, Some(pos)) if by_day.len() == 1 || (by_day.is_empty() && !limited) => position(pos),
-            _ => None,
-        };
-        if nth.is_none() {
-            if freq == Freq::Monthly && interval == 1 && !by_day.is_empty() && ordinal.is_none() && set_pos.is_none() && !limited {
-                // Every Monday of every month is every Monday.
-                freq = Freq::Weekly;
-            } else {
-                by_day.clear();
+    if let Some(first) = first {
+        out.skip_short_months = !last_days && out.meets_short_months(first);
+        // (A series that ends before it starts has no days at all.)
+        out.start_counts = out.count != Some(0) && out.until.is_none_or(|until| until >= first) && !out.names(first);
+    }
+    Some(out)
+}
+
+/// Whether `rule` says how often: a value without a `FREQ` is no rule.
+pub(crate) fn is_rule(rule: &str) -> bool {
+    rule.split(';').any(|part| part.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("FREQ")))
+}
+
+/// The day a series ends on: that of its `UNTIL`, or the day before when the occurrence of that day
+/// comes after the time `UNTIL` gives. An `UNTIL` that is only a day includes it whole.
+fn last_day(until: When, start: Option<(DateTime, bool)>, offset_at: Option<&dyn Fn(Timestamp) -> i32>) -> Date {
+    let offset_at = offset_at.unwrap_or(&|_| 0);
+    let last = until.local(offset_at).date;
+    let Some((first, all_day)) = start else { return last };
+    let begins = DateTime { date: last, ..first };
+    let late = match until {
+        // (Whole days that end at a midnight in UTC end that day, wherever the calendar is shown.)
+        When::Utc(at) if all_day => return if at.seconds_of_day() == 0 { at.date } else { last },
+        When::Date(_) => false,
+        When::Local(at) => begins > at,
+        // (Of a time the clocks show twice that day, the first counts. One they skip may be meant by
+        // the clock of before or of after: later than both is too late.)
+        When::Utc(at) => {
+            let instant = instant_at(begins, offset_at);
+            let shown = When::Utc(DateTime::from_timestamp(instant, 0)).local(offset_at);
+            let skipped = shown.to_timestamp(0).saturating_sub(begins.to_timestamp(0)).max(0);
+            instant.saturating_sub(skipped) > at.to_timestamp(0)
+        }
+    };
+    // (The start is an occurrence all the same.)
+    if late && !all_day && last > first.date { last.add_days(-1) } else { last }
+}
+
+/// Whole numbers separated by commas, in order, each once; what is none is passed over.
+fn numbers(value: &str) -> Vec<i32> {
+    let mut out: Vec<i32> = value.split(',').take(MAX_PARTS).filter_map(|n| n.trim().parse().ok()).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The parts of a rule that pick days.
+#[derive(Clone, Default)]
+struct Picks {
+    days: Vec<(Option<i32>, Weekday)>,
+    months: Vec<i32>,
+    month_days: Vec<i32>,
+    positions: Vec<i32>,
+}
+
+impl Picks {
+    /// Puts the days picked into `rule`, for a series that starts on `first`; `None` when the model
+    /// can't hold them. The answer says whether a month that lacks the day has the series on its
+    /// last day.
+    fn put_in(&self, rule: &mut Recurrence, first: Option<Date>) -> Option<bool> {
+        for (_, day) in &self.days {
+            if !rule.by_day.contains(day) {
+                rule.by_day.push(*day);
             }
         }
+        // The first, or the last, of one day is that day.
+        let of_one = |many: bool| self.positions.is_empty() || (!many && matches!(self.positions[..], [1 | -1]));
+        if matches!(rule.freq, Freq::Daily | Freq::Weekly) {
+            // (No ordinal has a meaning here: `2TU` is a Tuesday.)
+            let held = self.months.is_empty() && self.month_days.is_empty() && of_one(rule.freq == Freq::Weekly && rule.by_day.len() > 1);
+            return held.then_some(false);
+        }
+        let yearly = rule.freq == Freq::Yearly;
+        // The start's month is the only one a yearly rule can be in, and a monthly rule is in all.
+        if !self.months.is_empty() && (!yearly || first.is_some_and(|first| self.months != [i32::from(first.month)]) || self.months.len() > 1) {
+            return None;
+        }
+        if self.days.is_empty() {
+            return self.by_month_day(rule, first);
+        }
+        if !self.month_days.is_empty() {
+            return None;
+        }
+        // `1MO,1FR` is one position, `1MO,3MO` and `1MO,FR` aren't.
+        let ordinal = self.days.first().and_then(|(ordinal, _)| *ordinal);
+        if self.days.iter().any(|(other, _)| *other != ordinal) {
+            return None;
+        }
+        let many = rule.by_day.len() > 1;
+        let nth = match (ordinal, &self.positions[..]) {
+            (Some(nth), _) if of_one(many) => nth,
+            // A position in a set of several weekdays ("the last working day") isn't a weekday's.
+            (None, [nth]) if !many => *nth,
+            (None, []) if rule.interval == 1 && self.months.is_empty() => {
+                // Every Monday of every month is every Monday.
+                rule.freq = Freq::Weekly;
+                return Some(false);
+            }
+            _ => return None,
+        };
+        // Without a month, a year's first Monday is January's, and its last is December's.
+        let of_year = yearly && self.months.is_empty() && first.is_some_and(|first| !matches!((first.month, nth), (1, 1..=4) | (12, -1)));
+        rule.nth = position(nth).filter(|_| !of_year);
+        rule.nth.map(|_| false)
     }
-    Some(Recurrence { freq, interval, by_day, nth, count, until })
+
+    /// Puts a part of the days picked into `rule`, one that the model can hold and that the start
+    /// `first` is in, where the days are a list of days of the month, of positions of a weekday, or
+    /// of months; `None` when they are none. A `COUNT` is of all the days: the day of the last of
+    /// them takes its place, or there is no part when it is too far to look for. Answers as
+    /// [`put_in`](Self::put_in).
+    fn put_part_in(&self, rule: &mut Recurrence, first: Date) -> Option<bool> {
+        let monthly = rule.freq == Freq::Monthly;
+        if !(monthly || rule.freq == Freq::Yearly) || (!self.days.is_empty() && !self.month_days.is_empty()) {
+            return None;
+        }
+        let mut all = self.clone();
+        // (The days of the month of a yearly rule without a month are those of every month. A
+        // position in the days of several months counts through the year.)
+        let every_month = !monthly && self.months.is_empty() && !self.month_days.is_empty();
+        if every_month {
+            all.months = (1..=12).collect();
+        }
+        if (monthly && !all.months.is_empty()) || (all.months.len() > 1 && !all.positions.is_empty()) {
+            return None;
+        }
+        // `MO;BYSETPOS=1,3` is `1MO,3MO`.
+        if let ([(None, day)], false) = (&self.days[..], self.positions.is_empty()) {
+            all.days = self.positions.iter().map(|nth| (Some(*nth), *day)).collect();
+            all.positions.clear();
+        }
+        if !all.positions.is_empty() || all.days.iter().any(|(nth, _)| nth.is_none()) {
+            return None;
+        }
+        // (What no month has costs nothing to look for.)
+        all.months.retain(|month| (1..=12).contains(month));
+        all.month_days.retain(|day| matches!(day, -31..=-1 | 1..=31));
+        all.days.retain(|(nth, _)| matches!(nth, Some(-5..=-1 | 1..=5)));
+        let mut one = all.clone();
+        one.months.retain(|month| *month == i32::from(first.month));
+        if one.months.is_empty() != all.months.is_empty() {
+            return None;
+        }
+        let from_end = i32::from(first.day) - i32::from(first.end_of_month().day) - 1;
+        let month_days =
+            [-1, i32::from(first.day), from_end].into_iter().filter(|day| all.month_days.contains(day)).map(|day| (vec![day], Vec::new()));
+        let positions = all.days.iter().map(|(nth, _)| (Vec::new(), all.days.iter().filter(|(other, _)| other == nth).copied().collect()));
+        let any_day = (self.month_days.is_empty() && self.days.is_empty()).then_some((Vec::new(), Vec::new()));
+        let (mut part, last_days) = month_days.chain(positions).chain(any_day).find_map(|(month_days, days)| {
+            (one.month_days, one.days) = (month_days, days);
+            let mut part = rule.clone();
+            let last_days = one.put_in(&mut part, Some(first))?;
+            part.names(first).then_some((part, last_days))
+        })?;
+        if let Some(count) = part.count.take() {
+            let last = all.last_of(rule, first, count)?;
+            part.until = Some(part.until.map_or(last, |until| until.min(last)));
+        }
+        part.partly = true;
+        *rule = part;
+        Some(last_days)
+    }
+
+    /// The day of the last of `count` occurrences of a monthly or yearly `rule` from `first`, on the
+    /// days of the month or the positions picked here; `None` when it is far.
+    fn last_of(&self, rule: &Recurrence, first: Date, count: u32) -> Option<Date> {
+        // (Positions in a year without a month count through the year.)
+        if count == 0 || count > MAX_COUNTED || (rule.freq == Freq::Yearly && self.months.is_empty()) {
+            return None;
+        }
+        let own_day = [i32::from(first.day)];
+        let month_days = if self.month_days.is_empty() && self.days.is_empty() { &own_day[..] } else { &self.month_days[..] };
+        let own_month = [i32::from(first.month)];
+        let (months, step) = if rule.freq == Freq::Yearly { (&self.months[..], 12) } else { (&own_month[..], 1) };
+        let mut left = count;
+        for period in 0..i64::from(MAX_COUNTED) {
+            let mut days: Vec<Date> = Vec::new();
+            for month in months {
+                let month = i64::from(first.year) * 12 + i64::from(*month) - 1 + period * i64::from(rule.interval) * step;
+                let start = Date::new(i32::try_from(month.div_euclid(12)).ok()?, u8::try_from(month.rem_euclid(12)).ok()? + 1, 1)?;
+                let length = i32::from(start.end_of_month().day);
+                let on = |day: i32| u8::try_from(day).ok().and_then(|day| Date::new(start.year, start.month, day));
+                days.extend(month_days.iter().filter_map(|day| on(if *day < 0 { length.saturating_add(*day).saturating_add(1) } else { *day })));
+                days.extend(self.days.iter().filter_map(|(nth, weekday)| {
+                    let nth = i64::from((*nth)?);
+                    let ahead = i64::from(weekday.index()) - i64::from(start.weekday().index());
+                    let on_first = 1 + ahead.rem_euclid(7);
+                    // (The last one is the first of those that no other of the month follows.)
+                    let on_last = on_first + (i64::from(length) - on_first).div_euclid(7) * 7;
+                    let day = if nth > 0 { on_first + (nth - 1) * 7 } else { on_last + (nth + 1) * 7 };
+                    if nth == 0 { None } else { on(i32::try_from(day).ok()?) }
+                }));
+            }
+            days.sort_unstable();
+            days.dedup();
+            for day in days.into_iter().filter(|day| *day >= first) {
+                left -= 1;
+                if left == 0 {
+                    return Some(day);
+                }
+            }
+        }
+        None
+    }
+
+    /// [`put_in`](Self::put_in) for a monthly or yearly rule without weekdays.
+    fn by_month_day(&self, rule: &mut Recurrence, first: Option<Date>) -> Option<bool> {
+        let yearly = rule.freq == Freq::Yearly;
+        if self.month_days.is_empty() {
+            // (A position alone is how [`format_rrule`], which knows no start, says "the start's
+            // weekday". In a rule with one, it is the first, or the last, of the start's one day.)
+            if let ([nth], None) = (&self.positions[..], first) {
+                rule.nth = position(*nth);
+            }
+            return (rule.nth.is_some() || matches!(self.positions[..], [] | [1 | -1])).then_some(false);
+        }
+        let Some(first) = first else { return matches!(self.month_days[..], [1..=31]).then_some(false) };
+        // (Of a yearly rule without a month, the day is one of every month.)
+        if yearly && self.months.is_empty() {
+            return None;
+        }
+        let (day, length) = (i32::from(first.day), i32::from(first.end_of_month().day));
+        let short = rule.meets_short_months(first);
+        // What [`format`] writes for a series that a short month has on its last day.
+        let longest = if yearly { 29 } else { 31 };
+        // (The first, or the last, of one day is that day; a second there isn't.)
+        let of_one = matches!(self.positions[..], [] | [1 | -1]);
+        if short
+            && ((self.month_days == [-1] && of_one && day == longest)
+                || (self.month_days == (28..=day).collect::<Vec<_>>() && self.positions == [-1]))
+        {
+            return Some(true);
+        }
+        let [said] = self.month_days[..] else { return None };
+        // A day counted from the end of the month is the same day only in a month of one length.
+        let same = said == day || (yearly && first.month != 2 && said == day - length - 1);
+        (same && of_one).then_some(false)
+    }
 }
 
 /// `MO`, `2TU`, `-1FR`: the position, when there is one, and the day.
@@ -106,8 +352,8 @@ fn position(n: i32) -> Option<i8> {
 /// An `nth` without a `by_day` means "the start's weekday", which a rule alone can't say: it is
 /// written as a bare `BYSETPOS`, which [`parse_rrule`] reads back but other programs may not.
 /// [`write`](crate::write()) knows the start and writes the weekday (and the month of a yearly rule)
-/// out. For monthly and yearly rules without an `nth` the model ignores `by_day`, so it isn't
-/// written.
+/// out, and how a month that lacks the start's day has the series. For monthly and yearly rules
+/// without an `nth` the model ignores `by_day`, so it isn't written.
 pub fn format_rrule(r: &Recurrence) -> String {
     format(r, None, None)
 }
@@ -141,8 +387,20 @@ fn format(r: &Recurrence, start: Option<(DateTime, bool)>, until_at: Option<Time
             if !days.is_empty() {
                 out.push_str(&format!(";BYDAY={}", list(&days, "")));
             }
+            if r.freq == Freq::Weekly && !r.same_weeks(start.map(|(start, _)| start.date), Weekday::Mon) {
+                out.push_str(&format!(";WKST={}", r.week_start.ical()));
+            }
         }
-        (_, None) => {}
+        // A rule passes over a month that lacks the day: the last day has to be asked for.
+        (freq, None) => match start.map(|(start, _)| start.date).filter(|start| !r.skip_short_months && r.meets_short_months(*start)) {
+            Some(_) if freq == Freq::Yearly => out.push_str(";BYMONTH=2;BYMONTHDAY=-1"),
+            Some(start) if start.day == 31 => out.push_str(";BYMONTHDAY=-1"),
+            Some(start) => {
+                let days: Vec<String> = (28..=start.day).map(|day| day.to_string()).collect();
+                out.push_str(&format!(";BYMONTHDAY={};BYSETPOS=-1", days.join(",")));
+            }
+            None => {}
+        },
         (freq, Some(nth)) => {
             // Any negative position is "the last" to the model.
             let nth = nth.max(-1);
@@ -235,28 +493,26 @@ mod tests {
     }
 
     #[test]
-    fn rules_the_model_cannot_hold_fall_back() {
-        // Two positions: the first is kept.
-        assert_eq!(
-            parse_rrule("FREQ=MONTHLY;BYDAY=1MO,3MO,1WE"),
-            Some(Recurrence { by_day: vec![Weekday::Mon, Weekday::Wed], nth: Some(1), ..rule(Freq::Monthly) })
-        );
-        // The last working day, the second-to-last Friday, Friday the 13th and the like: plain monthly.
+    fn rules_the_model_cannot_hold_are_none() {
+        // Two positions, the last working day, the second-to-last Friday, Friday the 13th, the first
+        // of the first three days, the 20th Monday of the year, every Monday of every other month,
+        // three months of the year.
         for r in [
+            "FREQ=MONTHLY;BYDAY=1MO,3MO,1WE",
             "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
             "FREQ=MONTHLY;BYDAY=-2FR",
             "FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13",
-            "FREQ=MONTHLY;BYMONTHDAY=15",
             "FREQ=MONTHLY;BYMONTHDAY=1,2,3;BYSETPOS=1",
+            "FREQ=YEARLY;BYDAY=20MO",
+            "FREQ=MONTHLY;INTERVAL=2;BYDAY=MO",
+            "FREQ=YEARLY;BYMONTH=3,6,9",
         ] {
-            assert_eq!(parse_rrule(r), Some(rule(Freq::Monthly)), "{r}");
+            assert_eq!(parse_rrule(r), None, "{r}");
         }
-        // The 20th Monday of the year.
-        assert_eq!(parse_rrule("FREQ=YEARLY;BYDAY=20MO"), Some(rule(Freq::Yearly)));
-        // Every Monday and Thursday of every month is weekly; every other month isn't.
+        // A day of the month is the start's, as far as the rule alone says.
+        assert_eq!(parse_rrule("FREQ=MONTHLY;BYMONTHDAY=15"), Some(rule(Freq::Monthly)));
+        // Every Monday and Thursday of every month is weekly.
         assert_eq!(parse_rrule("FREQ=MONTHLY;BYDAY=MO,TH"), Some(Recurrence { by_day: vec![Weekday::Mon, Weekday::Thu], ..rule(Freq::Weekly) }));
-        assert_eq!(parse_rrule("FREQ=MONTHLY;INTERVAL=2;BYDAY=MO"), Some(Recurrence { interval: 2, ..rule(Freq::Monthly) }));
-        assert_eq!(parse_rrule("FREQ=YEARLY;BYMONTH=3,6,9"), Some(rule(Freq::Yearly)));
     }
 
     #[test]
@@ -267,11 +523,11 @@ mod tests {
         assert_eq!(until("FREQ=DAILY;UNTIL=20261231T030000Z"), Some(d(2026, 12, 31)));
         assert_eq!(until("FREQ=DAILY;UNTIL=someday"), None);
         // Read from a file, a UTC time is a local day.
-        let west = parse_with("FREQ=DAILY;UNTIL=20261231T030000Z", Some(&|_| -300)).unwrap();
+        let west = parse_with("FREQ=DAILY;UNTIL=20261231T030000Z", None, Some(&|_| -300)).unwrap();
         assert_eq!(west.until, Some(d(2026, 12, 30)));
-        let east = parse_with("FREQ=DAILY;UNTIL=20261230T220000Z", Some(&|_| 600)).unwrap();
+        let east = parse_with("FREQ=DAILY;UNTIL=20261230T220000Z", None, Some(&|_| 600)).unwrap();
         assert_eq!(east.until, Some(d(2026, 12, 31)));
-        assert_eq!(parse_with("FREQ=DAILY;UNTIL=20261231", Some(&|_| -300)).unwrap().until, Some(d(2026, 12, 31)));
+        assert_eq!(parse_with("FREQ=DAILY;UNTIL=20261231", None, Some(&|_| -300)).unwrap().until, Some(d(2026, 12, 31)));
     }
 
     #[test]
@@ -358,7 +614,7 @@ mod tests {
                                 if nth.is_none() && !days.is_empty() && matches!(freq, Freq::Monthly | Freq::Yearly) {
                                     continue;
                                 }
-                                out.push(Recurrence { freq, interval, by_day: days.to_vec(), nth: *nth, count, until });
+                                out.push(Recurrence { freq, interval, by_day: days.to_vec(), nth: *nth, count, until, ..rule(freq) });
                             }
                         }
                     }
@@ -395,8 +651,8 @@ mod tests {
         assert_eq!(normal(&Recurrence { by_day: vec![Weekday::Mon; 100], ..rule(Freq::Weekly) }).by_day, [Weekday::Mon]);
         assert_eq!(normal(&Recurrence { nth: Some(0), by_day: vec![Weekday::Mon], ..rule(Freq::Monthly) }), rule(Freq::Monthly));
         assert_eq!(normal(&Recurrence { nth: Some(-7), by_day: vec![Weekday::Mon], ..rule(Freq::Monthly) }).nth, Some(-1));
-        // A position no month has isn't read back.
-        assert_eq!(normal(&Recurrence { nth: Some(9), by_day: vec![Weekday::Mon], ..rule(Freq::Monthly) }), rule(Freq::Monthly));
+        // A position no month has isn't read back, nor another in its place.
+        assert_eq!(parse_rrule(&format_rrule(&Recurrence { nth: Some(9), by_day: vec![Weekday::Mon], ..rule(Freq::Monthly) })), None);
         // A position means nothing in a weekly rule.
         assert_eq!(normal(&Recurrence { nth: Some(2), ..rule(Freq::Weekly) }), rule(Freq::Weekly));
     }
@@ -410,7 +666,7 @@ mod tests {
             let monthly = matches!(freq, Freq::Monthly | Freq::Yearly);
             let nth = if monthly { nth } else { None };
             let by_day = if monthly && nth.is_none() { Vec::new() } else { by_day };
-            Recurrence { freq, interval, by_day, nth, count, until }
+            Recurrence { freq, interval, by_day, nth, count, until, ..rule(freq) }
         })
     }
 
@@ -423,18 +679,21 @@ mod tests {
         #[test]
         fn any_rule_at_all_formats_and_reads_back_stably(freq in 0u8..4, interval in any::<u32>(), days in proptest::collection::vec(0i64..7, 0..12), nth in proptest::option::of(any::<i8>()), count in proptest::option::of(any::<u32>())) {
             let freq = [Freq::Daily, Freq::Weekly, Freq::Monthly, Freq::Yearly][usize::from(freq)];
-            let r = Recurrence { freq, interval, by_day: days.into_iter().map(Weekday::from_index).collect(), nth, count, until: None };
+            let r = Recurrence { freq, interval, by_day: days.into_iter().map(Weekday::from_index).collect(), nth, count, ..rule(freq) };
             let text = format_rrule(&r);
-            let back = parse_rrule(&text).unwrap();
+            let back = parse_rrule(&text);
+            prop_assert_eq!(back.is_none(), matches!(freq, Freq::Monthly | Freq::Yearly) && nth.is_some_and(|nth| nth > 5));
             // Reading normalises; a normal rule then round-trips.
-            prop_assert_eq!(parse_rrule(&format_rrule(&back)), Some(back));
+            if let Some(back) = back {
+                prop_assert_eq!(parse_rrule(&format_rrule(&back)), Some(back));
+            }
         }
 
         #[test]
         fn rule_text_never_panics(s in any::<String>(), parts in proptest::collection::vec("(FREQ|INTERVAL|COUNT|UNTIL|BYDAY|BYSETPOS|BYMONTH|X)=[-+A-Z0-9,]{0,12}", 0..8)) {
             let _ = parse_rrule(&s);
             let _ = parse_rrule(&parts.join(";"));
-            let _ = parse_with(&parts.join(";"), Some(&|_| i32::MIN));
+            let _ = parse_with(&parts.join(";"), None, Some(&|_| i32::MIN));
         }
     }
 }

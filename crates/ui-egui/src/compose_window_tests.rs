@@ -14,7 +14,7 @@ use mailcraft_model::Id;
 use serde_json::{Value, json};
 
 use crate::control::{ControlRequest, Outcome};
-use crate::windows::MAX_WINDOWS;
+use crate::windows::{DialogOwner, MAX_WINDOWS};
 use crate::{MailApp, Services};
 
 /// Wednesday 2026-10-14 16:00 UTC.
@@ -25,7 +25,7 @@ type Harness = egui_kittest::Harness<'static, MailApp>;
 fn app() -> MailApp {
     let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(NOW, 0), NOW, 0), Services::default());
     app.autosave = false;
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     app
 }
 
@@ -133,6 +133,8 @@ fn into_body(harness: &mut Harness, compose: u64) {
 
 /// Answer the question the window numbered `window` asks about its unsaved changes.
 fn answer(harness: &mut Harness, window: u64, kind: &str) {
+    // (Once it could be read.)
+    harness.run_steps(45);
     let rect = harness.state().hit.rect(kind, window).unwrap_or_else(|| panic!("window {window} doesn't ask ({kind})"));
     click(harness, rect.center());
 }
@@ -248,6 +250,23 @@ fn two_windows_are_written_in_apart() {
 }
 
 #[test]
+fn the_pop_out_ribbon_has_equal_gutters_in_both_layouts() {
+    let mut h = window(app());
+    h.set_size(egui::vec2(800.0, 620.0));
+    let compose = new_window(&mut h);
+    let id = window_of(&h, compose);
+    for mode in ["classic", "simplified"] {
+        script(&mut h, "ui.ribbonMode", json!({"value": mode}));
+        let hit = &h.state().hit;
+        let window = hit.rect("window", id).unwrap();
+        let ribbon = hit.rect_in(id, "ribbonBand", 0).unwrap();
+        let left = ribbon.min.x - window.min.x;
+        let right = window.max.x - ribbon.max.x;
+        assert!(left >= 7.5 && (left - right).abs() < 1.0, "{mode}: left {left}, right {right}");
+    }
+}
+
+#[test]
 fn the_ribbon_of_a_window_acts_on_its_own_message() {
     let mut h = window(app());
     // (The classic layout, where Importance is in view in the window's width.)
@@ -337,6 +356,10 @@ fn ui_close_window_says_save_or_discard_for_a_message_being_written() {
     let w = window_of(&h, compose);
     script(&mut h, "ui.closeWindow", json!({"window": w, "discard": true}));
     assert_eq!((drafts(&h, "Thrown away"), h.state().windows.len()), (0, 0));
+    // Several at once are each counted, though a window goes with its message before the next closes.
+    new_window(&mut h);
+    new_window(&mut h);
+    assert_eq!(script(&mut h, "ui.closeWindow", json!({"all": true, "discard": true})), json!({"closed": 2, "open": 0}));
 }
 
 #[test]
@@ -436,6 +459,136 @@ fn reply_from_a_messages_window_opens_a_window_of_its_own() {
     assert!(h.state().windows.of_message(message).is_some(), "the message's window stays");
 }
 
+/// A message open in the reading pane and in a window of its own at another width: a reply asked
+/// for in each quotes it as that one reads it, whichever was drawn last, with what its `@media`
+/// hides there left out.
+#[test]
+fn a_reply_quotes_the_message_as_the_place_it_was_asked_for_reads_it() {
+    use mailcraft_engine::ReadIn;
+    let mut h = window(app());
+    let message = h.state().session.mailbox.messages.values().find(|m| !m.draft).map(|m| m.id).unwrap();
+    script(&mut h, "mail.select", json!({"id": message}));
+    script(&mut h, "ui.openWindow", json!({"message": message}));
+    let win = h.state().windows.of_message(message).unwrap();
+    let width = |h: &Harness, place| h.state().session.read_as(message, place).map(|r| r.0.width()).unwrap();
+    let (pane, own) = (width(&h, ReadIn::Pane), width(&h, ReadIn::Window(win)));
+    assert!(pane.abs_diff(own) > 2, "pane {pane}, window {own}");
+    let mid = pane.min(own) + pane.abs_diff(own) / 2;
+    let html = format!(
+        "<style>@media (max-width:{mid}px){{.w{{display:none}}}}@media (min-width:{}px){{.n{{display:none}}}}</style>\
+         <p>Both</p><p class=w>WIDE WORDS</p><p class=n>NARROW WORDS</p>",
+        mid + 1
+    );
+    let m = h.state_mut().session.mailbox.message_mut(message).unwrap();
+    m.body = mailcraft_model::Body { text: String::new(), html: Some(html) };
+    h.run_steps(4);
+    let words = |pane_wider: bool| if pane_wider { ("WIDE WORDS", "NARROW WORDS") } else { ("NARROW WORDS", "WIDE WORDS") };
+    let quoted = |h: &Harness| {
+        let c = h.state().session.all_composing().find(|c| c.source == Some(message)).unwrap();
+        (c.id, c.quote.clone().unwrap())
+    };
+    // From the main window's ribbon: as the pane reads it.
+    owner(&mut h, "mail.reply", json!({}));
+    let (compose, q) = quoted(&h);
+    let (kept, gone) = words(pane > own);
+    assert!(q.html.contains("Both") && q.html.contains(kept) && !q.html.contains(gone), "pane: {}", q.html);
+    assert!(q.text.contains(kept) && !q.text.contains(gone), "pane: {}", q.text);
+    script(&mut h, "ui.closeWindow", json!({"compose": compose, "discard": true}));
+    let _ = h.state_mut().execute("compose.close", json!({"discard": true}));
+    h.run_steps(3);
+    // From the message's window: as the window reads it.
+    for kind in ["windowReply", "windowForward"] {
+        let rect = h.state().hit.rect(kind, message).unwrap_or_else(|| panic!("no {kind}"));
+        click(&mut h, rect.center());
+        let (compose, q) = quoted(&h);
+        let (kept, gone) = words(own > pane);
+        assert!(q.html.contains("Both") && q.html.contains(kept) && !q.html.contains(gone), "{kind}: {}", q.html);
+        assert!(q.text.contains(kept) && !q.text.contains(gone), "{kind}: {}", q.text);
+        script(&mut h, "ui.closeWindow", json!({"compose": compose, "discard": true}));
+    }
+}
+
+/// Details, from the toolbar of a message's own window: its window opens, for that message.
+#[test]
+fn details_in_a_messages_window_open_the_details_of_that_message() {
+    let mut h = window(app());
+    let message = h.state().session.mailbox.messages.values().find(|m| !m.draft).map(|m| m.id).unwrap();
+    script(&mut h, "ui.openWindow", json!({"message": message}));
+    let rect = h.state().hit.rect("windowDetails", message).expect("Details in the message's window");
+    click(&mut h, rect.center());
+    let Some(crate::dialogs::Dialog::ViewSource(source)) = h.state().dialog.as_ref() else { panic!("Details isn't open") };
+    assert!(source.details);
+    assert!(source.text.contains("Subject: "), "{}", source.text);
+}
+
+#[test]
+fn insert_link_in_a_forwards_window_comes_up_over_that_window() {
+    let mut h = window(app());
+    let message = h.state().session.mailbox.messages.values().find(|m| !m.draft).map(|m| m.id).unwrap();
+    script(&mut h, "ui.openWindow", json!({"message": message}));
+    let rect = h.state().hit.rect("windowForward", message).expect("Forward in the message's window");
+    click(&mut h, rect.center());
+    let forward = h.state().session.all_composing().find(|c| c.source == Some(message)).map(|c| c.id).unwrap();
+    let w = window_of(&h, forward);
+    script(&mut h, "compose.formatHtml", json!({"compose": forward}));
+    // Link in the forward's own ribbon: the dialog is that window's, not the main window's behind it.
+    ribbon(&mut h, w, "ribbon", "compose.link");
+    assert_eq!(h.state().dialog.as_ref().map(crate::dialogs::Dialog::name), Some("link"));
+    assert_eq!(crate::windows::dialog_owner(h.state()), Some(DialogOwner::Compose(forward)));
+    assert_eq!(h.state().session.compose_id(), Some(forward));
+    // Answered, it belongs to nobody.
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().dialog.is_none(), "Escape closes it");
+    assert_eq!(h.state().windows.dialog_for, None);
+    // One opened from the reading pane's message is the main window's.
+    script(&mut h, "ui.closeWindow", json!({"compose": forward, "discard": true}));
+    owner(&mut h, "mail.new", json!({}));
+    owner(&mut h, "compose.link", json!({}));
+    assert_eq!(h.state().dialog.as_ref().map(crate::dialogs::Dialog::name), Some("link"));
+    assert_eq!(crate::windows::dialog_owner(h.state()), None);
+}
+
+/// The message being written `compose` has a link to `url`.
+fn linked(harness: &Harness, compose: u64, url: &str) -> bool {
+    harness.state().session.composing_by_id(compose).is_some_and(|c| {
+        let text = c.body.text();
+        (0..text.len()).any(|i| text.style_at(i).link.as_deref() == Some(url))
+    })
+}
+
+#[test]
+fn a_main_window_dialog_replaces_the_pop_outs() {
+    let mut h = window(app());
+    let message = h.state().session.mailbox.messages.values().find(|m| !m.draft).map(|m| m.id).unwrap();
+    script(&mut h, "ui.openWindow", json!({"message": message}));
+    let rect = h.state().hit.rect("windowForward", message).expect("Forward in the message's window");
+    click(&mut h, rect.center());
+    let forward = h.state().session.all_composing().find(|c| c.source == Some(message)).map(|c| c.id).unwrap();
+    let w = window_of(&h, forward);
+    script(&mut h, "compose.formatHtml", json!({"compose": forward}));
+    ribbon(&mut h, w, "ribbon", "compose.link");
+    assert_eq!(crate::windows::dialog_owner(h.state()), Some(DialogOwner::Compose(forward)));
+    // An inline reply, then All Categories from the main window: the forward's Insert Link is
+    // replaced, and the new dialog is the main window's, not the forward's.
+    let reply = owner(&mut h, "mail.reply", json!({"id": message}))["compose"].as_u64().unwrap();
+    assert_eq!(pane(&h), Some(reply));
+    script(&mut h, "compose.formatHtml", json!({"compose": reply}));
+    owner(&mut h, "category.list", json!({}));
+    assert_eq!(h.state().dialog.as_ref().map(crate::dialogs::Dialog::name), Some("categories"));
+    assert_eq!((crate::windows::dialog_owner(h.state()), h.state().windows.dialog_for), (None, None));
+    // Insert Link from the reply. OK puts the address in the reply, not in the forward.
+    let url = "https://reply-only.example/1712";
+    owner(&mut h, "compose.link", json!({}));
+    assert_eq!(h.state().dialog.as_ref().map(crate::dialogs::Dialog::name), Some("link"));
+    assert_eq!(crate::windows::dialog_owner(h.state()), None);
+    type_text(&mut h, url);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(linked(&h, reply, url), "the reply has the link");
+    assert!(!linked(&h, forward, url), "the forward has the link");
+}
+
 #[test]
 fn the_options_switch_opens_replies_and_forwards_in_a_window() {
     let mut h = window(app());
@@ -447,6 +600,8 @@ fn the_options_switch_opens_replies_and_forwards_in_a_window() {
     script(&mut h, "compose.close", json!({"discard": true}));
     // File › Options › Mail.
     script(&mut h, "ui.backstage", json!({"value": true, "page": "options"}));
+    h.get_by_label("Open new messages, replies and forwards in a new window").scroll_to_me();
+    h.run_steps(20);
     let rect = h.state().hit.rect("optionRepliesInWindow", 0).expect("the switch in File › Options");
     click(&mut h, rect.center());
     assert!(h.state().ui.replies_in_window);
@@ -511,7 +666,7 @@ fn what_an_agent_opens_behind_never_takes_what_the_menu_bar_and_keys_act_on() {
     assert!(h.state().windows.of_compose(theirs).is_some());
     // From the next frame on, the owner's is current again: the menu bar's Save acts on it.
     assert_eq!(h.state().session.compose_id(), Some(mine));
-    let save = crate::menubar::Action::Command { id: "compose.saveDraft", params: "{}" };
+    let save = crate::menubar::Action::Compose { id: "compose.saveDraft", compose: mine };
     assert!(crate::menubar::enabled(h.state(), &save));
     crate::menubar::run(h.state_mut(), &save, String::new);
     h.run_steps(3);
@@ -564,6 +719,34 @@ fn a_picked_file_is_attached_to_the_message_that_asked_for_it() {
 }
 
 #[test]
+fn the_window_that_asked_for_a_file_dialog_comes_forward_when_it_is_answered() {
+    let senders: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<Option<Vec<String>>>>>> = std::sync::Arc::default();
+    let mut a = app();
+    let keep = senders.clone();
+    a.services.file_dialog = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        keep.lock().unwrap().push(tx);
+        rx
+    }));
+    let mut h = window(a);
+    let asking = new_window(&mut h);
+    let win = h.state().windows.of_compose(asking).unwrap();
+    // The pop-out has the keyboard when Attach File is pressed in it.
+    h.state_mut().windows.focused = Some(win);
+    owner(&mut h, "compose.attach", json!({}));
+    h.state_mut().windows.focused = None;
+    // (The dialog's parent is the main window, which the system brings forward on its close.)
+    senders.lock().unwrap()[0].send(None).unwrap();
+    let _ = crate::files::poll(h.state_mut());
+    assert_eq!(h.state().windows.refocus, Some(win));
+    let (viewport, command) = crate::windows::refocus_command(h.state(), win).unwrap();
+    assert_eq!(viewport, egui::ViewportId::from_hash_of(("mailcraft-window", win)));
+    assert!(matches!(command, egui::ViewportCommand::Focus));
+    // A window that closed meanwhile has nothing to come forward.
+    assert!(crate::windows::refocus_command(h.state(), win + 1000).is_none());
+}
+
+#[test]
 fn an_agents_discard_of_every_window_asks_once_naming_the_message_and_counting_the_form() {
     let mut h = window(app());
     let mine = new_window(&mut h);
@@ -601,6 +784,52 @@ fn at_the_bound_an_agents_message_is_refused_and_the_owners_reading_pane_stays_t
         assert_eq!(pane(&h), Some(mine), "{command}");
     }
     assert!(text_of(&h, mine).starts_with("Mine, not saved"));
+}
+
+/// An agent's command with no frame drawn after it: its result.
+fn say(h: &mut Harness, command: &str, params: Value) -> Value {
+    let said = agent(h.state_mut(), command, params, Class::ALL.to_vec()).expect("answered at once");
+    assert_eq!(said["ok"], true, "{command}: {said}");
+    said["result"].clone()
+}
+
+#[test]
+fn messages_sent_while_no_frame_is_drawn_leave_room_for_the_next() {
+    // Hidden or behind other programs, the window draws nothing between an agent's commands.
+    let mut h = window(app());
+    let message = h.state().session.mailbox.messages.values().find(|m| !m.draft).map(|m| m.id).unwrap();
+    for _ in 0..2 {
+        let written: Vec<Value> = (0..MAX_WINDOWS).map(|_| say(&mut h, "mail.reply", json!({"id": message}))["compose"].clone()).collect();
+        for compose in written {
+            say(&mut h, "compose.send", json!({"compose": compose}));
+        }
+    }
+    say(&mut h, "ui.openWindow", json!({"message": message}));
+    assert_eq!(h.state().windows.len(), 1);
+    // Windows of messages still being written count, as ever.
+    for _ in 1..MAX_WINDOWS {
+        say(&mut h, "mail.reply", json!({"id": message}));
+    }
+    let said = agent(h.state_mut(), "mail.reply", json!({"id": message}), Class::ALL.to_vec()).expect("answered at once");
+    assert_eq!(said["ok"], false, "{said}");
+    assert_eq!(h.state().windows.len(), MAX_WINDOWS);
+}
+
+#[test]
+fn a_message_file_opens_in_the_room_a_sent_message_left_while_no_frame_is_drawn() {
+    let path = std::env::temp_dir().join(format!("mailcraft-window-room-{}.eml", std::process::id()));
+    std::fs::write(&path, "From: maya@lumen.example\r\nSubject: Handed over\r\n\r\nHello.\r\n").unwrap();
+    let mut h = window(app());
+    let message = h.state().session.mailbox.messages.values().find(|m| !m.draft).map(|m| m.id).unwrap();
+    let written: Vec<Value> = (0..MAX_WINDOWS).map(|_| say(&mut h, "mail.reply", json!({"id": message}))["compose"].clone()).collect();
+    let files = |a: &MailApp| crate::windows::inspect(a).as_array().unwrap().iter().filter(|w| w["kind"] == "file").count();
+    // All of them still being written, there is no room for it.
+    h.state_mut().open_from_system(&path.to_string_lossy());
+    assert_eq!((files(h.state()), h.state().windows.len()), (0, MAX_WINDOWS));
+    say(&mut h, "compose.send", json!({"compose": written[0]}));
+    h.state_mut().open_from_system(&path.to_string_lossy());
+    assert_eq!((files(h.state()), h.state().windows.len()), (1, MAX_WINDOWS));
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -722,4 +951,135 @@ fn an_agents_pop_out_opens_behind() {
     let w = window_of(&h, inline);
     assert_ne!(crate::keys::active(&h.ctx), crate::windows::embedded_layer(w));
     assert_eq!(h.state().session.compose_id(), Some(mine));
+}
+
+/// A PNG `w` by `h` pixels that can be read.
+fn real_png(w: u32, h: u32) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let rgb: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, 90, 160]).collect();
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out).write_image(&rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
+    out
+}
+
+#[test]
+fn escape_while_a_pictures_corner_is_held_in_a_messages_window_is_the_drags() {
+    let mut h = window(app());
+    let compose = new_window(&mut h);
+    let w = window_of(&h, compose);
+    script(&mut h, "compose.formatHtml", json!({"compose": compose}));
+    let data = crate::files::base64_lite::encode(&real_png(200, 100));
+    let id = script(&mut h, "insert.picture", json!({"compose": compose, "data": data, "file": "logo.png"}))["id"].as_u64().unwrap();
+    script(&mut h, "compose.select", json!({"compose": compose, "from": 0, "to": 1}));
+    // Nothing has the keyboard (a new message's window gives it to To): Escape would be the
+    // window's, and close it.
+    h.ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    h.run_steps(2);
+    assert_eq!(h.ctx.memory(|m| m.focused()), None);
+    let picture = |h: &Harness| h.state().session.composing_by_id(compose).and_then(|c| c.pictures.first().map(|p| p.width)).unwrap();
+    let from = h.state().hit.rect_in(w, "pictureCornerTopRight", id).expect("the picture's corner in the message's window").center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(button(from, true));
+    h.step();
+    h.event(egui::Event::PointerMoved(from + egui::vec2(30.0, 0.0)));
+    h.step();
+    // Escape, and again, with the button still down: the drag's, not the window's.
+    for _ in 0..2 {
+        h.key_press(Key::Escape);
+        h.step();
+        assert_ne!(windows(&mut h)[0]["asking"], true, "the window asks nothing while the button is down");
+    }
+    h.event(button(from + egui::vec2(30.0, 0.0), false));
+    h.step();
+    assert_eq!(picture(&h), None, "nothing is set");
+    assert!(h.state().windows.of_compose(compose).is_some(), "the message's window is still open");
+    assert_ne!(windows(&mut h)[0]["asking"], true, "and asks nothing");
+    // With the button up, Escape is the window's as ever, even in the very next frame: it asks
+    // about the picture put in.
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert_eq!(windows(&mut h)[0]["asking"], true, "Escape after the drag closes the window");
+}
+
+#[test]
+fn forwarding_starts_with_the_keyboard_in_to_inline_and_in_its_own_window() {
+    for command in ["mail.forward", "mail.forwardAsAttachment"] {
+        for own_window in [false, true] {
+            let mut a = app();
+            a.execute("ui.theme", json!({"value": if own_window { "dark" } else { "light" }})).unwrap();
+            a.ui.replies_in_window = own_window;
+            let message = a.session.mailbox.messages.values().find(|message| !message.draft).unwrap().id;
+            let mut h = window(a);
+            // Search can still own focus when a ribbon or reading-pane control opens a forward.
+            owner(&mut h, "ui.focusSearch", json!({}));
+            let compose = owner(&mut h, command, json!({"id": message}))["compose"].as_u64().unwrap();
+            type_text(&mut h, "forward-recipient@example.org");
+            let c = h.state().session.composing_by_id(compose).unwrap();
+            assert_eq!(c.to, "forward-recipient@example.org", "{command}, own window: {own_window}");
+            assert!(!c.body.plain().contains("forward-recipient@example.org"));
+            // The initial request is consumed, so choosing the body keeps typing there.
+            into_body(&mut h, compose);
+            type_text(&mut h, "Body text");
+            assert_eq!(h.state().session.composing_by_id(compose).unwrap().to, "forward-recipient@example.org");
+            assert!(text_of(&h, compose).contains("Body text"));
+            if let Ok(dir) = std::env::var("MAILCRAFT_SHOTS_DIR") {
+                h.render().unwrap().save(std::path::Path::new(&dir).join(format!("forward-to-{command}-{own_window}.png"))).unwrap();
+            }
+        }
+    }
+}
+#[test]
+fn forwarding_from_a_message_window_starts_with_the_keyboard_in_to() {
+    let mut h = window(app());
+    let message = h.state().session.mailbox.messages.values().find(|message| !message.draft).unwrap().id;
+    script(&mut h, "ui.openWindow", json!({"message": message}));
+    let rect = h.state().hit.rect("windowForward", message).expect("Forward in the message's window");
+    click(&mut h, rect.center());
+    let compose = h.state().session.all_composing().find(|compose| compose.source == Some(message)).unwrap().id;
+    type_text(&mut h, "forward-recipient@example.org");
+    assert_eq!(h.state().session.composing_by_id(compose).unwrap().to, "forward-recipient@example.org");
+}
+
+#[test]
+fn choosing_a_forwards_body_keeps_the_keyboard_there_while_to_is_empty() {
+    for command in ["mail.forward", "mail.forwardAsAttachment"] {
+        for own_window in [false, true] {
+            let mut a = app();
+            a.ui.replies_in_window = own_window;
+            let message = a.session.mailbox.messages.values().find(|message| !message.draft).unwrap().id;
+            let mut h = window(a);
+            owner(&mut h, "ui.focusSearch", json!({}));
+            let compose = owner(&mut h, command, json!({"id": message}))["compose"].as_u64().unwrap();
+            assert!(h.state().session.composing_by_id(compose).unwrap().to.is_empty());
+            into_body(&mut h, compose);
+            type_text(&mut h, "Writing in the body first");
+            let c = h.state().session.composing_by_id(compose).unwrap();
+            assert!(c.to.is_empty(), "{command}, own window: {own_window}");
+            assert!(c.body.plain().contains("Writing in the body first"));
+        }
+    }
+}
+
+/// A message in a window of its own switched to Plain Text while File › Signatures has a
+/// signature open: the signature isn't given the keyboard, and the message keeps its request
+/// while its editor can't take it (a signature is being edited), so that it has the keyboard once
+/// the signature is closed (#580).
+#[test]
+fn a_windows_format_switched_while_a_signature_is_open_gives_the_keyboard_back_to_its_message() {
+    let mut h = window(app());
+    let compose = new_window(&mut h);
+    script(&mut h, "ui.backstage", json!({"value": true, "page": "signatures"}));
+    assert!(h.state().session.signature_edit.is_some(), "a signature is open");
+    assert_eq!(h.state().session.compose_id(), Some(compose));
+    owner(&mut h, "compose.formatPlain", json!({}));
+    assert!(!h.state().signature_focus_wanted, "the signature isn't asked to take the keyboard");
+    assert_eq!(h.state().body_focus_wanted, Some(compose), "kept while its editor can't take it");
+    script(&mut h, "ui.backstage", json!({"value": false}));
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(crate::compose::editor::id_of(compose)), "the message has the keyboard");
 }

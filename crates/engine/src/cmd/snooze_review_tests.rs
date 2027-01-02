@@ -69,6 +69,25 @@ fn graph_undo_of_a_snooze_after_the_server_moved_it_leaves_no_snooze() {
 }
 
 #[test]
+fn undoing_the_first_snooze_leaves_the_folder_and_what_another_computer_has_in_it() {
+    let (mut s, account, m) = graph_snoozed();
+    let snoozed = s.mailbox.snoozed_folder(account).unwrap();
+    let server = ServerMessage { id: "M-9".into(), folder: "F-sn".into(), ..Default::default() };
+    let theirs = Message { account, folder: snoozed, subject: "Theirs".into(), server: Some(server), ..Default::default() };
+    let theirs = s.mailbox.add_message(theirs).unwrap();
+    s.mailbox_changed();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.mailbox.folder(snoozed).unwrap().parent, None, "not in Deleted Items");
+    assert_eq!(s.mailbox.message(theirs).unwrap().folder, snoozed);
+    let request = graph_mail_request(&s, account).unwrap();
+    assert_eq!(request.changes, vec![], "the server's folder is left alone");
+    assert!(matches!(request.messages.as_slice(), [MessageChange::Move { to, .. }] if to == "F-in"));
+    // The next snooze uses it.
+    s.run("mail.snooze", &json!({"ids": [m], "until": NOW + 600})).unwrap();
+    assert_eq!(s.mailbox.message(m).unwrap().folder, snoozed);
+}
+
+#[test]
 fn graph_a_move_back_the_server_refused_is_tried_again() {
     let (mut s, account, m) = graph_snoozed();
     at(&mut s, NOW + 600);
@@ -306,7 +325,8 @@ fn a_message_that_came_back_and_was_filed_into_snoozed_by_hand_stays_there() {
     let snoozed = s.mailbox.snoozed_folder(account).unwrap();
     s.run("mail.move", &json!({"ids": [a], "folder": snoozed})).unwrap();
     let answer = s.run("mail.returnDue", &json!({})).unwrap();
-    assert_eq!((answer["returned"].clone(), answer["reset"].clone(), answer["calledOff"].clone()), (json!([]), json!(0), json!(1)));
+    // (Its snooze ended with the owner's move.)
+    assert_eq!((answer["returned"].clone(), answer["reset"].clone(), answer["calledOff"].clone()), (json!([]), json!(0), json!(0)));
     let m = s.mailbox.message(a).unwrap();
     assert_eq!((m.folder, m.snooze), (snoozed, None));
     let _ = inbox;

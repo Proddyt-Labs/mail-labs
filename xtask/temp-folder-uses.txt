@@ -1,0 +1,17 @@
+# Code outside the tests that names the system's temporary folder: `cargo xtask temp-folder`.
+# On Linux and the BSDs that folder is `/tmp`, which everyone who uses the computer lists and writes
+# to. What is the owner's goes there only through `own_temp::TempPlace`: a new folder under a random
+# name that only the owner opens. Add a file (or raise its count) only when
+# that can't do, with the reason beside it.
+#
+# <path> <uses>  # why
+
+crates/ui-egui/src/own_temp.rs 3  # `TempPlace` itself: the one place that asks where it is, and makes the private folders (0700) with `tempfile`
+apps/mailcraft/src/attachment_render.rs 5  # the type of a `TempPlace` folder, a file made in one, and the helper program's own temporary folder set to it (TEMP, TMP, TMPDIR)
+
+# Developers' tools, never in the program: made-up mail or a fuzzer's bytes, nobody's own.
+crates/engine/examples/mailbox_bench.rs 1  # the benchmark's made-up mailbox
+fuzz/fuzz_targets/dav_apply.rs 1  # a fuzz target's mailbox
+fuzz/fuzz_targets/mailbox_file.rs 1  # a fuzz target's mailbox
+crates/ui-egui/examples/ui_shot.rs 1  # the screenshot example's made-up calendar server's documents
+xtask/src/alone.rs 1  # the lock two checkouts' tests share: it holds nothing, and is opened only when it is a plain file

@@ -328,7 +328,7 @@ pub fn mailbox(now: Timestamp, offset: i32) -> Mailbox {
         id: rule,
         name: "Bookshop newsletters".into(),
         enabled: true,
-        conditions: vec![Condition::FromContains("harborbooks".into())],
+        conditions: vec![Condition::FromContains(vec!["harborbooks".into()])],
         actions: vec![Action::Categorize("Purple category".into())],
         stop: false,
         account,
@@ -375,6 +375,7 @@ fn people(b: &mut Builder) {
         region: "".into(),
         postal_code: "20417".into(),
         country: "".into(),
+        ..Default::default()
     }];
     lin.websites = vec!["https://harborworks.example".into()];
     lin.categories = vec!["Orange category".into()];

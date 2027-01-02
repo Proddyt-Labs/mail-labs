@@ -137,7 +137,7 @@ pub struct Tracking {
 
 impl Tracking {
     pub(super) fn open(app: &mut MailApp, p: &Value) -> Option<Tracking> {
-        let id = p.get("id").and_then(Value::as_u64).filter(|id| *id != 0).or(app.session.sel.event)?;
+        let id = mailcraft_engine::p::id(p, "id").or(app.session.sel.event)?;
         // (A pure command: reading the answers changes nothing.)
         let told = app.session.run("calendar.tracking", &json!({"id": id})).ok()?;
         let text = |of: &Value, key: &str| of.get(key).and_then(Value::as_str).unwrap_or_default().to_string();

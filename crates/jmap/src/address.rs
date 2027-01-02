@@ -347,7 +347,7 @@ fn base_directory_plus(base_path: &str, reference_path: &str) -> String {
 impl Address {
     /// Parses an absolute `http` or `https` address.
     ///
-    /// This checks the syntax only; [`Address::parse_secure`] also applies the transport rule. A fragment is
+    /// This checks the syntax only; [`Address::require_secure_transport`] applies the transport rule. A fragment is
     /// accepted and dropped (RFC 9110 §7.1).
     pub fn parse(input: &str) -> Result<Self, AddressError> {
         refuse_unusable_characters(input)?;
@@ -386,13 +386,6 @@ impl Address {
             None => None,
         };
         Self::assemble(scheme, host, port, &path, query.as_deref())
-    }
-
-    /// Parses an absolute address and applies the transport rule ([`Address::require_secure_transport`]).
-    pub fn parse_secure(input: &str) -> Result<Self, AddressError> {
-        let address = Self::parse(input)?;
-        address.require_secure_transport()?;
-        Ok(address)
     }
 
     fn assemble(scheme: Scheme, host: Host, port: Option<u16>, path: &str, query: Option<&str>) -> Result<Self, AddressError> {

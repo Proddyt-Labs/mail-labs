@@ -119,7 +119,10 @@ fn without_original(s: &Session, id: Id, name: &str) -> (Session, std::path::Pat
 
 /// [`without_original`], with `spoil` done to the file that keeps the original instead.
 fn with_original_file(s: &Session, id: Id, name: &str, spoil: impl Fn(&std::path::Path)) -> (Session, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("mailcraft-protected-moves-{name}-{}", std::process::id()));
+    // (A name of its own each time, as `store_tests::Temp` says.)
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("mailcraft-protected-moves-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("mailbox.mailcraft");
@@ -240,7 +243,7 @@ fn a_move_out_of_microsoft_waits_for_the_original_from_its_copy() {
     assert!(matches!(said.as_slice(), [one] if one.contains("asked for from where it came")), "{said:?}");
     assert!(crate::cmd::graph_place::unreadable_waiting(&s, to).is_empty());
     let mut index = Default::default();
-    assert!(crate::cmd::graph_down::take_fetched(&mut s.mailbox, &mut index, ms, "AAkA2", &long_unprotected()));
+    assert!(crate::cmd::graph_down::take_fetched_as(&mut s.mailbox, &mut index, ms, "AAkA2", &long_unprotected()).is_some());
     assert!(s.mailbox.message(id).unwrap().original_asked);
     let asked = sync_request(&s, to).unwrap();
     assert!(matches!(asked.places.as_slice(), [p] if p.message.original_bytes().is_none()), "{:?}", asked.places);
@@ -428,7 +431,7 @@ fn another_mailbox_forgets_what_was_asked_and_said() {
     s.want_original(id);
     let m = s.mailbox.message(id).cloned().unwrap();
     assert!(s.held_notice(&m).is_some());
-    s.replace_mailbox(mailcraft_model::Mailbox::default());
+    s.replace_mailbox(mailcraft_model::Mailbox::default(), None);
     assert!(s.lost_originals.lock().unwrap().is_empty());
     assert!(s.first_told_held(id, crate::session::Held::Asked));
     let _ = std::fs::remove_dir_all(&dir);

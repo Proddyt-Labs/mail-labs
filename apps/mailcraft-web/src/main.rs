@@ -6,8 +6,9 @@
 //! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from this
 //! directory (output in `dist/web`).
 //!
-//! Differences from the desktop app: no IMAP or SMTP (a browser can't open sockets), but JMAP
-//! accounts over `fetch` (`jmap.rs`), and no TCP control channel; the mailbox lives in the
+//! Differences from the desktop app: no IMAP or SMTP (a browser can't open sockets), JMAP
+//! accounts over `fetch` (`jmap.rs`) rather than sockets, their servers' news heard on their event
+//! source (`push.rs`), and no TCP control channel; the mailbox lives in the
 //! browser's storage; Open, Import and Attach use the browser's file picker (bytes arrive through
 //! `Services::inbox`); Save and the exports download.
 //! URL flags: `?webgl` forces WebGL2; `?sample` starts from the sample mailbox; `?empty` from an
@@ -19,6 +20,9 @@
 mod jmap_rules;
 #[cfg(test)]
 mod jmap_rules_tests;
+mod keep;
+#[cfg(test)]
+mod keep_tests;
 mod page;
 #[cfg(test)]
 mod page_tests;
@@ -27,6 +31,8 @@ mod page_tests;
 mod fetch;
 #[cfg(target_arch = "wasm32")]
 mod jmap;
+#[cfg(target_arch = "wasm32")]
+mod push;
 #[cfg(target_arch = "wasm32")]
 mod web;
 

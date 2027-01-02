@@ -252,12 +252,19 @@ fn a_delete_takes_the_message_out_of_every_folder() {
     // Under its folder's address too.
     assert_eq!(send(&server, "DELETE", &format!("/v1.0/me/mailFolders/inbox/messages/{}", ids[1]), None).0, 204);
     assert!(server.state().mailbox.messages.is_empty());
-    // Past the recoverable items is nothing the stand-in does: that address names nothing.
+    // Past the recoverable items is the stand-in's to do on that address, which the program asks
+    // for in one place alone (the draft a Bcc recipient's copy of an Encrypted message was made
+    // as, #30 part 7: the guard is
+    // `graphs_delete_past_the_retention_period_is_used_in_one_place_only`). It takes no body.
     let kept = server.state().mailbox.add(&inbox, "Kept", NOW);
-    // (Spelled in pieces: the word is nowhere in MailCraft's code, R3 spec S19.)
+    // (Spelled in pieces, as the guard spells it.)
     let action = ["perm", "anent", "Delete"].concat();
-    assert_eq!(send(&server, "POST", &format!("/v1.0/me/messages/{kept}/{action}"), None).0, 400);
+    let url = format!("/v1.0/me/messages/{kept}/{action}");
+    assert_eq!(send(&server, "POST", &url, Some(&json!({"x": 1}))).0, 400);
     assert!(server.state().mailbox.messages.contains_key(&kept));
+    assert_eq!(send(&server, "POST", &url, None).0, 204);
+    assert!(!server.state().mailbox.messages.contains_key(&kept));
+    assert_eq!(server.state().mailbox.purged, [kept]);
 }
 
 #[test]
@@ -438,4 +445,30 @@ fn filters_and_extended_property_ids_are_read_carefully() {
     {
         assert!(!property_id_ok(wrong), "{wrong}");
     }
+}
+
+/// #2222: the whole mailbox answers a filter by Message-ID, and a shared mailbox's address
+/// answers the delete past the recoverable items, as the owner's own does.
+#[test]
+fn a_message_id_filter_and_a_delete_for_good_are_answered_on_every_address() {
+    let server = StandIn::start().unwrap();
+    let inbox = server.state().well_known("inbox");
+    let id = server.state().mailbox.add(&inbox, "Found", NOW);
+    let internet_id = server.state().mailbox.messages.get(&id).unwrap().internet_id.clone();
+    let filter = crate::http::form(&[("$filter", &format!("internetMessageId eq '{internet_id}'"))]);
+    let (status, _, body) = send(&server, "GET", &format!("/v1.0/me/messages?{filter}"), None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_of(&body)["value"][0]["id"], json!(id));
+    // A shared mailbox's own message, taken away for good at its own address.
+    server.state().add_other("team@example.org", true);
+    let theirs = {
+        let mut state = server.state();
+        let other = state.other("team@example.org").unwrap();
+        let inbox = other.folders.iter().find(|f| f.well_known == "inbox").map(|f| f.id.clone()).unwrap();
+        other.mailbox.add(&inbox, "Theirs", NOW)
+    };
+    let action = ["perm", "anent", "Delete"].concat();
+    let (status, _, body) = send(&server, "POST", &format!("/v1.0/users/team@example.org/messages/{theirs}/{action}"), None);
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(server.state().other("team@example.org").unwrap().mailbox.purged, [theirs]);
 }

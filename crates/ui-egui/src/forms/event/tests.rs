@@ -480,6 +480,8 @@ fn moving_the_start_keeps_the_length() {
     assert_eq!(f.minutes, 30);
     f.start_date = "2026-11-02".into();
     f.start_moved(false);
+    // The series follows the start once the typing is over.
+    f.settle_repeat();
     assert_eq!((f.end_date.as_str(), f.end_time.as_str(), f.last_start), ("2026-11-02", "23:45", Some(day(2026, 11, 2))));
     // An end before the start, or text that isn't a time, changes nothing.
     f.end_time = "9".into();
@@ -559,15 +561,22 @@ fn rules_come_back_as_they_were_and_follow_the_start() {
     // A weekly rule without days is on the start's day, and moves with it.
     let mut weekly = Repeat::of(Some(&Recurrence::every(Freq::Weekly)), tue);
     assert_eq!(weekly.days, [Weekday::Tue]);
-    weekly.follow(Some(tue), day(2026, 10, 15));
+    weekly.follow(Some(tue), day(2026, 10, 15), false);
     assert_eq!(weekly.days, [Weekday::Thu]);
     // Days that were picked stay.
     weekly.days = vec![Weekday::Mon, Weekday::Thu];
-    weekly.follow(Some(day(2026, 10, 15)), tue);
+    weekly.follow(Some(day(2026, 10, 15)), tue, false);
     assert_eq!(weekly.days, [Weekday::Mon, Weekday::Thu]);
+    // Another time on the same day leaves the end alone; another day takes it along.
+    let ends = Recurrence { until: Some(day(2026, 12, 31)), ..Recurrence::every(Freq::Monthly) };
+    let mut monthly = Repeat::of(Some(&ends), tue);
+    monthly.follow(Some(tue), tue, true);
+    assert_eq!(monthly.until, "2026-12-31");
+    monthly.follow(Some(tue), day(2026, 10, 14), true);
+    assert_eq!(monthly.until, "2026-12-14");
     // The second Tuesday moved to the last one.
     let mut monthly = Repeat::of(Some(&r), tue);
-    monthly.follow(Some(tue), day(2026, 10, 27));
+    monthly.follow(Some(tue), day(2026, 10, 27), false);
     assert_eq!(monthly.nth, Some(-1));
     monthly.set_freq(Some(Freq::Weekly), Some(tue));
     assert_eq!((monthly.days.as_slice(), monthly.nth, monthly.ends, monthly.count), ([Weekday::Tue].as_slice(), None, Ends::After, 12));
@@ -710,6 +719,42 @@ fn the_recurrence_dialog_round_trips_every_kind_of_rule() {
     }
 }
 
+/// A series from a calendar document may start on a day its rule doesn't name: another end leaves it
+/// on that day, and by that rule.
+#[test]
+fn another_end_leaves_a_series_on_the_day_it_starts() {
+    let s = session();
+    // The 13th is a Tuesday, the second of the month.
+    let tue = day(2026, 10, 13);
+    for rule in [
+        Recurrence { by_day: vec![Weekday::Mon], count: Some(3), start_counts: true, ..Recurrence::every(Freq::Weekly) },
+        Recurrence { by_day: vec![Weekday::Tue], nth: Some(3), count: Some(3), start_counts: true, ..Recurrence::every(Freq::Monthly) },
+        Recurrence { by_day: vec![Weekday::Fri], nth: Some(1), count: Some(3), start_counts: true, ..Recurrence::every(Freq::Monthly) },
+    ] {
+        let mut f = tuesday(&s);
+        f.repeat = Repeat::of(Some(&rule), tue);
+        let mut d = dialog(&f);
+        d.repeat.count = 4;
+        f.apply_recurrence(&d, true);
+        assert_eq!(span(&f).0, "2026-10-13", "{rule:?}");
+        assert_eq!(f.repeat.rule(tue), Some(Recurrence { count: Some(4), start_counts: false, ..rule }));
+    }
+    // Nor does another time of day, or another start, make it another rule.
+    let third = Recurrence { by_day: vec![Weekday::Tue], nth: Some(3), start_counts: true, ..Recurrence::every(Freq::Monthly) };
+    let mut repeat = Repeat::of(Some(&third), tue);
+    for now in [tue, day(2026, 10, 14)] {
+        repeat.follow(Some(tue), now, false);
+        assert_eq!(repeat.rule(now), Some(Recurrence { start_counts: false, ..third.clone() }));
+    }
+    // Other days: from the first of those.
+    let mut f = tuesday(&s);
+    f.repeat = Repeat::of(Some(&Recurrence { by_day: vec![Weekday::Mon], ..Recurrence::every(Freq::Weekly) }), tue);
+    let mut d = dialog(&f);
+    d.repeat.days = vec![Weekday::Fri];
+    f.apply_recurrence(&d, true);
+    assert_eq!(span(&f).0, "2026-10-16");
+}
+
 #[test]
 fn a_pattern_on_another_day_starts_the_series_on_the_first_such_day() {
     let s = session();
@@ -835,6 +880,16 @@ fn names_on_the_attendee_lines_are_checked_as_the_composer_checks_them() {
     let colors: Vec<egui::Color32> = job.sections.iter().map(|section| section.format.color).collect();
     assert_eq!(colors.last(), Some(&t.red));
     assert!(colors.iter().filter(|c| **c == t.red).count() == 1);
+    // A contact whose display name shows nothing is named as the contact is shown elsewhere
+    // (#454): by the first name here.
+    let mut s = s;
+    s.mailbox.add_contact(mailcraft_model::Contact {
+        display_name: "\u{200b}".into(),
+        first: "Ann".into(),
+        emails: vec![mailcraft_model::Labeled::new("", "ann@lumen.example")],
+        ..Default::default()
+    });
+    assert_eq!(names_job(&s, "ann@lumen.example", egui::FontId::default(), &t).text, "Ann");
     // Hostile lines are cut to size.
     let junk = "\u{0}\u{202e}é<b>;".repeat(20_000);
     let (line, unresolved) = check_names(&s, &junk);
@@ -906,4 +961,157 @@ fn one_occurrence_shows_on_its_own_day_and_is_saved_as_that_one() {
         let f = EventForm::edit(&s, &p).unwrap();
         assert_eq!((f.scope, f.apart, f.command().1), (None, 0, json!({"id": id})), "{p}");
     }
+}
+
+/// A series moved to another day in its window: the end it shows goes along, so that the last
+/// occurrence stays the last. That of a new one is as it was typed.
+#[test]
+fn the_end_of_a_series_follows_its_start() {
+    let mut s = session();
+    let v = json!({"title": "Jour fixe", "start": "2026-11-02T09:00", "recurrence": {"freq": "weekly", "until": "2026-12-21"}});
+    let id = s.run("calendar.new", &v).unwrap()["id"].as_u64().unwrap();
+    let mut f = EventForm::edit(&s, &json!({"id": id})).unwrap();
+    f.start_date = "2026-11-04".into();
+    f.start_moved(true);
+    f.settle_repeat();
+    assert_eq!(f.command().1["recurrence"], json!({"freq": "weekly", "interval": 1, "byDay": ["wed"], "until": "2026-12-23"}));
+    // (One made a series in this window ends as it was typed, too.)
+    f.baseline.insert("recurrence".into(), Value::Null);
+    f.start_date = "2026-11-02".into();
+    f.start_moved(true);
+    f.settle_repeat();
+    assert_eq!(f.repeat.until, "2026-12-23");
+    // On two days a week, it goes on for as many occurrences.
+    let rule = json!({"freq": "weekly", "byDay": ["mon", "wed"], "until": "2026-11-30"});
+    let id = s.run("calendar.new", &json!({"title": "Kurs", "start": "2026-11-02T09:00", "recurrence": rule})).unwrap()["id"].as_u64().unwrap();
+    let mut f = EventForm::edit(&s, &json!({"id": id})).unwrap();
+    f.start_date = "2026-11-04".into();
+    f.start_moved(true);
+    f.settle_repeat();
+    assert_eq!(f.repeat.until, "2026-12-02");
+}
+
+#[test]
+fn a_start_typed_on_the_way_does_not_move_a_monthly_rule_until_it_is_settled() {
+    // The 4th Wednesday of October 2026 (28 October). A day typed on the way (2 October, 2026) and
+    // the same day typed again must leave the rule on the 4th Wednesday (#2517, review).
+    let s = session();
+    let mut f = EventForm::new(&s, &json!({"start": "2026-10-28T10:00", "title": "Review"}), false);
+    f.repeat.set_freq(Some(Freq::Monthly), Some(day(2026, 10, 28)));
+    f.repeat.nth = Some(4);
+    f.start_date = "2026-10-02".into();
+    f.start_moved(false);
+    assert_eq!(f.repeat.nth, Some(4), "a day on the way moved the rule");
+    f.start_date = "2026-10-28".into();
+    f.start_moved(false);
+    f.settle_repeat();
+    assert_eq!(f.repeat.nth, Some(4));
+    assert_eq!(f.command().1["recurrence"]["nth"], json!(4));
+}
+
+#[test]
+fn the_web_addresses_of_the_location_and_description_are_found_once_each() {
+    // Google Calendar's invitation, as Microsoft 365 passes it on: the link to join in the
+    // location, again in the description between angle brackets, and the help page after it.
+    let location = "https://meet.google.com/abc-defg-hij";
+    let description = "Join with Google Meet: <https://meet.google.com/abc-defg-hij>\n\
+                       Learn more about Meet at: https://support.google.com/a/users/answer/9282720.\n\
+                       Or dial (US) +1 555-0100, or write to help@example.org; see www.example.org/agenda";
+    assert_eq!(
+        links_in(location, description),
+        ["https://meet.google.com/abc-defg-hij", "https://support.google.com/a/users/answer/9282720", "https://www.example.org/agenda"]
+    );
+    // Only web addresses a link in a message would be followed to; the host as it is reached.
+    assert!(links_in("Room 4; javascript:alert(1); file:///etc/passwd; mailto:a@example.org", "").is_empty());
+    assert_eq!(links_in("https://MEET.Google.com/x", ""), ["https://meet.google.com/x"]);
+    assert!(links_in("", "").is_empty());
+    // A description full of addresses: the first 20 are listed, and reading stops there.
+    let many: String = (0..5_000).map(|n| format!("https://example.org/{n} ")).collect();
+    let listed = links_in("", &many);
+    assert_eq!(
+        (listed.len(), listed.first().map(String::as_str), listed.last().map(String::as_str)),
+        (20, Some("https://example.org/0"), Some("https://example.org/19"))
+    );
+    // Only the start of a very long description is read, and no address is cut in two there.
+    let long = format!("{} https://example.org/{}", "word ".repeat(4_000), "a".repeat(100));
+    assert!(links_in("", &long).is_empty());
+    assert_eq!(link_text(&long), link_text(&long).trim_end());
+}
+
+/// An event's window: its location's link is listed under it, and a click opens it in the
+/// system's browser (#2232).
+#[test]
+fn a_link_in_an_events_location_opens_with_a_click() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut app = crate::MailApp::new(session(), crate::Services::default());
+    app.autosave = false;
+    let id = app.session.mailbox.events.values().next().map(|e| e.id).unwrap();
+    let event = app.session.mailbox.event_mut(id).unwrap();
+    event.location = "Online: https://meet.google.com/abc-defg-hij".into();
+    event.description = "Join with Google Meet: <https://meet.google.com/abc-defg-hij>\n\
+                         Learn more about Meet at: https://support.google.com/a/users/answer/9282720"
+        .into();
+    let mut harness = egui_kittest::Harness::builder()
+        .with_accessibility_check(false)
+        .allow_missing_glyphs()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut crate::MailApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    harness.run_steps(8);
+    let _ = harness.state_mut().execute("ui.dismissReminder", serde_json::json!({"all": true}));
+    harness.state_mut().execute("ui.openWindow", serde_json::json!({"event": id})).unwrap();
+    harness.run_steps(5);
+    if let Ok(dir) = std::env::var("MAILCRAFT_SHOTS_DIR") {
+        for theme in ["light", "dark"] {
+            harness.state_mut().execute("ui.theme", serde_json::json!({"value": theme})).unwrap();
+            harness.run_steps(3);
+            harness.render().unwrap().save(std::path::Path::new(&dir).join(format!("event-links-{theme}.png"))).unwrap();
+        }
+    }
+    let at = harness.query_all_by_label("meet.google.com/abc-defg-hij").last().expect("the link under the location").rect().center();
+    harness.event(egui::Event::PointerMoved(at));
+    harness.step();
+    let mut opened: Vec<String> = Vec::new();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        harness.step();
+        opened.extend(harness.output().platform_output.commands.iter().filter_map(|command| match command {
+            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+            _ => None,
+        }));
+    }
+    assert_eq!(opened, ["https://meet.google.com/abc-defg-hij"]);
+}
+
+#[test]
+fn the_recurrence_dialog_s_choices_are_in_the_window_s_language() {
+    use crate::i18n::{Lang, RestoreLanguage, set_current};
+    let _language = RestoreLanguage::hold();
+    set_current(Lang::German);
+    let often = [Freq::Daily, Freq::Weekly, Freq::Monthly, Freq::Yearly];
+    assert_eq!(often.map(|f| tl!(freq_label(f))), ["Täglich", "Wöchentlich", "Monatlich", "Jährlich"]);
+    assert_eq!([1, 2, 3, 4, 5, -1].map(|n| tl!(ordinal(n))), ["ersten", "zweiten", "dritten", "vierten", "fünften", "letzten"]);
+}
+
+#[test]
+fn a_choice_is_as_wide_as_its_word() {
+    let width = |word: &str| {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut width = 0.0;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            width = ui.horizontal(|ui| segmented(ui, &mut 0, &[(0, word)])).response.rect.width();
+        })
+        .drop_without_applying_deltas();
+        width
+    };
+    assert_eq!(width("Weekly"), 78.0);
+    assert!(width("a word far longer than the button was") > 150.0);
 }

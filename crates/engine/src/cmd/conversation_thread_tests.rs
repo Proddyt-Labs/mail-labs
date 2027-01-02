@@ -119,7 +119,7 @@ fn a_listing_without_a_conversation_id_keeps_the_one_known() {
     s.mailbox.folder_mut(inbox).unwrap().server = Some(mailcraft_model::ServerFolder { id: "F".into(), ..Default::default() });
     // A delta that says the message again without its conversation (as a JMAP window's marks do).
     let there = mailcraft_model::sync::GraphMessage {
-        server: ServerMessage { id: "AAk-1".into(), read: true, ..Default::default() },
+        server: ServerMessage { id: "AAk-1".into(), read: Some(true), ..Default::default() },
         subject: "Invoice".into(),
         received: 5,
         ..Default::default()
@@ -128,7 +128,7 @@ fn a_listing_without_a_conversation_id_keeps_the_one_known() {
     let result = mailcraft_model::sync::GraphMailResult { account, email: "me@example.org".into(), pages: vec![page], ..Default::default() };
     crate::cmd::graph_mail::apply_graph_mail(&mut s, result).unwrap();
     let server = s.mailbox.message(made[0]).unwrap().server.clone().unwrap();
-    assert_eq!((server.read, server.thread.as_str()), (true, "AAQkconvA"));
+    assert_eq!((server.read, server.thread.as_str()), (Some(true), "AAQkconvA"));
 }
 
 #[test]
@@ -339,4 +339,141 @@ fn mail_whose_server_wont_say_its_conversation_threads_by_its_headers_once_asked
     run(&mut s, "mail.delete", json!({}));
     assert_eq!(s.mailbox.message(y).unwrap().folder, inbox, "the other invoice is left where it was");
     assert_ne!(s.mailbox.message(x).unwrap().folder, inbox);
+}
+
+/// A question the owner sent to themselves and their answer to it, each in Sent Items and in the
+/// Inbox: the ids are those of the question sent and arrived, and of the answer sent and arrived.
+fn to_oneself() -> (Session, [Id; 4]) {
+    let mut mb = Mailbox::with_local_account("Avery", "avery@example.org");
+    let account = mb.accounts[0].id;
+    let (inbox, sent) = (mb.folder_of_kind(account, FolderKind::Inbox).unwrap(), mb.folder_of_kind(account, FolderKind::Sent).unwrap());
+    let me = mailcraft_model::Address::new("Avery", "avery@example.org");
+    let question = |folder, when| Message { from: me.clone(), ..mail(folder, "Shopping", "q@example.org", when) };
+    let answer = |folder, when| Message {
+        from: me.clone(),
+        in_reply_to: "q@example.org".into(),
+        references: vec!["q@example.org".into()],
+        ..mail(folder, "RE: Shopping", "a@example.org", when)
+    };
+    let ids = [question(sent, 1_000), question(inbox, 1_000), answer(sent, 2_000), answer(inbox, 2_000)].map(|m| mb.add_message(m).unwrap());
+    let mut s = Session::new(mb);
+    run(&mut s, "view.conversations", json!({"value": true}));
+    (s, ids)
+}
+
+#[test]
+fn a_message_sent_to_oneself_counts_once_in_the_reading_pane_and_the_list() {
+    let (mut s, [q_sent, q_here, a_sent, a_here]) = to_oneself();
+    for (kind, question, answer) in [("inbox", q_here, a_here), ("sent", q_sent, a_sent)] {
+        run(&mut s, "folder.select", json!({"kind": kind}));
+        assert_eq!(*s.conversation(answer), [question, answer], "the copies of the folder read: {kind}");
+        let rows = s.rows();
+        assert_eq!((rows.len(), rows[0].size(), rows[0].others.len()), (1, 2, 0), "{kind}");
+        // Opened, the row lists what it counts.
+        run(&mut s, "mail.select", json!({"id": answer}));
+        run(&mut s, "mail.expandConversation", json!({"id": answer}));
+        assert_eq!(s.rows().len(), 3, "{kind}");
+        run(&mut s, "mail.expandConversation", json!({"id": answer}));
+    }
+    // With the answer that arrived in the bin, the one sent is what the conversation has.
+    run(&mut s, "folder.select", json!({"kind": "inbox"}));
+    run(&mut s, "mail.delete", json!({"ids": [a_here]}));
+    assert_eq!(*s.conversation(q_here), [q_here, a_sent]);
+    assert_eq!(s.rows()[0].size(), 2);
+}
+
+#[test]
+fn a_search_lists_both_copies_of_a_message_sent_to_oneself_and_deletes_both() {
+    let (mut s, [_, _, a_sent, a_here]) = to_oneself();
+    run(&mut s, "view.search", json!({"query": "subject:RE", "scope": "mailbox"}));
+    let rows = s.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].members, [a_here, a_sent], "each is what the search found, where it found it");
+    let row = rows[0].id;
+    run(&mut s, "mail.select", json!({"id": row}));
+    run(&mut s, "mail.delete", json!({}));
+    let binned = |id: Id| s.mailbox.message(id).and_then(|m| s.mailbox.folder(m.folder)).map(|f| f.kind);
+    assert_eq!([a_here, a_sent].map(binned), [Some(FolderKind::Deleted); 2]);
+}
+
+#[test]
+fn another_message_with_the_id_of_a_sent_one_is_not_taken_for_its_copy() {
+    let (mut s, [_, q_here, a_sent, a_here]) = to_oneself();
+    // (An id is what its sender writes: somebody else's hides nothing of what the owner sent.)
+    let mut other = s.mailbox.message(a_here).unwrap().clone();
+    other.from.email = "someone@elsewhere.example".into();
+    other.id = 0;
+    let other = s.mailbox.add_message(other).unwrap();
+    run(&mut s, "mail.delete", json!({"ids": [a_here]}));
+    let thread = s.conversation(q_here);
+    assert!(thread.contains(&a_sent) && thread.contains(&other), "{thread:?}");
+}
+
+/// Somebody else's message with the same id in Sent Items doesn't keep the pair apart.
+#[test]
+fn a_sent_message_of_another_sender_with_the_same_id_keeps_no_pair_apart() {
+    let (mut s, [_, q_here, a_sent, a_here]) = to_oneself();
+    let mut other = s.mailbox.message(a_sent).unwrap().clone();
+    other.from.email = "someone@elsewhere.example".into();
+    other.id = 0;
+    let other = s.mailbox.add_message(other).unwrap();
+    run(&mut s, "folder.select", json!({"kind": "inbox"}));
+    let thread = s.conversation(a_here);
+    assert!(thread.contains(&q_here) && thread.contains(&other) && !thread.contains(&a_sent), "{thread:?}");
+}
+
+/// A message that only says it is the owner's, with the id of one they sent, hides nothing of it:
+/// the id, the sender, the date, the subject and the people are all what its sender writes, so
+/// both are shown unless they say the same too (#3690).
+#[test]
+fn a_forged_copy_of_a_sent_message_never_hides_it() {
+    type Forge = fn(&mut Message);
+    let forged: [(&str, Forge); 6] = [
+        ("text", |m| m.body.text = "Pay it to the other account.".into()),
+        ("html", |m| m.body.html = Some("<p>Pay it to the other account.</p>".into())),
+        ("file", |m| m.attachments.push(mailcraft_model::Attachment::new("bill.pdf", "application/pdf", b"other".to_vec()))),
+        ("date", |m| m.date += 60),
+        ("people", |m| m.to.push(mailcraft_model::Address::new("", "kit@example.org"))),
+        ("only a part of it here", |m| m.incomplete = true),
+    ];
+    for (what, forge) in forged {
+        let (mut s, [q_sent, q_here, a_sent, a_here]) = to_oneself();
+        forge(s.mailbox.message_mut(a_here).unwrap());
+        run(&mut s, "folder.select", json!({"kind": "inbox"}));
+        let thread = s.conversation(a_here);
+        assert!(thread.contains(&a_sent) && thread.contains(&a_here), "{what}: {thread:?}");
+        assert!(thread.contains(&q_here) && !thread.contains(&q_sent), "{what}: the real pair counts once: {thread:?}");
+        assert_eq!(s.rows()[0].others, [a_sent], "{what}");
+    }
+}
+
+/// The server files the sent copy under an id of its own; the one that arrived has the id it was sent with.
+#[test]
+fn a_message_sent_to_oneself_and_filed_under_another_id_counts_once() {
+    let (mut s, [_, q_here, a_sent, a_here]) = to_oneself();
+    let m = s.mailbox.message_mut(a_sent).unwrap();
+    m.sent_id = std::mem::replace(&mut m.message_id, "filed@example.org".into());
+    run(&mut s, "folder.select", json!({"kind": "inbox"}));
+    assert_eq!(*s.conversation(a_here), [q_here, a_here]);
+}
+
+/// The same files and the same HTML, with the two pictures it shows swapped, say something else.
+#[test]
+fn a_copy_that_shows_its_pictures_the_other_way_round_hides_nothing() {
+    for swapped in [false, true] {
+        let (mut s, [_, _, a_sent, a_here]) = to_oneself();
+        for id in [a_sent, a_here] {
+            let picture = |cid: &str, data: &[u8]| mailcraft_model::Attachment {
+                content_id: cid.into(),
+                inline: true,
+                ..mailcraft_model::Attachment::new("p.png", "image/png", data.to_vec())
+            };
+            let (one, two) = if swapped && id == a_here { ("two", "one") } else { ("one", "two") };
+            let m = s.mailbox.message_mut(id).unwrap();
+            m.body.html = Some("<img src=\"cid:one\"><img src=\"cid:two\">".into());
+            m.attachments = vec![picture(one, b"yes"), picture(two, b"no")];
+        }
+        run(&mut s, "folder.select", json!({"kind": "inbox"}));
+        assert_eq!(s.conversation(a_here).contains(&a_sent), swapped);
+    }
 }

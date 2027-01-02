@@ -3,6 +3,10 @@
 //! Content lines: unfolding (and quoted-printable soft line breaks) on the way in, folding on the
 //! way out, and the `group.NAME;PARAM=value;PARAM:value` shape in between.
 
+use std::borrow::Cow;
+
+use mailcraft_charset::fold::Reading;
+
 /// Longest logical line kept, in bytes; the rest of a longer line is dropped.
 pub(crate) const MAX_LINE: usize = 1 << 20;
 /// Most parameters read from one line, and most values of one parameter.
@@ -11,6 +15,9 @@ const MAX_PARAMS: usize = 64;
 const FOLD_AT: usize = 75;
 /// How far into a line the `:` that ends its parameters is looked for.
 const MAX_HEAD: usize = 1024;
+/// Most times [`read_whole`] mends a text and has `parse` read it again; then the last mending is
+/// kept only up to the first line `parse` reads otherwise.
+const MEND_ROUNDS: usize = 2;
 
 /// The longest prefix of `s` of at most `max` bytes that ends on a char boundary.
 pub(crate) fn prefix(s: &str, max: usize) -> &str {
@@ -33,6 +40,16 @@ pub(crate) fn prefix(s: &str, max: usize) -> &str {
 /// parameters and values in ASCII (quoted-printable and base64 among them, decoded later with
 /// their charset) are kept as they are. A file that opens with a UTF-16 byte order mark is read as
 /// UTF-16 throughout.
+///
+/// A UTF-8 character that a fold cut in two (a writer that counts 75 bytes and nothing else, RFC
+/// 6350 §3.2) is read whole: the bytes that finish it come up from after the fold's space or tab
+/// (and after the folds that follow, when a line holds less than the rest of it) to the line it
+/// began on, so that no line is read with part of a character ([`cut_end`] says when). The text
+/// unfolded is the same either way. Not in a card [`parse`](crate::parse) reads as vCard 2.1,
+/// which folds where there is white space and keeps it, nor after the cards `parse` reads, which it
+/// says no version of: which lines those are is read by `parse` itself, in the text as it is once
+/// mended. Nor, in a text whose reading mending goes on changing, from the first line it would
+/// mend that `parse` then reads otherwise ([`read_whole`]).
 pub(crate) fn text_from_bytes(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return mailcraft_charset::decode(bytes, "utf-16");
@@ -41,35 +58,202 @@ pub(crate) fn text_from_bytes(bytes: &[u8]) -> String {
     if bytes.is_ascii() {
         return String::from_utf8_lossy(bytes).into_owned();
     }
-    let mut out = String::with_capacity(bytes.len());
-    // The charset of the property being read, for the folded lines that go on with it.
-    let mut charset = String::new();
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let end = rest.iter().position(|b| matches!(b, b'\r' | b'\n')).unwrap_or(rest.len());
-        let skip = match (rest.get(end), rest.get(end.saturating_add(1))) {
-            (Some(b'\r'), Some(b'\n')) => 2,
-            (Some(_), _) => 1,
-            (None, _) => 0,
-        };
-        let line = rest.get(..end).unwrap_or(&[]);
-        let value = if line.starts_with(b" ") || line.starts_with(b"\t") {
-            line
-        } else if let Some(colon) = head_end(line) {
-            let head = line.get(..colon).unwrap_or(&[]);
-            charset = charset_of(head);
-            out.push_str(&String::from_utf8_lossy(head));
-            line.get(colon..).unwrap_or(&[])
-        } else {
-            charset.clear();
-            line
-        };
-        out.push_str(&value_text(value, &charset));
-        // The line break itself, as it was.
-        out.push_str(&String::from_utf8_lossy(rest.get(end..end.saturating_add(skip)).unwrap_or(&[])));
-        rest = rest.get(end.saturating_add(skip)..).unwrap_or(&[]);
+    read_whole(bytes).0
+}
+
+/// `bytes`, vCards (a file, or a card a contacts server sends), with each UTF-8 character that a
+/// fold cut in two whole again before the fold where [`parse_bytes`](crate::parse_bytes) reads it
+/// whole, and nowhere else: the bytes that finish it come up from after the fold's space or tab
+/// (and from after the folds that follow, when a line holds less than the rest of it), and the
+/// folds stay, one after the other. Not in a vCard 2.1 card, where a fold's white space is part of
+/// the value, nor in a value read in a set of its own or guessed on a line that isn't UTF-8 anyway,
+/// nor after the cards `parse_bytes` reads (100 000), where it reads nothing: as `parse_bytes`
+/// reads the bytes once mended, which mending can change. Nor, where mending goes on changing that,
+/// from the first line it would mend that `parse_bytes` then reads otherwise. Everything else stays
+/// as it came, so text read from it the lossy way still has U+FFFD for what isn't UTF-8. Borrowed
+/// when nothing moves.
+///
+/// For a card that is kept as text read the lossy way (a contacts server's): a reader that moved
+/// every cut character ([`mailcraft_charset::fold::mended`]) would make two vCard 2.1 cards that
+/// differ in their folds' white space the same text.
+pub fn mended(bytes: &[u8]) -> Cow<'_, [u8]> {
+    // (No character is cut in UTF-8, and a file in UTF-16 is read as UTF-16.)
+    if std::str::from_utf8(bytes).is_ok() || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return Cow::Borrowed(bytes);
     }
-    out
+    let bom = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+    let moves = read_whole(bytes.get(bom..).unwrap_or(&[])).1;
+    if moves.is_empty() {
+        return Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut copied = 0usize;
+    for (from, to) in moves {
+        let (from, to) = (from.saturating_add(bom), to.saturating_add(bom));
+        out.extend_from_slice(bytes.get(copied..from).unwrap_or(&[]));
+        // The character's bytes, none of them ASCII, then the line breaks and spaces or tabs of the
+        // folds it went on across, each in its order.
+        let folded = bytes.get(from..to).unwrap_or(&[]);
+        out.extend(folded.iter().filter(|b| !b.is_ascii()));
+        out.extend(folded.iter().filter(|b| b.is_ascii()));
+        copied = to;
+    }
+    out.extend_from_slice(bytes.get(copied..).unwrap_or(&[]));
+    Cow::Owned(out)
+}
+
+/// The text of `bytes` (after a byte order mark) as [`text_from_bytes`] reads it, and where a
+/// character that a fold cut in two was read whole ([`lines_read`]).
+///
+/// A character is read whole only on a line that `parse` reads outside a vCard 2.1 card, among
+/// the cards it reads, in the text as it is once mended. Mending can change what `parse` reads:
+/// white space that `trim` drops (in a version, a `BEGIN`, a name, before a soft line break), a
+/// card left empty, so that one more is read. So the lines are chosen by what `parse` reads with
+/// every line read on its own, then by what it reads in the text so mended, until it reads the
+/// mended text as it was mended ([`MEND_ROUNDS`] times at most). When it still reads it otherwise,
+/// the last mending is kept up to the first line it chose that `parse` reads in a 2.1 card or not
+/// at all (all of it when there is none), and the lines from there on are left as they came. How a
+/// line is read depends only on the lines up to it and on what was mended among them, so up to
+/// there each line is read as it was mended. Such a text isn't mended as far as it could be:
+/// mended again, it can move more.
+fn read_whole(bytes: &[u8]) -> (String, Vec<(usize, usize)>) {
+    // No character cut at a fold, as in most files: read once.
+    let (text, moved) = lines_read(bytes, |_| true);
+    if moved.is_empty() {
+        return (text, moved);
+    }
+    // Read again, leaving the lines of vCard 2.1 cards as they were, and those after the cards
+    // `parse` reads (it reads 100 000), whose version it never says: first as `parse` reads them
+    // with every line read on its own, as before anything moves.
+    let mut by = crate::read::v21_lines(&lines_read(bytes, |_| false).0);
+    let mut round = 1;
+    loop {
+        let (text, moved) = lines_read(bytes, |line| by.get(line) == Some(&false));
+        // (Nothing to move where `parse` reads outside a 2.1 card: the text as it came.)
+        if moved.is_empty() {
+            return (text, moved);
+        }
+        let read = crate::read::v21_lines(&text);
+        if read == by {
+            return (text, moved);
+        }
+        if round >= MEND_ROUNDS {
+            // Up to the first line chosen that `parse` reads in a 2.1 card or not at all, it reads
+            // each line as the one it was mended by: the lines from there on are left as they came.
+            let first = (0..by.len()).find(|&line| by.get(line) == Some(&false) && read.get(line) != Some(&false));
+            return match first {
+                None => (text, moved),
+                Some(first) => lines_read(bytes, |line| line < first && by.get(line) == Some(&false)),
+            };
+        }
+        by = read;
+        round = round.saturating_add(1);
+    }
+}
+
+/// The text of `bytes` line by line, as [`text_from_bytes`] reads it, with a character cut at a
+/// fold read whole where `mend` says so for the physical line it began on (counted from 0); and
+/// where each such character was, in order: from the end of the line it began on (before its line
+/// break) to its own end.
+fn lines_read(bytes: &[u8], mend: impl Fn(usize) -> bool) -> (String, Vec<(usize, usize)>) {
+    let mut out = String::with_capacity(bytes.len());
+    // The charset of the property being read, for the folded lines that go on with it: the one
+    // named on the line the property begins on, which its value is read in. And the one its
+    // parameters name when a fold comes before their `:` too, which says whether a character cut
+    // in the value is read whole ([`cut_end`]).
+    let (mut charset, mut named) = (String::new(), String::new());
+    // How many bytes of the folded lines that come next, after their space or tab, were read with
+    // a line before them, and where each character read whole was.
+    let (mut owed, mut moved) = (0usize, Vec::new());
+    let mut rest = bytes;
+    let mut number = 0usize;
+    while !rest.is_empty() {
+        let start = bytes.len().saturating_sub(rest.len());
+        let (line, ending, after) = physical(rest);
+        rest = after;
+        let value = match line.split_first() {
+            Some((&fold @ (b' ' | b'\t'), more)) => {
+                out.push(char::from(fold));
+                let skip = owed.min(more.len());
+                owed = owed.saturating_sub(skip);
+                more.get(skip..).unwrap_or(&[])
+            }
+            _ => {
+                owed = 0;
+                match head_end(line) {
+                    Some(colon) => {
+                        let (head, value) = (line.get(..colon).unwrap_or(&[]), line.get(colon..).unwrap_or(&[]));
+                        charset = charset_of(head);
+                        named.clone_from(&charset);
+                        out.push_str(&String::from_utf8_lossy(head));
+                        value
+                    }
+                    None => {
+                        // (Its value is guessed line by line, as before.)
+                        charset.clear();
+                        named = charset_across(line, rest);
+                        line
+                    }
+                }
+            }
+        };
+        let end = match rest.split_first() {
+            Some((b' ' | b'\t', folded)) if mend(number) => folded.get(..cut_end(value, folded, &named)).unwrap_or(&[]),
+            _ => &[],
+        };
+        let value = if end.is_empty() {
+            Cow::Borrowed(value)
+        } else {
+            // The character's own bytes, without the folds it went on across.
+            let finish: Vec<u8> = end.iter().copied().filter(|b| !b.is_ascii()).collect();
+            owed = finish.len();
+            // (From this line's end to the character's: `rest` starts with the fold's space or tab.)
+            let to = bytes.len().saturating_sub(rest.len()).saturating_add(1).saturating_add(end.len());
+            moved.push((start.saturating_add(line.len()), to));
+            Cow::Owned([value, &finish].concat())
+        };
+        out.push_str(&value_text(&value, &charset));
+        // The line break itself, as it was.
+        out.push_str(&String::from_utf8_lossy(ending));
+        number = number.saturating_add(1);
+    }
+    (out, moved)
+}
+
+/// The first physical line of `bytes` without its line break (CRLF, LF or CR), the line break,
+/// and what comes after it.
+fn physical(bytes: &[u8]) -> (&[u8], &[u8], &[u8]) {
+    let end = bytes.iter().position(|b| matches!(b, b'\r' | b'\n')).unwrap_or(bytes.len());
+    let next = end.saturating_add(match (bytes.get(end), bytes.get(end.saturating_add(1))) {
+        (Some(b'\r'), Some(b'\n')) => 2,
+        (Some(_), _) => 1,
+        (None, _) => 0,
+    });
+    (bytes.get(..end).unwrap_or(&[]), bytes.get(end..next).unwrap_or(&[]), bytes.get(next..).unwrap_or(&[]))
+}
+
+/// How far into `folded`, what comes after the space or tab of the fold that follows `value`, a
+/// UTF-8 character that `value` stops in the middle of goes on (its bytes, and the folds between
+/// them: [`mailcraft_charset::fold::split_character`]), for it to be read with `value`. Only when
+/// the value is read as UTF-8 ([`value_text`]): its `CHARSET` is read as UTF-8, or the value is
+/// guessed (no `CHARSET`, US-ASCII) and the line the character begins on and the one it ends on are
+/// UTF-8 once its bytes have moved. Otherwise none move, and each line is read on its own as before
+/// (Windows-1252 among them). `charset` is the one the parameters name, wherever a fold puts them
+/// ([`charset_across`]): a set of its own named before a fold moves nothing either.
+fn cut_end(value: &[u8], folded: &[u8], charset: &str) -> usize {
+    let span = mailcraft_charset::fold::split_character(value, folded);
+    if span == 0 {
+        return 0;
+    }
+    // UTF-8 but for a character cut at the end.
+    let utf8 = |bytes: &[u8]| std::str::from_utf8(bytes).err().is_none_or(|e| e.error_len().is_none());
+    let reading = if guessed_set(charset) { Reading::Guessed } else { mailcraft_charset::fold::reading(charset) };
+    let is_utf8 = match reading {
+        Reading::Utf8 => true,
+        Reading::Guessed => utf8(value) && utf8(physical(folded.get(span..).unwrap_or(&[])).0),
+        Reading::Other => false,
+    };
+    if is_utf8 { span } else { 0 }
 }
 
 /// Where the `:` that ends a line's name and parameters is: outside quotes, in the first kilobyte.
@@ -85,35 +269,82 @@ fn head_end(line: &[u8]) -> Option<usize> {
     None
 }
 
-/// The `CHARSET` named among a line's parameters; empty when there is none.
+/// The `CHARSET` named among a line's parameters; empty when there is none. A `;` inside double
+/// quotes is part of a value, so `TYPE="x;CHARSET=y"` names none; quotes are read as [`head_end`]
+/// reads them.
 fn charset_of(head: &[u8]) -> String {
     let head = String::from_utf8_lossy(head);
-    let named = head.split(';').skip(1).find_map(|param| {
+    let mut params = Vec::new();
+    let (mut quoted, mut start) = (false, 0);
+    for (at, c) in head.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                params.push(head.get(start..at).unwrap_or(""));
+                start = at.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    params.push(head.get(start..).unwrap_or(""));
+    let named = params.into_iter().skip(1).find_map(|param| {
         let (name, value) = param.split_once('=')?;
         name.trim().eq_ignore_ascii_case("CHARSET").then(|| value.trim().trim_matches('"').trim().to_string())
     });
     named.unwrap_or_default()
 }
 
+/// The `CHARSET` named among the parameters of the property that `line` begins, when the `:` that
+/// ends them isn't on `line`: they go on across the folded lines that come next, in `rest`, as far
+/// as [`head_end`] looks. Empty when there is none.
+fn charset_across(line: &[u8], mut rest: &[u8]) -> String {
+    let mut head = line.get(..MAX_HEAD).unwrap_or(line).to_vec();
+    while head.len() < MAX_HEAD {
+        let (next, _, after) = physical(rest);
+        let Some((b' ' | b'\t', folded)) = next.split_first() else { break };
+        head.extend_from_slice(folded.get(..MAX_HEAD.saturating_sub(head.len())).unwrap_or(folded));
+        rest = after;
+    }
+    head_end(&head).map(|colon| charset_of(head.get(..colon).unwrap_or(&[]))).unwrap_or_default()
+}
+
 /// A value's bytes as text in `charset`, or guessed without one. ASCII stays as it is; a set that
-/// ASCII isn't part of (UTF-16, ISO-2022) can't be raw 8-bit bytes on a line, so it is guessed.
+/// ASCII isn't part of ([`guessed_set`]) is guessed too.
 fn value_text(value: &[u8], charset: &str) -> String {
-    let label = charset.to_ascii_lowercase();
-    if value.is_ascii() || label.starts_with("utf-16") || label.contains("2022") {
+    if value.is_ascii() || guessed_set(charset) {
         return mailcraft_charset::guess(value);
     }
-    mailcraft_charset::decode(value, &label)
+    mailcraft_charset::decode(value, charset)
+}
+
+/// Whether `charset` is one that ASCII isn't part of (UTF-16, ISO-2022): raw 8-bit bytes on a
+/// line can't be in it, so a value said to be is guessed.
+fn guessed_set(charset: &str) -> bool {
+    let label = charset.to_ascii_lowercase();
+    label.starts_with("utf-16") || label.contains("2022")
 }
 
 /// A cursor over the lines of a text. Lines end at CRLF, LF or CR.
 #[derive(Clone, Copy)]
 pub(crate) struct Lines<'a> {
     rest: &'a str,
+    /// How many physical lines have been read.
+    read: usize,
 }
 
 impl<'a> Lines<'a> {
     pub(crate) fn new(text: &'a str) -> Lines<'a> {
-        Lines { rest: text.strip_prefix('\u{feff}').unwrap_or(text) }
+        Lines { rest: text.strip_prefix('\u{feff}').unwrap_or(text), read: 0 }
+    }
+
+    /// How many physical lines have been read so far.
+    pub(crate) fn read(&self) -> usize {
+        self.read
+    }
+
+    /// How many bytes of the text are still to come.
+    pub(crate) fn left(&self) -> usize {
+        self.rest.len()
     }
 
     /// The next physical line, without its line break.
@@ -130,6 +361,7 @@ impl<'a> Lines<'a> {
         };
         let line = self.rest.get(..end).unwrap_or("");
         self.rest = self.rest.get(end.saturating_add(skip)..).unwrap_or("");
+        self.read = self.read.saturating_add(1);
         Some(line)
     }
 

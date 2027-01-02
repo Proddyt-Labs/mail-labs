@@ -8,80 +8,20 @@
 //! here leaves this machine; every message is invented.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod graph_rig;
+
 use std::sync::atomic::AtomicBool;
 
-use mailcraft_engine::Session;
-use mailcraft_engine::cmd::graph_mail::{apply_graph_fetch, apply_graph_mail, graph_fetch_request, graph_mail_request, unpushed};
-use mailcraft_model::{FlagStatus, FolderKind, Id, Importance, Mailbox};
-use mailcraft_net::graph::standin::{Fault, StandIn, TOKEN};
+use graph_rig::{NOW, Rig};
+use mailcraft_engine::cmd::graph_mail::{apply_graph_mail, graph_mail_request, unpushed};
+use mailcraft_model::{FlagStatus, FolderKind, Id, Importance};
+use mailcraft_net::graph::standin::{Fault, TOKEN};
 use serde_json::{Value, json};
 
-/// Friday 2027-01-15 08:00 UTC.
-const NOW: i64 = 1_800_000_000;
-
-/// A session with one Microsoft account kept in step through Graph, and a stand-in for its server.
-/// Each test has an address of its own: the gate that counts a mailbox's requests is the process's.
-struct Rig {
-    server: StandIn,
-    s: Session,
-    account: Id,
-}
-
 impl Rig {
-    fn new(address: &str) -> Rig {
-        let server = StandIn::start().unwrap();
-        let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
-        let account = s.run("account.add", &json!({"email": address, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
-        Rig { server, s, account }
-    }
-
-    /// One whole run (changes up, the folders, mail down), each piece taken in as it comes: what
-    /// taking in each piece answered.
-    fn run(&mut self) -> Vec<Value> {
-        let request = graph_mail_request(&self.s, self.account).unwrap();
-        let _routed = self.server.route();
-        let cancel = AtomicBool::new(false);
-        let s = &mut self.s;
-        let mut answers = Vec::new();
-        mailcraft_net::graph::sync_mail(TOKEN, &request, &cancel, &mut |piece| answers.push(apply_graph_mail(s, piece).unwrap()));
-        answers
-    }
-
-    /// Every message the account's server should fetch whole, fetched and taken in.
-    fn fetch(&mut self) -> Value {
-        let request = graph_fetch_request(&self.s, self.account, None, 100).unwrap();
-        let _routed = self.server.route();
-        let result = mailcraft_net::graph::fetch_messages(TOKEN, &request, &AtomicBool::new(false));
-        apply_graph_fetch(&mut self.s, result).unwrap()
-    }
-
-    /// The message here with this subject.
-    fn here(&self, subject: &str) -> Id {
-        self.s.mailbox.messages.values().find(|m| m.subject == subject).map(|m| m.id).unwrap_or_else(|| panic!("no message {subject} here"))
-    }
-
-    /// Run `command` on the message with this subject, with `more` params.
-    fn act(&mut self, command: &str, subject: &str, mut more: Value) -> Value {
-        more["ids"] = json!([self.here(subject)]);
-        self.s.run(command, &more).unwrap()
-    }
-
-    fn has(&self, subject: &str) -> bool {
-        self.s.mailbox.messages.values().any(|m| m.subject == subject)
-    }
-
-    fn folder(&self, kind: FolderKind) -> Id {
-        self.s.mailbox.folder_of_kind(self.account, kind).unwrap()
-    }
-
-    /// The stand-in's message with this subject (the first, when it has copies).
-    fn there(&self, subject: &str) -> Option<mailcraft_net::graph::standin::Message> {
-        self.server.state().mailbox.messages.values().find(|m| m.subject == subject).cloned()
-    }
-
-    /// How many requests the stand-in has had so far.
-    fn asked(&self) -> usize {
-        self.server.state().requests.len()
+    /// A run, and the problems it told of, as text (`[]`: none).
+    fn errors_of_a_run(&mut self) -> String {
+        json!(Rig::errors(&self.run())).to_string()
     }
 
     /// The changes of messages among the requests since `from`: `PATCH`, `DELETE`, moves, copies.
@@ -93,10 +33,6 @@ impl Rig {
             .filter(|r| matches!(r.method.as_str(), "PATCH" | "DELETE") || r.target.ends_with("/move") || r.target.ends_with("/copy"))
             .map(|r| (r.method.clone(), r.target.clone()))
             .collect()
-    }
-
-    fn errors(answers: &[Value]) -> Vec<Value> {
-        answers.iter().flat_map(|a| a["errors"].as_array().cloned().unwrap_or_default()).collect()
     }
 }
 
@@ -305,6 +241,227 @@ fn emptying_deleted_items_puts_back_what_the_server_refuses_and_a_busy_server_wa
     assert_eq!(deletes(&rig, from, &ids[1]) + deletes(&rig, from, &ids[2]), 0);
     assert!(!rig.has("Busy"));
     assert_eq!(rig.s.mailbox.messages_in(deleted).count(), 2);
+    assert_eq!(unpushed(&rig.s, rig.account), 0);
+}
+
+/// The folder Clients deleted for good, a new one named `name` made in the same place and Kickoff
+/// moved into it, before the server hears of any of it (#3382): the old folder's id on the server,
+/// and the new folder here.
+fn clients_made_anew(rig: &mut Rig, parent: &str, name: &str) -> (String, Id) {
+    let old = {
+        let mut state = rig.server.state();
+        let (inbox, parent) = (state.well_known("inbox"), state.well_known(parent));
+        let old = state.add_folder("Clients", Some(&parent));
+        state.mailbox.add(&old, "Plan", NOW - 3_600);
+        state.mailbox.add(&inbox, "Kickoff", NOW - 1_800);
+        old
+    };
+    rig.run();
+    let here = rig.s.mailbox.folder_by_server(rig.account, &old).unwrap();
+    let within = rig.s.mailbox.folder(here).unwrap().parent;
+    // (Into Deleted Items, and for good from there.)
+    while rig.s.mailbox.folder(here).is_some() {
+        rig.s.run("folder.delete", &json!({"id": here})).unwrap();
+    }
+    let new = rig.s.run("folder.new", &json!({"name": name, "parent": within, "account": rig.account})).unwrap()["id"].as_u64().unwrap();
+    rig.act("mail.move", "Kickoff", json!({"folder": new}));
+    (old, new)
+}
+
+#[test]
+fn a_new_folder_named_as_one_just_deleted_for_good_keeps_its_place_and_its_mail() {
+    let cases = [("inbox", "Clients"), ("inbox", "CLIENTS"), ("msgfolderroot", "Clients"), ("deleteditems", "Clients")];
+    for (n, (parent, name)) in cases.into_iter().enumerate() {
+        let mut rig = Rig::new(&format!("made-anew-{n}@example.org"));
+        let (old, new) = clients_made_anew(&mut rig, parent, name);
+        let within = rig.s.mailbox.folder(new).unwrap().parent;
+        let answers = rig.run();
+        assert_eq!(Rig::errors(&answers), Vec::<Value>::new(), "{parent}: {answers:?}");
+        // One run is enough, and it is the new folder that is there, with its mail.
+        assert_eq!(unpushed(&rig.s, rig.account), 0, "{parent}");
+        let there = rig.there("Kickoff").unwrap().folder;
+        assert_ne!(there, old, "{parent}");
+        {
+            let state = rig.server.state();
+            let folder = state.folders.iter().find(|f| f.id == there).unwrap();
+            assert_eq!((folder.name.as_str(), folder.parent.clone()), (name, state.well_known(parent)));
+        }
+        rig.run();
+        let here = rig.s.mailbox.folder(new).unwrap();
+        assert_eq!((here.parent, here.server.as_ref().map(|s| s.id.as_str())), (within, Some(there.as_str())), "{parent}");
+        assert_eq!(rig.s.mailbox.message(rig.here("Kickoff")).unwrap().folder, new, "{parent}");
+        // Emptying Deleted Items once more takes the old folder's mail, never what was filed.
+        if parent != "deleteditems" {
+            let deleted = rig.folder(FolderKind::Deleted);
+            rig.s.run("folder.empty", &json!({"id": deleted})).unwrap();
+            rig.run();
+            assert!(rig.there("Kickoff").is_some() && rig.has("Kickoff"), "{parent}: what was filed stays");
+            // (The stand-in keeps a deleted folder's messages on its books: the folder says it.)
+            assert!(rig.server.state().folders.iter().all(|f| f.id != old) && !rig.has("Plan"), "{parent}: the old folder goes");
+        }
+    }
+}
+
+#[test]
+fn an_old_folder_the_server_keeps_loses_nothing_to_a_new_one_of_its_name() {
+    let mut rig = Rig::new("kept-old@example.org");
+    let (old, new) = clients_made_anew(&mut rig, "inbox", "Clients");
+    // Mail the owner never saw is in it by now: the server is not asked to delete it.
+    rig.server.state().mailbox.add(&old, "Late", NOW - 60);
+    let errors = Rig::errors(&rig.run());
+    assert!(errors.iter().any(|e| e.as_str().is_some_and(|e| e.contains("wasn't deleted"))), "said: {errors:?}");
+    rig.run();
+    let deleted = rig.server.state().well_known("deleteditems");
+    for subject in ["Plan", "Late", "Kickoff"] {
+        let folder = rig.there(subject).unwrap_or_else(|| panic!("{subject} is gone")).folder;
+        assert!(!rig.server.state().under(&folder, &deleted), "{subject}");
+        assert!(rig.has(subject), "{subject} is shown here");
+    }
+    assert_eq!(rig.s.mailbox.message(rig.here("Kickoff")).unwrap().folder, new);
+    assert_eq!(unpushed(&rig.s, rig.account), 0);
+}
+
+/// Clients goes to Deleted Items, where the Clients that was there is deleted for good in the same
+/// run: the name is free by then, so it isn't put back beside the new Clients made in its place, and
+/// the new one's mail is its own (#3382).
+#[test]
+fn a_name_that_comes_free_in_the_same_run_is_no_refusal() {
+    let mut rig = Rig::new("name-freed@example.org");
+    {
+        let mut state = rig.server.state();
+        let (inbox, deleted) = (state.well_known("inbox"), state.well_known("deleteditems"));
+        state.add_folder("Clients", Some(&deleted));
+        let old = state.add_folder("Clients", Some(&inbox));
+        state.mailbox.add(&old, "Plan", NOW - 3_600);
+        state.mailbox.add(&inbox, "Kickoff", NOW - 1_800);
+    }
+    rig.run();
+    let (inbox, deleted) = (rig.folder(FolderKind::Inbox), rig.folder(FolderKind::Deleted));
+    let named = |rig: &Rig, parent: Id| rig.s.mailbox.folders.iter().find(|f| f.parent == Some(parent) && f.name == "Clients").unwrap().id;
+    for parent in [deleted, inbox] {
+        let id = named(&rig, parent);
+        rig.s.run("folder.delete", &json!({"id": id})).unwrap();
+    }
+    let old = named(&rig, deleted);
+    let new = rig.s.run("folder.new", &json!({"name": "Clients", "parent": inbox})).unwrap()["id"].as_u64().unwrap();
+    rig.act("mail.move", "Kickoff", json!({"folder": new}));
+    assert_eq!(Rig::errors(&rig.run()), Vec::<Value>::new());
+    assert_eq!(unpushed(&rig.s, rig.account), 0);
+    for (id, parent, subject) in [(old, "deleteditems", "Plan"), (new, "inbox", "Kickoff")] {
+        let state = rig.server.state();
+        let there = state.mailbox.messages.values().find(|m| m.subject == subject).unwrap().folder.clone();
+        assert_eq!(state.folders.iter().find(|f| f.id == there).unwrap().parent, state.well_known(parent), "{subject}");
+        assert_eq!(rig.s.mailbox.folder(id).unwrap().server.as_ref().map(|s| s.id.as_str()), Some(there.as_str()), "{subject}");
+    }
+}
+
+/// The old folder keeps its name, as the server refuses the new one: the mail filed in the new
+/// folder of that name waits, that is said, and it goes up once the owner names it otherwise.
+#[test]
+fn mail_in_a_new_folder_never_goes_into_an_old_one_that_keeps_the_name() {
+    let mut rig = Rig::new("name-kept@example.org");
+    let (inbox_there, old_there) = {
+        let mut state = rig.server.state();
+        let inbox = state.well_known("inbox");
+        let old = state.add_folder("Clients", Some(&inbox));
+        state.mailbox.add(&inbox, "Kickoff", NOW - 1_800);
+        (inbox, old)
+    };
+    rig.run();
+    // Made by another program, not known here yet.
+    rig.server.state().add_folder("Customers", Some(&inbox_there));
+    let old = rig.s.mailbox.folder_by_server(rig.account, &old_there).unwrap();
+    rig.s.run("folder.rename", &json!({"id": old, "name": "Customers"})).unwrap();
+    let new = rig.s.run("folder.new", &json!({"name": "Clients", "parent": rig.folder(FolderKind::Inbox)})).unwrap()["id"].as_u64().unwrap();
+    rig.act("mail.move", "Kickoff", json!({"folder": new}));
+    assert!(rig.errors_of_a_run().contains("Couldn't rename the folder"));
+    for _ in 0..2 {
+        assert!(rig.errors_of_a_run().contains("Couldn't make the folder \\\"Clients\\\""));
+        assert_eq!(rig.there("Kickoff").unwrap().folder, inbox_there, "not in the old one");
+        assert_eq!(rig.s.mailbox.message(rig.here("Kickoff")).unwrap().folder, new);
+    }
+    rig.s.run("folder.rename", &json!({"id": new, "name": "New clients"})).unwrap();
+    assert_eq!(rig.errors_of_a_run(), "[]");
+    let there = rig.s.mailbox.folder(new).unwrap().server.as_ref().unwrap().id.clone();
+    assert!(there != old_there && rig.there("Kickoff").unwrap().folder == there);
+    assert_eq!(unpushed(&rig.s, rig.account), 0);
+}
+
+/// More new folders than go up at once, all in a new Clients that the old one's name keeps from
+/// being made: the old one's deletion isn't left behind them for ever, and no mail goes into it.
+#[test]
+fn a_deletion_that_frees_a_name_goes_up_before_the_folders_that_wait_for_it() {
+    let mut rig = Rig::new("many-folders@example.org");
+    let (old, new) = clients_made_anew(&mut rig, "inbox", "Clients");
+    for n in 0..mailcraft_model::sync::MAX_FOLDER_CHANGES {
+        rig.s.run("folder.new", &json!({"name": format!("F{n}"), "parent": new})).unwrap();
+    }
+    for _ in 0..3 {
+        rig.run();
+        assert_ne!(rig.there("Kickoff").unwrap().folder, old);
+    }
+    let there = rig.there("Kickoff").unwrap().folder;
+    assert_eq!(rig.s.mailbox.folder(new).unwrap().server.as_ref().map(|s| s.id.as_str()), Some(there.as_str()));
+    assert_eq!(unpushed(&rig.s, rig.account), 0);
+}
+
+/// A folder renamed to a name that comes free in the same run, and moved, which the server refuses:
+/// only the move is put back, also when the run stops before the rename is asked again.
+#[test]
+fn a_refused_move_puts_back_no_rename_that_waited_for_its_name() {
+    for stops in [false, true] {
+        let mut rig = Rig::new(&format!("rename-and-move-{stops}@example.org"));
+        let (a_there, b_there) = {
+            let mut state = rig.server.state();
+            let inbox = state.well_known("inbox");
+            (state.add_folder("Clients", Some(&inbox)), state.add_folder("Customers", Some(&inbox)))
+        };
+        rig.run();
+        let [a, b] = [&a_there, &b_there].map(|id| rig.s.mailbox.folder_by_server(rig.account, id).unwrap());
+        rig.s.run("folder.rename", &json!({"id": b, "name": "Former"})).unwrap();
+        rig.s.run("folder.rename", &json!({"id": a, "name": "Customers"})).unwrap();
+        rig.s.run("folder.move", &json!({"id": a, "parent": null})).unwrap();
+        {
+            let mut state = rig.server.state();
+            state.fail_next.push((format!("POST /v1.0/me/mailFolders/{a_there}/move"), 403, "ErrorAccessDenied".into()));
+            if stops {
+                state.fail_next.push((format!("PATCH /v1.0/me/mailFolders/{b_there}"), 500, "ErrorInternalServerError".into()));
+            }
+        }
+        let first = rig.errors_of_a_run();
+        assert!(first.contains(if stops { "Couldn't bring the folders in step" } else { "Couldn't move the folder" }), "{first}");
+        rig.run();
+        rig.run();
+        let parent = if stops { "msgfolderroot" } else { "inbox" };
+        let state = rig.server.state();
+        let there = state.folders.iter().find(|f| f.id == a_there).unwrap();
+        assert_eq!((there.name.as_str(), there.parent.clone()), ("Customers", state.well_known(parent)), "stops: {stops}");
+        drop(state);
+        assert_eq!(rig.s.mailbox.folder(a).unwrap().name, "Customers", "stops: {stops}");
+        assert_eq!(rig.s.mailbox.folder(b).unwrap().name, "Former");
+        assert_eq!(unpushed(&rig.s, rig.account), 0);
+    }
+}
+
+/// The new folder is made, its answer is lost, and MailCraft is closed: it is found again, one
+/// folder, and its mail follows.
+#[test]
+fn a_new_folder_whose_answer_was_lost_is_made_once_and_gets_its_mail() {
+    let mut rig = Rig::new("anew-lost@example.org");
+    let (old, new) = clients_made_anew(&mut rig, "inbox", "Clients");
+    rig.server.state().lose_next.push("POST /v1.0/me/mailFolders/*/childFolders".into());
+    assert_ne!(rig.errors_of_a_run(), "[]");
+    let kept: mailcraft_model::Mailbox = serde_json::from_str(&serde_json::to_string(&rig.s.mailbox).unwrap()).unwrap();
+    rig.s = mailcraft_engine::Session::at(kept, NOW, 0);
+    assert_eq!(rig.errors_of_a_run(), "[]");
+    let there = rig.there("Kickoff").unwrap().folder;
+    {
+        let state = rig.server.state();
+        let inbox = state.well_known("inbox");
+        let named: Vec<&str> = state.folders.iter().filter(|f| f.parent == inbox && f.name == "Clients").map(|f| f.id.as_str()).collect();
+        assert_eq!(named, [there.as_str()]);
+    }
+    assert!(there != old && rig.s.mailbox.message(rig.here("Kickoff")).unwrap().folder == new);
     assert_eq!(unpushed(&rig.s, rig.account), 0);
 }
 
@@ -616,27 +773,52 @@ fn local_mail_moved_and_copied_into_a_microsoft_account_is_made_on_its_server() 
     assert_eq!(rig.server.state().mailbox.messages.values().filter(|m| m.subject == "Moved in").count(), 1);
 }
 
-/// Graph's delete past the recoverable items is used nowhere (R3 spec S19). The name is spelled in
-/// pieces here so that this file isn't a place it is written.
+/// Graph's delete past the recoverable items is used in one place alone (R3 spec S19, narrowed by
+/// #30 part 7): `remove_for_good` in `crates/net/src/graph/mail/drafts.rs`, which takes away the
+/// drafts the Bcc copies of an Encrypted message leave behind, after checking each is one. Nowhere else
+/// in the program names it; what serves it and tests it (the stand-in, its tests) may. The name is
+/// spelled in pieces here so that this file isn't a place it is written.
 #[test]
-fn graphs_delete_past_the_retention_period_is_nowhere_in_the_code() {
+fn graphs_delete_past_the_retention_period_is_used_in_one_place_only() {
     let name = ["perm", "anent", "delete"].concat();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // What may name it: the one call site, the stand-in that answers it, and the tests of both.
+    let allowed = [
+        "crates/net/src/graph/mail/drafts.rs",
+        "crates/net/src/graph/standin/changes.rs",
+        "crates/net/src/graph/standin/changes/tests.rs",
+        "crates/net/src/graph/standin/messages.rs",
+    ];
     let mut stack = vec![root.join("crates"), root.join("apps")];
-    let mut looked = 0;
+    let (mut looked, mut at_call_site) = (0, 0);
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|e| e == "rs") {
-                let text = std::fs::read_to_string(&path).unwrap_or_default().to_lowercase();
-                assert!(!text.contains(&name), "{} names it", path.display());
+                // (Line ends as written, whatever a Windows checkout made of them.)
+                let mut text = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n").to_lowercase();
                 looked += 1;
+                let shown = path.to_string_lossy().replace('\\', "/");
+                let is_allowed = allowed.iter().any(|a| shown.ends_with(a));
+                if !is_allowed {
+                    assert!(!text.contains(&name), "{} names it", path.display());
+                    continue;
+                }
+                // In the one file that calls it, only inside `remove_for_good` itself.
+                if shown.ends_with("crates/net/src/graph/mail/drafts.rs") {
+                    let start = text.find("fn remove_for_good").expect("the one call site is there");
+                    let end = text[start..].find("\n}\n").map(|e| start + e).expect("its end");
+                    at_call_site = text[start..end].matches(&name).count();
+                    text.replace_range(start..end, "");
+                    assert!(!text.contains(&name), "{} names it outside remove_for_good", path.display());
+                }
             }
         }
     }
     assert!(looked > 100, "{looked} files looked at");
+    assert!(at_call_site >= 1, "the call site was not found");
 }
 
 /// Microsoft 365 answers a flag with a start and no due date 400 (and takes the same with the

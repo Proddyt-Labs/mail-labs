@@ -8,82 +8,34 @@
 //! came down meanwhile stays. Nothing here leaves this machine; every message is invented.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::sync::atomic::AtomicBool;
+mod graph_rig;
 
-use mailcraft_engine::Session;
-use mailcraft_engine::cmd::graph_mail::{apply_graph_mail, graph_mail_request, unpushed};
-use mailcraft_model::{FolderKind, Id, Mailbox};
-use mailcraft_net::graph::standin::{StandIn, TOKEN};
+use graph_rig::{NOW, Rig};
+use mailcraft_engine::cmd::graph_mail::unpushed;
+use mailcraft_model::FolderKind;
 use serde_json::{Value, json};
-
-/// Friday 2027-01-15 08:00 UTC.
-const NOW: i64 = 1_800_000_000;
-
-struct Rig {
-    server: StandIn,
-    s: Session,
-    account: Id,
-}
 
 impl Rig {
     /// A Microsoft account whose server has these messages in its Inbox, all of them down here.
-    fn new(address: &str, subjects: &[&str]) -> Rig {
-        let server = StandIn::start().unwrap();
+    fn with_mail(address: &str, subjects: &[&str]) -> Rig {
+        let mut rig = Rig::new(address);
         {
-            let mut state = server.state();
+            let mut state = rig.server.state();
             let inbox = state.well_known("inbox");
             for (n, subject) in subjects.iter().enumerate() {
                 state.mailbox.add(&inbox, subject, NOW - 3_600 - n as i64 * 60);
             }
         }
-        let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
-        let account = s.run("account.add", &json!({"email": address, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
-        let mut rig = Rig { server, s, account };
         rig.run();
         rig
-    }
-
-    fn run(&mut self) -> Vec<Value> {
-        let request = graph_mail_request(&self.s, self.account).unwrap();
-        let _routed = self.server.route();
-        let cancel = AtomicBool::new(false);
-        let s = &mut self.s;
-        let mut answers = Vec::new();
-        mailcraft_net::graph::sync_mail(TOKEN, &request, &cancel, &mut |piece| answers.push(apply_graph_mail(s, piece).unwrap()));
-        answers
-    }
-
-    fn here(&self, subject: &str) -> Id {
-        self.s.mailbox.messages.values().find(|m| m.subject == subject).map(|m| m.id).unwrap_or_else(|| panic!("no message {subject} here"))
-    }
-
-    fn has(&self, subject: &str) -> bool {
-        self.s.mailbox.messages.values().any(|m| m.subject == subject)
-    }
-
-    fn act(&mut self, command: &str, subject: &str, mut more: Value) -> Value {
-        more["ids"] = json!([self.here(subject)]);
-        self.s.run(command, &more).unwrap()
     }
 
     fn undo(&mut self) -> Value {
         self.s.run("edit.undo", &json!({})).unwrap()
     }
 
-    fn folder(&self, kind: FolderKind) -> Id {
-        self.s.mailbox.folder_of_kind(self.account, kind).unwrap()
-    }
-
-    fn there(&self, subject: &str) -> Option<mailcraft_net::graph::standin::Message> {
-        self.server.state().mailbox.messages.values().find(|m| m.subject == subject).cloned()
-    }
-
     fn all_there(&self, subject: &str) -> Vec<mailcraft_net::graph::standin::Message> {
         self.server.state().mailbox.messages.values().filter(|m| m.subject == subject).cloned().collect()
-    }
-
-    fn asked(&self) -> usize {
-        self.server.state().requests.len()
     }
 
     /// The changes of messages among the requests since `from`.
@@ -96,15 +48,11 @@ impl Rig {
             .map(|r| (r.method.clone(), r.target.clone()))
             .collect()
     }
-
-    fn errors(answers: &[Value]) -> Vec<Value> {
-        answers.iter().flat_map(|a| a["errors"].as_array().cloned().unwrap_or_default()).collect()
-    }
 }
 
 #[test]
 fn undoing_a_move_a_flag_categories_and_a_delete_sends_their_reverses() {
-    let mut rig = Rig::new("undo-each@example.org", &["File me", "Flag me", "Tag me", "Bin me"]);
+    let mut rig = Rig::with_mail("undo-each@example.org", &["File me", "Flag me", "Tag me", "Bin me"]);
     let inbox = rig.server.state().well_known("inbox");
     let (archive, deleted) = {
         let state = rig.server.state();
@@ -155,7 +103,7 @@ fn undoing_a_move_a_flag_categories_and_a_delete_sends_their_reverses() {
 
 #[test]
 fn an_undo_before_the_change_went_up_sends_nothing() {
-    let mut rig = Rig::new("undo-early@example.org", &["Flag me", "File me"]);
+    let mut rig = Rig::with_mail("undo-early@example.org", &["Flag me", "File me"]);
     rig.act("mail.flag", "Flag me", json!({}));
     rig.act("mail.move", "File me", json!({"folder": rig.folder(FolderKind::Archive)}));
     rig.undo();
@@ -168,7 +116,7 @@ fn an_undo_before_the_change_went_up_sends_nothing() {
 
 #[test]
 fn an_undo_after_the_server_changed_the_message_keeps_what_came_down() {
-    let mut rig = Rig::new("undo-merge@example.org", &["Flag me"]);
+    let mut rig = Rig::with_mail("undo-merge@example.org", &["Flag me"]);
     rig.act("mail.flag", "Flag me", json!({}));
     rig.run();
     // Read in Outlook meanwhile, and new mail came.
@@ -196,7 +144,7 @@ fn an_undo_after_the_server_changed_the_message_keeps_what_came_down() {
 
 #[test]
 fn undoing_a_delete_for_good_says_it_cant_be_undone_here() {
-    let mut rig = Rig::new("undo-gone@example.org", &["Gone for good", "Kept"]);
+    let mut rig = Rig::with_mail("undo-gone@example.org", &["Gone for good", "Kept"]);
     rig.act("mail.deletePermanently", "Gone for good", json!({}));
     rig.run();
     assert!(rig.there("Gone for good").is_none());
@@ -219,7 +167,7 @@ fn undoing_a_delete_for_good_says_it_cant_be_undone_here() {
 
 #[test]
 fn sending_is_never_undone_nor_sent_twice() {
-    let mut rig = Rig::new("undo-send@example.org", &[]);
+    let mut rig = Rig::with_mail("undo-send@example.org", &[]);
     rig.s.run("mail.new", &json!({"account": rig.account, "to": "kit@example.org", "subject": "Lunch?", "body": "Hello."})).unwrap();
     rig.s.run("compose.saveDraft", &json!({})).unwrap();
     rig.run();
@@ -245,7 +193,7 @@ fn sending_is_never_undone_nor_sent_twice() {
 
 #[test]
 fn a_draft_written_back_goes_up_as_it_was() {
-    let mut rig = Rig::new("undo-draft@example.org", &[]);
+    let mut rig = Rig::with_mail("undo-draft@example.org", &[]);
     rig.s.run("mail.new", &json!({"account": rig.account, "to": "kit@example.org", "subject": "Plan", "body": "First."})).unwrap();
     let draft = rig.s.run("compose.saveDraft", &json!({})).unwrap()["draft"].as_u64().unwrap();
     rig.s.run("compose.close", &json!({})).unwrap();
@@ -273,7 +221,7 @@ fn a_draft_written_back_goes_up_as_it_was() {
 
 #[test]
 fn undoing_a_copy_takes_it_away_or_puts_it_in_deleted_items() {
-    let mut rig = Rig::new("undo-copy@example.org", &["Copy me"]);
+    let mut rig = Rig::with_mail("undo-copy@example.org", &["Copy me"]);
     let archive = rig.folder(FolderKind::Archive);
     // Not made on the server yet: never made.
     rig.act("mail.copy", "Copy me", json!({"folder": archive}));

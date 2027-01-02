@@ -9,6 +9,7 @@ description = "MailCraft's names: one list of Unicode's format characters, and t
 workspace = true
 
 [dependencies]
+unicode-segmentation = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

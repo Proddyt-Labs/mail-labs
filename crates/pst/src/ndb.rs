@@ -58,16 +58,21 @@ pub(crate) struct BlockEntry {
     pub cb: u16,
 }
 
-struct Page {
+struct CachedPage {
     data: Vec<u8>,
+    crc: Option<u32>,
+}
+
+struct Page<'a> {
+    data: &'a [u8],
     count: usize,
     entry_size: usize,
     level: u8,
 }
 
-impl Page {
+impl Page<'_> {
     fn entry(&self, i: usize) -> Result<&[u8]> {
-        slice(&self.data, i.checked_mul(self.entry_size).ok_or(Error::OutOfBounds)?, self.entry_size)
+        slice(self.data, i.checked_mul(self.entry_size).ok_or(Error::OutOfBounds)?, self.entry_size)
     }
 }
 
@@ -97,8 +102,8 @@ pub(crate) struct Ndb<R> {
     src: Source<R>,
     pub header: Header,
     pub limits: Limits,
-    /// Pages as read, by offset; checked again each time they are used.
-    pages: HashMap<u64, Vec<u8>>,
+    /// Pages and their computed CRCs, by offset. Reference checks are made each time.
+    pages: HashMap<u64, CachedPage>,
     /// Pages below a tree's root that could not be read, each once.
     pub damage: Vec<Damage>,
     noted: HashSet<u64>,
@@ -140,7 +145,7 @@ impl<R: Read + Seek> Ndb<R> {
     }
 
     /// The page at `bref`, at the level `expect` when one is expected.
-    fn page_at(&mut self, bref: Bref, ptype: u8, expect: Option<u8>) -> Result<Page> {
+    fn page_at(&mut self, bref: Bref, ptype: u8, expect: Option<u8>) -> Result<Page<'_>> {
         let page = self.read_page(bref, ptype)?;
         if expect.is_some_and(|e| e != page.level) {
             return Err(Error::Corrupt("a B-tree page at the wrong level"));
@@ -148,49 +153,51 @@ impl<R: Read + Seek> Ndb<R> {
         Ok(page)
     }
 
-    fn page_bytes(&mut self, ib: u64) -> Result<Vec<u8>> {
-        if let Some(p) = self.pages.get(&ib) {
-            return Ok(p.clone());
+    fn cached_page(&mut self, ib: u64) -> Result<&mut CachedPage> {
+        if !self.pages.contains_key(&ib) {
+            let data = self.src.read_at(ib, PAGE)?;
+            // ponytail: emptied when full, not least-recently-used; the root and upper pages come
+            // back at once. An LRU if lookups in very large files show it matters.
+            if self.pages.len() >= CACHED_PAGES {
+                self.pages.clear();
+            }
+            self.pages.insert(ib, CachedPage { data, crc: None });
         }
-        let data = self.src.read_at(ib, PAGE)?;
-        // ponytail: emptied when full, not least-recently-used; the root and upper pages come
-        // back at once. An LRU if lookups in very large files show it matters.
-        if self.pages.len() >= CACHED_PAGES {
-            self.pages.clear();
-        }
-        self.pages.insert(ib, data.clone());
-        Ok(data)
+        self.pages.get_mut(&ib).ok_or(Error::NotFound("a cached B-tree page"))
     }
 
     fn format(&self) -> Format {
         self.header.format
     }
 
-    fn read_page(&mut self, bref: Bref, ptype: u8) -> Result<Page> {
+    fn read_page(&mut self, bref: Bref, ptype: u8) -> Result<Page<'_>> {
         let f = self.format();
-        let data = self.page_bytes(bref.ib)?;
+        let cached = self.cached_page(bref.ib)?;
+        let data = &cached.data;
         let t = PAGE.saturating_sub(f.trailer_size());
         let (crc_at, bid_at) = match f {
             Format::Unicode => (t.saturating_add(4), t.saturating_add(8)),
             Format::Ansi => (t.saturating_add(8), t.saturating_add(4)),
         };
-        if u8_at(&data, t)? != ptype || u8_at(&data, t.saturating_add(1))? != ptype {
+        if u8_at(data, t)? != ptype || u8_at(data, t.saturating_add(1))? != ptype {
             return Err(Error::Corrupt("a B-tree page of the wrong type"));
         }
-        if crc32(slice(&data, 0, t)?) != u32_at(&data, crc_at)? {
+        let checked_bytes = slice(data, 0, t)?;
+        let crc = *cached.crc.get_or_insert_with(|| crc32(checked_bytes));
+        if crc != u32_at(data, crc_at)? {
             return Err(Error::BadChecksum("a B-tree page"));
         }
-        let bid = f.read_id(&data, bid_at)?;
-        if key(bid) != key(bref.bid) || u16_at(&data, t.saturating_add(2))? != signature(bref.ib, bid) {
+        let bid = f.read_id(data, bid_at)?;
+        if key(bid) != key(bref.bid) || u16_at(data, t.saturating_add(2))? != signature(bref.ib, bid) {
             return Err(Error::BadChecksum("a B-tree page's id"));
         }
         let (area, meta) = match f {
             Format::Unicode => (488, 488),
             Format::Ansi => (496, 496),
         };
-        let count = usize::from(u8_at(&data, meta)?);
-        let entry_size = usize::from(u8_at(&data, meta.saturating_add(2))?);
-        let level = u8_at(&data, meta.saturating_add(3))?;
+        let count = usize::from(u8_at(data, meta)?);
+        let entry_size = usize::from(u8_at(data, meta.saturating_add(2))?);
+        let level = u8_at(data, meta.saturating_add(3))?;
         // A level the format doesn't have is damage to that page, like a bad count.
         if level > MAX_LEVEL {
             return Err(Error::Corrupt("a B-tree page's level"));
@@ -207,8 +214,8 @@ impl<R: Read + Seek> Ndb<R> {
         Ok(Page { data, count, entry_size, level })
     }
 
-    /// The leaf entry of `target` in the tree at `root`, if there is one.
-    fn find(&mut self, root: Bref, ptype: u8, target: u64) -> Result<Option<Vec<u8>>> {
+    /// Decode the leaf entry of `target` in the tree at `root`, if there is one.
+    fn find<T>(&mut self, root: Bref, ptype: u8, target: u64, decode: impl FnOnce(Format, &[u8]) -> Result<T>) -> Result<Option<T>> {
         let f = self.format();
         let id = f.id_size();
         let mask = |k: u64| if ptype == PTYPE_BBT { key(k) } else { k };
@@ -231,7 +238,7 @@ impl<R: Read + Seek> Ndb<R> {
                 for i in 0..page.count {
                     let e = page.entry(i)?;
                     if mask(f.read_id(e, 0)?) == target {
-                        return Ok(Some(e.to_vec()));
+                        return decode(f, e).map(Some);
                     }
                 }
                 return Ok(None);
@@ -252,8 +259,7 @@ impl<R: Read + Seek> Ndb<R> {
         }
     }
 
-    fn node_entry(&self, e: &[u8]) -> Result<NodeEntry> {
-        let f = self.format();
+    fn node_entry(f: Format, e: &[u8]) -> Result<NodeEntry> {
         let id = f.id_size();
         Ok(NodeEntry {
             nid: f.read_id(e, 0)? as u32,
@@ -266,19 +272,17 @@ impl<R: Read + Seek> Ndb<R> {
     /// The node `nid` of the node B-tree.
     pub(crate) fn node(&mut self, nid: u32) -> Result<NodeEntry> {
         let root = self.header.nbt;
-        match self.find(root, PTYPE_NBT, u64::from(nid))? {
-            Some(e) => self.node_entry(&e),
-            None => Err(Error::NotFound("a node")),
-        }
+        self.find(root, PTYPE_NBT, u64::from(nid), Self::node_entry)?.ok_or(Error::NotFound("a node"))
     }
 
     pub(crate) fn block_entry(&mut self, bid: u64) -> Result<BlockEntry> {
         let root = self.header.bbt;
-        let e = self.find(root, PTYPE_BBT, bid)?.ok_or(Error::NotFound("a block"))?;
-        let f = self.format();
-        let bref = f.read_bref(&e, 0)?;
-        let cb = u16_at(&e, f.id_size().saturating_mul(2))?;
-        Ok(BlockEntry { ib: bref.ib, cb })
+        self.find(root, PTYPE_BBT, bid, |f, e| {
+            let bref = f.read_bref(e, 0)?;
+            let cb = u16_at(e, f.id_size().saturating_mul(2))?;
+            Ok(BlockEntry { ib: bref.ib, cb })
+        })?
+        .ok_or(Error::NotFound("a block"))
     }
 
     /// The bytes of block `bid`, decoded when it holds data.
@@ -498,6 +502,7 @@ impl<R: Read + Seek> Ndb<R> {
     /// with what is under it; the root must be read.
     pub(crate) fn for_each_node(&mut self, f: &mut dyn FnMut(NodeEntry) -> bool) -> Result<()> {
         let root = self.header.nbt;
+        let format = self.format();
         let mut visited = HashSet::new();
         let mut stack: Vec<(Bref, Option<u8>)> = vec![(root, None)];
         while let Some((bref, expect)) = stack.pop() {
@@ -520,18 +525,18 @@ impl<R: Read + Seek> Ndb<R> {
             };
             if page.level == 0 {
                 for i in 0..page.count {
-                    let e = self.node_entry(page.entry(i)?)?;
+                    let e = Self::node_entry(format, page.entry(i)?)?;
                     if !f(e) {
                         return Ok(());
                     }
                 }
                 continue;
             }
-            let id = self.format().id_size();
+            let id = format.id_size();
             let below = page.level.checked_sub(1);
             // Children pushed last-first so that they come off the stack in key order.
             for i in (0..page.count).rev() {
-                let child = self.format().read_bref(page.entry(i)?, id)?;
+                let child = format.read_bref(page.entry(i)?, id)?;
                 stack.push((child, below));
             }
         }

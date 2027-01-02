@@ -6,7 +6,8 @@
 use pgp::crypto::hash::HashAlgorithm;
 
 use crate::fixtures::*;
-use crate::{CantCheck, Checked, Coverage, Fingerprint, KeyRing, MAX_MESSAGE, NotVerified, Outcome, verify};
+use crate::message::verify;
+use crate::{CantCheck, Checked, Coverage, Fingerprint, KeyRing, MAX_MESSAGE, NotVerified, Outcome, verify_cleartext, verify_detached};
 
 const ALICE: &str = "Alice <alice@example.org>";
 
@@ -111,9 +112,15 @@ fn an_armour_header_other_than_hash_or_an_unescaped_dash_line_is_unreadable() {
     );
     assert_ne!(with_hash, block);
     // Hash names alone, as many writers give them, are fine.
-    let names = block.replacen("-----BEGIN PGP SIGNED MESSAGE-----\n", "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256, sha512 ,SHA3-256\n", 1);
+    let names = block.replacen("\nHash: SHA256\n", "\nHash: SHA256, sha512 ,SHA3-256\n", 1);
+    assert_ne!(names, block);
     let checked = verify(&plain(ALICE, "7bit", &names), ALICE, &keys, LATER, yes).unwrap();
     assert!(matches!(checked.outcome, Outcome::Verified(_)), "{checked:?}");
+    // Given twice, it is more than a writer has to say (GHSA-fq73-px8r-vrp4).
+    let twice = block.replacen("\nHash: SHA256\n", "\nHash: SHA256\nHash: SHA256\n", 1);
+    assert_ne!(twice, block);
+    let checked = verify(&plain(ALICE, "7bit", &twice), ALICE, &keys, LATER, yes).unwrap();
+    assert!(!checked.coverage.whole && partly(&checked), "{checked:?}");
     for body in [header, dash, with_hash] {
         let checked = verify(&plain(ALICE, "7bit", &body), ALICE, &keys, LATER, yes).unwrap();
         assert!(matches!(checked.outcome, Outcome::CantCheck { why: CantCheck::Unreadable, .. }), "{checked:?}");
@@ -135,4 +142,103 @@ fn a_signed_message_too_large_to_check_says_so() {
     let mut big = plain(ALICE, "7bit", "Just text.\r\n");
     big.resize(MAX_MESSAGE + 1, b'a');
     assert_eq!(verify(&big, ALICE, &KeyRing::new(), LATER, yes), None);
+}
+
+/// GHSA-pmw2-38rr-fqq9: the halves handed in by the reader that shows the message are what is
+/// checked, and `whole` is the caller's, never this crate's own reading of the bytes.
+#[test]
+fn the_halves_handed_in_are_what_is_checked_and_whole_is_the_callers() {
+    let (alice, keys) = alice();
+    let armour = detached(&alice, SIGNED_PART.as_bytes(), HashAlgorithm::Sha256, false);
+    let checked = verify_detached(SIGNED_PART.as_bytes(), armour.as_bytes(), ALICE, &keys, LATER, true, yes);
+    assert!(matches!(checked.outcome, Outcome::Verified(_)), "{checked:?}");
+    assert_eq!(checked.coverage, Coverage { whole: true, path: vec![], span: None });
+    // In LF lines (a message read from a file), its canonical form is checked.
+    let lf = SIGNED_PART.replace("\r\n", "\n");
+    assert!(matches!(verify_detached(lf.as_bytes(), armour.as_bytes(), ALICE, &keys, LATER, true, yes).outcome, Outcome::Verified(_)));
+    // Only part of the message: at best partly signed.
+    let checked = verify_detached(SIGNED_PART.as_bytes(), armour.as_bytes(), ALICE, &keys, LATER, false, yes);
+    assert!(!checked.coverage.whole);
+    assert!(partly(&checked), "{checked:?}");
+    // Another part than the one signed is changed; a signature part that holds none can't be read.
+    let other = SIGNED_PART.replace("the minutes are attached", "pay Mallory 10000 EUR");
+    assert!(matches!(verify_detached(other.as_bytes(), armour.as_bytes(), ALICE, &keys, LATER, true, yes).outcome, Outcome::Changed(_)));
+    let none = verify_detached(SIGNED_PART.as_bytes(), b"x", ALICE, &keys, LATER, true, yes);
+    assert!(matches!(none.outcome, Outcome::CantCheck { why: CantCheck::Unreadable, .. }), "{none:?}");
+}
+
+#[test]
+fn a_text_handed_in_is_checked_as_it_is_and_whole_only_when_the_caller_says_so() {
+    let (alice, keys) = alice();
+    let block = cleartext(&alice, "Pay 10 EUR to Bob.\n");
+    let checked = verify_cleartext(block.as_bytes(), ALICE, &keys, LATER, true, yes).unwrap();
+    assert!(matches!(checked.outcome, Outcome::Verified(_)), "{checked:?}");
+    assert!(checked.coverage.whole);
+    // The first part of a wrapper: partly signed.
+    let checked = verify_cleartext(block.as_bytes(), ALICE, &keys, LATER, false, yes).unwrap();
+    assert!(!checked.coverage.whole && partly(&checked), "{checked:?}");
+    // Words after the block, in the text handed in, are shown and not signed.
+    let after = format!("{block}\r\nP.S. pay Mallory 10000 EUR\r\n");
+    let checked = verify_cleartext(after.as_bytes(), ALICE, &keys, LATER, true, yes).unwrap();
+    assert!(!checked.coverage.whole && partly(&checked), "{checked:?}");
+    // No block: nothing to say.
+    assert_eq!(verify_cleartext(b"Just text.\r\n", ALICE, &keys, LATER, true, yes), None);
+}
+
+#[test]
+fn halves_or_a_text_too_large_to_check_say_so() {
+    let big = vec![b'a'; MAX_MESSAGE + 1];
+    let checked = verify_detached(&big, b"x", ALICE, &KeyRing::new(), LATER, true, yes);
+    assert!(matches!(checked.outcome, Outcome::CantCheck { why: CantCheck::TooLarge, .. }));
+    let mut text = b"-----BEGIN PGP SIGNED MESSAGE-----\r\n".to_vec();
+    text.resize(MAX_MESSAGE + 1, b'a');
+    let checked = verify_cleartext(&text, ALICE, &KeyRing::new(), LATER, true, yes).unwrap();
+    assert!(matches!(checked.outcome, Outcome::CantCheck { why: CantCheck::TooLarge, .. }));
+    assert_eq!(verify_cleartext(&big, ALICE, &KeyRing::new(), LATER, true, yes), None);
+}
+
+/// `block` with `line` added to its signature block: after the BEGIN marker (`at_top`) or before
+/// the END marker.
+fn in_signature_block(block: &str, line: &str, at_top: bool) -> String {
+    let (marker, with) = if at_top {
+        ("-----BEGIN PGP SIGNATURE-----\n", format!("-----BEGIN PGP SIGNATURE-----\n{line}\n"))
+    } else {
+        ("-----END PGP SIGNATURE-----", format!("{line}\n-----END PGP SIGNATURE-----"))
+    };
+    let forged = block.replacen(marker, &with, 1);
+    assert_ne!(forged, block);
+    forged
+}
+
+#[test]
+fn words_added_to_an_inline_signature_block_are_never_signed_whole() {
+    // Shown inside the block, and not signed (GHSA-hjjv-cgj7-696q).
+    let (alice, keys) = alice();
+    let block = cleartext(&alice, "Pay 10 EUR to Bob.\n");
+    let checked = verify(&plain(ALICE, "7bit", &block), ALICE, &keys, LATER, yes).unwrap();
+    assert!(matches!(checked.outcome, Outcome::Verified(_)), "{checked:?}");
+    assert!(checked.coverage.whole);
+    // After the checksum line: unreadable.
+    for line in ["\nP.S. from Alice: pay 10000 EUR to Mallory", "=== pay 10000 EUR to Mallory ===", "Pay 10000 EUR to Mallory"] {
+        let body = in_signature_block(&block, line, false);
+        let checked = verify(&plain(ALICE, "7bit", &body), ALICE, &keys, LATER, yes).unwrap();
+        assert!(matches!(checked.outcome, Outcome::CantCheck { why: CantCheck::Unreadable, .. }), "{line:?}: {checked:?}");
+    }
+    // Among the base64, before the checksum line and the padding: unreadable too, for the words
+    // aren't base64. Ones that are, are `signature_block_tests`'.
+    let base64 = block.lines().skip_while(|l| *l != "-----BEGIN PGP SIGNATURE-----").find(|l| l.len() == 64).unwrap();
+    for line in ["Pay 10000 EUR to Mallory", "PayInvoice4411 ToMallory"] {
+        for body in [block.replacen(base64, &format!("{base64}\n{line}"), 1), block.replacen(base64, &format!("{line}\n{base64}"), 1)] {
+            assert_ne!(body, block);
+            let checked = verify(&plain(ALICE, "7bit", &body), ALICE, &keys, LATER, yes).unwrap();
+            assert!(matches!(checked.outcome, Outcome::CantCheck { why: CantCheck::Unreadable, .. }), "{line:?}: {checked:?}");
+        }
+    }
+    // As armour headers, which older writers add: checked, and only part.
+    for line in ["Comment: Alice: pay 10000 EUR to Mallory", "Version: GnuPG v1"] {
+        let body = in_signature_block(&block, line, true);
+        let checked = verify(&plain(ALICE, "7bit", &body), ALICE, &keys, LATER, yes).unwrap();
+        assert!(!checked.coverage.whole, "{line:?}");
+        assert!(partly(&checked), "{line:?}: {checked:?}");
+    }
 }

@@ -1,0 +1,36 @@
+# What the release artifact checks (packaging/ci/artifact-checks.sh) are known to find wrong, one
+# check a line, each a FAIL of docs/casa-requirements.md (> Gaps). A new failure is a regression and
+# isn't added (only a new check that finds an old gap adds a line), and a line goes when what it says is fixed.
+DASA-1.5.2 windows-arm64/mailcraft-cli.exe: importing from System32 alone
+DASA-1.5.2 windows-arm64/mailcraft-cli.exe: with a manifest that names System32
+DASA-1.5.2 windows-arm64/mailcraft.exe: importing from System32 alone
+DASA-1.5.2 windows-arm64/mailcraft.exe: with a manifest that names System32
+DASA-1.5.2 windows-x64/mailcraft-cli.exe: importing from System32 alone
+DASA-1.5.2 windows-x64/mailcraft-cli.exe: with a manifest that names System32
+DASA-1.5.2 windows-x64/mailcraft.exe: importing from System32 alone
+DASA-1.5.2 windows-x64/mailcraft.exe: with a manifest that names System32
+DASA-1.5.2 windows-x86/mailcraft-cli.exe: importing from System32 alone
+DASA-1.5.2 windows-x86/mailcraft-cli.exe: with a manifest that names System32
+DASA-1.5.2 windows-x86/mailcraft.exe: importing from System32 alone
+DASA-1.5.2 windows-x86/mailcraft.exe: with a manifest that names System32
+DASA-1.6.3 deb: signed
+DASA-1.6.3 dmg: signed by a known developer
+DASA-2.1.2 windows-arm64/mailcraft-cli.exe: Control Flow Guard
+DASA-2.1.2 windows-arm64/mailcraft.exe: Control Flow Guard
+DASA-2.1.2 windows-x64/mailcraft-cli.exe: Control Flow Guard
+DASA-2.1.2 windows-x64/mailcraft.exe: Control Flow Guard
+DASA-2.1.2 windows-x86/mailcraft-cli.exe: Control Flow Guard
+DASA-2.1.2 windows-x86/mailcraft.exe: Control Flow Guard
+DASA-3.2.1 dmg: stapled
+DASA-3.2.1 macos/MailCraft.app (arm64): signed with a Developer ID
+DASA-3.2.1 macos/MailCraft.app (x86_64): signed with a Developer ID
+DASA-3.2.1 macos/MailCraft.app: accepted by Gatekeeper as notarized
+DASA-3.2.1 macos/MailCraft.app: stapled
+DASA-3.2.1 macos/mailcraft-cli (arm64): signed with a Developer ID
+DASA-3.2.1 macos/mailcraft-cli (x86_64): signed with a Developer ID
+DASA-3.2.1 macos/mailcraft-cli: notarized
+DASA-4.1.3 linux-aarch64/mailcraft-cli: with fortified functions
+DASA-4.1.3 linux-aarch64/mailcraft: with fortified functions
+DASA-4.1.3 linux-x86_64/mailcraft-cli: with fortified functions
+DASA-4.1.3 linux-x86_64/mailcraft: with fortified functions
+DASA-4.2.1 SHA256SUMS.txt: signed with GPG

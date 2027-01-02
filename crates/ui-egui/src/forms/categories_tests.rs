@@ -3,16 +3,19 @@
 //! Each Microsoft account's own list of categories (#633) in the window: what Categorize offers
 //! and whose list the Categories dialog shows and changes.
 
+use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{By, NodeT as _, Queryable};
 use mailcraft_engine::Session;
 use mailcraft_engine::cmd::remote;
 use mailcraft_model::remote::CategoriesDownload;
+use mailcraft_model::sync::same_category;
 use mailcraft_model::{Category, Event, FolderKind, Id, Mailbox, Message, Rgb};
+use proptest::prelude::*;
 use serde_json::json;
 
 use super::Form;
-use super::categories::CategoriesForm;
+use super::categories::{CategoriesForm, lists};
 use crate::{MailApp, Services};
 
 /// Wednesday 2026-10-14 16:00 UTC.
@@ -28,8 +31,10 @@ fn rig() -> (MailApp, Id, Id) {
     s.mailbox.categories.clear();
     for (account, email, extra) in [(a, "a@example.org", "Client X"), (b, "b@example.org", "Other")] {
         let tag = |name: &str| Category { name: name.into(), color: RED };
-        let download = CategoriesDownload { account, email: email.into(), categories: vec![tag("Red"), tag(extra)] };
+        let download = CategoriesDownload { account, email: email.into(), categories: vec![tag("Red"), tag(extra)], complete: true };
         remote::apply_categories(&mut s, &download).unwrap();
+        // Its sign-in lets MailCraft change the list there (#661).
+        s.run("sync.categoryWrites", &json!({"account": account, "allowed": true})).unwrap();
     }
     let mut app = MailApp::new(s, Services::default());
     app.autosave = false;
@@ -72,7 +77,8 @@ fn dialog(mut app: MailApp, params: serde_json::Value) -> Harness<'static, MailA
     h
 }
 
-const REMARK: &str = "Not in Outlook's list: no colour there";
+/// What a row kept on this computer alone says, on a list kept in step with Outlook (#661).
+const REMARK: &str = "Kept on this computer only";
 
 #[test]
 fn an_account_that_isnt_one_opens_no_list() {
@@ -151,14 +157,30 @@ fn what_the_dialog_does_goes_to_the_list_in_view() {
 
 #[test]
 fn the_dialog_says_whose_list_it_shows_and_only_what_isnt_on_that_server() {
-    let (mut app, a, b) = rig();
-    app.session.run("category.set", &json!({"account": a, "name": "Made here", "color": "#112233"})).unwrap();
+    let (mut app, a, _) = rig();
+    // One an older build kept on A's list and the server never had.
+    let here = Category { name: "Made here".into(), color: RED };
+    app.session.mailbox.account_categories.entry(a).or_default().push(here);
+    app.session.mailbox.local_categories.entry(a).or_default().push("Made here".into());
     let h = dialog(app, json!({"account": a}));
     assert!(h.query_by_label("Account").is_some());
     assert_eq!(h.query_all_by_label(REMARK).count(), 1, "Red and Client X are on A's server, Made here isn't");
+    assert_eq!(h.query_all_by_label("Add to Outlook").count(), 1);
     drop(h);
 
-    let (app, ..) = rig();
+    // Without leave to change the list there, it says so and offers nothing that would change it.
+    let (mut app, a, _) = rig();
+    app.session.mailbox.account_categories.entry(a).or_default().push(Category { name: "Made here".into(), color: RED });
+    app.session.mailbox.local_categories.entry(a).or_default().push("Made here".into());
+    app.services.graph_categories = Some(Box::new(|_| std::sync::mpsc::channel().1));
+    app.stand_in_categories(false);
+    let h = dialog(app, json!({"account": a}));
+    assert!(h.query_by_label_contains("No permission to change them").is_some());
+    assert!(h.query_by_label("Allow").is_some());
+    assert_eq!(h.query_all_by_label("Add to Outlook").count(), 0);
+    drop(h);
+
+    let (app, _, b) = rig();
     let h = dialog(app, json!({"account": b}));
     assert_eq!(h.query_all_by_label(REMARK).count(), 0);
     drop(h);
@@ -228,4 +250,261 @@ fn an_events_window_offers_what_the_event_has_off_its_list() {
     let Some(Form::Event(f)) = Form::open("editEvent", &app, &json!({"id": id})) else { panic!("no form") };
     let offered: Vec<String> = f.offered_categories(&app.session).into_iter().map(|(name, _)| name).collect();
     assert_eq!(offered, ["Red", "Client X", "Came with it"]);
+}
+
+#[test]
+fn a_read_only_list_greys_out_its_fields_and_keeps_allow() {
+    for allowed in [true, false] {
+        let (mut app, a, _) = rig();
+        app.services.graph_categories = Some(Box::new(|_| std::sync::mpsc::channel().1));
+        app.stand_in_categories(allowed);
+        let h = dialog(app, json!({"account": a}));
+        for name in ["Red", "Client X"] {
+            let field = h.get(By::new().role(Role::TextInput).value(name));
+            assert_eq!(field.accesskit_node().is_disabled(), !allowed, "{name}, allowed: {allowed}");
+        }
+        if !allowed {
+            assert!(!h.get_by_label("Allow").accesskit_node().is_disabled());
+        }
+    }
+}
+
+#[test]
+fn an_item_carrying_a_name_of_the_list_in_other_letters_shows_one_chip() {
+    let list = [Category { name: "Équipe".into(), color: RED }, Category { name: "Red".into(), color: RED }];
+    let names = |chosen: &[&str]| -> Vec<String> {
+        let chosen: Vec<String> = chosen.iter().map(|c| c.to_string()).collect();
+        super::kit::chips_of(&list, &chosen).into_iter().map(|(name, _)| name).collect()
+    };
+    assert_eq!(names(&["équipe", "RED"]), ["Équipe", "Red"]);
+    assert_eq!(names(&["Came with it"]), ["Équipe", "Red", "Came with it"]);
+    // A click on its chip takes the carried spelling off, and a second puts the list's on.
+    let mut chosen = vec!["équipe".to_string(), "RED".to_string()];
+    super::kit::toggle_chip(&mut chosen, "Équipe");
+    assert_eq!(chosen, ["RED"]);
+    super::kit::toggle_chip(&mut chosen, "Équipe");
+    assert_eq!(chosen, ["RED", "Équipe"]);
+}
+
+/// The chips drawn for `chosen`, in order: each one's name, and whether it has the tick of a
+/// category the item carries.
+fn drawn(h: &Harness<'_, Vec<String>>) -> Vec<(String, bool)> {
+    let mut chips = Vec::new();
+    let mut ticked = false;
+    for shape in &h.output().shapes {
+        if let egui::Shape::Text(text) = &shape.shape {
+            match text.galley.text() {
+                "✓" => ticked = true,
+                name => chips.push((name.to_string(), std::mem::take(&mut ticked))),
+            }
+        }
+    }
+    chips
+}
+
+/// The chips as they are on screen: the ones the item carries are ticked, whatever the case they
+/// are carried in, and a click on one changes that one alone.
+#[test]
+fn the_chips_an_item_carries_are_ticked_and_a_click_changes_one() {
+    let list = ["Équipe", "Red", "Blue"].map(|name| Category { name: name.into(), color: RED });
+    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(600.0, 60.0)).build_ui_state(
+        move |ui, chosen: &mut Vec<String>| super::kit::category_chips(ui, &list, chosen),
+        vec!["équipe".to_string(), "Came with it".into()],
+    );
+    h.run_steps(2);
+    let is = |chips: [(&str, bool); 4]| chips.map(|(name, on)| (name.to_string(), on)).to_vec();
+    assert_eq!(drawn(&h), is([("Équipe", true), ("Red", false), ("Blue", false), ("Came with it", true)]));
+    let at = |h: &Harness<'_, Vec<String>>, name: &str| {
+        let found = h.output().shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == name => Some(text.galley.rect.translate(text.pos.to_vec2()).center()),
+            _ => None,
+        });
+        found.unwrap()
+    };
+    let mut click = |name: &str| {
+        let pos = at(&h, name);
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.run_steps(3);
+        (drawn(&h), h.state().clone())
+    };
+    let (chips, chosen) = click("Red");
+    assert_eq!(chips, is([("Équipe", true), ("Red", true), ("Blue", false), ("Came with it", true)]));
+    assert_eq!(chosen, ["équipe", "Came with it", "Red"]);
+    let (chips, chosen) = click("Équipe");
+    assert_eq!(chips, is([("Équipe", false), ("Red", true), ("Blue", false), ("Came with it", true)]));
+    assert_eq!(chosen, ["Came with it", "Red"]);
+}
+
+/// A name of one of few categories, spelled one of the ways [`same_category`] takes for one, and
+/// some it doesn't.
+fn spelling() -> impl Strategy<Value = String> {
+    let words = [
+        "Équipe",
+        "équipe",
+        "ÉQUIPE",
+        "E\u{301}quipe",
+        "Red",
+        "red",
+        " red",
+        "Red\tone",
+        "Red one",
+        "red\u{0}one",
+        "Straße",
+        "STRASSE",
+        "İ",
+        "i",
+        "",
+    ];
+    proptest::sample::select(words.to_vec()).prop_map(String::from)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    /// The chips, and what an event's Categorize menu offers, are what comparing each name with
+    /// each of the others gives.
+    #[test]
+    fn the_names_shown_are_those_a_comparison_of_each_pair_gives(
+        listed in proptest::collection::vec(spelling(), 0..8),
+        carried in proptest::collection::vec(spelling(), 0..8)
+    ) {
+        let list: Vec<Category> = listed.iter().map(|name| Category { name: name.clone(), color: RED }).collect();
+        let mut chips: Vec<(String, bool)> = listed.iter().map(|name| (name.clone(), true)).collect();
+        for name in &carried {
+            if !chips.iter().any(|(n, _)| same_category(n, name)) {
+                chips.push((name.clone(), false));
+            }
+        }
+        let shown: Vec<(String, bool)> = super::kit::chips_of(&list, &carried).into_iter().map(|(name, color)| (name, color.is_some())).collect();
+        prop_assert_eq!(shown, chips);
+
+        let mut mailbox = Mailbox::with_local_account("", "");
+        mailbox.categories = list;
+        let calendar = mailbox.calendars[0].id;
+        let id = mailbox.add_event(Event { calendar, categories: carried, ..Default::default() }).unwrap();
+        // (As the event was kept, whatever that made of them.)
+        let kept = mailbox.event(id).unwrap().categories.clone();
+        let mut offered = listed;
+        offered.extend(kept.into_iter().filter(|name| mailbox.category_of(0, name).is_none()));
+        let mut app = MailApp::new(Session::at(mailbox, NOW, 0), Services::default());
+        app.autosave = false;
+        let Some(Form::Event(f)) = Form::open("editEvent", &app, &json!({"id": id})) else { panic!("no form") };
+        let menu: Vec<String> = f.offered_categories(&app.session).into_iter().map(|(name, _)| name).collect();
+        prop_assert_eq!(menu, offered);
+    }
+}
+
+#[test]
+fn allow_in_the_window_puts_the_question_and_waits_for_the_answer() {
+    let (mut app, a, _) = rig();
+    app.services.graph_categories = Some(Box::new(|_| std::sync::mpsc::channel().1));
+    app.stand_in_categories(false);
+    let mut h = dialog(app, json!({"account": a}));
+    h.get_by_label("Allow").click();
+    h.run_steps(3);
+    // The question is on screen, over everything, and nothing is taken for a no meanwhile.
+    let asked = matches!(&h.state().dialog, Some(crate::dialogs::Dialog::Confirm { command, .. }) if command == "ui.allowSync");
+    assert!(asked, "the owner is asked");
+    assert!(!h.state().sync_declined.contains(&a));
+}
+
+/// A held Space or Enter on a category's Delete button deletes that category alone: its repeats
+/// don't reach the button that takes its place, the next category's.
+#[test]
+fn a_held_key_deletes_one_category() {
+    for held in [egui::Key::Space, egui::Key::Enter] {
+        let mut app = MailApp::new(Session::at(Mailbox::with_local_account("", ""), NOW, 0), Services::default());
+        app.autosave = false;
+        let before: Vec<String> = app.session.mailbox.categories.iter().map(|c| c.name.clone()).collect();
+        assert!(before.len() >= 3);
+        let mut h = dialog(app, json!({}));
+        h.get_all_by_label("Delete this category").next().unwrap().focus();
+        h.run_steps(2);
+        let key = |pressed, repeat| egui::Event::Key { key: held, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+        h.event(key(true, false));
+        h.step();
+        for _ in 0..6 {
+            h.event(key(true, true));
+            h.step();
+        }
+        h.event(key(false, false));
+        h.run_steps(3);
+        let names: Vec<String> = h.state().session.mailbox.categories.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(names, before[1..], "{held:?}");
+    }
+}
+
+/// A list kept in step with Outlook offers Outlook's 25 colours, and a new category takes the
+/// first of them that no category of the list has (#661); the list the rest share keeps the
+/// program's own colours.
+#[test]
+fn a_list_kept_in_step_with_outlook_offers_outlooks_colours() {
+    use mailcraft_model::outlook_colors::OUTLOOK_COLORS;
+    let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
+    let a = s.run("account.add", &json!({"email": "a@example.org", "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
+    let taken = OUTLOOK_COLORS[..12].iter().enumerate().map(|(i, c)| Category { name: format!("C{i}"), color: *c }).collect();
+    remote::apply_categories(&mut s, &CategoriesDownload { account: a, email: "a@example.org".into(), categories: taken, complete: true }).unwrap();
+    s.run("sync.categoryWrites", &json!({"account": a, "allowed": true})).unwrap();
+    assert_eq!(super::categories::palette_of(&s.mailbox, a), &OUTLOOK_COLORS[..]);
+    let mut f = CategoriesForm::new(&s, &json!({"account": a})).unwrap();
+    f.new_name = "Travel".into();
+    let (_, params) = f.add_command();
+    assert_eq!(params["color"], json!(OUTLOOK_COLORS[12].hex()), "{params}");
+    assert_eq!(super::categories::palette_of(&s.mailbox, 0), &super::categories::PALETTE[..]);
+}
+
+/// A list that comes to be kept in step with Outlook while the dialog is open (Outlook's list is
+/// read for the first time meanwhile) gives a new category one of Outlook's colours, so Add still
+/// adds it (#661).
+#[test]
+fn a_list_that_comes_in_step_with_outlook_while_the_dialog_is_open_adds_in_outlooks_colours() {
+    use mailcraft_model::outlook_colors::outlook_preset;
+    let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
+    let a = s.run("account.add", &json!({"email": "a@example.org", "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
+    // Its own list from before Outlook's was read (#633), in seven of the program's colours, so
+    // the one a new category is offered is not one of Outlook's.
+    let own: Vec<Category> = mailcraft_model::PALETTE[..7].iter().enumerate().map(|(i, c)| Category { name: format!("C{i}"), color: *c }).collect();
+    s.mailbox.account_categories.insert(a, own.clone());
+    let mut app = MailApp::new(s, Services::default());
+    app.autosave = false;
+    let form = CategoriesForm::new(&app.session, &json!({"account": a})).unwrap();
+    let offered = Rgb::parse(form.add_command().1["color"].as_str().unwrap()).unwrap();
+    assert!(outlook_preset(offered).is_none(), "{offered:?}");
+    let mut h = Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(600.0, 600.0)).build_ui_state(
+        |ui, (app, form): &mut (MailApp, CategoriesForm)| {
+            form.show(app, ui);
+        },
+        (app, form),
+    );
+    h.run_steps(2);
+    {
+        let (app, _) = h.state_mut();
+        let download = CategoriesDownload { account: a, email: "a@example.org".into(), categories: own, complete: true };
+        remote::apply_categories(&mut app.session, &download).unwrap();
+        app.session.run("sync.categoryWrites", &json!({"account": a, "allowed": true})).unwrap();
+        assert!(app.session.mailbox.synced_list_owner(a).is_some());
+    }
+    h.run_steps(2);
+    let (app, form) = h.state_mut();
+    form.new_name = "Travel".into();
+    let (command, params) = form.add_command();
+    app.execute(command, params).unwrap();
+    assert!(app.session.mailbox.category_of(a, "Travel").is_some());
+}
+
+#[test]
+fn the_dialogs_lists_go_in_the_folder_panes_order() {
+    // #775: they went in the order the accounts were added, whatever the folder pane showed.
+    let (mut app, a, b) = rig();
+    app.session.run("account.move", &json!({"id": b, "before": a})).unwrap();
+    let ids: Vec<Id> = lists(&app.session.mailbox).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, [b, a, 0]);
+    // Each is called by its address, and by its name while it has none.
+    app.session.mailbox.account_mut(a).unwrap().email.clear();
+    app.session.mailbox.account_mut(a).unwrap().name = "Ada at work".into();
+    let names: Vec<String> = lists(&app.session.mailbox).into_iter().map(|(_, name)| name).collect();
+    assert_eq!(names[..2], ["b@example.org".to_string(), "Ada at work".to_string()]);
 }

@@ -124,7 +124,10 @@ fn a_body_found_missing_later_reads_as_unavailable_and_the_mailbox_can_still_be_
     let opened = open_launched(&path, Launch { checks_later: true, rows: Some(3) });
     let mut s = Session::new(opened.mailbox);
     s.path = Some(path.clone());
-    assert!(s.loaded_mailbox().is_err(), "not yet known to be missing");
+    // Not yet known to be missing: a copy of the mailbox says it in place of the text already (#3277).
+    let first = s.loaded_mailbox().unwrap();
+    assert_eq!(first.message(old_text).unwrap().body.text, UNAVAILABLE);
+    assert_eq!(first.message(old_html).unwrap().body.html, None);
     let missing = check_parts(&path);
     assert_eq!(missing.count, 2);
     assert_eq!(s.mark_unavailable(&missing.refs), 2);

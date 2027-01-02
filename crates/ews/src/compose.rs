@@ -35,6 +35,10 @@ pub enum Unsendable {
     BadAddress,
     /// Larger than any server takes.
     TooLarge,
+    /// To be Digitally signed, and not (#30 R19): it is never sent unsigned.
+    NotSigned,
+    /// To be Encrypted, and not (#30 part 7): it is never sent in the clear.
+    NotEncrypted,
 }
 
 impl std::fmt::Display for Unsendable {
@@ -43,6 +47,8 @@ impl std::fmt::Display for Unsendable {
             Self::NoRecipients => "the message has no recipients",
             Self::BadAddress => "a recipient's address isn't one mail can be sent to",
             Self::TooLarge => "the message is too large to send",
+            Self::NotSigned => mailcraft_mime_model::NOT_SIGNED,
+            Self::NotEncrypted => mailcraft_mime_model::NOT_ENCRYPTED,
         })
     }
 }
@@ -90,6 +96,8 @@ pub struct DraftContent {
     pub importance: Importance,
     /// It asks for a read receipt (`IsReadReceiptRequested`).
     pub read_receipt: bool,
+    /// It asks for a delivery receipt (`IsDeliveryReceiptRequested`).
+    pub delivery_receipt: bool,
     /// The files.
     pub attachments: Vec<AttachmentUp>,
     /// MailCraft's marker, a value used once.
@@ -144,9 +152,13 @@ impl CreateDraft {
                 message = message.child(recipients(name, list));
             }
         }
-        // (`IsReadReceiptRequested` comes after the recipients, `ReplyTo` after that.)
+        // (`IsReadReceiptRequested` comes after the recipients, `IsDeliveryReceiptRequested`
+        // beside it, `ReplyTo` after that.)
         if c.read_receipt {
             message = message.child(Element::new("t:IsReadReceiptRequested").text("true"));
+        }
+        if c.delivery_receipt {
+            message = message.child(Element::new("t:IsDeliveryReceiptRequested").text("true"));
         }
         if c.reply_to.iter().any(|a| !a.email.trim().is_empty()) {
             message = message.child(recipients("t:ReplyTo", &c.reply_to));
@@ -243,6 +255,29 @@ impl FindDraft {
             })
             .collect();
         Ok(found.iter().find(|f| !self.known.is_empty() && f.change_key == self.known).or(found.first()).cloned())
+    }
+
+    /// Every draft found (at most the page's ten), and whether that was all of them: the server
+    /// said the page holds the last (`IncludesLastItemInRange`). An answer that says nothing of it
+    /// is taken as not all, so that the look is made again (#30 part 7).
+    pub fn all(&self, reply: &Reply) -> Result<(Vec<Saved>, bool), Error> {
+        let messages = reply.messages("FindItem")?;
+        let [message] = messages.as_slice() else { return Err(Error::Unexpected) };
+        let node = message.ok()?;
+        let root = node.child_in(MESSAGES, "RootFolder").ok_or(Error::Unexpected)?;
+        let mut whole = root.attribute("IncludesLastItemInRange") == Some("true");
+        let Some(items) = root.child_in(TYPES, "Items") else { return Ok((Vec::new(), whole)) };
+        let mut found = Vec::new();
+        for item in items.children.iter().filter(|c| *c.namespace == *TYPES) {
+            let id = item.child_in(TYPES, "ItemId");
+            let take = |name: &str| id.and_then(|id| id.attribute(name)).filter(|v| valid_id(v)).map(str::to_owned);
+            match take("Id") {
+                Some(id) => found.push(Saved { id, change_key: take("ChangeKey").unwrap_or_default() }),
+                // (A copy whose id can't be used is still there: the look isn't the whole of them, #2417.)
+                None => whole = false,
+            }
+        }
+        Ok((found, whole))
     }
 }
 
@@ -342,6 +377,11 @@ impl RemoveAttachments {
 #[derive(Clone, PartialEq, Eq)]
 pub struct SendMessage {
     mime: Vec<u8>,
+    /// The message asks for a delivery receipt (`IsDeliveryReceiptRequested` on the item that goes).
+    delivery_receipt: bool,
+    /// The server files the copy in Sent Items: the message itself. Not the message of a Bcc
+    /// recipient (#30 part 7), which is only sent.
+    save_copy: bool,
 }
 
 impl std::fmt::Debug for SendMessage {
@@ -351,9 +391,36 @@ impl std::fmt::Debug for SendMessage {
 }
 
 impl SendMessage {
-    /// Writes `message` as it goes. Not a message that can go (no recipient, an address that isn't
-    /// one, too large) is said so, and nothing is sent.
-    pub fn new(message: &Message) -> Result<Self, Unsendable> {
+    /// Everything a message is sent as, in order, each with the Bcc recipient it is the message of
+    /// (none for the message itself): theirs first, then the message everybody else gets, which is
+    /// the one filed in Sent Items. A message to Bcc recipients alone has no message but theirs, and
+    /// the last of theirs is the one filed. Nothing at all when every one of them has had theirs
+    /// already and there is no more. Whatever can't go is found before any goes.
+    pub fn plan(message: &Message) -> Result<Vec<(Option<String>, Self)>, Unsendable> {
+        if mailcraft_mime_model::signature_missing(message) {
+            return Err(Unsendable::NotSigned);
+        }
+        if mailcraft_mime_model::encryption_missing(message) {
+            return Err(Unsendable::NotEncrypted);
+        }
+        let mut ops = Vec::new();
+        for (address, copy) in message.blind_messages(true) {
+            if mailcraft_mime_model::body_not_encrypted(&copy) {
+                return Err(Unsendable::NotEncrypted);
+            }
+            ops.push((Some(address), Self::build(&copy, false)?));
+        }
+        if message.has_main_recipients() {
+            ops.push((None, Self::build(&message.for_main(), true)?));
+        } else if let Some((_, last)) = ops.last_mut() {
+            last.save_copy = true;
+        } else if message.blind_sent.is_empty() {
+            return Err(Unsendable::NoRecipients);
+        }
+        Ok(ops)
+    }
+
+    fn build(message: &Message, save_copy: bool) -> Result<Self, Unsendable> {
         let mut anyone = false;
         for address in message.recipients() {
             let email = address.email.trim();
@@ -373,20 +440,28 @@ impl SendMessage {
         let date = if message.date == 0 { mailcraft_time::now() } else { message.date };
         let dated = Message { date, ..message.clone() };
         let offset_minutes = mailcraft_time::local_offset_minutes(date);
-        let mime = mailcraft_mime_model::write(&dated, &WriteOptions { include_bcc: true, offset_minutes });
+        let mime = mailcraft_mime_model::write_to_send(&dated, &WriteOptions { include_bcc: true, offset_minutes });
         if mime.len() > MAX_MIME {
             return Err(Unsendable::TooLarge);
         }
-        Ok(Self { mime })
+        Ok(Self { mime, delivery_receipt: message.delivery_receipt, save_copy })
     }
 
-    /// The operation: `SavedItemFolderId` and `Items` with the MIME content.
+    /// The operation: `SavedItemFolderId` (for the message itself) and `Items` with the MIME content.
     pub fn element(&self) -> Element {
-        let message = Element::new("t:Message").child(Element::new("t:MimeContent").attr("CharacterSet", "UTF-8").text(&base64(&self.mime)));
-        Element::new("m:CreateItem")
-            .attr("MessageDisposition", "SendAndSaveCopy")
-            .child(folder_ref("m:SavedItemFolderId", "sentitems", None))
-            .child(Element::new("m:Items").child(message))
+        let mut message = Element::new("t:Message").child(Element::new("t:MimeContent").attr("CharacterSet", "UTF-8").text(&base64(&self.mime)));
+        if self.delivery_receipt {
+            message = message.child(Element::new("t:IsDeliveryReceiptRequested").text("true"));
+        }
+        let items = Element::new("m:Items").child(message);
+        if self.save_copy {
+            Element::new("m:CreateItem")
+                .attr("MessageDisposition", "SendAndSaveCopy")
+                .child(folder_ref("m:SavedItemFolderId", "sentitems", None))
+                .child(items)
+        } else {
+            Element::new("m:CreateItem").attr("MessageDisposition", "SendOnly").child(items)
+        }
     }
 
     /// Whether the server took it (a send has no item to name: the copy is filed in Sent Items).

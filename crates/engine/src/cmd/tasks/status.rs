@@ -79,5 +79,6 @@ pub(super) fn report(s: &mut Session, v: &Value) -> CmdResult {
     let subject = format!("{} {}", lang.t("Task Status Report:"), mailcraft_names::shown(&t.title, 200));
     let body = text(s, &t);
     let compose = s.run("mail.new", &json!({"subject": subject, "body": body}))?["compose"].clone();
+    s.note_carried(&compose, [t.origin.account]);
     Ok(json!({"composing": true, "task": t.id, "compose": compose}))
 }

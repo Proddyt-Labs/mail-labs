@@ -43,7 +43,7 @@ fn run(server: &StandIn, renew: Option<crate::graph::Renew<'_>>, after: &[usize]
     let mut pieces = Vec::new();
     let mut pages = 0usize;
     let cancel = AtomicBool::new(false);
-    super::sync_mail_renewing_with(&server.url(), TOKEN, renew, &request(), Arc::new(Gate::new()), QUICK, &cancel, &mut |piece| {
+    super::sync_mail_renewing_with(&server.url(), TOKEN, renew, None, &request(), Arc::new(Gate::new()), QUICK, &cancel, &mut |piece| {
         let before = pages;
         pages += piece.pages.len();
         for (at, token) in after.iter().zip(tokens) {

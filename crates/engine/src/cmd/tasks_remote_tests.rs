@@ -534,6 +534,7 @@ fn an_agents_change_to_a_task_in_a_shared_list_asks_for_send() {
     let (mut s, _, mine, ours) = shared_lists();
     for (id, params) in [
         ("tasks.edit", json!({"title": "Renamed"})),
+        ("tasks.recurrence", json!({"recurrence": null})),
         ("tasks.complete", json!({})),
         ("tasks.categorize", json!({"category": "Red category"})),
         ("tasks.delete", json!({})),
@@ -629,19 +630,19 @@ fn an_agents_command_that_changes_a_shared_to_do_by_another_way_is_undone() {
     let before = s.mailbox.clone();
     let mut after = before.clone();
     after.rename_category(0, "Red category", "Agent was here").unwrap();
-    assert_eq!(overstep(&before, &after, &[]), Some(Class::Send));
-    assert_eq!(overstep(&before, &after, &[Class::Send]), None);
+    assert_eq!(overstep("tasks.edit", &before, &after, None, &[]), Some(Class::Send));
+    assert_eq!(overstep("tasks.edit", &before, &after, None, &[Class::Send]), None);
     // A deletion from a shared list, which the server is to be told of.
     let mut gone = before.clone();
     let ours = titled(&s, "Ours").id;
     gone.remove_task(ours).unwrap();
-    assert_eq!(overstep(&before, &gone, &[Class::Delete]), Some(Class::Send));
+    assert_eq!(overstep("tasks.edit", &before, &gone, None, &[Class::Delete]), Some(Class::Send));
     // The same to a list that isn't shared, and nothing at all: fine.
     let s = categorised(false);
     let mut mine = s.mailbox.clone();
     mine.rename_category(0, "Red category", "Agent was here").unwrap();
-    assert_eq!(overstep(&s.mailbox, &mine, &[]), None);
-    assert_eq!(overstep(&s.mailbox, &s.mailbox, &[]), None);
+    assert_eq!(overstep("tasks.edit", &s.mailbox, &mine, None, &[]), None);
+    assert_eq!(overstep("tasks.edit", &s.mailbox, &s.mailbox, None, &[]), None);
     // Run as an agent, the rename is refused and nothing changes.
     let mut s = categorised(true);
     let was = s.mailbox.clone();
@@ -734,7 +735,7 @@ fn a_to_do_taken_out_of_a_shared_list_by_another_way_is_an_overstep() {
     let (s, _, _, ours) = shared_lists();
     let mut after = s.mailbox.clone();
     after.task_mut(ours).unwrap().list = "L1".into();
-    assert_eq!(overstep(&s.mailbox, &after, &[]), Some(Class::Send));
+    assert_eq!(overstep("tasks.edit", &s.mailbox, &after, None, &[]), Some(Class::Send));
 }
 
 /// A synced to-do "One" deleted here, ready for the job that tells the server.

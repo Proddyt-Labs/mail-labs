@@ -99,6 +99,104 @@ fn a_synchronisation_sorts_the_inbox_as_gmail_says() {
     assert_eq!(filed.gmail_category, None);
 }
 
+/// #3404: the categories of a large Inbox's older mail are read once an hour, not every time.
+#[test]
+fn a_reading_of_every_category_holds_for_an_hour() {
+    const T: i64 = 1_790_000_000;
+    let (mut s, account, inbox) = gmail_session();
+    s.clock.now = Some(T);
+    let holds = |s: &Session| {
+        let request = crate::cmd::account::sync_request(s, account).unwrap();
+        let sorted: Vec<Id> = request.folders.iter().filter(|f| f.gmail_sorted).map(|f| f.id).collect();
+        assert!(sorted.is_empty() || sorted == [inbox], "the Inbox's alone: {sorted:?}");
+        !sorted.is_empty()
+    };
+    let read = |all: Option<bool>| FolderDelta { gmail_sorted: all, ..inbox_delta(inbox, Vec::new(), Vec::new()) };
+    assert!(!holds(&s), "never read");
+    apply(&mut s, account, vec![read(Some(true))]);
+    assert!(holds(&s));
+
+    // A run that read the newest alone says nothing, and the hour runs on.
+    s.clock.now = Some(T + 3_599);
+    apply(&mut s, account, vec![read(None)]);
+    assert!(holds(&s));
+    s.clock.now = Some(T + 3_600);
+    assert!(!holds(&s), "due again");
+    // A clock put back is never trusted.
+    s.clock.now = Some(T - 1);
+    assert!(!holds(&s));
+
+    // It is kept in the file with the folder.
+    s.clock.now = Some(T + 60);
+    let kept = serde_json::to_value(s.mailbox.folder(inbox).unwrap()).unwrap();
+    assert_eq!(kept["gmailSortedAt"], T);
+
+    // Mail came without its category; the server numbered the Inbox anew; its mail is fetched again.
+    apply(&mut s, account, vec![read(Some(false))]);
+    assert!(!holds(&s));
+    apply(&mut s, account, vec![read(Some(true))]);
+    assert!(holds(&s));
+    apply(&mut s, account, vec![FolderDelta { uid_validity: 8, ..read(None) }]);
+    assert!(!holds(&s));
+    apply(&mut s, account, vec![FolderDelta { uid_validity: 8, ..read(Some(true)) }]);
+    assert!(holds(&s));
+    crate::store::forget_how_far_fetched(&mut s.mailbox);
+    assert!(!holds(&s));
+}
+
+/// #3404: a message with a change its server hasn't heard of stays when the Inbox is numbered anew,
+/// with the category it had. All are read at the next run, also when this one read them all.
+#[test]
+fn an_inbox_numbered_anew_has_every_category_read_again() {
+    let (mut s, account, inbox) = sorted_inbox();
+    let holds = |s: &Session| crate::cmd::account::sync_request(s, account).unwrap().folders.iter().any(|f| f.gmail_sorted);
+    let read_all = |validity: u32, new: Vec<Message>, gmail: Vec<GmailSorted>| FolderDelta {
+        uid_validity: validity,
+        gmail_sorted: Some(true),
+        ..inbox_delta(inbox, new, gmail)
+    };
+    apply(&mut s, account, vec![read_all(7, Vec::new(), Vec::new())]);
+    assert!(holds(&s));
+    let social = by_uid(&s, account, 2).id;
+    s.run("mail.markRead", &json!({"ids": [social], "value": true})).unwrap();
+    // The same message under its new number, put in another category meanwhile.
+    let copy = Message { uid: 12, gmail_category: Some(GmailCategory::Updates), ..message(2, "Party photos", None) };
+    apply(&mut s, account, vec![read_all(8, vec![copy], Vec::new())]);
+    assert_eq!((by_uid(&s, account, 12).id, by_uid(&s, account, 12).gmail_category), (social, Some(GmailCategory::Social)));
+    assert!(!holds(&s));
+    apply(&mut s, account, vec![read_all(8, Vec::new(), vec![GmailSorted { uid: 12, ..sorted(2, GmailCategory::Updates) }])]);
+    assert_eq!((by_uid(&s, account, 12).gmail_category, holds(&s)), (Some(GmailCategory::Updates), true));
+}
+
+/// #3404: a message moved out of the Inbox and back before its server heard of it has no category
+/// any more, and may be older than those looked at every time: all are read at the next run.
+#[test]
+fn a_message_back_in_the_inbox_has_every_category_read_again() {
+    let (mut s, account, inbox) = sorted_inbox();
+    let holds = |s: &Session| crate::cmd::account::sync_request(s, account).unwrap().folders.iter().any(|f| f.gmail_sorted);
+    let read_all = |s: &mut Session| apply(s, account, vec![FolderDelta { gmail_sorted: Some(true), ..inbox_delta(inbox, Vec::new(), Vec::new()) }]);
+    let kept = s.mailbox.add_folder(account, None, "Kept").unwrap();
+    let elsewhere =
+        s.run("account.add", &json!({"email": "ada@other.example", "incoming": {"host": "imap.other.example"}})).unwrap()["id"].as_u64().unwrap();
+    let elsewhere = s.mailbox.folder_of_kind(elsewhere, FolderKind::Inbox).unwrap();
+    let social = by_uid(&s, account, 2).id;
+    for there in [kept, elsewhere] {
+        read_all(&mut s);
+        s.run("mail.move", &json!({"ids": [social], "folder": there})).unwrap();
+        assert!(holds(&s), "out of the Inbox it needs none");
+        // Undone, it is as it was, its category with it.
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!((by_uid(&s, account, 2).gmail_category, holds(&s)), (Some(GmailCategory::Social), true));
+
+        s.run("mail.move", &json!({"ids": [social], "folder": there})).unwrap();
+        s.run("mail.move", &json!({"ids": [social], "folder": inbox})).unwrap();
+        assert_eq!((by_uid(&s, account, 2).folder, by_uid(&s, account, 2).gmail_category), (inbox, None));
+        assert!(!holds(&s));
+        apply(&mut s, account, vec![inbox_delta(inbox, Vec::new(), vec![sorted(2, GmailCategory::Social)])]);
+        assert_eq!(by_uid(&s, account, 2).gmail_category, Some(GmailCategory::Social));
+    }
+}
+
 #[test]
 fn each_category_lists_its_part_of_the_inbox() {
     let (mut s, _, inbox) = sorted_inbox();
@@ -111,6 +209,8 @@ fn each_category_lists_its_part_of_the_inbox() {
     }
     s.run("folder.select", &json!({"id": inbox, "gmail": "forums"})).unwrap();
     assert!(listed(&s).is_empty());
+    // Asked for by its folder, the list is the whole Inbox (#3413).
+    assert_eq!(s.run("mail.list", &json!({"folder": inbox})).unwrap()["total"], 4);
     // Going to the Inbox itself lists all of it again.
     s.run("folder.select", &json!({"kind": "inbox"})).unwrap();
     assert_eq!((s.view.gmail, listed(&s).len()), (None, 4));
@@ -317,4 +417,19 @@ fn gmail_categories_are_folders_until_tabs_are_chosen() {
     s.run("account.edit", &json!({"id": account, "showGmailCategories": true})).unwrap();
     assert_eq!(s.run("view.gmailCategories", &json!({"value": "folders"})).unwrap()["value"], "folders");
     assert!(!crate::gmail::tabs_shown(&mut s));
+}
+
+#[test]
+fn desktop_mail_alerts_param_round_trips_and_rejects_other_types() {
+    let (mut s, account, _inbox) = sorted_inbox();
+    let on = |s: &mut Session| s.run("account.list", &json!({})).unwrap()["accounts"][0]["desktopMailAlerts"].clone();
+    assert_eq!(on(&mut s), json!(true), "on unless turned off");
+    s.run("account.edit", &json!({"id": account, "desktopMailAlerts": false})).unwrap();
+    assert_eq!(on(&mut s), json!(false));
+    for junk in [json!("no"), json!(0), json!(null), json!([])] {
+        assert!(s.run("account.edit", &json!({"id": account, "desktopMailAlerts": junk})).is_err());
+    }
+    assert_eq!(on(&mut s), json!(false), "a refused edit changes nothing");
+    s.run("account.edit", &json!({"id": account, "desktopMailAlerts": true})).unwrap();
+    assert_eq!(on(&mut s), json!(true));
 }

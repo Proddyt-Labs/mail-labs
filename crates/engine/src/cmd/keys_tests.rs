@@ -75,7 +75,8 @@ fn openpgp_keys_are_imported_never_verified_and_removed() {
     let alice = s.mailbox.public_keys.of("alice@example.org");
     assert_eq!(alice.len(), 1);
     assert!(!alice[0].verified);
-    assert_eq!(alice[0].source, KeySource::Imported);
+    // (A file naming two people is its own word for each, not the owner's.)
+    assert_eq!(alice[0].source, KeySource::Unconfirmed);
     // The owner's word in the window marks it, and a second import keeps the mark.
     assert!(s.set_key_verified("alice@example.org", ALICE_FPR, true).unwrap());
     import(&mut s, ALICE_ASC.as_bytes()).unwrap();
@@ -95,9 +96,11 @@ fn an_import_and_a_removal_are_undone_and_redone() {
     s.set_key_verified("alice@example.org", ALICE_FPR, true).unwrap();
     s.run("keys.remove", &json!({"address": "alice@example.org", "fingerprint": ALICE_FPR})).unwrap();
     assert!(s.mailbox.public_keys.of("alice@example.org").is_empty());
-    // An agent needs the owner's word for an undo that changes the keys.
-    assert!(matches!(check(&s, "edit.undo", &json!({}), &[]), Verdict::Ask(Class::Settings, _)));
+    // No agent brings back a key the owner vouched for, asked about or not.
+    assert!(matches!(check(&s, "edit.undo", &json!({}), &Class::ALL), Verdict::Refuse(_)));
     s.run("edit.undo", &json!({})).unwrap();
+    // For any other undo that changes the keys it needs the owner's word.
+    assert!(matches!(check(&s, "edit.undo", &json!({}), &[]), Verdict::Ask(Class::Settings, _)));
     let back = s.mailbox.public_keys.of("alice@example.org");
     assert_eq!(back.len(), 1);
     assert!(!back[0].verified, "a key that comes back comes back unverified");
@@ -166,4 +169,18 @@ fn no_command_marks_a_key_verified() {
             }
         }
     }
+}
+
+/// #2222: Ada's synthetic certificate for mail, with a critical extension that isn't known
+/// (OID 1.3.6.1.4.1.99999.3), made by `mailcraft-smime`'s tests: never imported (RFC 5280 §4.2).
+const UNKNOWN_CRITICAL_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIICOjCCAeCgAwIBAgIDAS/RMAoGCCqGSM49BAMCMBcxFTATBgNVBAMMDEV4YW1w\nbGUgUm9vdDAgFw0yMDAxMDEwMDAwMDBaGA8yMDYwMDEwMTAwMDAwMFowDjEMMAoG\nA1UEAwwDQWRhMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzuTkI4zB\n0Ggd0dJD3CmAzKp93k3IucxPx1YMNoint65u2RDwwBH014oU8/CoOn9EL3rNWX2o\nO+ZGhMp9ClcahwH/U2TxpQmgQt2MDx6Wa/LoXn2+5pmYkEPunEYkkfFCFv4SZelz\nfgjSn3+HWOyhIM3qtq7yjNHzFqItVy/4OfKkn2y3gVkSepIecfYYORZU0hnNUFZ/\nAh1QOBDMBDMMnM4yE4fL/SHk0wgk1RGpsykpT/hGMrOO0ODDg3YHxGZ3VDNGnJmm\nl3sVs2eUvIaMYna0ZSoJ1JXojG/MdJhkEKe3BAndz8XtGuQjayLPifhLM3GLGXrf\notqhe0pa8qaUJQIDAQABo1cwVTAaBgNVHREEEzARgQ9hZGFAZXhhbXBsZS5vcmcw\nDgYDVR0PAQH/BAQDAgUgMBMGA1UdJQQMMAoGCCsGAQUFBwMEMBIGCSsGAQQBho0f\nAwEB/wQCBQAwCgYIKoZIzj0EAwIDSAAwRQIgALZJyfGTylZ0AVHzzQGOwLJAY+h/\n7qIY0hOFT1vsBogCIQCKLYZ47Ozlu+3z+OKC88X1MmNCSLbVpiEtzukzvVuU3A==\n-----END CERTIFICATE-----\n";
+
+#[test]
+fn a_certificate_with_an_unknown_critical_extension_is_refused() {
+    let mut s = session();
+    let err = import(&mut s, UNKNOWN_CRITICAL_PEM.as_bytes()).unwrap_err().to_string();
+    assert!(err.contains("critical extension"), "{err}");
+    assert!(listed(&mut s).is_empty());
+    let err = crate::cmd::keys::card_key_from(UNKNOWN_CRITICAL_PEM.as_bytes()).unwrap_err().to_string();
+    assert!(err.contains("critical extension"), "{err}");
 }

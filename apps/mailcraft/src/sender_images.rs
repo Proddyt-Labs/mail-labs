@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A sender's picture for the message list, when the owner turned that on in File › Options:
+//! A sender's picture for the message list and a contact's for People, when the owner turned
+//! that on in File › Options:
 //! Gravatar's for the address, else the icon favicon.im has for its domain, else Google's.
 //!
 //! The window asks only about senders the owner knows or whose mail's pictures the owner lets
-//! come, never about mail in Junk E-mail (`mailcraft_ui_egui::sender_images`). Here an address
+//! come (in People, the contacts alone), never about mail in Junk E-mail (`mailcraft_ui_egui::sender_images`). Here an address
 //! becomes the places to ask, and each is downloaded and kept like a message's pictures
 //! ([`picture_cache::picture`]): checked on the way, capped, and kept on disk so that it is not
 //! asked for again at the next start.
@@ -62,11 +63,12 @@ fn site(domain: &str) -> &str {
     if provider::is_public_suffix(last(2)) { last(3) } else { last(2) }
 }
 
-/// Whether bytes begin as a sender's picture does: as a message's pictures do
-/// ([`picture_cache::looks_like_a_picture`]), or as an ICO holding a picture or more, a web
-/// site's icon, which only a sender's picture may be.
+/// Whether bytes begin as a sender's picture does: as a message's pictures of pixels do
+/// ([`picture_cache::looks_like_a_raster`]; never an SVG drawing, which a message's picture may
+/// be), or as an ICO holding a picture or more, a web site's icon, which only a sender's picture
+/// may be.
 fn looks_like_a_picture(bytes: &[u8]) -> bool {
-    picture_cache::looks_like_a_picture(bytes) || (bytes.starts_with(b"\0\0\x01\0") && bytes.get(4..6).is_some_and(|count| count != b"\0\0"))
+    picture_cache::looks_like_a_raster(bytes) || (bytes.starts_with(b"\0\0\x01\0") && bytes.get(4..6).is_some_and(|count| count != b"\0\0"))
 }
 
 /// The picture of `address`: from the first of [`addresses`] that has one, downloaded with

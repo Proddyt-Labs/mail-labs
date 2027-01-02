@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mailcraft_ui_egui::attachment_preview::{Error, Format, Host, MAX_PAGES, MAX_SIDE, Page, Request};
+use mailcraft_ui_egui::own_temp::TempPlace;
 
 const DEADLINE: Duration = Duration::from_secs(12);
 const MAX_PNG_BYTES: u64 = 16 * 1024 * 1024;
@@ -70,13 +71,11 @@ fn executable(variable: &str, product: &str, tool: &str) -> Option<PathBuf> {
     }
     let name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
     let installed = if cfg!(windows) {
-        ["ProgramFiles", "ProgramW6432"]
-            .iter()
-            .filter_map(std::env::var_os)
-            .map(|dir| PathBuf::from(dir).join(product).join(&name))
-            .find_map(absolute_file)
+        let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramW6432"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
+        installed_under(&roots, product, &name)
     } else if cfg!(target_os = "macos") {
-        absolute_file(PathBuf::from("/Applications").join(format!("{product}.app")).join("Contents/MacOS").join(&name))
+        let bundle = PathBuf::from("/Applications").join(format!("{product}.app")).join("Contents/MacOS");
+        first_in(std::iter::once(bundle).chain(HOMEBREW_BINS.iter().map(PathBuf::from)), &name)
     } else {
         None
     };
@@ -84,6 +83,42 @@ fn executable(variable: &str, product: &str, tool: &str) -> Option<PathBuf> {
         std::env::var_os("PATH")
             .and_then(|paths| std::env::split_paths(&paths).filter(|path| path.is_absolute()).map(|path| path.join(&name)).find_map(absolute_file))
     })
+}
+
+/// Homebrew's `bin` folders, on Apple silicon and on Intel Macs: where `brew install
+/// pdfcraft-cli` (and `photocraft-cli`) puts the helpers, and which an app started from the
+/// Finder or the Dock doesn't have on its `PATH` (#2019). PdfCraft's own Mac app doesn't carry
+/// its CLI, which comes as a download of its own.
+const HOMEBREW_BINS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+/// The helper `name` in the first of `dirs` that has it and may run it: one without execute
+/// permission (copied without it, say) would only fail as it is started, so it is passed over
+/// and the folders after it, then `PATH`, are still looked in.
+fn first_in(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
+    dirs.into_iter().map(|dir| dir.join(name)).filter_map(absolute_file).find(|path| runnable(path))
+}
+
+/// Whether the file at `path` may be run: on Unix, whether any of its execute bits is set.
+fn runnable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// The helper `name` of `product` under one of the Program Files folders `roots`: where it is
+/// installed by hand (`<root>\<product>`) under any of them, then where the ArtCraft Launcher
+/// installs it (`<root>\ArtCraft\<product>`, #1383).
+fn installed_under(roots: &[PathBuf], product: &str, name: &str) -> Option<PathBuf> {
+    let by_hand = roots.iter().map(|root| root.join(product));
+    let launcher = roots.iter().map(|root| root.join("ArtCraft").join(product));
+    by_hand.chain(launcher).map(|dir| dir.join(name)).find_map(absolute_file)
 }
 
 /// Canonicalize an absolute file path, requiring an .exe extension on Windows.
@@ -94,6 +129,12 @@ fn absolute_file(path: PathBuf) -> Option<PathBuf> {
     }
     let path = path.canonicalize().ok()?;
     path.is_file().then_some(path)
+}
+
+/// The folder of one preview, which only the owner opens: the attachment, and what its helper
+/// writes. Taken away with it.
+fn workspace() -> Result<tempfile::TempDir, Error> {
+    TempPlace::system().folder("mailcraft-preview-").map_err(|_| Error::Failed)
 }
 
 /// Stage one attachment and render the requested page under the shared deadline.
@@ -111,7 +152,7 @@ fn render(program: &Path, request: Request) -> Result<Page, Error> {
         return Err(Error::TimedOut);
     }
     let bytes = request.load()?;
-    let dir = tempfile::Builder::new().prefix("mailcraft-preview-").tempdir().map_err(|_| Error::Failed)?;
+    let dir = workspace()?;
     let input = dir.path().join(format!("attachment.{}", request.format.extension()));
     let output = dir.path().join("preview.png");
     mailcraft_engine::mark::write_new_from_mail(&input, &bytes).map_err(|_| Error::Failed)?;
@@ -246,13 +287,8 @@ fn decode_png(data: &[u8]) -> Result<image::RgbaImage, Error> {
     if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(Error::Invalid);
     }
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Png);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(48 * 1024 * 1024);
-    reader.limits(limits);
-    reader.decode().map(|image| image.into_rgba8()).map_err(|_| Error::Invalid)
+    let image = mailcraft_print::decode::decode(data, &[image::ImageFormat::Png], MAX_SIDE, 48 * 1024 * 1024).ok_or(Error::Invalid)?;
+    Ok(image.into_rgba8())
 }
 
 #[cfg(test)]

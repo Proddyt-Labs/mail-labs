@@ -32,26 +32,42 @@ use mailcraft_time::{DateTime, Timestamp};
 use super::graph_up::{Kind, Refusals, Why, destination, folder_name};
 use crate::Session;
 
+/// The messages waiting to be made in `account`'s folders, each with where it goes, its marker and
+/// whether it was copied there.
+fn waiting(mb: &Mailbox, account: Id) -> impl Iterator<Item = (&Message, (String, Option<Id>), &str, bool)> {
+    let outbox = mb.folder_of_kind(account, FolderKind::Outbox);
+    // (Not one whose text couldn't be read here, nor one not here whole: the original is all
+    // there is of it, #793.)
+    let readable = |m: &Message| !m.kept.as_deref().is_some_and(|k| k.failed) && !m.unfetched && !m.incomplete && m.not_downloaded == 0;
+    mb.queued.iter().filter_map(move |queued| {
+        let Queued::PlaceMessage { account: a, message, marker, copy, .. } = queued else { return None };
+        if *a != account {
+            return None;
+        }
+        let m = mb.message(*message).filter(|m| m.account == account && m.server.is_none() && Some(m.folder) != outbox && readable(m))?;
+        Some((m, destination(mb, account, m.folder)?, marker.as_str(), *copy))
+    })
+}
+
+/// The messages here that wait to go up to `account`'s server, as drafts, put there or as the copies
+/// of others: [`super::graph_mail::unpushed`] counts each.
+pub(super) fn to_be_made(mb: &Mailbox, account: Id) -> HashSet<Id> {
+    let copies = mb.queued.iter().filter_map(|q| match q {
+        Queued::CopyMessage { account: a, copy, .. } if *a == account => mb.message(*copy).filter(|m| m.account == account).map(|m| m.id),
+        _ => None,
+    });
+    let drafts = super::graph_drafts::waiting(mb, account).map(|(m, _)| m.id);
+    waiting(mb, account).map(|(m, ..)| m.id).chain(copies).chain(drafts).collect()
+}
+
 /// The messages waiting to be made in `account`'s folders: at most `limit` spelled out (each
 /// whole, its body and files read in when they are kept on disk), and how many there are.
 pub fn place_changes(s: &Session, account: Id, limit: usize) -> (Vec<PlaceUp>, usize) {
-    let mb = &s.mailbox;
-    let today = s.zone().instant(DateTime::at_midnight(s.today()));
+    let today = s.instant_of(DateTime::at_midnight(s.today()));
     let now = s.now();
-    let outbox = mb.folder_of_kind(account, FolderKind::Outbox);
     let (mut out, mut count, mut spent) = (Vec::new(), 0usize, 0u64);
-    for queued in &mb.queued {
-        let Queued::PlaceMessage { account: a, message, marker, copy, .. } = queued else { continue };
-        if *a != account {
-            continue;
-        }
-        // (Not one whose text couldn't be read here, nor one not here whole: the original is all
-        // there is of it, #793.)
-        let readable = |m: &Message| !m.kept.as_deref().is_some_and(|k| k.failed) && !m.unfetched && !m.incomplete && m.not_downloaded == 0;
-        let Some(m) = mb.message(*message).filter(|m| m.account == account && m.server.is_none() && Some(m.folder) != outbox && readable(m)) else {
-            continue;
-        };
-        let Some((to, to_folder)) = destination(mb, account, m.folder) else { continue };
+    // (What came with a mailbox file waits for the owner. Here, not in `waiting`: what is held is counted.)
+    for (m, (to, to_folder), marker, copy) in waiting(&s.mailbox, account).filter(|_| !s.mailbox.from_file.mail) {
         count += 1;
         if out.len() >= limit || (!out.is_empty() && spent.saturating_add(m.size()) > PLACE_BYTES) {
             continue;
@@ -64,7 +80,7 @@ pub fn place_changes(s: &Session, account: Id, limit: usize) -> (Vec<PlaceUp>, u
             Ok(None) => log::warn!("message {} waits to go to another mailbox: the bytes it came as can't be read here, and are asked for", m.id),
             Ok(Some(m)) => {
                 spent = spent.saturating_add(size);
-                out.push(PlaceUp::of(&m, to, to_folder, marker.clone(), !copy, flag_of(&m, today, now)));
+                out.push(PlaceUp::of(&m, to, to_folder, marker.to_string(), !copy, flag_of(&m, today, now)));
             }
             Err(e) => log::warn!("message {} waits to go to another mailbox: {e}", m.id),
         }
@@ -100,8 +116,11 @@ pub(crate) fn unreadable_waiting(s: &Session, account: Id) -> Vec<String> {
             continue;
         }
         spent = spent.saturating_add(m.size());
-        if m.kept.as_deref().is_some_and(|k| k.failed) || !s.parts_readable(m) {
-            let subject: String = m.subject.chars().filter(|c| !c.is_control()).take(80).collect();
+        let subject = || m.subject.chars().filter(|c| !c.is_control()).take(80).collect::<String>();
+        if crate::session::clear_to_be_encrypted(m) && s.placeable(m).is_err() {
+            said.push(format!("\"{}\" stays on this computer: it is to be Encrypted and isn't yet", subject()));
+        } else if m.kept.as_deref().is_some_and(|k| k.failed) || !s.parts_readable(m) {
+            let subject = subject();
             said.push(format!("Couldn't put \"{subject}\" on the server: it couldn't be read on this computer"));
         } else {
             taken += 1;
@@ -217,7 +236,7 @@ pub fn place_done(mb: &mut Mailbox, account: Id, done: &PlaceDone, refusals: &mu
             m.server = Some(ServerMessage {
                 id: made,
                 folder,
-                read: change.read,
+                read: Some(change.read),
                 flag: flag.status,
                 flag_start: flag.start,
                 flag_due: flag.due,
@@ -317,7 +336,7 @@ fn goes_back(mb: &mut Mailbox, id: Id, copy: bool, from: Option<Id>) {
             let server = ServerMessage {
                 id: out.id,
                 folder: out.folder,
-                read: m.read,
+                read: out.read,
                 flag: m.flag,
                 flag_due: m.flag_due,
                 categories: m.categories.clone(),
@@ -381,6 +400,9 @@ fn back_on_imap(mb: &mut Mailbox, id: Id) -> bool {
             return false;
         }
     };
+    if uid != 0 {
+        mb.categories_due(folder);
+    }
     let Ok(m) = mb.message_mut(id) else { return true };
     m.lies_in(folder, owner, uid, synced);
     m.returned = if uid != 0 { RETURNED_LISTINGS } else { 0 };

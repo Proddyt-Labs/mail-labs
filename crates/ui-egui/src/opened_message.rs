@@ -1,15 +1,17 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A message file read without being filed (#515): `.eml` handed over by the system (a double
-//! click, a later start) opens in a window of its own that is read-only and holds the message in
-//! memory only. Nothing is added to the mailbox until the owner says where it goes (Move to
+//! click, a later start), or a message attached to another that is opened (#3112), opens in a
+//! window of its own that is read-only and holds the message in memory only. Nothing is added to the mailbox until the owner says where it goes (Move to
 //! Folder, which is `file.import` of the same bytes into the folder chosen); Save As writes the
 //! file's bytes. Closing the window leaves no trace.
 //!
 //! The message goes through the display path of every message (`crates/html`, the same checks);
 //! its own pictures (`cid:`) are shown and pictures on the web are never fetched for it (it has no
 //! folder or sender record to judge by: file it to have them asked about). Its attachments are
-//! listed; they are opened and saved once the message is filed.
+//! opened and saved from what the window holds, by the rules a mailbox attachment's are (#3112):
+//! a program is refused, a kind that asks first is asked about, and a message attached to it
+//! opens in a window of its own.
 
 use std::sync::Arc;
 
@@ -70,7 +72,7 @@ pub(crate) fn file_into(app: &mut MailApp, bytes: &[u8], folder: u64) -> Result<
         .and_then(Value::as_array)
         .and_then(|ids| ids.first())
         .and_then(Value::as_u64)
-        .ok_or_else(|| tl!("The message wasn't filed").to_string())
+        .ok_or_else(|| crate::files::left_out(&r).unwrap_or_else(|| tl!("The message wasn't filed").to_string()))
 }
 
 /// What the bar of the window asks.

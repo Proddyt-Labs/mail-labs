@@ -31,7 +31,8 @@ impl SecretStore for Store {
 
 fn app(store: &Store) -> MailApp {
     let mut app = MailApp::new(Session::at(mailcraft_engine::sample::mailbox(1_791_993_600, 0), 1_791_993_600, 0), Services::default());
-    (app.autosave, app.auto_sync) = (false, false);
+    app.autosave = false;
+    app.session.driver.set_auto_sync(false);
     app.services.secrets = Some(Arc::new(store.clone()));
     app
 }
@@ -53,8 +54,8 @@ fn add_google(app: &mut MailApp, email: &str) -> Id {
 fn tokens(email: &str, name: &str) -> Tokens {
     Tokens {
         email: email.into(),
-        access: format!("audit-access-{name}-unique"),
-        refresh: format!("audit-refresh-{name}-unique"),
+        access: format!("audit-access-{name}-unique").into(),
+        refresh: format!("audit-refresh-{name}-unique").into(),
         expires_at: mailcraft_time::now() + 3600,
         ..Default::default()
     }
@@ -99,7 +100,7 @@ fn google_security_tokens_never_enter_mailbox_ui_files_diagnostics_or_debug() {
         diagnostics["text"].as_str().unwrap().to_string(),
     ];
     for text in &outputs {
-        for private in [&given.access, &given.refresh, &request.password] {
+        for private in [given.access.as_str(), given.refresh.as_str(), request.password.as_str()] {
             assert!(!text.contains(private), "a secret appeared in an output");
         }
     }
@@ -112,7 +113,7 @@ fn google_security_tokens_never_enter_mailbox_ui_files_diagnostics_or_debug() {
     let path = folder.join("synthetic.mailcraft");
     mailcraft_engine::store::save(&path, &a.session.mailbox).unwrap();
     let on_disk = std::fs::read(&path).unwrap();
-    for private in [&given.access, &given.refresh, &request.password] {
+    for private in [given.access.as_str(), given.refresh.as_str(), request.password.as_str()] {
         assert!(!on_disk.windows(private.len()).any(|part| part == private.as_bytes()), "mailbox file contained an owner credential");
     }
     std::fs::remove_dir_all(&folder).unwrap();
@@ -125,7 +126,7 @@ fn google_security_only_passwords_and_refresh_tokens_may_reach_the_store() {
     let id = add_google(&mut a, "one@example.org");
     a.adopt_tokens(id, tokens("one@example.org", "remembered"));
     let access = a.tokens.get(&id).unwrap().access.clone();
-    assert!(store.0.lock().unwrap().values().all(|v| v != &access));
+    assert!(store.0.lock().unwrap().values().all(|v| v != access.as_str()));
 
     // Even if a future caller passes the wrong kind, the storage boundary fails closed.
     a.remember("access", a.account_at("one@example.org").map_or(0, |x| x.id), "do-not-persist-an-access-token");
@@ -201,7 +202,7 @@ fn google_security_an_account_edit_cancels_a_pending_refresh_before_it_can_be_re
 }
 
 #[test]
-fn google_security_login_and_security_edits_cancel_without_erasing_kept_credentials() {
+fn google_security_edits_cancel_and_only_another_user_erases_kept_credentials() {
     for (name, mut change) in [
         ("login", json!({"username":"alias@example.org"})),
         ("incoming security", json!({"incoming":{"host":"imap.gmail.com","port":993,"security":"starttls"}})),
@@ -223,7 +224,7 @@ fn google_security_login_and_security_edits_cancel_without_erasing_kept_credenti
 
         // Keep host and port intact: these edits must not exercise the existing key cleanup.
         let after = a.session.mailbox.account(id).unwrap();
-        assert_eq!(MailApp::secret_key("refresh", after), key, "{name}");
+        assert_eq!(MailApp::secret_key("refresh", after) == key, name != "login", "{name}");
         assert_eq!(after.oauth, before.oauth, "{name}");
         assert!(!a.signing_in(), "{name}");
         assert!(cancel.load(Ordering::Relaxed), "{name}");
@@ -231,6 +232,11 @@ fn google_security_login_and_security_edits_cancel_without_erasing_kept_credenti
         assert!(tx.send(Ok(tokens("one@example.org", "late-edit"))).is_err(), "{name}");
         a.poll_sign_in();
 
+        if name == "login" {
+            // What one user signed in with is not the next one's.
+            assert!(!a.tokens.contains_key(&id) && store.get(&key).is_none() && !a.secret_cache.contains_key(&key));
+            continue;
+        }
         let current = a.tokens.get(&id).unwrap();
         assert_eq!(current.access, kept.access, "{name}");
         assert_eq!(current.refresh, kept.refresh, "{name}");
@@ -253,7 +259,7 @@ fn google_security_removal_cancels_pending_sign_in_and_clears_waiting_status() {
     let first_key = MailApp::secret_key("refresh", a.session.mailbox.account(first).unwrap());
     let second_key = MailApp::secret_key("refresh", a.session.mailbox.account(second).unwrap());
     let requests = record_sync(&mut a);
-    let (tx, cancel) = pending_sign_in(&mut a, first, kept.refresh);
+    let (tx, cancel) = pending_sign_in(&mut a, first, kept.refresh.to_string());
     assert!(!a.session.sync_status.is_empty());
     // An answer already queued must disappear with the account too.
     tx.send(Ok(tokens("", "queued-removal"))).unwrap();
@@ -305,7 +311,7 @@ fn google_security_other_account_edit_and_removal_leave_pending_sign_in_untouche
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].account.id, first);
-    assert_eq!(requests[0].access_token, given.access);
+    assert_eq!(requests[0].access_token, given.access.as_str());
 }
 
 #[test]
@@ -348,7 +354,7 @@ fn google_security_unrelated_account_edits_accept_pending_sign_in_and_sync() {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 1, "the accepted answer should resume Send/Receive");
         assert_eq!(requests[0].account, edited, "Send/Receive must use the updated preferences");
-        assert_eq!(requests[0].access_token, given.access);
+        assert_eq!(requests[0].access_token, given.access.as_str());
         assert!(requests[0].password.is_empty());
     }
 }
@@ -516,8 +522,8 @@ fn google_security_store_failure_keeps_tokens_only_in_memory_without_diagnostic_
     a.adopt_tokens(id, given.clone());
     // Copy Diagnostics replaces this status, so check the store failure before that command.
     if let Some((status, _)) = &a.status_msg {
-        assert!(!status.contains(&given.access));
-        assert!(!status.contains(&given.refresh));
+        assert!(!status.contains(given.access.as_str()));
+        assert!(!status.contains(given.refresh.as_str()));
     }
     assert_eq!(a.tokens.get(&id).map(|t| t.access.as_str()), Some(given.access.as_str()));
     assert_eq!(a.tokens.get(&id).map(|t| t.refresh.as_str()), Some(given.refresh.as_str()));
@@ -525,8 +531,8 @@ fn google_security_store_failure_keeps_tokens_only_in_memory_without_diagnostic_
     for output in
         [report["text"].as_str().unwrap().to_string(), serde_json::to_string(&a.ui).unwrap(), serde_json::to_string(&a.session.mailbox).unwrap()]
     {
-        assert!(!output.contains(&given.access));
-        assert!(!output.contains(&given.refresh));
+        assert!(!output.contains(given.access.as_str()));
+        assert!(!output.contains(given.refresh.as_str()));
     }
 }
 
@@ -600,7 +606,7 @@ fn google_security_microsoft_command_skips_google_by_default() {
     assert_eq!(requests[0].account, microsoft);
     assert_eq!(requests[0].oauth.provider, mailcraft_model::OAuthProvider::Microsoft);
     assert!(requests[0].graph);
-    assert!(requests[0].google_client_secret.is_empty());
+    assert!(requests[0].client_secret.is_empty());
 }
 
 /// Reject Google's explicit id without asking the host or store, even while Google is signing in.
@@ -681,7 +687,22 @@ fn google_security_microsoft_command_accepts_explicit_microsoft_accounts() {
         assert_eq!(requests[0].mail_write, graph_mail);
         assert!(!requests[0].quiet);
         assert!(requests[0].refresh.is_empty());
-        assert!(requests[0].google_client_secret.is_empty());
+        assert!(requests[0].client_secret.is_empty());
         assert!(a.signing_in.as_ref().unwrap().browser);
     }
+}
+
+/// An account named `12.0` is that account, and not "none named", which would take the first of Microsoft's.
+#[test]
+fn an_account_named_by_a_decimal_number_is_the_one_a_window_command_takes() {
+    let store = Store::default();
+    let mut a = app(&store);
+    let google = add_google(&mut a, "google@example.org");
+    add_microsoft(&mut a, true);
+    let requests = record_sign_in(&mut a);
+    for ask in [MailApp::execute, MailApp::run] {
+        let said = ask(&mut a, "ui.connectMicrosoft", json!({"account": google as f64}));
+        assert_eq!(said, Err("This account doesn't sign in with Microsoft".to_string()));
+    }
+    assert!(requests.lock().unwrap().is_empty());
 }

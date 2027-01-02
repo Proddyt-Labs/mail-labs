@@ -38,7 +38,7 @@ fn window(messages: &[Vec<u8>], trusted: bool) -> (Window, Vec<u64>) {
     s.run("folder.select", &json!({"id": inbox})).unwrap();
     let mut app = MailApp::new(s, Services::default());
     app.autosave = false;
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     let mut harness =
         egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(
             |ui, app: &mut MailApp| {
@@ -168,4 +168,113 @@ fn a_message_that_isnt_signed_has_no_bar() {
     open(&mut harness, ids[0]);
     assert!(harness.state().hit.rect("digitalSignature", ids[0]).is_none());
     assert!(harness.state().hit.rect("messageSignature", ids[0]).is_none());
+}
+
+/// #575 review: in the list laid out in columns, a signed message's row wears its seal in the From
+/// cell, after the warning (#508), before it is opened.
+#[test]
+fn in_columns_the_row_wears_the_seal_after_the_warning() {
+    let (mut harness, ids) = window(&[DETACHED.to_vec(), SHA1.to_vec()], true);
+    // A name that carries another address marks the row (#508); the address signed for stays.
+    harness.state_mut().session.mailbox.message_mut(ids[0]).unwrap().from.name = "billing@bank.example".into();
+    harness.state_mut().execute("view.readingPane", json!({"value": "off"})).unwrap();
+    harness.state_mut().execute("view.columns", json!({"enabled": true})).unwrap();
+    harness.run_steps(6);
+    let state = harness.state();
+    for &id in &ids {
+        let from = state.hit.rect("messageColumn", id * 16 + mailcraft_engine::columns::Column::From as u64).expect("laid out in columns");
+        let seal = state.hit.rect("messageSignature", id).expect("the row wears the seal");
+        assert!(from.contains_rect(seal), "{from:?} {seal:?}");
+    }
+    let warning = state.hit.rect("messageWarning", ids[0]).expect("the warning");
+    assert!(warning.max.x <= state.hit.rect("messageSignature", ids[0]).unwrap().min.x, "the seal comes after the warning");
+    assert!(state.hit.rect("messageWarning", ids[1]).is_none());
+}
+
+/// Frames until the window says `text`, for as long as a check on a thread of its own may take.
+fn until_says(harness: &mut Window, text: &str) {
+    for _ in 0..3_000 {
+        if says(harness, text) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        harness.step();
+    }
+    panic!("never said: {text}");
+}
+
+/// #3328: the frame that opens a large signed message doesn't wait for its check.
+/// Its bar is there, with no result in it, and says what was found once that is known.
+#[test]
+fn a_large_message_is_shown_before_its_signature_is_checked() {
+    let inner = String::from_utf8_lossy(DETACHED).into_owned();
+    let plans = "UGxhbnMgZm9yIHRoZSBuZXcgaGFsbA==\r\n".repeat(60_000);
+    let wrapped = format!(
+        "From: alice@smime.example\r\nTo: bob@smime.example\r\nSubject: Plans\r\nContent-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\n{inner}\r\n--outer\r\nContent-Type: application/zip; name=plans.zip\r\nContent-Disposition: attachment; filename=plans.zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{plans}--outer--\r\n"
+    );
+    let small = b"From: Ada <ada@example.org>\r\nSubject: Hi\r\n\r\nHello.\r\n".to_vec();
+    let (mut harness, ids) = window(&[small], true);
+    let mut m = mailcraft_mime_model::parse_fetched(wrapped.as_bytes());
+    m.folder = harness.state().session.mailbox.message(ids[0]).unwrap().folder;
+    let id = harness.state_mut().session.mailbox.add_message(m).unwrap();
+    harness.state_mut().execute("mail.select", json!({"id": id})).unwrap();
+    harness.step();
+    assert!(harness.state().session.digital_signature_known(id).is_none(), "the frame waited for the check");
+    assert!(harness.state().hit.rect("digitalSignature", id).is_some(), "the bar is there");
+    until_says(&mut harness, "Part of this message is Digitally signed by alice@smime.example, and verified; the rest isn't signed.");
+}
+
+/// While it is being checked, nothing about the message says that it is signed by anyone: the bar
+/// has a seal without a mark and turns, and its row has no seal.
+#[test]
+fn nothing_is_said_to_be_verified_while_it_is_checked() {
+    let (mut harness, ids) = window(&[DETACHED.to_vec()], true);
+    // (Any message is a large one here. The list's own check of the row had its say: again.)
+    let s = &mut harness.state_mut().session;
+    s.signature_at_once = 0;
+    s.set_trust_anchors([CA]);
+    let job = s.begin_signature_check(ids[0]).unwrap();
+    let token = job.token;
+    open(&mut harness, ids[0]);
+    assert!(harness.state().hit.rect("digitalSignature", ids[0]).is_some());
+    assert!(harness.query_by_label("Checking…").is_some());
+    assert!(!says(&harness, "igned by alice@smime.example") && !says(&harness, "verified"));
+    assert!(harness.query_by_label("Details").is_none());
+    assert!(harness.state().hit.rect("messageSignature", ids[0]).is_none(), "no seal on the row");
+    harness.state_mut().session.finish_signature_check(ids[0], token, Some(job.check()));
+    harness.run_steps(2);
+    assert!(says(&harness, "Digitally signed by alice@smime.example, and verified."));
+    assert!(harness.state().hit.rect("messageSignature", ids[0]).is_some());
+}
+
+/// A small message is checked in the frame that opens it: nobody sees it being checked.
+#[test]
+fn a_small_message_has_its_result_in_its_first_frame() {
+    let (mut harness, ids) = window(&[DETACHED.to_vec()], true);
+    harness.state_mut().session.set_trust_anchors([CA]);
+    harness.state_mut().execute("mail.select", json!({"id": ids[0]})).unwrap();
+    harness.step();
+    assert!(says(&harness, "Digitally signed by alice@smime.example, and verified."));
+}
+
+#[test]
+fn the_signer_is_named_as_names_are_shown() {
+    use mailcraft_model::digital_signature::Signer;
+    let signer = |name: &str| Signer { name: name.into(), addresses: vec!["ann@example.org".into()], ..Default::default() };
+    assert_eq!(super::signature::signed_by(&signer("Ann\n\u{200b}Lee")), "Ann Lee <ann@example.org>");
+    // A name that shows nothing leaves the address alone, not "  <ann@example.org>".
+    assert_eq!(super::signature::signed_by(&signer("\u{200b}\u{202e}")), "ann@example.org");
+    // An address that shows nothing is left out, not "Ann <>".
+    let hidden = Signer { name: "Ann".into(), addresses: vec!["\u{200b}".into()], ..Default::default() };
+    assert_eq!(super::signature::signed_by(&hidden), "Ann");
+    assert_eq!(super::signature::signer_said(&hidden), "Ann");
+    // The bar's line says the first address that shows something.
+    let second = Signer { name: "Ann".into(), addresses: vec!["\u{200b}".into(), "ann@exa\u{200b}mple.org".into()], ..Default::default() };
+    assert_eq!(super::signature::signer_said(&second), "ann@example.org");
+    // A long address keeps its domain in both: whole in Details, its end on the bar (#2842).
+    let long = format!("{}@evil.example", "a".repeat(80));
+    let signer = Signer { name: "Ann".into(), addresses: vec![long.clone()], ..Default::default() };
+    assert_eq!(super::signature::signed_by(&signer), format!("Ann <{long}>"));
+    let said = super::signature::signer_said(&signer);
+    assert!(said.chars().count() == 60 && said.starts_with('…') && said.ends_with("aaa@evil.example"), "{said}");
 }

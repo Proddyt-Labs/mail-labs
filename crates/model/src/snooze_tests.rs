@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Snooze (#949) in the mailbox: where a message waits, where it goes back to, and what repair
 //! drops.
-use crate::{Account, AccountKind, FolderKind, Id, MAX_SNOOZE_REFUSALS, Mailbox, Message, Pending, Snooze};
+use crate::{Account, AccountKind, FolderKind, Id, KeptSnooze, MAX_SNOOZE_REFUSALS, Mailbox, Message, Pending, Snooze};
 
 const T0: i64 = 1_800_000_000;
 
@@ -250,7 +250,8 @@ fn a_message_that_came_back_and_is_filed_into_snoozed_by_hand_is_left_there() {
     let snoozed = mb.snoozed_folder(account).unwrap();
     mb.move_messages(&[id], snoozed).unwrap();
     let settled = mb.settle_snoozes();
-    assert_eq!((settled.reset, settled.called_off), (0, 1));
+    // (Its snooze ended with the owner's move.)
+    assert_eq!((settled.reset, settled.called_off), (0, 0));
     let m = mb.message(id).unwrap();
     assert_eq!((m.folder, m.snooze), (snoozed, None));
     assert!(mb.due_snoozes(T0 + 9_999).is_empty());
@@ -265,7 +266,7 @@ fn moving_a_message_that_is_still_returning_ends_the_return_in_flight() {
     let snoozed = mb.snoozed_folder(account).unwrap();
     // Filed into Snoozed by hand before any settling: that is not a refusal.
     mb.move_messages(&[id], snoozed).unwrap();
-    assert!(mb.message(id).unwrap().snooze.is_some_and(|s| !s.returning));
+    assert_eq!(mb.message(id).unwrap().snooze, None);
     assert_eq!(mb.settle_snoozes().reset, 0);
 }
 
@@ -306,4 +307,131 @@ fn a_message_id_watermark_says_what_arrived_after_the_snooze() {
     let mark = mb.message(id).unwrap().snooze.unwrap().after_id;
     let later = mb.add_message(Message { account, folder: inbox, ..Default::default() }).unwrap();
     assert!(mark >= id && later > mark);
+}
+
+#[test]
+fn two_copies_with_one_message_id_each_take_their_own_time_up_again() {
+    let (mut mb, account, inbox, _) = world();
+    let copy = |folder| Message { account, folder, uid: 7, message_id: "twin@example.org".into(), ..Default::default() };
+    let old = [T0 + 100, T0 + 200].map(|until| {
+        let id = mb.add_message(copy(inbox)).unwrap();
+        mb.snooze_messages(&[id], until, "Snoozed").unwrap();
+        mb.message_mut(id).unwrap().uid = 7;
+        id
+    });
+    mb.keep_snoozes(account);
+    for id in old {
+        mb.forget_message(id).unwrap();
+    }
+    let snoozed = mb.snoozed_folder(account).unwrap();
+    let new = [0, 1].map(|_| mb.add_message(copy(snoozed)).unwrap());
+    assert_eq!(mb.resume_snoozes(account, &new), 2);
+    let mut times = new.map(|id| mb.message(id).unwrap().snooze.unwrap().until);
+    times.sort_unstable();
+    assert_eq!(times, [T0 + 100, T0 + 200]);
+    assert_eq!(mb.account(account).unwrap().snoozes_kept, []);
+}
+
+#[test]
+fn too_many_kept_times_let_go_of_the_latest() {
+    let (mut mb, account, ..) = world();
+    let kept = |until| KeptSnooze { message_id: format!("{until}"), snooze: Snooze { until, ..Default::default() }, ..Default::default() };
+    mb.account_mut(account).unwrap().snoozes_kept = (0..20_002).rev().map(kept).collect();
+    mb.repair();
+    let left = &mb.account(account).unwrap().snoozes_kept;
+    assert_eq!((left.len(), left.first().map(|k| k.snooze.until), left.last().map(|k| k.snooze.until)), (20_000, Some(0), Some(19_999)));
+}
+
+#[test]
+fn a_time_taken_up_by_a_copy_is_the_originals_no_more() {
+    // (With the times kept in the account's list, and with the originals alone.)
+    for kept in [true, false] {
+        let (mut mb, account, inbox, _) = world();
+        let copy = |folder| Message { account, folder, message_id: "twin@example.org".into(), ..Default::default() };
+        let old = [T0 + 100, T0 + 200].map(|until| {
+            let id = mb.add_message(copy(inbox)).unwrap();
+            mb.snooze_messages(&[id], until, "Snoozed").unwrap();
+            mb.message_mut(id).unwrap().server = Some(crate::sync::ServerMessage { id: format!("M{until}"), gone: true, ..Default::default() });
+            id
+        });
+        if kept {
+            mb.keep_snoozes(account);
+        }
+        let snoozed = mb.snoozed_folder(account).unwrap();
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let id = mb.add_message(copy(snoozed)).unwrap();
+            mb.resume_snoozes(account, &[id]);
+            times.push(mb.message(id).unwrap().snooze.map(|z| z.until));
+        }
+        assert_eq!(times, [Some(T0 + 100), Some(T0 + 200), None], "kept: {kept}");
+        assert!(old.iter().all(|id| mb.message(*id).unwrap().snooze.is_none()));
+        assert_eq!(mb.due_snoozes(T0 + 200).len(), 2, "each comes back once");
+    }
+}
+
+#[test]
+fn a_time_left_over_from_an_earlier_reading_never_wins_over_the_one_there_is_now() {
+    // (Kept again before the message comes down afresh, or on the old message alone.)
+    for kept in [true, false] {
+        let (mut mb, account, inbox, _) = world();
+        let copy = |folder| Message { account, folder, message_id: "late@example.org".into(), ..Default::default() };
+        let old = mb.add_message(copy(inbox)).unwrap();
+        mb.snooze_messages(&[old], T0 + 200, "Snoozed").unwrap();
+        mb.message_mut(old).unwrap().server = Some(crate::sync::ServerMessage { id: "M1".into(), gone: true, ..Default::default() });
+        let left = Snooze { until: T0 - 500, ..Default::default() };
+        mb.account_mut(account).unwrap().snoozes_kept =
+            vec![KeptSnooze { message_id: "late@example.org".into(), snooze: left, ..Default::default() }];
+        if kept {
+            mb.keep_snoozes(account);
+            mb.forget_message(old).unwrap();
+        }
+        let new = mb.add_message(copy(mb.snoozed_folder(account).unwrap())).unwrap();
+        assert_eq!(mb.resume_snoozes(account, &[new]), 1);
+        assert_eq!(mb.message(new).unwrap().snooze.unwrap().until, T0 + 200, "kept: {kept}");
+    }
+}
+
+#[test]
+fn mail_back_as_it_was_uses_up_no_time_of_other_mail_with_its_message_id() {
+    let (mut mb, account, inbox, _) = world();
+    let mail = |subject: &str| Message {
+        account,
+        folder: inbox,
+        uid: 7,
+        message_id: "same@example.org".into(),
+        subject: subject.into(),
+        ..Default::default()
+    };
+    let [one, other] = ["One", "Other"].map(|subject| mb.add_message(mail(subject)).unwrap());
+    mb.snooze_messages(&[one], T0 + 100, "Snoozed").unwrap();
+    mb.message_mut(one).unwrap().uid = 7;
+    mb.keep_snoozes(account);
+    mb.snooze_messages(&[other], T0 + 200, "Snoozed").unwrap();
+    mb.snoozes_found(account, &[other]);
+    assert_eq!(mb.account(account).unwrap().snoozes_kept.len(), 1, "One's stays");
+    mb.snoozes_found(account, &[one]);
+    assert_eq!(mb.account(account).unwrap().snoozes_kept, []);
+}
+
+#[test]
+fn a_move_that_is_refused_takes_nothing_from_a_message_that_came_back() {
+    let (mut mb, account, _, id) = world();
+    let other = mb.add_account(Account { name: "Work".into(), email: "work@example.org".into(), kind: AccountKind::Imap, ..Default::default() });
+    let there = mb.folder_of_kind(other, FolderKind::Inbox).unwrap();
+    mb.account_mut(account).unwrap().kind = AccountKind::Imap;
+    let m = mb.message_mut(id).unwrap();
+    // (Only its headers are here: it can't go to another account.)
+    (m.read, m.unfetched, m.returned) = (false, true, 2);
+    m.snooze = Some(Snooze { until: T0, returned: Some(T0), ..Default::default() });
+    m.rules_waiting = Some(Box::default());
+    let was = mb.message(id).unwrap().clone();
+    assert!(mb.move_message(id, there).is_err());
+    assert_eq!(mb.message(id), Some(&was));
+    assert!(was.came_back());
+    // One that is made ends them.
+    let archive = mb.add_folder(account, None, "Projects").unwrap();
+    mb.move_message(id, archive).unwrap();
+    let m = mb.message(id).unwrap();
+    assert!(m.snooze.is_none() && m.rules_waiting.is_none() && m.returned == 0);
 }

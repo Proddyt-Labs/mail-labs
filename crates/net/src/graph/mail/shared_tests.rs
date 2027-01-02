@@ -75,7 +75,14 @@ fn a_shared_mailbox_is_read_at_its_own_address_with_the_owners_token() {
     let mut links: Vec<GraphLink> = Vec::new();
     for page in pieces.iter().flat_map(|p| &p.pages) {
         links.retain(|l| l.folder != page.folder);
-        links.push(GraphLink { folder: page.folder.clone(), link: page.link.clone(), caught_up: page.caught_up, counts: page.counts });
+        links.push(GraphLink {
+            folder: page.folder.clone(),
+            link: page.link.clone(),
+            caught_up: page.caught_up,
+            counts: page.counts,
+            afresh: false,
+            ..Default::default()
+        });
     }
     assert!(links.iter().all(|l| l.link.contains(&format!("/v1.0/users/{SHARED}/mailFolders/"))));
     server.state().other(SHARED).unwrap().mailbox.add(&theirs, "One more", NOW + 60);
@@ -86,7 +93,8 @@ fn a_shared_mailbox_is_read_at_its_own_address_with_the_owners_token() {
     assert!(server.state().requests.iter().all(|r| !r.path.join("/").starts_with("v1.0/me")));
 
     // Fetched whole at its address too.
-    let fetch = GraphFetchRequest { account: 4, email: SHARED.into(), shared: true, ids: vec![ids[0].clone()], background: false };
+    let fetch =
+        GraphFetchRequest { account: 4, email: SHARED.into(), shared: true, ids: vec![ids[0].clone()], background: false, ..Default::default() };
     let got = super::fetch::fetch_messages_with(&server.url(), TOKEN, &fetch, Arc::new(Gate::new()), QUICK, &AtomicBool::new(false));
     assert_eq!(got.fetched.len(), 1, "{:?}", got.errors);
     assert!(String::from_utf8_lossy(&got.fetched[0].mime).contains("Subject: Message 0\r\n"));
@@ -151,6 +159,21 @@ fn a_403_is_told_apart_by_graphs_code_not_by_its_status() {
         server.state().other(SHARED).unwrap().refusing = Some((403, code));
         let pieces = run(&server, &request(SHARED, Vec::new()));
         assert!(pieces[0].refused.is_none() && !pieces[0].errors.is_empty() && pieces[0].listing.is_none(), "{code}: {:?}", pieces[0]);
+    }
+}
+
+#[test]
+fn a_microsoft_365_groups_address_is_said_to_be_a_group_whatever_the_status() {
+    let server = StandIn::start().unwrap();
+    server.state().add_other(SHARED, true);
+    // 403 is what Microsoft 365 answers (seen on a real tenant); the code decides, not the status.
+    for status in [403, 400, 404] {
+        server.state().other(SHARED).unwrap().refusing = Some((status, "ErrorGroupIsUsedInNonGroupURI"));
+        let pieces = run(&server, &request(SHARED, Vec::new()));
+        assert_eq!(pieces[0].refused, Some(SharedRefusal::IsGroup), "{status}: {:?}", pieces[0].errors);
+        assert!(pieces[0].errors.iter().any(|e| e.contains("Microsoft 365 group")), "{status}: {:?}", pieces[0].errors);
+        assert!(pieces[0].errors.iter().all(|e| !e.contains(SHARED)), "no address in what may be logged: {:?}", pieces[0].errors);
+        assert!(pieces[0].listing.is_none());
     }
 }
 
@@ -316,8 +339,18 @@ fn written(subject: &str) -> Box<Message> {
 
 #[test]
 fn a_shared_mailboxs_drafts_and_sends_are_made_in_it_and_never_in_the_owners_mailbox() {
+    // The server files a sent draft under the id it had, or under a new one (#1175).
+    // And at once, or later.
+    for (new_id, late) in [(false, false), (true, false), (false, true), (true, true)] {
+        drafts_and_sends_of_a_shared_mailbox(new_id, late);
+    }
+}
+
+fn drafts_and_sends_of_a_shared_mailbox(new_id: bool, late: bool) {
     let server = StandIn::start().unwrap();
     server.state().add_other(SHARED, true);
+    server.state().new_id_on_send = new_id;
+    server.state().sent_late = late.then(Vec::new);
     let theirs = other_folder(&server, "inbox");
     let ids = server.state().other(SHARED).unwrap().mailbox.generate(&theirs, 2, NOW);
     // The owner's mailbox has the same ids: an answer made at `/me` would be of his message.
@@ -342,7 +375,7 @@ fn a_shared_mailboxs_drafts_and_sends_are_made_in_it_and_never_in_the_owners_mai
             ..Default::default()
         },
     ];
-    asked.sends = vec![SendUp { message: 7, draft: None, mime: Some(written("Opening hours")) }];
+    asked.sends = vec![SendUp { message: 7, draft: None, mime: Some(written("Opening hours")), discard: String::new(), ..Default::default() }];
     let all = whole(run(&server, &asked));
     assert!(all.errors.is_empty() && all.refused.is_none(), "{:?}", all.errors);
     assert_eq!(all.drafts.len(), 2, "{:?}", all.drafts);
@@ -361,16 +394,20 @@ fn a_shared_mailboxs_drafts_and_sends_are_made_in_it_and_never_in_the_owners_mai
     let made = all.drafts.iter().find(|d| d.change.message == 5).map(|d| d.id.clone()).unwrap();
     let mut asked = request(SHARED, Vec::new());
     let draft = DraftUp { message: 5, id: made.clone(), marker: "mailcraft-70-5".into(), ..Default::default() };
-    asked.sends = vec![SendUp { message: 5, draft: Some(draft), mime: None }];
+    asked.sends = vec![SendUp { message: 5, draft: Some(draft), mime: None, discard: String::new(), ..Default::default() }];
     let all = whole(run(&server, &asked));
     assert!(matches!(all.sent.as_slice(), [done] if done.outcome == SendOutcome::Sent), "{:?}", all.sent);
     {
         let mut state = server.state();
+        assert_eq!(state.sent_late.as_ref().map(Vec::len), late.then_some(1));
+        state.file_late();
         assert_eq!(state.sent.last().map(|s| (s.how.as_str(), s.mailbox.clone())), Some(("send", format!("users/{SHARED}"))));
         let other = state.other(SHARED).unwrap();
         let sent_items = other.folders.iter().find(|f| f.well_known == "sentitems").unwrap().id.clone();
         assert_eq!(other.mailbox.messages.values().filter(|m| m.folder == sent_items).count(), 2);
-        assert!(!other.mailbox.messages.contains_key(&made), "the draft left its Drafts");
+        // (Under the id the draft had, or a new one.)
+        let kept = other.mailbox.messages.get(&made).map(|m| (m.folder.clone(), m.draft));
+        assert_eq!(kept, (!new_id).then_some((sent_items, false)), "the draft left its Drafts");
     }
     all_at_its_address(&server);
     assert_eq!(owners(&server), before, "the owner's Drafts and Sent Items are as they were");
@@ -383,7 +420,7 @@ fn a_send_exchange_wont_let_go_from_a_shared_mailbox_is_held_and_nothing_goes() 
     server.state().other(SHARED).unwrap().send_as_denied = true;
     let before = owners(&server);
     let mut asked = request(SHARED, Vec::new());
-    asked.sends = vec![SendUp { message: 7, draft: None, mime: Some(written("Denied")) }];
+    asked.sends = vec![SendUp { message: 7, draft: None, mime: Some(written("Denied")), discard: String::new(), ..Default::default() }];
     let all = whole(run(&server, &asked));
     match all.sent.as_slice() {
         [done] => assert_eq!(done.outcome, SendOutcome::Held { lost: false, why: SEND_AS_DENIED.into() }),
@@ -433,7 +470,8 @@ fn an_address_that_isnt_one_is_never_sent() {
     {
         let pieces = run(&server, &request(hostile, Vec::new()));
         assert!(pieces.len() == 1 && !pieces[0].errors.is_empty() && pieces[0].listing.is_none(), "{hostile:?}");
-        let fetch = GraphFetchRequest { account: 4, email: hostile.into(), shared: true, ids: vec!["AAkA".into()], background: false };
+        let fetch =
+            GraphFetchRequest { account: 4, email: hostile.into(), shared: true, ids: vec!["AAkA".into()], background: false, ..Default::default() };
         let got = super::fetch::fetch_messages_with(&server.url(), TOKEN, &fetch, Arc::new(Gate::new()), QUICK, &AtomicBool::new(false));
         assert!(got.fetched.is_empty() && !got.errors.is_empty());
     }

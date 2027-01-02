@@ -22,8 +22,9 @@ pub const MESSAGES: &str = "http://schemas.microsoft.com/exchange/services/2006/
 pub const ERRORS: &str = "http://schemas.microsoft.com/exchange/services/2006/errors";
 
 /// The version of the schema a request asks the server to answer in (`RequestServerVersion`,
-/// [MS-OXWSCDATA] `ExchangeVersionType`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// [MS-OXWSCDATA] `ExchangeVersionType`). They are in the order the server versions came, so an
+/// older one compares as less.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Version {
     /// Exchange 2007.
     Exchange2007,
@@ -60,6 +61,64 @@ impl Version {
         "Exchange2015",
         "Exchange2016",
     ];
+
+    /// Every version, oldest first, in the order of [`Version::NAMES`].
+    pub const ALL: [Version; 9] = [
+        Self::Exchange2007,
+        Self::Exchange2007Sp1,
+        Self::Exchange2010,
+        Self::Exchange2010Sp1,
+        Self::Exchange2010Sp2,
+        Self::Exchange2013,
+        Self::Exchange2013Sp1,
+        Self::Exchange2015,
+        Self::Exchange2016,
+    ];
+
+    /// The newest version an Exchange 2010 server knows (#1349): what a request steps down to when
+    /// a server answers `ErrorInvalidServerVersion`.
+    pub const FALLBACK: Version = Self::Exchange2010Sp2;
+
+    /// Whether a server answering in this version has the item properties Exchange 2013 brought
+    /// (`item:Preview`, `item:Flag`; [MS-OXWSCORE]): Exchange 2007 and 2010 have neither, and
+    /// refuse a request naming them as one that doesn't fit their schema.
+    pub fn has_preview(self) -> bool {
+        self >= Self::Exchange2013
+    }
+
+    /// Whether a request in this version may tell the server not to answer read receipts
+    /// ([`SUPPRESS_READ_RECEIPTS`] on `UpdateItem` and `DeleteItem`, [MS-OXWSCORE]): the
+    /// attribute came with Exchange 2013 SP1's schema.
+    pub fn has_receipt_suppression(self) -> bool {
+        self >= Self::Exchange2013Sp1
+    }
+
+    /// Whether a request that could have a read receipt answered is raised from this version to
+    /// Exchange 2013 SP1's: Exchange 2013's own, between the last without the attribute and the
+    /// first with it.
+    pub(crate) fn raised_for_receipts(self) -> bool {
+        self.has_preview() && !self.has_receipt_suppression()
+    }
+
+    /// Its place in [`Version::ALL`].
+    pub(crate) fn index(self) -> u8 {
+        match self {
+            Self::Exchange2007 => 0,
+            Self::Exchange2007Sp1 => 1,
+            Self::Exchange2010 => 2,
+            Self::Exchange2010Sp1 => 3,
+            Self::Exchange2010Sp2 => 4,
+            Self::Exchange2013 => 5,
+            Self::Exchange2013Sp1 => 6,
+            Self::Exchange2015 => 7,
+            Self::Exchange2016 => 8,
+        }
+    }
+
+    /// The version at `index` in [`Version::ALL`]; the default for a place that has none.
+    pub(crate) fn from_index(index: u8) -> Self {
+        Self::ALL.get(usize::from(index)).copied().unwrap_or_default()
+    }
 
     /// The name the schema gives it.
     pub fn as_str(self) -> &'static str {
@@ -119,6 +178,41 @@ impl Element {
         Self { name: clean_name(name), ..Self::default() }
     }
 
+    /// Its name, as it is written (`m:MoveItem`).
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Its name without the prefix (`MoveItem`).
+    fn local_name(&self) -> &str {
+        self.name.rsplit(':').next().unwrap_or_default()
+    }
+
+    /// Whether the server could answer a message's read-receipt request on being asked this: any
+    /// `DeleteItem` (a message deleted unread), and any `UpdateItem` that sets `IsRead`.
+    pub(crate) fn may_answer_receipts(&self) -> bool {
+        match self.local_name() {
+            "DeleteItem" => true,
+            "UpdateItem" => self.sets_read(),
+            _ => false,
+        }
+    }
+
+    /// Whether it, or anything inside it, names the read mark: the property's address
+    /// (`message:IsRead`) or its value (`t:IsRead`).
+    fn sets_read(&self) -> bool {
+        self.local_name() == "IsRead"
+            || self.attributes.iter().any(|(name, value)| name == "FieldURI" && value == "message:IsRead")
+            || self.children.iter().any(Element::sets_read)
+    }
+
+    /// The same without its attribute `name`.
+    fn without(&self, name: &str) -> Self {
+        let mut out = self.clone();
+        out.attributes.retain(|(n, _)| n != name);
+        out
+    }
+
     /// With the attribute `name` set to `value`.
     #[must_use]
     pub fn attr(mut self, name: &str, value: &str) -> Self {
@@ -172,9 +266,54 @@ impl Element {
     }
 }
 
+/// The attribute of `UpdateItem` and `DeleteItem` that tells the server not to answer the
+/// read-receipt request of the items they mark read or delete ([MS-OXWSCORE]): without it, the
+/// server sends the receipt the sender asked for. [`envelope`] is the one place that writes it.
+pub const SUPPRESS_READ_RECEIPTS: &str = "SuppressReadReceipts";
+
+/// How a request that could have a read receipt answered ([`Element::may_answer_receipts`]) tells
+/// an Exchange 2013 server not to. A newer version always says it, and an older one (Exchange 2010's
+/// schema has no such attribute) never can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Suppression {
+    /// Asked in Exchange 2013 SP1's version, where Microsoft documents the attribute.
+    Raised,
+    /// Asked in the version named, with the attribute: a server from before SP1 may have it.
+    AsAsked,
+    /// Asked without it: the server has just refused this very request both ways.
+    Unsaid,
+}
+
 /// The whole request: a SOAP envelope whose header names `version` and whose body holds
 /// `operation` (an element of the messages' namespace, `m:GetFolder`).
+///
+/// Here, and nowhere else, a request is made to tell the server not to answer read receipts
+/// ([`SUPPRESS_READ_RECEIPTS`]): every `DeleteItem`, and every `UpdateItem` that sets `IsRead`,
+/// whoever built it. It is asked in a version whose schema has the attribute: Exchange 2013 SP1's
+/// at least, when `version` is Exchange 2013's. A version older than Exchange 2013 (a server that
+/// said it knows no later one) has no such attribute, and a request naming it would be refused
+/// whole: it goes without it.
 pub fn envelope(version: Version, operation: &Element) -> String {
+    envelope_as(version, operation, Suppression::Raised)
+}
+
+/// [`envelope`], for a server that `suppression` says how to ask.
+pub(crate) fn envelope_as(version: Version, operation: &Element, suppression: Suppression) -> String {
+    let settled;
+    let (version, operation) = if operation.may_answer_receipts() {
+        let (version, said) = match suppression {
+            _ if !version.raised_for_receipts() => (version, version.has_receipt_suppression()),
+            Suppression::Raised => (Version::Exchange2013Sp1, true),
+            Suppression::AsAsked => (version, true),
+            Suppression::Unsaid => (version, false),
+        };
+        // (Whatever a caller wrote for itself is not what goes.)
+        let plain = operation.without(SUPPRESS_READ_RECEIPTS);
+        settled = if said { plain.attr(SUPPRESS_READ_RECEIPTS, "true") } else { plain };
+        (version, &settled)
+    } else {
+        (version, operation)
+    };
     let header = Element::new("t:RequestServerVersion").attr("Version", version.as_str());
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"{SOAP}\" xmlns:m=\"{MESSAGES}\" xmlns:t=\"{TYPES}\">\

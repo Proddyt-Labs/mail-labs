@@ -42,3 +42,28 @@ fn delete_for_good_deletes_what_the_question_named_after_the_selection_changes()
         assert!(a.session.mailbox.message(*id).is_some(), "message {id} was never asked about");
     }
 }
+
+/// Delete Permanently with a visible message and a collapsed group's row selected (#929): the
+/// question counts and names the visible message alone, so a yes never deletes what the group
+/// hides, with conversations off as well as on.
+#[test]
+fn delete_for_good_never_takes_a_collapsed_groups_row() {
+    let mut a = app();
+    a.session.run("folder.select", &json!({"kind": "inbox"})).unwrap();
+    a.session.sel.messages.clear();
+    let rows = a.session.rows().to_vec();
+    let group = rows.iter().find(|r| r.group.is_some()).and_then(|r| r.group.clone()).unwrap();
+    a.session.run("view.collapseGroup", &json!({"group": group})).unwrap();
+    let rows = a.session.rows().to_vec();
+    let head = rows.iter().find(|r| r.folded.is_some()).cloned().unwrap();
+    let seen = rows.iter().find(|r| r.folded.is_none() && r.under.is_none() && !head.members.contains(&r.id)).map(|r| r.id).unwrap();
+    assert!(!a.session.view.conversations, "the sample's list is not in conversations");
+    a.session.sel.messages = vec![seen, head.id];
+    assert_eq!(a.run("mail.deletePermanently", json!({})).unwrap()["pending"], "confirm");
+    let Some(Dialog::Confirm { command, params, ask }) = a.dialog.take() else { panic!("the owner is asked first") };
+    assert_eq!(ask.with["ids"], json!([seen]), "{}", ask.with);
+    let params = crate::dialogs::answered(&params, &ask.with, None);
+    crate::dialogs::go_ahead(&mut a, &command, params);
+    assert!(a.session.mailbox.message(seen).is_none(), "the visible message is gone");
+    assert!(head.members.iter().all(|id| a.session.mailbox.message(*id).is_some()), "the group is all still here");
+}

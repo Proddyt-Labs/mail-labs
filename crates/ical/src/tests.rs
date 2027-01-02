@@ -23,7 +23,13 @@ fn options() -> WriteOptions {
 /// What reading back gives for a written event: no ids, and a uid where there was none.
 fn as_read(e: &Event) -> Event {
     let uid = if e.uid.is_empty() { format!("mailcraft-{}@mailcraft.local", e.id) } else { e.uid.clone() };
-    Event { id: 0, calendar: 0, uid, ..e.clone() }
+    // (A series is written from the first day it has.)
+    let mut e = e.from_first_day(&|_| 0).unwrap_or_else(|| e.clone());
+    // (One that ends before the first day its rule names has its start alone to a program that reads it.)
+    if let Some(rule) = e.recurrence.as_mut().filter(|rule| rule.count != Some(0) && rule.until.is_none_or(|until| until >= e.start.date)) {
+        rule.start_counts = !rule.names(e.start.date);
+    }
+    Event { id: 0, calendar: 0, uid, ..e }
 }
 
 fn task_as_read(t: &Task) -> Task {
@@ -254,8 +260,11 @@ BEGIN:VEVENT\r\nUID:s@example.org\r\nRECURRENCE-ID:20261012T140000\r\nDTSTART:20
     let first = parse(text, &|_| 0);
     assert_eq!(first.events[0].exceptions, [d(2026, 10, 12)]);
     assert_eq!(first.events[1].uid, "s@example.org#20261012T140000");
+    // (Written as an event of its own, it no longer says which instant it was named by.)
+    let mut expected = first.events.clone();
+    assert!(expected[1].origin.original.take().is_some());
     let second = round_trip(&first.events, &[]);
-    assert_eq!(second.events, first.events);
+    assert_eq!(second.events, expected);
 }
 
 fn text() -> impl Strategy<Value = String> {
@@ -299,7 +308,7 @@ fn recurrence() -> impl Strategy<Value = Recurrence> {
             let nth = if monthly { nth } else { None };
             // A position always has its weekdays; the model ignores the days of a monthly rule without one.
             let by_day = if (monthly && nth.is_some()) || (!monthly && with_days) { days } else { Vec::new() };
-            Recurrence { freq, interval, by_day, nth, count, until }
+            Recurrence { freq, interval, by_day, nth, count, until, ..Default::default() }
         },
     )
 }
@@ -463,6 +472,20 @@ fn soup() -> impl Strategy<Value = String> {
 fn valid_text() -> String {
     let (events, tasks) = (sample_events(), sample_tasks());
     write(&events.iter().collect::<Vec<_>>(), &tasks.iter().collect::<Vec<_>>(), &options())
+}
+
+/// A server that writes each line break as `\r\n` in characters: every text of an event and a to-do.
+#[test]
+fn a_windows_line_break_is_read_in_every_text() {
+    let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261102T100000Z\r\nSUMMARY:Plan\\r\\nDay 1\r\nLOCATION:Room 2\\r\\nMill Lane\r\nDESCRIPTION:Bring slides\\r\\nand C:\\reports\\r\\n\r\nCATEGORIES:Work\\r\\n,Travel\r\nEND:VEVENT\r\nBEGIN:VTODO\r\nUID:b\r\nSUMMARY:Pack\r\nDESCRIPTION:Boots\\r\\nMap\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let file = parse(text, &|_| 0);
+    let e = &file.events[0];
+    assert_eq!(
+        (e.title.as_str(), e.location.as_str(), e.description.as_str()),
+        ("Plan\nDay 1", "Room 2\nMill Lane", "Bring slides\nand C:\\reports\n")
+    );
+    assert_eq!(e.categories, ["Work", "Travel"]);
+    assert!(format!("{:?}", file.tasks[0]).contains("Boots\\nMap"), "{:?}", file.tasks[0]);
 }
 
 /// Whatever the reader gives must also be writable and readable again.

@@ -93,3 +93,16 @@ fn an_imported_file_of_counting_series_is_cheap_to_look_at() {
     s.run("calendar.view", &json!({})).ok();
     assert!(started.elapsed() < Duration::from_secs(10), "view {:?}", started.elapsed());
 }
+
+#[test]
+fn the_people_of_an_invitation_are_named_as_names_are() {
+    // A tab parts words, two spaces are one, and what shows nothing goes (#454).
+    let (mut s, account) = session();
+    let text = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:people\r\nSUMMARY:Review\r\nDTSTART:20261015T140000Z\r\n\
+                ORGANIZER;CN=\"Bo\t  Marsh\u{200b}\":mailto:bo@example.org\r\n\
+                ATTENDEE;CN=\"Ada \u{202e}Lovelace\":mailto:ada@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let message = carrying(&mut s, account, text.as_bytes().to_vec());
+    let said = s.run("calendar.invitation", &json!({"message": message})).unwrap();
+    assert_eq!(said["people"]["organizer"]["name"], "Bo Marsh");
+    assert_eq!(said["people"]["required"][0]["name"], "Ada Lovelace");
+}

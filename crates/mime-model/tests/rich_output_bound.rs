@@ -6,7 +6,7 @@
 //! the input and a fixed allowance.
 
 use mailcraft_mime_model::rich::{from_html, from_html_with_pictures};
-use mailcraft_model::rich::{MAX_PARAGRAPHS, RichText};
+use mailcraft_model::rich::{LINE_BREAK, MAX_PARAGRAPHS, RichText};
 use proptest::prelude::*;
 
 /// The most the text written out may be per byte of input.
@@ -59,10 +59,18 @@ fn a_long_link_over_many_lines_is_not_copied_into_every_run() {
 #[test]
 fn a_short_link_over_a_few_lines_keeps_it_on_every_line() {
     let html = "<p><a href=\"https://example.org/a\">one<br>two<br>three</a></p>";
-    for (what, rich) in both(html) {
-        let linked = rich.paragraphs().iter().flat_map(|p| &p.runs).filter(|r| r.style.link.as_deref() == Some("https://example.org/a")).count();
-        assert_eq!(linked, 3, "{what}: {rich:?}");
-    }
+    let url = "https://example.org/a";
+    // A paste still starts a paragraph at each break, and each of those keeps the link.
+    let pasted = from_html(html);
+    let linked = pasted.paragraphs().iter().flat_map(|p| &p.runs).filter(|r| r.style.link.as_deref() == Some(url)).count();
+    assert_eq!(linked, 3, "from_html: {pasted:?}");
+    // A draft keeps the breaks inside the one paragraph. The link is short enough to stay on all of it.
+    let draft = from_html_with_pictures(html, &mut |_| None);
+    assert_eq!(draft.paragraphs().len(), 1, "{draft:?}");
+    let paragraph = &draft.paragraphs()[0];
+    assert!(paragraph.runs.iter().all(|run| run.style.link.as_deref() == Some(url)), "{paragraph:?}");
+    let text = paragraph.text();
+    assert_eq!(text, format!("one{LINE_BREAK}two{LINE_BREAK}three"));
 }
 
 fn piece() -> impl Strategy<Value = String> {

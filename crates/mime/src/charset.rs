@@ -3,7 +3,7 @@
 //! Bytes to text, for the character sets mail still arrives in: `mailcraft-charset`'s decoder,
 //! which vCard files are read with too, and line endings.
 
-pub(crate) use mailcraft_charset::{decode, guess};
+pub(crate) use mailcraft_charset::{append, decode, guess};
 
 /// Line endings as `\n`: CRLF and a lone CR both become LF.
 pub(crate) fn unix_lines(text: &str) -> String {

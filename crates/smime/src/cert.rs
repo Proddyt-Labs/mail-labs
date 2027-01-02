@@ -17,6 +17,9 @@ use mailcraft_ber as ber;
 
 /// The largest certificate read.
 pub const MAX_CERT_BYTES: usize = 64 * 1024;
+/// The most names an authority may permit, or exclude, for its limits to be read. (The authority of
+/// Italian certified mail permits 66, #3643.)
+pub const MAX_SUBTREES: usize = 512;
 
 const EMAIL_PROTECTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.4");
 const ANY_EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37.0");
@@ -85,6 +88,11 @@ impl Cert {
 
     pub fn der(&self) -> &[u8] {
         &self.der
+    }
+
+    /// The certificate as it was read.
+    pub fn certificate(&self) -> &Certificate {
+        &self.parsed
     }
 
     fn tbs(&self) -> &[u8] {
@@ -309,6 +317,19 @@ impl Cert {
         usage && self.may_vouch_for_mail()
     }
 
+    /// Whether mail may be encrypted to it (RFC 8551 §4.4): its key usage, when it has one,
+    /// allows key encipherment, and its extended key usage, when it has one, names email
+    /// protection (or any use). A certification authority's certificate is not one to encrypt to.
+    pub fn for_encryption(&self) -> bool {
+        let tbs = self.parsed.tbs_certificate();
+        let usage = match tbs.get_extension::<KeyUsage>() {
+            Ok(Some((_, ku))) => ku.key_encipherment(),
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        usage && self.may_vouch_for_mail() && !self.is_authority()
+    }
+
     /// Whether it names itself as its issuer.
     pub fn self_issued(&self) -> bool {
         self.subject == self.issuer
@@ -330,8 +351,11 @@ pub(crate) fn printable(address: &str) -> bool {
 type Subtrees = (Option<Vec<String>>, Option<Vec<Vec<Vec<u8>>>>);
 
 fn subtrees(subtrees: &GeneralSubtrees) -> Result<Subtrees, ()> {
+    if subtrees.len() > MAX_SUBTREES {
+        return Err(());
+    }
     let (mut mail, mut dirs): Subtrees = (None, None);
-    for s in subtrees.iter().take(64) {
+    for s in subtrees {
         if s.minimum != 0 || s.maximum.is_some() {
             return Err(());
         }
@@ -340,9 +364,6 @@ fn subtrees(subtrees: &GeneralSubtrees) -> Result<Subtrees, ()> {
             GeneralName::DirectoryName(n) => dirs.get_or_insert_with(Vec::new).push(n.iter_rdn().filter_map(|r| r.to_der().ok()).collect()),
             _ => {}
         }
-    }
-    if subtrees.len() > 64 {
-        return Err(());
     }
     Ok((mail, dirs))
 }

@@ -55,6 +55,41 @@ pub const GOOGLE_REAUTH_REQUIRED: &str = "Google sign-in expired or was revoked.
 pub const GOOGLE_SIGN_IN_BLOCKED: &str = "Google blocked MailCraft sign-in for this account";
 /// No browser could be started for the page.
 pub const NO_BROWSER: &str = "MailCraft couldn't open your browser";
+/// A sign-in nobody asked for (a round by itself) needs Google's page: it has none to renew, or
+/// Google no longer takes the one it has. (The host answers with it in English, and the window
+/// says it in its language, `MailApp::sign_in_came_to_nothing`.)
+pub const GOOGLE_NEEDS_SIGN_IN: &str = tl_later!("Google needs a new sign-in. Use Send/Receive to reconnect.");
+
+/// [`sign_in_run_out`]'s words, `{email}` the account's address.
+pub const SIGN_IN_RUN_OUT: &str = tl_later!("The sign-in for {email} has run out. Use Send/Receive to sign in again.");
+
+/// What a sign-in nobody asked for says when Microsoft no longer takes the account's sign-in
+/// and only its page would do: in English, as the host answers; the window says it in its
+/// language ([`said_in_language`]).
+pub fn sign_in_run_out(email: &str) -> String {
+    SIGN_IN_RUN_OUT.replace("{email}", email)
+}
+
+/// How the window says `error`, a sign-in's end for the account at `email`, in its language: the
+/// host's English words for one it knows, as they are for anything else.
+pub(crate) fn said_in_language(error: &str, email: &str) -> String {
+    if error == sign_in_run_out(email) {
+        return crate::i18n::fmt(tl!(SIGN_IN_RUN_OUT), &[("email", email)]);
+    }
+    tl!(error).to_string()
+}
+
+/// Whether a sign-in of the account at `email` that ended with `error` says the account has to
+/// be signed in again (#1556): one nobody asked for that only the provider's page would do
+/// (`quiet`), or one that went with a refresh token (`renewing`) and ended on the page, which
+/// it only goes to when the token was turned down. Not trouble reaching the provider.
+pub(crate) fn needs_sign_in(error: &str, email: &str, quiet: bool, renewing: bool) -> bool {
+    let ran_out = error == GOOGLE_REAUTH_REQUIRED || error == GOOGLE_NEEDS_SIGN_IN || error == sign_in_run_out(email);
+    // (A page that says the account may not sign in at all, Google's policy or an administrator's
+    // approval, after the refresh token was turned down, is a sign-in still to be had as well.)
+    let page = matches!(SignInEnd::of(error), SignInEnd::Declined | SignInEnd::TimedOut | SignInEnd::NoBrowser | SignInEnd::Approval);
+    (quiet && ran_out) || (renewing && page)
+}
 
 /// How a sign-in ended without tokens, as the window tells the ways apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,7 +289,7 @@ impl MailApp {
     /// the account dialog is about (the one being set up, while Add Account is at its sign-in
     /// with Microsoft); else the first account that signs in with Microsoft.
     fn approval_target(&self, p: &Value) -> Result<Target, String> {
-        if p.get("account").and_then(Value::as_u64).is_none()
+        if mailcraft_engine::p::u64(p, "account").is_none()
             && let Some(setup) = self.account_dialog()
             && setup.at_sign_in()
         {
@@ -264,6 +299,15 @@ impl MailApp {
             });
         }
         self.favorites_account(p).map(Target::Account)
+    }
+
+    /// The account the approval help is for when none is named; `None` while it is for the one
+    /// being set up, or when there is none.
+    pub(crate) fn approval_account(&self) -> Option<Id> {
+        match self.approval_target(&Value::Null).ok()? {
+            Target::Account(account) => Some(account),
+            Target::Wizard => None,
+        }
     }
 
     /// Whose approval a command asks for, for an account that exists.
@@ -426,7 +470,7 @@ impl MailApp {
                 }
                 match Dialog::open("account", self, &json!({"id": account, "page": "approval"})) {
                     Some(dialog) => {
-                        self.dialog = Some(dialog);
+                        self.set_dialog(Some(dialog));
                         Ok(json!({"dialog": "account", "page": "approval", "account": account}))
                     }
                     None => Err(tl!("This account doesn't sign in with Microsoft").to_string()),

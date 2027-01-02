@@ -969,6 +969,7 @@ fn a_series_keeps_its_hour_across_a_change_of_the_clock_here_and_on_the_server()
             to: utc(11, 10, 0, 0),
             series: Vec::new(),
             shared: String::new(),
+            group: String::new(),
         };
         let down = mailcraft_net::graph::events_in(TOKEN, &query).unwrap();
         let mut starts: Vec<i64> =

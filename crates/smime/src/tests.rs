@@ -522,6 +522,29 @@ fn name_constraints_on_directory_names_are_kept() {
 }
 
 #[test]
+fn an_authority_may_list_many_names_up_to_a_limit() {
+    use crate::cert::MAX_SUBTREES;
+    let root = root("Example Root");
+    let limited = |names: usize| {
+        authority("Corp CA", &root, |p| {
+            let permitted = (0..names).map(|n| rcgen::GeneralSubtree::Rfc822Name(format!("n{n}.example")));
+            p.name_constraints = Some(rcgen::NameConstraints { permitted_subtrees: permitted.collect(), excluded_subtrees: vec![] })
+        })
+    };
+    for (names, host, expected) in [
+        (66, 65, (Verdict::Verified, None)),
+        (66, 66, (Verdict::NotVerified, Some(Why::Constrained))),
+        (MAX_SUBTREES, MAX_SUBTREES - 1, (Verdict::Verified, None)),
+        // More than are read: nobody is taken to be within them.
+        (MAX_SUBTREES + 1, 0, (Verdict::NotVerified, Some(Why::Constrained))),
+    ] {
+        let ca = limited(names);
+        let from = format!("ada@n{host}.example");
+        assert_eq!(path_verdict(&signer_by("Ada", &from, &ca), &[&ca], &root, &from), expected, "{names} names, {from}");
+    }
+}
+
+#[test]
 fn an_excluded_directory_name_written_another_way_is_still_excluded() {
     let root = root("Example Root");
     let mut rogue = rcgen::DistinguishedName::new();
@@ -879,5 +902,18 @@ proptest! {
             *b = byte;
         }
         let _ = check(Signed::Detached { content: &content, signature: &signature }, &context);
+    }
+}
+
+/// The certificates a SignedData carries are read out of it, as a directory's
+/// `userSMIMECertificate` holds them (#1393); nothing else gives any.
+#[test]
+fn the_certificates_a_signed_data_carries_are_read_out() {
+    let (_, signature) = halves(DETACHED);
+    let carried = crate::import::carried_certificates(&signature);
+    assert!(carried.iter().any(|c| c == ALICE), "the signer's certificate");
+    assert!(carried.iter().all(|c| crate::import::certificate_info(c).is_some()));
+    for junk in [&b""[..], b"\x30\x03\x02\x01\x01", ALICE, CA, &signature[..signature.len() / 2]] {
+        assert!(crate::import::carried_certificates(junk).is_empty());
     }
 }

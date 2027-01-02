@@ -30,6 +30,23 @@ impl Drop for Scratch {
     }
 }
 
+/// Held by the tests that make `PREFS_LEFT_IN_PLACE` true, which it is for the whole program, and by
+/// those that save settings, which it stops: one at a time, each from a clean start.
+pub(crate) struct LeftInPlace(#[expect(dead_code, reason = "held, not read")] std::sync::MutexGuard<'static, ()>);
+
+pub(crate) fn left_in_place() -> LeftInPlace {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    PREFS_LEFT_IN_PLACE.store(false, std::sync::atomic::Ordering::Relaxed);
+    LeftInPlace(guard)
+}
+
+impl Drop for LeftInPlace {
+    fn drop(&mut self) {
+        PREFS_LEFT_IN_PLACE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     v.sort();
@@ -49,6 +66,29 @@ fn settings_written_come_back_whole() {
 }
 
 #[test]
+fn scaled_interface_restores_the_saved_native_window() {
+    let s = Scratch::new("window-zoom");
+    let path = s.file("ui.json", r#"{"interfaceSize":125,"window":{"position":[80,40],"width":800,"height":500,"monitor":[1536,864]}}"#);
+    let (ui, unread) = read_prefs(&path);
+    assert_eq!(unread, None);
+    let ui = ui.unwrap();
+    let window = ui.restored_window().unwrap();
+    let builder = window.apply(egui::ViewportBuilder::default());
+    assert_eq!(builder.inner_size, Some(egui::vec2(1000.0, 625.0)));
+    assert_eq!(builder.position, Some(egui::pos2(100.0, 50.0)));
+    assert_eq!(window.monitor, Some([1920.0, 1080.0]));
+
+    let mut app = MailApp::new(Session::new(mailcraft_model::Mailbox::default()), Default::default());
+    app.apply_prefs(ui);
+    assert_eq!(app.ui.window, Some(window));
+    app.ui.interface_size = mailcraft_ui_egui::theme::InterfaceSize::from_percent(200.0).unwrap();
+    write_prefs(&path, &app.prefs()).unwrap();
+    let disk = read_prefs(&path).0.unwrap();
+    assert_eq!(disk.window.unwrap().width, 500.0);
+    assert_eq!(disk.restored_window(), Some(window));
+}
+
+#[test]
 fn a_good_file_is_read_and_a_missing_one_is_nothing_to_say() {
     let s = Scratch::new("good");
     let path = s.file("ui.json", r#"{"theme": "dark", "view": {"sort": "from"}}"#);
@@ -63,7 +103,9 @@ fn a_good_file_is_read_and_a_missing_one_is_nothing_to_say() {
 #[test]
 fn a_file_that_doesnt_parse_is_set_aside_and_said() {
     let s = Scratch::new("aside");
-    let bad = r#"{"theme": "dark", "view": {"sort": "colour"}}"#;
+    // A switch written as a word: not a file this build can read (an arrangement it doesn't
+    // know is no longer one: it reads as By Date).
+    let bad = r#"{"theme": "dark", "view": {"sortDescending": "yes"}}"#;
     let path = s.file("ui.json", bad);
     let (ui, unread) = read_prefs(&path);
     assert!(ui.is_none());
@@ -83,6 +125,7 @@ fn a_file_that_doesnt_parse_is_set_aside_and_said() {
 #[test]
 fn a_file_that_cant_be_set_aside_is_left_in_place() {
     use std::os::unix::fs::PermissionsExt;
+    let _flag = left_in_place();
     let s = Scratch::new("stuck");
     let path = s.file("ui.json", "{broken");
     std::fs::set_permissions(&s.0, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -146,6 +189,7 @@ fn nothing_is_replaced_that_is_not_a_plain_file() {
 /// A settings file that can't be read at all (here a folder) says so, not "couldn't be renamed".
 #[test]
 fn a_file_that_cant_be_read_is_said_so() {
+    let _flag = left_in_place();
     let s = Scratch::new("unreadable");
     let path = s.0.join("ui.json");
     std::fs::create_dir(&path).unwrap();

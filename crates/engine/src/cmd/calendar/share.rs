@@ -25,6 +25,12 @@ use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 pub const MAX_DAYS: i64 = 366;
 /// Most appointments a summary lists; past them it says how many more there are.
 const MAX_ITEMS: usize = 2_000;
+/// The most characters of one appointment's notes, or of its place, in a summary.
+pub(super) const MAX_NOTES: usize = 10_000;
+/// The most characters and lines the listed appointments take, below what a message holds
+/// (`mailcraft_model::rich`), which drops the rest without a word.
+const MAX_TEXT: usize = 900_000;
+const MAX_LINES: usize = 45_000;
 /// Most people a message to a meeting's people is addressed to.
 const MAX_PEOPLE: usize = 500;
 /// Most appointments a search answers with.
@@ -116,7 +122,9 @@ pub struct Summary {
     /// The one calendar named, when one was.
     name: Option<String>,
     items: Vec<Item>,
-    /// Appointments past [`MAX_ITEMS`].
+    /// The accounts whose calendars those are in (0: this computer).
+    accounts: std::collections::BTreeSet<mailcraft_model::Id>,
+    /// Appointments past [`MAX_ITEMS`], [`MAX_TEXT`] or [`MAX_LINES`].
     more: usize,
 }
 
@@ -126,9 +134,22 @@ fn one_line(text: &str, max: usize) -> String {
     mailcraft_names::shown(text, max)
 }
 
-/// The notes of an appointment, for a few lines of a message.
-fn notes_of(text: &str) -> String {
-    text.lines().map(|l| one_line(l, 200)).filter(|l| !l.is_empty()).take(12).collect::<Vec<_>>().join("\n")
+/// The notes of an appointment, line by line. No line is cut, for it may be the link to join:
+/// notes past [`MAX_NOTES`] end at the line before, and say so.
+pub(super) fn notes_of(text: &str) -> String {
+    // (A line past the limit is read no further than that: it is left out anyway.)
+    // (Each line with its line break, and room for the "…" on a line of its own.)
+    let mut left = MAX_NOTES - 1;
+    let mut lines = Vec::new();
+    for line in text.lines().map(|l| one_line(l, MAX_NOTES)).filter(|l| !l.is_empty()) {
+        let Some(rest) = left.checked_sub(line.chars().count() + 1) else {
+            lines.push("…".to_string());
+            break;
+        };
+        left = rest;
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 fn day_said(w: Dated, d: Date) -> String {
@@ -178,9 +199,23 @@ impl Summary {
             .filter(|(o, _)| o.end > DateTime::at_midnight(from) || o.start >= DateTime::at_midnight(from))
             .collect();
         occurrences.sort_by_key(|(o, e)| (o.start, o.end, e.id));
-        let more = occurrences.len().saturating_sub(MAX_ITEMS);
-        let items = occurrences.into_iter().take(MAX_ITEMS).map(|(o, e)| item(e, o.start, o.end, detail)).collect();
-        Ok(Summary { from, to, detail, name, items, more })
+        let found = occurrences.len();
+        let accounts = occurrences.iter().map(|(_, e)| e.origin.account).collect();
+        let (mut text, mut lines) = (0, 0);
+        let items: Vec<Item> = occurrences
+            .into_iter()
+            .take(MAX_ITEMS)
+            .map(|(o, e)| item(e, o.start, o.end, detail))
+            .take_while(|item| {
+                let notes = item.notes.lines().count();
+                // (The notes' indent; the appointment's own line and its day's, at their longest.)
+                text += item.title.chars().count() + item.location.chars().count() + item.notes.chars().count() + 9 * notes + 250;
+                lines += notes + 3;
+                text <= MAX_TEXT && lines <= MAX_LINES
+            })
+            .collect();
+        let more = found - items.len();
+        Ok(Summary { from, to, detail, name, items, accounts, more })
     }
 
     /// How many appointments it lists.
@@ -206,7 +241,7 @@ impl Summary {
     pub fn text(&self, s: &Session) -> String {
         let lang = s.interface_language;
         let w = s.dated();
-        let twelve = s.prefs.twelve_hour;
+        let twelve = s.dated().conventions.twelve_hour; // text for recipients: the language's clock, not the owner's display choice
         let clock = |at: DateTime| mailcraft_i18n::date::time(&w, at.hour, at.minute, twelve);
         let mut out = String::new();
         out.push_str(&self.subject(w));
@@ -292,7 +327,7 @@ fn item(e: &Event, start: DateTime, end: DateTime, detail: Detail) -> Item {
     let (title, location, notes) = match detail {
         Detail::Availability => (String::new(), String::new(), String::new()),
         Detail::Limited => (one_line(&e.title, 200), String::new(), String::new()),
-        Detail::Full => (one_line(&e.title, 200), one_line(&e.location, 200), notes_of(&e.description)),
+        Detail::Full => (one_line(&e.title, 200), one_line(&e.location, MAX_NOTES), notes_of(&e.description)),
     };
     Item { start, end, all_day: e.all_day, show_as: e.show_as, title, location, notes }
 }
@@ -308,6 +343,7 @@ fn email(s: &mut Session, v: &Value) -> CmdResult {
     let text = summary.text(s);
     let ics = attach.then(|| summary.ics(s));
     let compose = s.run("mail.new", &json!({"subject": summary.subject(s.dated()), "body": text}))?["compose"].clone();
+    s.note_carried(&compose, summary.accounts.iter().copied());
     if let Some(ics) = ics {
         let file = json!({"name": "calendar.ics", "data": base64_encode(ics.as_bytes()), "mime": "text/calendar", "compose": compose});
         s.run("compose.attach", &file)?;
@@ -321,6 +357,7 @@ fn insert(s: &mut Session, v: &Value) -> CmdResult {
     let summary = Summary::read(s, v)?;
     let text = summary.text(s);
     s.run("compose.type", &json!({"text": text}))?;
+    s.note_carried(&Value::Null, summary.accounts.iter().copied());
     Ok(json!({"inserted": true, "events": summary.len(), "detail": summary.detail().code()}))
 }
 
@@ -357,6 +394,7 @@ fn message_about(s: &mut Session, e: &Event, to: &[Address], subject: String) ->
         fields.insert("account".into(), json!(account));
     }
     let compose = s.run("mail.new", &params)?["compose"].clone();
+    s.note_carried(&compose, [e.origin.account]);
     Ok(json!({"composing": true, "to": to.len(), "compose": compose}))
 }
 
@@ -469,7 +507,7 @@ fn search(s: &mut Session, v: &Value) -> CmdResult {
         .values()
         .map(|e| e.as_ref())
         .filter(|e| shown.contains(&e.calendar))
-        .filter(|e| query.matches_in(&as_message(e, e.start.to_timestamp(here(s.now()))), &here))
+        .filter(|e| query.matches_in(&as_message(e, e.instants(&here).0), &here))
         .collect();
     found.sort_by_key(|e| (e.start, e.id));
     let more = found.len().saturating_sub(MAX_FOUND);

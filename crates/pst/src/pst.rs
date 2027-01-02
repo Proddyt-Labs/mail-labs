@@ -273,7 +273,8 @@ pub enum AttachmentContent {
     Message(MessageRef),
     /// An attached message deeper than [`Limits::max_embedded_depth`]: left out.
     MessageTooDeep,
-    /// An object other than a message (an OLE object), read as bytes.
+    /// An object other than a message (an OLE object), read as bytes: as many as are there,
+    /// whatever the object says of its size.
     Object { size: u64 },
 }
 
@@ -874,7 +875,7 @@ impl<R: Read + Seek> Pst<R> {
             Some((_, types::BINARY, raw)) => AttachmentContent::Data { size: node.hnid_len(&mut self.ndb, raw)? },
             Some((_, types::OBJECT, raw)) => {
                 let object = pc_value(&mut self.ndb, &node, types::OBJECT, raw, budget)?;
-                let PropValue::Object { nid, size } = object else {
+                let PropValue::Object { nid, .. } = object else {
                     return Err(Error::Corrupt("an attachment's object"));
                 };
                 if method == Some(5) {
@@ -893,7 +894,9 @@ impl<R: Read + Seek> Pst<R> {
                         AttachmentContent::Message(child)
                     }
                 } else {
-                    AttachmentContent::Object { size: u64::from(size) }
+                    // What its stream holds, not what the object says of it: whoever reads it
+                    // charges this, and reads the stream.
+                    AttachmentContent::Object { size: node.hnid_len(&mut self.ndb, nid)? }
                 }
             }
             Some(_) => AttachmentContent::None,

@@ -14,6 +14,25 @@ const MAX_SKIPPED: usize = 4 * 1024 * 1024;
 /// Reads interrupted in a row before giving up.
 const MAX_INTERRUPTS: u32 = 1_000;
 
+/// What [`Wire::read_line_or_skip`] read.
+pub(crate) enum Line {
+    /// A line within [`MAX_LINE`], without its line ending.
+    Complete(Vec<u8>),
+    /// An untagged line longer than [`MAX_LINE`] that was read past, with the number of bytes consumed.
+    Skipped(usize),
+}
+
+/// Whether [`Wire::read_line_or_skip`] may read past an over-long line.
+#[derive(Clone, Copy)]
+pub(crate) enum Skip {
+    /// Do not skip this line.
+    Never,
+    /// Skip this data line unless it ends with `}` (which may introduce a literal).
+    Data,
+    /// Skip this status line even if it ends with `}` (status text carries no literals).
+    Status,
+}
+
 /// A stream with the bytes read ahead of what was asked for.
 pub(crate) struct Wire<S> {
     stream: S,
@@ -22,11 +41,29 @@ pub(crate) struct Wire<S> {
     start: usize,
 }
 
-fn closed() -> ProtoError {
+pub(crate) fn closed() -> ProtoError {
     ProtoError::Io(said!("the server closed the connection"))
 }
 
+/// An encrypted connection whose records failed their check in the middle (#1581): carried in an
+/// `io::Error` by the transport, said in the interface's language here.
+#[derive(Debug)]
+pub struct DamagedStream;
+
+impl std::fmt::Display for DamagedStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the encrypted connection was damaged on the way")
+    }
+}
+
+impl std::error::Error for DamagedStream {}
+
 fn io_error(e: &std::io::Error) -> ProtoError {
+    if e.get_ref().is_some_and(|inner| inner.is::<DamagedStream>()) {
+        return ProtoError::Io(said!(
+            "the encrypted connection was damaged on the way (this is usually antivirus or firewall software that scans mail connections: turn off its mail or SSL scanning for MailCraft, or ask the mail provider)"
+        ));
+    }
     match e.kind() {
         ErrorKind::TimedOut | ErrorKind::WouldBlock => ProtoError::Io(said!("the server took too long to answer")),
         ErrorKind::UnexpectedEof | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => closed(),
@@ -71,58 +108,118 @@ impl<S: Read + Write> Wire<S> {
 
     /// The next line without its line ending (CRLF, or a bare LF).
     pub(crate) fn read_line(&mut self) -> Result<Vec<u8>, ProtoError> {
-        self.next_line(false)?.ok_or_else(too_long)
+        match self.next_line(None)? {
+            Line::Complete(line) => Ok(line),
+            Line::Skipped(_) => Err(too_long()),
+        }
     }
 
-    /// The next line, or `None` for an untagged one (`* …`) longer than [`MAX_LINE`], which is
-    /// read past to its end (at most [`MAX_SKIPPED`] bytes of it) so that the session goes on.
-    /// Any other line that long is an error, as for [`Wire::read_line`].
-    pub(crate) fn read_line_or_skip(&mut self) -> Result<Option<Vec<u8>>, ProtoError> {
-        self.next_line(true)
+    /// The next line, or [`Line::Skipped`] for a line longer than [`MAX_LINE`] that `can_skip`
+    /// allows to be read past to its end (at most [`MAX_SKIPPED`] bytes of it) so that the session
+    /// goes on. Any other line that long is an error, as for [`Wire::read_line`].
+    pub(crate) fn read_line_or_skip(&mut self, can_skip: fn(&[u8]) -> Skip) -> Result<Line, ProtoError> {
+        self.next_line(Some(can_skip))
     }
 
-    fn next_line(&mut self, skip: bool) -> Result<Option<Vec<u8>>, ProtoError> {
+    fn next_line(&mut self, can_skip: Option<fn(&[u8]) -> Skip>) -> Result<Line, ProtoError> {
         // How much of the pending bytes has been searched for a line feed already.
         let mut scanned = 0usize;
-        // Bytes of an over-long line dropped so far, when one is being read past.
-        let mut skipped: Option<usize> = None;
+        // Bytes of an over-long line dropped so far and its skip mode, when one is being read past.
+        let mut skipped: Option<(usize, Skip)> = None;
+        // Last two bytes of the most recently dropped chunk, so a literal marker (`{n}`) at the
+        // end of a skipped data line is still caught even if `\r` and `\n` fall in different reads.
+        let mut prev_tail = [0u8; 2];
+        let mut prev_len = 0usize;
         loop {
             let pending = self.buf.get(self.start..).unwrap_or(&[]);
             if let Some(i) = pending.get(scanned..).and_then(|rest| rest.iter().position(|b| *b == b'\n')) {
                 let end = scanned.saturating_add(i);
-                let line = pending.get(..end).unwrap_or(&[]);
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                let line = if skipped.is_some() {
-                    None
-                } else if line.len() > MAX_LINE {
-                    if !(skip && line.starts_with(b"* ")) {
+                let raw = pending.get(..end).unwrap_or(&[]);
+                let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+                let out = if let Some((dropped, mode)) = skipped {
+                    let total = dropped.saturating_add(end).saturating_add(1);
+                    if total > MAX_SKIPPED
+                        || (matches!(mode, Skip::Data) && last_before_eol(prev_tail.get(..prev_len).unwrap_or(&[]), raw) == Some(b'}'))
+                    {
                         return Err(too_long());
                     }
-                    None
+                    Line::Skipped(total)
+                } else if line.len() > MAX_LINE {
+                    let total = end.saturating_add(1);
+                    let mode = can_skip.map_or(Skip::Never, |ok| ok(line));
+                    if matches!(mode, Skip::Never) || total > MAX_SKIPPED || (matches!(mode, Skip::Data) && line.ends_with(b"}")) {
+                        return Err(too_long());
+                    }
+                    Line::Skipped(total)
                 } else {
-                    Some(line.to_vec())
+                    Line::Complete(line.to_vec())
                 };
                 self.start = self.start.saturating_add(end).saturating_add(1);
-                return Ok(line);
+                return Ok(out);
             }
             scanned = pending.len();
             // The limit is on the line itself; a CR may still come on top.
             if scanned > MAX_LINE + 1 {
-                let dropped = match skipped {
-                    Some(n) => n,
-                    None if skip && pending.starts_with(b"* ") => 0,
-                    None => return Err(too_long()),
+                let (dropped, mode) = match skipped {
+                    Some(state) => state,
+                    None => match can_skip.map_or(Skip::Never, |ok| ok(pending)) {
+                        Skip::Never => return Err(too_long()),
+                        mode => (0, mode),
+                    },
                 };
                 let dropped = dropped.saturating_add(scanned);
                 if dropped > MAX_SKIPPED {
                     return Err(too_long());
                 }
-                skipped = Some(dropped);
+                let keep = pending.get(pending.len().saturating_sub(2)..).unwrap_or(&[]);
+                prev_len = keep.len();
+                if let Some(dst) = prev_tail.get_mut(..prev_len) {
+                    dst.copy_from_slice(keep);
+                }
+                skipped = Some((dropped, mode));
                 self.start = self.buf.len();
                 scanned = 0;
             }
             // Each round reads at least one byte, so this ends at the line feed, the cap or the end of the stream.
             self.fill()?;
+        }
+    }
+
+    /// The next line if one arrives before the stream's own read timeout, `None` when the stream
+    /// had nothing for that long (IDLE waits like this, a second at a time, so that its owner can
+    /// look at the clock and at whether it was told to stop). Bytes of a line that came so far are
+    /// kept for the next call. A line over [`MAX_LINE`] is an error, as for [`Wire::read_line`].
+    pub(crate) fn poll_line(&mut self) -> Result<Option<Vec<u8>>, ProtoError> {
+        let mut interrupts = 0;
+        loop {
+            let pending = self.buf.get(self.start..).unwrap_or(&[]);
+            if let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                let line = pending.get(..end).unwrap_or(&[]);
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                if line.len() > MAX_LINE {
+                    return Err(too_long());
+                }
+                let line = line.to_vec();
+                self.start = self.start.saturating_add(end).saturating_add(1);
+                return Ok(Some(line));
+            }
+            // The limit is on the line itself; a CR may still come on top.
+            if pending.len() > MAX_LINE + 1 {
+                return Err(too_long());
+            }
+            if self.start > 0 {
+                self.buf.drain(..self.start.min(self.buf.len()));
+                self.start = 0;
+            }
+            let mut tmp = vec![0u8; CHUNK];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err(closed()),
+                // A stream that claims more than the buffer holds is lying.
+                Ok(n) => self.buf.extend_from_slice(tmp.get(..n.min(tmp.len())).unwrap_or(&[])),
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::Interrupted && interrupts < MAX_INTERRUPTS => interrupts += 1,
+                Err(e) => return Err(io_error(&e)),
+            }
         }
     }
 
@@ -167,6 +264,22 @@ impl<S: Read + Write> Wire<S> {
 
 fn too_long() -> ProtoError {
     ProtoError::Protocol(said!("the server sent a line longer than {kb} KB", kb = MAX_LINE / 1024))
+}
+
+/// The last byte before `\r?\n`, given the tail of a dropped chunk and the final chunk before `\n`.
+fn last_before_eol(prev: &[u8], cur: &[u8]) -> Option<u8> {
+    let mut both = [0u8; 4];
+    let mut len = 0usize;
+    for chunk in [prev, cur] {
+        let take = chunk.get(chunk.len().saturating_sub(2)..).unwrap_or(&[]);
+        if let Some(dst) = both.get_mut(len..len + take.len()) {
+            dst.copy_from_slice(take);
+            len += take.len();
+        }
+    }
+    let slice = both.get(..len).unwrap_or(&[]);
+    let slice = slice.strip_suffix(b"\r").unwrap_or(slice);
+    slice.last().copied()
 }
 
 /// One read of at least one byte; the end of the stream is an error.
@@ -222,6 +335,19 @@ mod tests {
         // The claim alone is refused: nothing is read or allocated.
         let mut s = Script::new("");
         assert!(matches!(Wire::new(&mut s).read_block(MAX_LITERAL + 1), Err(ProtoError::Protocol(_))));
+    }
+
+    #[test]
+    fn a_damaged_stream_is_said_in_words_that_can_be_translated() {
+        let e = std::io::Error::new(ErrorKind::InvalidData, DamagedStream);
+        let said = match io_error(&e) {
+            ProtoError::Io(said) => said.to_string(),
+            other => format!("{other:?}"),
+        };
+        assert!(said.contains("antivirus or firewall"), "{said}");
+        // Any other invalid data is as the system said it.
+        let other = std::io::Error::new(ErrorKind::InvalidData, "bad");
+        assert_eq!(io_error(&other), ProtoError::Io("bad".to_string().into()));
     }
 
     #[test]

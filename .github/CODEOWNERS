@@ -17,6 +17,8 @@
 Cargo.toml @benandez
 Cargo.lock @benandez
 /deny.toml @benandez
+/.gitleaks.toml @benandez
+/docs/casa-requirements.md @benandez
 /AGENTS.md @benandez
 /CLAUDE.md @benandez
 /apps/mailcraft/src/self_update.rs @benandez

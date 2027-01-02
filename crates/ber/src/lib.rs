@@ -9,7 +9,8 @@
 //! ([`signed_content`]).
 //!
 //! The input is hostile: lengths are checked against what is there, nesting is bounded
-//! ([`MAX_DEPTH`]), and the work is linear in the input (times the bounded depth).
+//! ([`MAX_DEPTH`]), and the work is linear in the input: each element is read a few times at most,
+//! however deep it is.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 /// CMS's id-signedData and id-data (RFC 5652 §5.1, §4), as DER.
@@ -42,6 +43,14 @@ pub fn signed_content(cms: &[u8]) -> Option<Vec<u8>> {
 
 /// How deep elements may nest.
 pub const MAX_DEPTH: usize = 48;
+/// The most elements a value of `len` bytes is read as when it is written again as DER
+/// ([`to_der`]): each is remembered while it is, so it is tied to the size of the input (one for
+/// each 256 bytes, never fewer than 4,096), and hostile input of millions of tiny ones is refused
+/// rather than remembered. Real CMS and PKCS #12 files have thousands at most, and a long value
+/// in pieces has pieces of kilobytes.
+pub fn max_elements(len: usize) -> usize {
+    (len / 256).max(1 << 12)
+}
 
 /// The universal tag of an OCTET STRING, and of one in pieces.
 const OCTET_STRING: u8 = 0x04;
@@ -60,6 +69,8 @@ pub struct Tlv<'a> {
 
 /// The tag bytes at the start of `bytes`: one, or a high tag number in up to four more.
 fn tag_len(bytes: &[u8]) -> Option<usize> {
+    #[cfg(test)]
+    tests::HEADERS.with(|n| n.set(n.get().saturating_add(1)));
     let first = *bytes.first()?;
     if first & 0x1f != 0x1f {
         return Some(1);
@@ -121,16 +132,22 @@ pub fn children(mut value: &[u8]) -> Option<Vec<Tlv<'_>>> {
 /// pieces joined into one, everything else as it was. One element is read, and must be all of
 /// `bytes` (bar trailing zero bytes, which some writers pad with). `None` when it isn't BER.
 pub fn to_der(bytes: &[u8]) -> Option<Vec<u8>> {
+    to_der_borrowed(bytes).map(std::borrow::Cow::into_owned)
+}
+
+/// [`to_der`] without a copy when `bytes` already are DER (the usual case: a large message is
+/// not copied to be read).
+pub fn to_der_borrowed(bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     if let Some((_, rest)) = read(bytes)
         && rest.iter().all(|b| *b == 0)
         && der_shaped(bytes.get(..bytes.len().saturating_sub(rest.len()))?, 0)
     {
-        return bytes.get(..bytes.len().saturating_sub(rest.len())).map(<[u8]>::to_vec);
+        return bytes.get(..bytes.len().saturating_sub(rest.len())).map(std::borrow::Cow::Borrowed);
     }
     let mut out = Vec::with_capacity(bytes.len());
     let used = element(bytes, 0, &mut out)?;
     let rest = bytes.get(used..)?;
-    rest.iter().all(|b| *b == 0).then_some(out)
+    rest.iter().all(|b| *b == 0).then_some(std::borrow::Cow::Owned(out))
 }
 
 /// Whether the elements of `bytes` all have definite lengths and no OCTET STRING is in pieces,
@@ -149,33 +166,38 @@ fn der_shaped(mut bytes: &[u8], depth: usize) -> bool {
     true
 }
 
-/// What [`measure`] found of one element: how many bytes of the input it was, and how long its
-/// content is as DER.
+/// What [`measure`] found of one constructed element that is not DER-shaped already: how many
+/// bytes of the input it was, and how long its content is as DER. One that is DER-shaped (a
+/// definite length, and nothing in it to change) has no entry: it is copied as it is, its lengths
+/// as the writer wrote them, since a signature may cover them.
 #[derive(Clone, Copy)]
 struct Size {
     used: usize,
     content: usize,
-    /// It is DER-shaped already (a definite length, and nothing in it to change): copied as it
-    /// is, its lengths as the writer wrote them, since a signature may cover them.
-    verbatim: bool,
 }
 
-/// The sizes of the constructed elements of the input, by where each starts in it: worked out
-/// once, so that writing them is one pass with no copy of a level for each level above it.
+/// The sizes of the constructed elements of the input to change, by where each starts in it:
+/// worked out once, so that writing them is one pass with no copy of a level for each level above
+/// it.
 type Sizes = std::collections::HashMap<usize, Size>;
 
-/// The element at `at` in `input`: how many bytes it was, and its length as DER, header and all.
-fn measure(input: &[u8], at: usize, depth: usize, sizes: &mut Sizes) -> Option<(usize, usize)> {
+/// One more element read on its own (a child of one to change) of the most the input may have
+/// ([`max_elements`]); `None` past it.
+fn count(counted: &mut usize, more: usize, input: &[u8]) -> Option<()> {
+    *counted = counted.checked_add(more)?;
+    (*counted <= max_elements(input.len())).then_some(())
+}
+
+/// The element at `at` in `input`: how many bytes it was, its length as DER, header and all, and
+/// whether it is DER-shaped already. Each element is read once, whether DER-shaped or not: an
+/// element is DER-shaped when its length is definite, it is not an OCTET STRING in pieces and its
+/// children all are, decided from them as they are read (#2414). `counted` is how many elements
+/// have been read on their own, as children of one to change.
+fn measure(input: &[u8], at: usize, depth: usize, sizes: &mut Sizes, counted: &mut usize) -> Option<(usize, usize, bool)> {
     if depth > MAX_DEPTH {
         return None;
     }
     let bytes = input.get(at..)?;
-    if let Some((tlv, _)) = read(bytes)
-        && der_shaped(tlv.whole, depth)
-    {
-        sizes.insert(at, Size { used: tlv.whole.len(), content: tlv.value.len(), verbatim: true });
-        return Some((tlv.whole.len(), tlv.whole.len()));
-    }
     let t = tag_len(bytes)?;
     let tag = *bytes.first()?;
     let (len, l) = length(bytes.get(t..)?)?;
@@ -183,9 +205,11 @@ fn measure(input: &[u8], at: usize, depth: usize, sizes: &mut Sizes) -> Option<(
     if tag & 0x20 == 0 {
         let used = start.checked_add(len?)?;
         bytes.get(..used)?;
-        return Some((used, used_der(t, used.checked_sub(start)?)?));
+        return Some((used, used, true));
     }
     // The children, one after another, to the end of a definite length or to the end mark.
+    let mut verbatim = len.is_some() && tag != OCTET_STRING_PIECES;
+    let mut children = 0usize;
     let mut content = 0usize;
     let mut pos = start;
     let end = match len {
@@ -205,9 +229,18 @@ fn measure(input: &[u8], at: usize, depth: usize, sizes: &mut Sizes) -> Option<(
         if tag == OCTET_STRING_PIECES && !matches!(bytes.get(pos), Some(&OCTET_STRING | &OCTET_STRING_PIECES)) {
             return None;
         }
-        let (n, der) = measure(input, at.checked_add(pos)?, depth.checked_add(1)?, sizes)?;
+        if !verbatim {
+            count(counted, 1, input)?;
+        }
+        let (n, der, child_verbatim) = measure(input, at.checked_add(pos)?, depth.checked_add(1)?, sizes, counted)?;
         if n == 0 {
             return None;
+        }
+        children = children.checked_add(1)?;
+        if verbatim && !child_verbatim {
+            // The children read so far are read on their own too, now that this one changes.
+            verbatim = false;
+            count(counted, children, input)?;
         }
         // An OCTET STRING in pieces is one of their contents together.
         content = content.checked_add(if tag == OCTET_STRING_PIECES { der_content(input, at.checked_add(pos)?, sizes)? } else { der })?;
@@ -218,9 +251,12 @@ fn measure(input: &[u8], at: usize, depth: usize, sizes: &mut Sizes) -> Option<(
     {
         return None;
     }
-    sizes.insert(at, Size { used: pos, content, verbatim: false });
+    if verbatim {
+        return Some((pos, pos, true));
+    }
+    sizes.insert(at, Size { used: pos, content });
     let header_tag = if tag == OCTET_STRING_PIECES { 1 } else { t };
-    Some((pos, used_der(header_tag, content)?))
+    Some((pos, used_der(header_tag, content)?, false))
 }
 
 /// The length of a DER element with a tag of `tag` bytes and `content` bytes of content.
@@ -230,7 +266,7 @@ fn used_der(tag: usize, content: usize) -> Option<usize> {
     tag.checked_add(l.len())?.checked_add(content)
 }
 
-/// The DER content length of the (measured) element at `at`: a primitive's own.
+/// The DER content length of the (measured) element at `at`: as written when it is DER-shaped.
 fn der_content(input: &[u8], at: usize, sizes: &Sizes) -> Option<usize> {
     if let Some(s) = sizes.get(&at) {
         return Some(s.content);
@@ -243,28 +279,24 @@ fn der_content(input: &[u8], at: usize, sizes: &Sizes) -> Option<usize> {
 
 /// Write the (measured) element at `at` in `input` to `out` as DER; how many bytes it was.
 fn write(input: &[u8], at: usize, sizes: &Sizes, pieces: bool, out: &mut Vec<u8>) -> Option<usize> {
-    if let Some(s) = sizes.get(&at).filter(|s| s.verbatim && !pieces) {
-        out.extend_from_slice(input.get(at..at.checked_add(s.used)?)?);
-        return Some(s.used);
-    }
     let bytes = input.get(at..)?;
     let t = tag_len(bytes)?;
     let tag_bytes = bytes.get(..t)?;
     let tag = *tag_bytes.first()?;
     let (len, l) = length(bytes.get(t..)?)?;
     let start = t.checked_add(l)?;
-    if tag & 0x20 == 0 {
+    let Some(size) = sizes.get(&at).copied() else {
+        // DER-shaped ([`measure`]): as it was, or a piece's bytes alone. (A piece in pieces
+        // itself always has its size.)
         let used = start.checked_add(len?)?;
-        let value = bytes.get(start..used)?;
-        // (A piece of an OCTET STRING in pieces gives its bytes alone.)
-        if !pieces {
-            out.extend_from_slice(tag_bytes);
-            put_length(out, value.len());
-        }
-        out.extend_from_slice(value);
+        let keep = match (pieces, tag & 0x20 == 0) {
+            (false, _) => bytes.get(..used)?,
+            (true, true) => bytes.get(start..used)?,
+            (true, false) => return None,
+        };
+        out.extend_from_slice(keep);
         return Some(used);
-    }
-    let size = *sizes.get(&at)?;
+    };
     if tag == OCTET_STRING_PIECES {
         if !pieces {
             out.push(OCTET_STRING);
@@ -289,7 +321,7 @@ fn write(input: &[u8], at: usize, sizes: &Sizes, pieces: bool, out: &mut Vec<u8>
 /// Write the element at the start of `bytes` to `out` as DER; how many bytes of `bytes` it was.
 fn element(bytes: &[u8], depth: usize, out: &mut Vec<u8>) -> Option<usize> {
     let mut sizes = Sizes::new();
-    let (used, der) = measure(bytes, 0, depth, &mut sizes)?;
+    let (used, der, _) = measure(bytes, 0, depth, &mut sizes, &mut 0)?;
     out.reserve(der);
     write(bytes, 0, &sizes, false, out)?;
     Some(used)
@@ -307,3 +339,6 @@ fn put_length(out: &mut Vec<u8>, len: usize) {
     out.push(0x80 | digits.len() as u8);
     out.extend_from_slice(digits);
 }
+
+#[cfg(test)]
+mod tests;

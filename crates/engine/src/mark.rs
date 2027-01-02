@@ -54,6 +54,20 @@ pub fn mark_from_internet(path: &Path) {
     let _ = path;
 }
 
+/// [`mark_from_internet`], of a file that is open: whatever its path leads to by now is not touched.
+#[cfg(unix)]
+pub(crate) fn mark_open_from_internet(file: &std::fs::File) {
+    #[cfg(target_os = "macos")]
+    {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+        if rustix::fs::fsetxattr(file, "com.apple.quarantine", quarantine_value(now).as_bytes(), rustix::fs::XattrFlags::empty()).is_err() {
+            log::warn!("a file from mail wasn't quarantined");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = file;
+}
+
 /// Write bytes from mail (a message, an attachment, an export of mail, a calendar or contacts) to
 /// `path`, over what is there, and mark the file as from the Internet. Every file of a sender's
 /// bytes is written through this or [`write_new_from_mail`], so that none is left unmarked
@@ -78,4 +92,10 @@ pub fn write_new_from_mail(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     drop(file);
     mark_from_internet(path);
     Ok(())
+}
+
+/// [`write_new_from_mail`] for a file in `folder`, which `path` names with every link followed: one
+/// put on the way to it since is not followed out of the folder.
+pub fn write_new_within(folder: &crate::within::Folder, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    folder.write_new(path, bytes)
 }

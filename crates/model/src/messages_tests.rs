@@ -22,7 +22,7 @@ enum Op {
     Remove(Id),
     Change(Id, u8),
     Retain(u8),
-    PopFirst,
+    RemoveFirst,
     Copy,
     Clear,
 }
@@ -37,7 +37,7 @@ fn op() -> impl Strategy<Value = Op> {
         2 => id().prop_map(Op::Remove),
         2 => (id(), any::<u8>()).prop_map(|(i, s)| Op::Change(i, s)),
         1 => any::<u8>().prop_map(Op::Retain),
-        1 => Just(Op::PopFirst),
+        1 => Just(Op::RemoveFirst),
         1 => Just(Op::Copy),
         1 => Just(Op::Clear),
     ]
@@ -50,7 +50,6 @@ fn same(map: &Messages, model: &BTreeMap<Id, Arc<Message>>) {
     assert!(map.iter().map(|(k, v)| (*k, v.clone())).eq(model.iter().map(|(k, v)| (*k, v.clone()))));
     assert!(map.keys().rev().eq(model.keys().rev()));
     assert!(map.values().eq(model.values()));
-    assert_eq!(map.first_key_value(), model.first_key_value());
     assert_eq!(map.last_key_value(), model.last_key_value());
     for probe in [0, 1, 5, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 3, u64::MAX] {
         assert_eq!(map.get(&probe), model.get(&probe));
@@ -99,7 +98,10 @@ proptest! {
                     map.retain(|id, _| keep(id));
                     model.retain(|id, _| keep(id));
                 }
-                Op::PopFirst => assert_eq!(map.pop_first(), model.pop_first()),
+                Op::RemoveFirst => {
+                    let first = map.keys().next().copied();
+                    assert_eq!(first.and_then(|id| map.remove(&id).map(|m| (id, m))), model.pop_first());
+                }
                 Op::Copy => copies.push((map.clone(), model.clone())),
                 Op::Clear => {
                     map.clear();
@@ -154,4 +156,55 @@ proptest! {
         let each: Vec<Id> = ask.iter().filter_map(|id| map.get(id)).map(|m| m.id).collect();
         prop_assert_eq!(found, each);
     }
+}
+
+#[test]
+fn a_message_put_in_place_in_copies_shares_their_chunks() {
+    let mut live = Messages::new();
+    for id in 1..=5 {
+        live.insert(id, message(id, "full"));
+    }
+    let old = live.get(&3).unwrap().clone();
+    // Two copies kept to undo to, sharing every chunk with each other; a third that changed
+    // message 1 since.
+    let mut third = live.clone();
+    third.insert(1, message(1, "changed"));
+    let mut copies = [live.clone(), live.clone(), third];
+    // Message 3 is let go of in the live map.
+    let lean = message(3, "lean");
+    live.insert(3, lean.clone());
+    let mut done = crate::messages::Replaced::default();
+    for copy in &mut copies {
+        assert!(copy.put_in_place_of(3, &old, &lean, &live, &mut done));
+    }
+    drop(done);
+    for copy in &copies {
+        assert!(Arc::ptr_eq(copy.get(&3).unwrap(), &lean));
+    }
+    // The two that held what the live map holds now share its chunk; the third keeps its own change.
+    let chunk = |m: &Messages| m.chunks().values().next().unwrap().clone();
+    assert!(Arc::ptr_eq(&chunk(&copies[0]), &chunk(&live)) && Arc::ptr_eq(&chunk(&copies[1]), &chunk(&live)));
+    assert_eq!(copies[2].get(&1).unwrap().subject, "changed");
+    assert_eq!(Arc::strong_count(&old), 1, "nothing holds the full message any more");
+    // A copy that doesn't hold `old` itself is left as it is.
+    let mut done = crate::messages::Replaced::default();
+    let mut other = Messages::new();
+    other.insert(3, message(3, "another"));
+    assert!(!other.put_in_place_of(3, &old, &lean, &live, &mut done));
+    assert!(!other.put_in_place_of(99, &old, &lean, &live, &mut done));
+    assert_eq!(other.get(&3).unwrap().subject, "another");
+    // One record kept across two messages of a chunk: the second is put in place of its own, and
+    // the first's replacement is never taken for it.
+    let mut live = Messages::new();
+    for id in 1..=5 {
+        live.insert(id, message(id, "full"));
+    }
+    let (old1, old2) = (live.get(&1).unwrap().clone(), live.get(&2).unwrap().clone());
+    let (mut a, mut b) = (live.clone(), live.clone());
+    let lean1 = message(1, "lean");
+    let lean2 = message(2, "lean");
+    let mut done = crate::messages::Replaced::default();
+    assert!(a.put_in_place_of(1, &old1, &lean1, &live, &mut done));
+    assert!(b.put_in_place_of(2, &old2, &lean2, &live, &mut done));
+    assert!(Arc::ptr_eq(b.get(&2).unwrap(), &lean2) && Arc::ptr_eq(b.get(&1).unwrap(), &old1));
 }

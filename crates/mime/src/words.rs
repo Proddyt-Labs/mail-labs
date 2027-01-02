@@ -17,8 +17,9 @@ const MAX_CHARSET: usize = 40;
 /// (`charset::decode`); a set it doesn't name is read as UTF-8, with U+FFFD for what doesn't fit.
 /// White space between
 /// two encoded-words is dropped, as the RFC says. Words in a row that share a character set are
-/// decoded together, so a character split across two words still comes out whole. Anything that
-/// isn't a well-formed encoded-word is left as it is.
+/// decoded together (`charset::append`), so a character split across two words still comes out
+/// whole, and ISO-2022-JP words, each of which ends back in ASCII, meet without a U+FFFD between
+/// them. Anything that isn't a well-formed encoded-word is left as it is.
 pub fn decode_words(s: &str) -> String {
     if !s.contains("=?") {
         return s.to_string();
@@ -41,7 +42,7 @@ pub fn decode_words(s: &str) -> String {
                     out.push_str(before);
                 }
                 match &mut pending {
-                    Some((current, buffer)) if *current == charset => buffer.extend_from_slice(&bytes),
+                    Some((current, buffer)) if *current == charset => charset::append(buffer, &bytes, current),
                     _ => {
                         flush(&mut out, &mut pending);
                         pending = Some((charset, bytes));

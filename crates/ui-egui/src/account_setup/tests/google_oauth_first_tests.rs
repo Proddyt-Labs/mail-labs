@@ -151,7 +151,7 @@ fn oauth_unavailable_google_app_password_fallback_completes_without_oauth_tokens
 
     let account = h.state().session.mailbox.accounts.iter().find(|a| a.email == "staff@example.org").unwrap();
     assert!(account.oauth.is_none());
-    assert_eq!(h.state().passwords.get(&account.id).map(String::as_str), Some(TYPED));
+    assert_eq!(h.state().passwords.get(&account.id).map(|s| s.as_str()), Some(TYPED));
     assert!(!h.state().tokens.contains_key(&account.id));
 }
 
@@ -223,7 +223,7 @@ fn configured_google_oauth_still_allows_an_explicit_successful_app_password_acco
     assert!(sign_ins.lock().unwrap().is_empty(), "explicit password fallback must not launch a Google browser");
     let account = h.state().session.mailbox.accounts.iter().find(|a| a.email == "staff@example.org").unwrap();
     assert!(account.oauth.is_none(), "explicitly selected password account must not silently migrate");
-    assert_eq!(h.state().passwords.get(&account.id).map(String::as_str), Some(TYPED));
+    assert_eq!(h.state().passwords.get(&account.id).map(|s| s.as_str()), Some(TYPED));
     assert!(!h.state().tokens.contains_key(&account.id));
 }
 
@@ -235,7 +235,7 @@ fn google_desktop_requires_registration_and_keeps_password_as_default() {
     let seen: Log<(String, OAuthProvider, String, String, bool)> = Default::default();
     let written = seen.clone();
     app.services.sign_in = Some(Box::new(move |request: SignInRequest| {
-        written.lock().unwrap().push((request.email, request.oauth.provider, request.oauth.client_id, request.google_client_secret, request.graph));
+        written.lock().unwrap().push((request.email, request.oauth.provider, request.oauth.client_id, request.client_secret, request.graph));
         mpsc::channel().1
     }));
     let mut wizard = AccountSetup::open(&app, &json!({"email": "one@gmail.com"})).unwrap();
@@ -265,29 +265,4 @@ fn google_desktop_requires_registration_and_keeps_password_as_default() {
         [("one@gmail.com".into(), OAuthProvider::Google, desktop_id.into(), desktop_registration.into(), false,)]
     );
     assert!(app.session.mailbox.accounts.iter().all(|account| account.email != "one@gmail.com"));
-}
-
-#[test]
-fn while_google_sign_in_is_for_testers_only_gmail_starts_on_an_app_password() {
-    let mut app = registered();
-    app.services.google_testers_only = true;
-    let signed_in = sign_ins(&mut app, None);
-    checks(&mut app, None);
-    lookups(&mut app, Some(Ok(vec!["aspmx.l.google.com"])));
-    let mut h = open(app, json!({"email":"staff@example.org"}));
-    click(&mut h, "Connect");
-
-    assert_eq!(page(&h), Some(Page::Password));
-    assert!(wizard(&h).unwrap().google_app_password_selected);
-    assert!(says(&h, "Use a Google app password"));
-    assert!(says(&h, "open only to invited testers"));
-    assert!(h.query_by_role_and_label(Role::Button, "Sign in with Google").is_none());
-
-    // A tester still gets there, told again who it is for.
-    click(&mut h, "Use Google sign-in instead");
-    assert!(says(&h, "Sign in with Google"));
-    assert!(says(&h, "open only to invited testers"));
-    assert!(!says(&h, "Recommended"));
-    click(&mut h, "Sign in with Google");
-    assert_eq!(signed_in.lock().unwrap().len(), 1);
 }

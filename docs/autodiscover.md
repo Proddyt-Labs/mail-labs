@@ -1,6 +1,6 @@
 # Finding an Exchange server: Autodiscover
 
-> **Last reviewed:** 2026-11-12 · **Last updated:** 2026-11-12 · **Change:** major
+> **Last reviewed:** 2026-11-12 · **Last updated:** 2026-12-23 · **Change:** minor
 
 When the owner sets up an Exchange server account (#252) without typing the server's address,
 MailCraft looks for it from the e-mail address with Autodiscover. Two public specifications from
@@ -135,8 +135,13 @@ anything for it:
 
 - Microsoft's: a Microsoft 365 account, signed in on Microsoft's page.
 - cPanel's IMAP settings: IMAP.
+- Any other, at a domain that names its IMAP server itself (the SRV records of RFC 6186, or its
+  own autoconfig document): IMAP, with those servers. The domain has said where its mail is read.
+  The page offers the Exchange server too (Use Exchange instead), as the one that brings the
+  calendar and contacts; its page is the same as after the question, and nothing is sent before
+  Connect there.
 - Any other: the owner is asked whether it is an Exchange server or IMAP, with neither answer the
-  default.
+  default. What Mozilla's ISP database says of the domain doesn't settle it.
 
 IMAP, there and when the domain names no Autodiscover host, is the servers the domain's own SRV
 records of RFC 6186 name (#1063), else the servers guessed from the domain, for the owner to
@@ -146,4 +151,5 @@ check.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | minor | #3231: a domain that names its IMAP server itself is IMAP, without the question; the page with those servers offers the Exchange server |
 | 2026-11-12 | major | First version: MS-OXDISCO's steps as MailCraft takes them, and the specification of the alias step (#1103) |

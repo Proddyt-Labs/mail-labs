@@ -134,7 +134,7 @@ fn a_shared_mailbox_is_searched_counted_and_a_favourite_here_and_nothing_of_it_r
     }
     assert_eq!(owners_messages(&server), before, "the owner's messages are as they were");
     // The read mark went up to the shared mailbox, and the favourite is still one.
-    assert!(s.mailbox.message(one).is_some_and(|m| m.read && m.server.as_ref().is_some_and(|server| server.read)));
+    assert!(s.mailbox.message(one).is_some_and(|m| m.read && m.server.as_ref().is_some_and(|server| server.read == Some(true))));
     assert_eq!(theirs_read(&server), 1);
     assert!(favorites(&s).contains(&their_inbox));
     let again: Value = s.run("folder.list", &json!({})).unwrap();
@@ -255,8 +255,16 @@ fn owner_and_shared(server: &StandIn) -> (Session, Id, Id) {
 
 #[test]
 fn mail_written_in_a_shared_mailbox_is_kept_in_its_drafts_and_sent_through_it_and_the_owners_drafts_and_sent_items_stay_as_they_were() {
+    // The server files a sent draft under the id it had, or under a new one (#1175).
+    for new_id in [false, true] {
+        written_and_sent_in_a_shared_mailbox(new_id);
+    }
+}
+
+fn written_and_sent_in_a_shared_mailbox(new_id: bool) {
     let server = StandIn::start().unwrap();
     server.state().add_other(SHARED, true);
+    server.state().new_id_on_send = new_id;
     // Both mailboxes have the same ids: three in the Inbox each, and the owner three more in his
     // Drafts and three in his Sent Items, under the ids the shared mailbox's next ones will have.
     // A draft made or sent at `/me` would land on (or beside) his.
@@ -414,4 +422,39 @@ fn what_changed_in_a_shared_mailbox_on_the_server_after_a_whole_run_comes_down_w
     assert_eq!(m(&s, 2).categories, ["Blue category"]);
     assert!(m(&s, 3).read, "marked read here");
     assert_eq!(s.mailbox.unread_count(their_inbox), 2);
+}
+
+/// #3382, in a shared mailbox: the old folder goes, the new one of its name is made there, and the
+/// mail filed in it is in it.
+#[test]
+fn a_new_folder_named_as_one_just_deleted_is_made_in_the_shared_mailbox() {
+    let server = StandIn::start().unwrap();
+    server.state().add_other("clients-desk@example.org", true);
+    let mut s = Session::at(Mailbox::with_local_account("", ""), NOW, 0);
+    let owner = s.run("account.add", &json!({"email": "clients-owner@example.org", "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
+    let added = s.run("account.addSharedMailbox", &json!({"account": owner, "address": "clients-desk@example.org"})).unwrap();
+    let shared = added["id"].as_u64().unwrap();
+    {
+        let mut state = server.state();
+        let other = state.other("clients-desk@example.org").unwrap();
+        let inbox = other.folders.iter().find(|f| f.well_known == "inbox").unwrap().id.clone();
+        other.mailbox.add(&inbox, "Kickoff", NOW - 60);
+    }
+    run(&server, &mut s, shared);
+    let inbox = s.mailbox.folder_of_kind(shared, FolderKind::Inbox).unwrap();
+    let old = s.run("folder.new", &json!({"name": "Clients", "parent": inbox})).unwrap()["id"].as_u64().unwrap();
+    run(&server, &mut s, shared);
+    let old_there = s.mailbox.folder(old).unwrap().server.as_ref().unwrap().id.clone();
+    while s.mailbox.folder(old).is_some() {
+        s.run("folder.delete", &json!({"id": old})).unwrap();
+    }
+    let new = s.run("folder.new", &json!({"name": "Clients", "parent": inbox})).unwrap()["id"].as_u64().unwrap();
+    let kickoff = s.mailbox.messages.values().find(|m| m.subject == "Kickoff").unwrap().id;
+    s.run("mail.move", &json!({"ids": [kickoff], "folder": new})).unwrap();
+    run(&server, &mut s, shared);
+    let new_there = s.mailbox.folder(new).unwrap().server.as_ref().unwrap().id.clone();
+    assert_ne!(new_there, old_there);
+    let filed =
+        server.state().other("clients-desk@example.org").unwrap().mailbox.messages.values().find(|m| m.subject == "Kickoff").unwrap().folder.clone();
+    assert_eq!((filed, s.mailbox.message(kickoff).unwrap().folder), (new_there, new));
 }

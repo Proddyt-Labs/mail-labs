@@ -73,7 +73,7 @@ fn window(links: (bool, bool)) -> (MailApp, Id, Id, Shared) {
     let mut app = MailApp::new(Session::empty(), Services::default());
     app.autosave = false;
     // (No round of its own: the tests start them.)
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     let owner = app.execute("account.add", json!({"email": OWNER, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
     app.tokens.insert(owner, tokens());
     let shared = app.execute("account.addSharedMailbox", json!({"account": owner, "address": SHARED})).unwrap()["id"].as_u64().unwrap();
@@ -82,6 +82,10 @@ fn window(links: (bool, bool)) -> (MailApp, Id, Id, Shared) {
     let host: Shared = Default::default();
     let note = host.clone();
     app.services.graph = Some(Box::new(move |req: GraphRequest| {
+        // The owner's pass and the shared mailbox's: checked against the owner's sign-in (an
+        // account a test adds beside them, against its own).
+        let own = if req.account.is_shared() { OWNER } else { req.account.email.as_str() };
+        assert_eq!(req.signer.as_ref().map(|a| a.email.as_str()), Some(own));
         let mut host = note.lock().unwrap();
         let mail = req.mail.clone().unwrap_or_default();
         let (account, email) = (req.account.id, req.account.email.clone());
@@ -106,7 +110,7 @@ fn window(links: (bool, bool)) -> (MailApp, Id, Id, Shared) {
             };
             GraphMailResult { account, email, pages: vec![page], partial: true, inbox_pass: true, timings, ..Default::default() }
         } else {
-            GraphMailResult { account, email, timings, ..Default::default() }
+            GraphMailResult { account, email, listing: Some(FolderListing::default()), timings, ..Default::default() }
         };
         pieces.send(piece).unwrap();
         drop(pieces);
@@ -123,7 +127,7 @@ fn drive(app: &mut MailApp, most: usize) {
     for _ in 0..most {
         app.poll_graph();
         app.auto_sync();
-        let over = app.graph_rx.is_none() && app.sync_queue.is_empty() && app.inbox_queue.is_empty();
+        let over = app.graph_rx.is_none() && app.session.driver.round.queue.is_empty() && app.session.driver.round.inbox_queue.is_empty();
         if over && !app.session.sync_progress.running() {
             break;
         }
@@ -196,7 +200,7 @@ fn stop_during_the_pass_ends_the_run() {
     assert!(jobs(&host)[0].pass);
     assert_eq!(row(&app, owner)["phase"], json!("inbox"));
     app.execute("ui.cancelSync", json!({})).unwrap();
-    assert!(app.sync_queue.is_empty() && app.inbox_queue.is_empty(), "nothing is left in line");
+    assert!(app.session.driver.round.queue.is_empty() && app.session.driver.round.inbox_queue.is_empty(), "nothing is left in line");
     // The host stops the pass after its page in hand, and answers.
     let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
     drop(pieces);
@@ -251,7 +255,7 @@ fn a_round_that_started_by_itself_asks_nobody_for_a_pass() {
     app.tokens.remove(&owner);
     app.queue_inbox_passes(&[owner, shared], true);
     assert!(app.start_next_inbox_pass().is_none());
-    assert!(host.lock().unwrap().jobs.is_empty() && app.signing_in.is_none() && app.inbox_queue.is_empty());
+    assert!(host.lock().unwrap().jobs.is_empty() && app.signing_in.is_none() && app.session.driver.round.inbox_queue.is_empty());
 }
 
 // The Inbox checked by itself every minute, between rounds.
@@ -263,7 +267,7 @@ const T0: i64 = 1_800_000_000;
 /// minute.
 fn checked_window() -> (MailApp, Id, Id, Shared) {
     let (mut app, owner, shared, host) = window((true, true));
-    app.auto_sync = true;
+    app.session.driver.set_auto_sync(true);
     app.services.sign_in = Some(Box::new(|_| mpsc::channel().1));
     at(&mut app, T0);
     assert_eq!(app.inbox_check_tick(), None, "nothing at once: the window's first round reads the Inbox");
@@ -318,6 +322,31 @@ fn the_inbox_is_checked_by_itself_every_minute_quietly() {
 }
 
 #[test]
+fn a_sign_in_left_open_on_one_account_holds_only_its_own_check() {
+    let (mut app, owner, shared, _) = checked_window();
+    const OTHER: &str = "lior@example.org";
+    let other = app.execute("account.add", json!({"email": OTHER, "kind": "microsoft"})).unwrap()["id"].as_u64().unwrap();
+    app.tokens.insert(other, tokens());
+    seed_inbox(&mut app, other, OTHER, true);
+    let sign_in = |app: &mut MailApp, account: Id, email: &str| {
+        let oauth = app.session.mailbox.account(account).and_then(|a| a.oauth.clone()).unwrap();
+        app.begin_sign_in(account, oauth, email, String::new(), false, true).unwrap();
+        assert!(app.signing_in());
+    };
+    // The other account's page is open in the browser, and stays open: the owner's Inbox and the
+    // shared mailbox's are checked as ever (#1557).
+    sign_in(&mut app, other, OTHER);
+    assert_eq!(tick(&mut app, T0 + 60), [owner, shared]);
+    // The owner's page instead: the owner and the shared mailbox read with its sign-in wait.
+    app.execute("ui.cancelSignIn", json!({})).unwrap();
+    sign_in(&mut app, owner, OWNER);
+    assert_eq!(tick(&mut app, T0 + 125), [other]);
+    // Over: every Inbox is checked again.
+    app.execute("ui.cancelSignIn", json!({})).unwrap();
+    assert_eq!(tick(&mut app, T0 + 190), [owner, shared, other]);
+}
+
+#[test]
 fn a_check_is_quiet_while_it_runs_and_ticks_never_stack() {
     let (mut app, owner, _, host) = checked_window();
     host.lock().unwrap().hold = true;
@@ -339,7 +368,7 @@ fn a_check_is_quiet_while_it_runs_and_ticks_never_stack() {
 fn no_check_while_a_round_is_under_way_and_the_next_is_a_minute_after_it() {
     let (mut app, owner, shared, host) = checked_window();
     // (The next round by itself is minutes away.)
-    app.last_auto_sync = crate::now_ms();
+    app.session.driver.round.last_auto = crate::now_ms();
     host.lock().unwrap().hold = true;
     app.execute("ui.sync", json!({})).unwrap();
     assert_eq!(jobs(&host).len(), 1, "the round's first pass");
@@ -354,7 +383,11 @@ fn no_check_while_a_round_is_under_way_and_the_next_is_a_minute_after_it() {
         app.poll_graph();
         app.auto_sync();
         assert_eq!(app.inbox_check_tick(), None, "no check during the round");
-        if app.graph_rx.is_none() && app.sync_queue.is_empty() && app.inbox_queue.is_empty() && !app.session.sync_progress.running() {
+        if app.graph_rx.is_none()
+            && app.session.driver.round.queue.is_empty()
+            && app.session.driver.round.inbox_queue.is_empty()
+            && !app.session.sync_progress.running()
+        {
             break;
         }
     }
@@ -380,6 +413,90 @@ fn a_send_receive_asked_for_during_a_check_goes_ahead() {
     host.lock().unwrap().hold = false;
     drive(&mut app, 200);
     assert_eq!((count_hello(&app, owner), count_hello(&app, shared)), (1, 1));
+}
+
+/// A check whose sign-in is turned down marks the account (#1556), as a whole run's would, and
+/// stays quiet; one that only wants a permission given doesn't mark it.
+#[test]
+fn a_check_whose_sign_in_is_turned_down_marks_the_account() {
+    for (consent, marked) in [(false, true), (true, false)] {
+        let (mut app, owner, _, host) = checked_window();
+        host.lock().unwrap().hold = true;
+        at(&mut app, T0 + 60);
+        assert_eq!(app.inbox_check_tick(), Some(owner));
+        let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
+        drop(pieces);
+        answer.send(GraphResult { account: owner, sign_in_refused: true, consent_needed: consent, ..Default::default() }).unwrap();
+        settle(&mut app);
+        assert_eq!(app.session.mailbox.account(owner).unwrap().sign_in_needed, marked, "consent: {consent}");
+        assert!(app.dialog.is_none() && app.signing_in.is_none() && app.sync_panel.is_none(), "still quiet");
+    }
+}
+
+/// A check that brings the Inbox's mail with no refusal on its way takes the mark away, as a whole
+/// run does (#1556 review): its sign-in went through. One that brings nothing (it failed, or was
+/// called off) leaves the mark.
+#[test]
+fn a_check_that_brings_mail_takes_the_mark_away() {
+    let (mut app, owner, _, host) = checked_window();
+    app.note_sign_in_needed(owner, true);
+    host.lock().unwrap().hold = true;
+    at(&mut app, T0 + 60);
+    assert_eq!(app.inbox_check_tick(), Some(owner));
+    let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
+    drop(pieces);
+    answer.send(GraphResult { account: owner, errors: vec!["Couldn't reach Microsoft".into()], ..Default::default() }).unwrap();
+    settle(&mut app);
+    assert!(app.session.mailbox.account(owner).unwrap().sign_in_needed, "nothing came: nothing said of the sign-in");
+    // The next minute's check reads the Inbox: the sign-in went through.
+    host.lock().unwrap().hold = false;
+    assert!(tick(&mut app, T0 + 120).contains(&owner));
+    assert!(!app.session.mailbox.account(owner).unwrap().sign_in_needed);
+}
+
+/// A check started for the address the account had before (edited while it was under way) says
+/// nothing of the sign-in the account has now, turned down or let in (#1556 review).
+#[test]
+fn a_check_for_the_address_before_an_edit_leaves_the_mark_as_it_is() {
+    for marked in [false, true] {
+        let (mut app, owner, _, host) = checked_window();
+        app.note_sign_in_needed(owner, marked);
+        host.lock().unwrap().hold = true;
+        at(&mut app, T0 + 60);
+        assert_eq!(app.inbox_check_tick(), Some(owner));
+        let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
+        app.execute("account.edit", json!({"id": owner, "email": "noor.new@example.org"})).unwrap();
+        if marked {
+            // Let in: its mail came, for the address before.
+            let page = MessagePage { folder: "in".into(), messages: vec![message("m-old")], caught_up: true, ..Default::default() };
+            let _ = pieces.send(GraphMailResult {
+                account: owner,
+                email: OWNER.into(),
+                pages: vec![page],
+                partial: true,
+                inbox_pass: true,
+                ..Default::default()
+            });
+            drop(pieces);
+            answer.send(GraphResult { account: owner, ..Default::default() }).unwrap();
+        } else {
+            drop(pieces);
+            answer.send(GraphResult { account: owner, sign_in_refused: true, ..Default::default() }).unwrap();
+        }
+        settle(&mut app);
+        assert_eq!(app.session.mailbox.account(owner).unwrap().sign_in_needed, marked, "marked before: {marked}");
+    }
+}
+
+/// A shared mailbox's run that brings its mail with the owner's sign-in takes the owner's mark
+/// away (#1556 review): the owner's sign-in went through.
+#[test]
+fn a_shared_mailbox_run_that_brings_mail_takes_the_owner_s_mark_away() {
+    let (mut app, owner, shared, _) = window((true, true));
+    app.note_sign_in_needed(owner, true);
+    app.execute("ui.sync", json!({"account": shared})).unwrap();
+    drive(&mut app, 40);
+    assert!(!app.session.mailbox.account(owner).unwrap().sign_in_needed);
 }
 
 #[test]
@@ -423,10 +540,10 @@ fn no_check_for_an_account_without_graph_or_when_send_receive_by_itself_is_off()
     app.session.prefs.sync_minutes = 0;
     assert!(tick(&mut app, T0 + 200).is_empty());
     app.session.prefs.sync_minutes = 5;
-    app.auto_sync = false;
+    app.session.driver.set_auto_sync(false);
     assert!(tick(&mut app, T0 + 400).is_empty());
     // No account kept in step through Graph: nothing ever.
-    app.auto_sync = true;
+    app.session.driver.set_auto_sync(true);
     app.execute("account.remove", json!({"id": shared})).unwrap();
     app.execute("account.remove", json!({"id": owner})).unwrap();
     let before = jobs(&host).len();
@@ -438,7 +555,7 @@ fn no_check_for_an_account_without_graph_or_when_send_receive_by_itself_is_off()
 #[test]
 fn no_check_for_an_account_with_no_inbox_link_or_no_sign_in() {
     let (mut app, owner, shared, host) = window((false, true));
-    app.auto_sync = true;
+    app.session.driver.set_auto_sync(true);
     app.services.sign_in = Some(Box::new(|_| mpsc::channel().1));
     at(&mut app, T0);
     assert_eq!(app.inbox_check_tick(), None);
@@ -542,4 +659,122 @@ fn a_check_that_keeps_failing_says_so_once_until_one_gets_through() {
     assert_eq!(tick(&mut app, T0 + 240).first(), Some(&owner));
     fail(&mut app, &host, T0 + 300);
     assert_eq!(said(), 2);
+}
+
+/// A check that gives way to a run of another account (a shared mailbox's, an account just added)
+/// never brings its last piece, and no run of its own account reads on from it: the check ends
+/// there, and a mailing list's second copy at the next check a minute later is mail the account
+/// had (#566).
+#[test]
+fn a_check_that_gave_way_to_another_accounts_run_leaves_the_next_check_its_own() {
+    let (mut app, owner, shared, host) = checked_window();
+    let copies = app.session.mailbox.add_folder(owner, None, "Copies").unwrap();
+    let rule = json!({"name": "Copy news", "account": owner, "server": false, "alert": true,
+        "conditions": [{"type": "subjectContains", "value": "news"}], "actions": [{"type": "copyTo", "value": copies}]});
+    app.session.run("rules.add", &rule).unwrap();
+    let twin = |id: &str| GraphMessage { message_id: "weekly@list.example".into(), subject: "Weekly news".into(), ..message(id) };
+    let piece = |messages: Vec<GraphMessage>, end: bool| GraphMailResult {
+        account: owner,
+        email: OWNER.into(),
+        pages: if messages.is_empty() {
+            Vec::new()
+        } else {
+            vec![MessagePage { folder: "in".into(), messages, link: NEXT_LINK.into(), caught_up: true, ..Default::default() }]
+        },
+        partial: true,
+        inbox_pass: true,
+        inbox_pass_end: end,
+        ..Default::default()
+    };
+    let alerted =
+        |app: &MailApp, id: &str| app.session.mailbox.messages.values().find(|m| m.server.as_ref().is_some_and(|s| s.id == id)).map(|m| m.rule_alert);
+    let copied = |app: &MailApp| app.session.mailbox.messages_in(copies).count();
+    // A check: its first piece brings the list's first copy, which is new mail.
+    host.lock().unwrap().hold = true;
+    at(&mut app, T0 + 60);
+    assert_eq!(app.inbox_check_tick(), Some(owner));
+    let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
+    pieces.send(piece(vec![twin("N1")], false)).unwrap();
+    app.poll_graph();
+    assert_eq!((alerted(&app, "N1"), copied(&app)), (Some(true), 1), "the first copy is new mail");
+    // Before its last piece is in, a run of the shared mailbox is asked for: the check gives way.
+    host.lock().unwrap().hold = false;
+    app.execute("ui.sync", json!({"account": shared})).unwrap();
+    assert!(!app.inbox_check.under_way());
+    drop(pieces);
+    drop(answer);
+    for _ in 0..50 {
+        if app.graph_rx.is_none() {
+            break;
+        }
+        app.poll_graph();
+    }
+    assert!(jobs(&host).iter().any(|j| j.account == shared && !j.pass), "{:?}", jobs(&host));
+    // The owner's next check, a minute later, brings the list's second copy, and ends.
+    host.lock().unwrap().hold = true;
+    at(&mut app, T0 + 200);
+    assert_eq!(app.inbox_check_tick(), Some(owner));
+    let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
+    pieces.send(piece(vec![twin("N2")], false)).unwrap();
+    pieces.send(piece(Vec::new(), true)).unwrap();
+    drop(pieces);
+    answer.send(GraphResult { account: owner, ..Default::default() }).unwrap();
+    settle(&mut app);
+    host.lock().unwrap().hold = false;
+    assert_eq!((alerted(&app, "N2"), copied(&app)), (Some(false), 1), "a later check's copy is mail the account had");
+}
+
+/// A check whose job ends without its last piece (its thread ended early) ends there, as one that
+/// gave way does: a mailing list's second copy at the next check is mail the account had (#566).
+#[test]
+fn a_check_whose_job_ends_without_its_last_piece_leaves_the_next_check_its_own() {
+    let (mut app, owner, _shared, host) = checked_window();
+    let copies = app.session.mailbox.add_folder(owner, None, "Copies").unwrap();
+    let rule = json!({"name": "Copy news", "account": owner, "server": false, "alert": true,
+        "conditions": [{"type": "subjectContains", "value": "news"}], "actions": [{"type": "copyTo", "value": copies}]});
+    app.session.run("rules.add", &rule).unwrap();
+    let twin = |id: &str| GraphMessage { message_id: "weekly@list.example".into(), subject: "Weekly news".into(), ..message(id) };
+    let piece = |messages: Vec<GraphMessage>, end: bool| GraphMailResult {
+        account: owner,
+        email: OWNER.into(),
+        pages: if messages.is_empty() {
+            Vec::new()
+        } else {
+            vec![MessagePage { folder: "in".into(), messages, link: NEXT_LINK.into(), caught_up: true, ..Default::default() }]
+        },
+        partial: true,
+        inbox_pass: true,
+        inbox_pass_end: end,
+        ..Default::default()
+    };
+    let alerted =
+        |app: &MailApp, id: &str| app.session.mailbox.messages.values().find(|m| m.server.as_ref().is_some_and(|s| s.id == id)).map(|m| m.rule_alert);
+    let copied = |app: &MailApp| app.session.mailbox.messages_in(copies).count();
+    host.lock().unwrap().hold = true;
+    at(&mut app, T0 + 60);
+    assert_eq!(app.inbox_check_tick(), Some(owner));
+    let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
+    pieces.send(piece(vec![twin("N1")], false)).unwrap();
+    app.poll_graph();
+    assert_eq!((alerted(&app, "N1"), copied(&app)), (Some(true), 1));
+    // The job's thread ends: no last piece, no answer.
+    drop(pieces);
+    drop(answer);
+    settle(&mut app);
+    assert!(app.graph_rx.is_none() && !app.inbox_check.under_way());
+    // (The tick's other account, the shared mailbox, has its check next.)
+    host.lock().unwrap().hold = false;
+    at(&mut app, T0 + 61);
+    assert_eq!(app.inbox_check_tick(), Some(_shared));
+    settle(&mut app);
+    host.lock().unwrap().hold = true;
+    at(&mut app, T0 + 200);
+    assert_eq!(app.inbox_check_tick(), Some(owner));
+    let (pieces, answer) = host.lock().unwrap().held.take().unwrap();
+    pieces.send(piece(vec![twin("N2")], false)).unwrap();
+    pieces.send(piece(Vec::new(), true)).unwrap();
+    drop(pieces);
+    answer.send(GraphResult { account: owner, ..Default::default() }).unwrap();
+    settle(&mut app);
+    assert_eq!((alerted(&app, "N2"), copied(&app)), (Some(false), 1), "a later check's copy is mail the account had");
 }
