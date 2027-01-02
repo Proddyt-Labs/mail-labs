@@ -155,7 +155,6 @@ const SKIPPED: &[&str] = &[
     "shpinst",
     "nonshppict",
     "pnseclvl",
-    "listtext",
     "blipuid",
     "falt",
     "panose",
@@ -210,6 +209,8 @@ struct Group {
     defining: i64,
     /// The font text is in (`\fN`), if one was chosen.
     font: Option<i64>,
+    /// In `\listtext` (or `\pntext`, its older name), the number or bullet of a list item.
+    marker: bool,
     /// Encapsulated HTML: under `\htmlrtf`, what isn't part of the HTML.
     suppressed: bool,
     /// Encapsulated HTML: inside an `\htmltag` group.
@@ -306,6 +307,12 @@ impl Out {
         font.or(self.deff).and_then(|f| self.fonts.get(&f)).and_then(|cs| charset_code_page(*cs)).unwrap_or_else(|| self.document_cp())
     }
 
+    /// Whether what is read is a list item's bullet drawn with a symbol font (`\fcharset2`), whose
+    /// characters mean nothing as text (Wingdings has a square for `§`). A space is one in any font.
+    fn bullet(&self, cur: &Group, c: u16) -> bool {
+        cur.marker && c != 0x20 && cur.font.or(self.deff).and_then(|f| self.fonts.get(&f)) == Some(&2)
+    }
+
     fn full(&self) -> bool {
         self.text.len() >= self.max
     }
@@ -400,7 +407,9 @@ impl Out {
 
 /// The text of an RTF document: paragraphs and lines as newlines, tabs, `\'hh` bytes in the
 /// code page of the font they are set in (its `\fcharset`, else the document's `\ansicpg`,
-/// Windows-1252 when it names none), `\uN` with its `\ucN` fallback skipped, and none of the
+/// Windows-1252 when it names none), `\uN` with its `\ucN` fallback skipped, the number or bullet
+/// of a list's item (`\listtext`, or `\pntext`; one in a symbol font, `\fcharset2`, is `•` whichever
+/// character it is there), and none of the
 /// font table, colours, styles, pictures, objects, headers or footers, nor any `{\*…}`
 /// destination (for encapsulated HTML, [MS-OXRTFEX], that leaves the text the document shows
 /// and not the `\htmltag` HTML, and the text as it is for `\fromtext`). Control characters
@@ -468,7 +477,7 @@ fn read(rtf: &[u8], max: usize, html: bool) -> Result<(String, bool)> {
     let mut out = Out::new(max);
     out.html = html;
     let mut stack: Vec<Group> = Vec::new();
-    let mut cur = Group { uc: 1, skip: false, fonttbl: false, defining: 0, font: None, suppressed: false, in_tag: false };
+    let mut cur = Group { uc: 1, skip: false, fonttbl: false, defining: 0, font: None, marker: false, suppressed: false, in_tag: false };
     let mut star = false;
     let mut first = false;
     let mut skip_chars = 0u32;
@@ -518,8 +527,12 @@ fn read(rtf: &[u8], max: usize, html: bool) -> Result<(String, bool)> {
                         if let Some(v) = hex {
                             i = i.saturating_add(2);
                             if !cur.hidden() && !take(&mut skip_chars) {
-                                let cp = out.code_page(cur.font);
-                                out.byte(v, cp);
+                                if out.bullet(&cur, v.into()) {
+                                    out.char('\u{2022}');
+                                } else {
+                                    let cp = out.code_page(cur.font);
+                                    out.byte(v, cp);
+                                }
                             }
                         }
                     }
@@ -565,7 +578,10 @@ fn read(rtf: &[u8], max: usize, html: bool) -> Result<(String, bool)> {
                             cur.suppressed = false;
                             cur.font = None;
                         }
-                        if was_first && SKIPPED.contains(&word.to_ascii_lowercase().as_str()) {
+                        // A reader without the list tables shows a list by this text; HTML has its own markers.
+                        let marker = was_first && ["listtext", "pntext"].iter().any(|name| word.eq_ignore_ascii_case(name));
+                        cur.marker |= marker;
+                        if (marker && html) || (was_first && SKIPPED.contains(&word.to_ascii_lowercase().as_str())) {
                             cur.skip = true;
                             cur.fonttbl = word.eq_ignore_ascii_case("fonttbl");
                         }
@@ -587,7 +603,9 @@ fn read(rtf: &[u8], max: usize, html: bool) -> Result<(String, bool)> {
                 if cur.hidden() || take(&mut skip_chars) {
                     continue;
                 }
-                if b.is_ascii() {
+                if out.bullet(&cur, b.into()) {
+                    out.char('\u{2022}');
+                } else if b.is_ascii() {
                     out.char(char::from(b));
                 } else {
                     let cp = out.code_page(cur.font);
@@ -640,7 +658,12 @@ fn control(word: &str, num: Option<i64>, cur: &mut Group, out: &mut Out, skip_ch
             if let Some(n) = num {
                 // A negative number is the unit minus 65536; the fallback after it is skipped.
                 let unit = if n < 0 { n.saturating_add(65536) } else { n };
-                out.unit(u16::try_from(unit & 0xFFFF).unwrap_or(0xFFFD));
+                let unit = u16::try_from(unit & 0xFFFF).unwrap_or(0xFFFD);
+                if out.bullet(cur, unit) {
+                    out.char('\u{2022}');
+                } else {
+                    out.unit(unit);
+                }
                 *skip_chars = cur.uc;
             }
         }

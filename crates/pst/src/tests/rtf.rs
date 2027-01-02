@@ -154,6 +154,31 @@ fn nested_groups_and_skipped_destinations() {
     assert_eq!(text(rtf), "bold both plain");
 }
 
+/// #3536: a list's numbers and bullets are text of their own in the file.
+#[test]
+fn the_numbers_and_bullets_of_a_list_are_kept() {
+    let numbered = r"{\rtf1\ansi{\listtext 1.\tab}First step\par{\listtext\pard\plain 2.\tab}Second step\par}";
+    assert_eq!(text(numbered), "1.\tFirst step\n2.\tSecond step");
+    // Drawn with a symbol font, a bullet is a bullet whichever character it is there; the text after it is itself.
+    let fonts = r"{\fonttbl{\f0\fcharset0 Arial;}{\f3\fcharset2 Wingdings;}}";
+    for mark in [r"\'a7", "l", r"\u-3929 ?"] {
+        let bullets = format!(r"{{\rtf1\ansi\deff0{fonts}{{\listtext\pard\plain\f3 {mark}\tab}}\f0 lamp \'a7 2\par}}");
+        assert_eq!(text(&bullets), "\u{2022}\tlamp § 2", "{mark}");
+        assert_eq!(text(&bullets.replace("listtext", "pntext")), "\u{2022}\tlamp § 2", "{mark}");
+    }
+    assert_eq!(text(r"{\rtf1\ansi{\listtext\f1 o\tab}open}"), "o\topen");
+    // By the document's own font when the marker names none; a space there is a space.
+    for space in [" ", r"\'20", r"\u32 ?"] {
+        let own = format!(r"{{\rtf1\ansi\deff3{fonts}{{\listtext\pard\plain \'a7{space}\tab}}\f0 item}}");
+        assert_eq!(text(&own), "\u{2022} \titem", "{space}");
+    }
+    // HTML has its own markers.
+    for name in ["listtext", "pntext"] {
+        let html = format!(r"{{\rtf1\ansi\fromhtml1{fonts}{{\{name}\f3 \'b7\tab}}{{\*\htmltag64 <p>}}X}}");
+        assert_eq!(rtf_html(html.as_bytes(), 1000).unwrap().unwrap().0, "<p>X", "{name}");
+    }
+}
+
 #[test]
 fn encapsulated_text_and_html_give_what_the_document_shows() {
     assert_eq!(text("{\\rtf1\\ansi\\fromtext\\deff0{\\fonttbl{\\f0\\fswiss Arial;}}\\pard Hello\\par}"), "Hello");
