@@ -70,8 +70,8 @@ const DATA_NOTE_TEXT: usize = DATA_CELL_TEXT * 10;
 /// Hostile HTML mail as display blocks.
 ///
 /// Scripts, styles, the head, comments and unknown markup are dropped (the text inside unknown
-/// elements is kept). Character references are decoded and white space collapses as in a browser,
-/// except in `<pre>`. A `<br>` is a `\n` in the span text. What a message hides (`display:none`
+/// elements is kept). Character references are decoded, except in `<xmp>`, and white space collapses
+/// as in a browser, except in `<pre>`. A `<br>` is a `\n` in the span text. What a message hides (`display:none`
 /// and the other tricks `style.rs` lists, the `hidden` attribute, one-pixel pictures) is not in
 /// the result; text at a font size too small to read is not either, though what is inside it at
 /// a size of its own is. Links and pictures are kept only when [`is_safe_url`] accepts their

@@ -770,11 +770,7 @@ fn play(ews: bool, which: impl Into<List>, steps: &[Step]) {
                         words = said.join(" ");
                         // (An undo of what was on its way has no room to be noted in a full queue.
                         // That is said, and the next read has the server's list.)
-                        // (Nor one in a folder that may only be read by then, and that isn't said: docs/gaps.md.)
-                        let noted = rig.s.mailbox.contact_changes.iter().any(|c| c.contact == rig.bo);
-                        let shut = since.0 && !noted && rig.s.mailbox.contact_folders.iter().any(|f| !f.writable);
-                        messy |= shut;
-                        if shut || said.iter().any(|line| line.starts_with("Too many")) {
+                        if said.iter().any(|line| line.starts_with("Too many")) {
                             let there = Rig::values(rig.there(which));
                             let here = Rig::values(&rig.placed(which, &rig.list_here(which)));
                             let_go.extend(here.into_iter().filter(|e| !there.contains(e)));

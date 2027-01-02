@@ -30,7 +30,7 @@ const INLINE: [&str; 33] = [
 /// when there was more).
 ///
 /// Text is read in the order it is written, the opening line a sender hid for message lists (the
-/// preheader) included, with character references decoded and white space collapsed. Left out:
+/// preheader) included, with character references decoded (except in `<xmp>`) and white space collapsed. Left out:
 /// markup, comments, style sheets and scripts; characters that show nothing (zero-width spaces
 /// and joiners, soft hyphens, the combining grapheme joiner, byte-order marks, direction marks)
 /// and the no-break spaces between them; rows of dashes; web addresses, unless there is nothing

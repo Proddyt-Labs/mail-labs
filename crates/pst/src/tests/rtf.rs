@@ -172,6 +172,9 @@ fn the_numbers_and_bullets_of_a_list_are_kept() {
         let own = format!(r"{{\rtf1\ansi\deff3{fonts}{{\listtext\pard\plain \'a7{space}\tab}}\f0 item}}");
         assert_eq!(text(&own), "\u{2022} \titem", "{space}");
     }
+    // Only a symbol font makes a marker a bullet, and only a marker is made one.
+    assert_eq!(text(&format!(r"{{\rtf1\ansi\deff3{fonts}{{\listtext\f0 1.\tab}}item}}")), "1.\titem");
+    assert_eq!(text(&format!(r"{{\rtf1\ansi{fonts}\f3 \'a7}}")), "§");
     // HTML has its own markers.
     for name in ["listtext", "pntext"] {
         let html = format!(r"{{\rtf1\ansi\fromhtml1{fonts}{{\{name}\f3 \'b7\tab}}{{\*\htmltag64 <p>}}X}}");

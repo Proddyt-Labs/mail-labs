@@ -408,8 +408,8 @@ impl Out {
 /// The text of an RTF document: paragraphs and lines as newlines, tabs, `\'hh` bytes in the
 /// code page of the font they are set in (its `\fcharset`, else the document's `\ansicpg`,
 /// Windows-1252 when it names none), `\uN` with its `\ucN` fallback skipped, the number or bullet
-/// of a list's item (`\listtext`, or `\pntext`; one in a symbol font, `\fcharset2`, is `•` whichever
-/// character it is there), and none of the
+/// of a list's item (a group that begins with `\listtext` or `\pntext`; in a symbol font,
+/// `\fcharset2`, each character of it but a space is `•`), and none of the
 /// font table, colours, styles, pictures, objects, headers or footers, nor any `{\*…}`
 /// destination (for encapsulated HTML, [MS-OXRTFEX], that leaves the text the document shows
 /// and not the `\htmltag` HTML, and the text as it is for `\fromtext`). Control characters
